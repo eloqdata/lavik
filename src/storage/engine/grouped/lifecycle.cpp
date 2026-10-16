@@ -239,42 +239,47 @@ Task<absl::Status> StorageEngine::Impl::PrepinGroupedRetirementsLocked(
   // Each new candidate retains the charged batch owner. reserve happens before
   // the first successful physical pin so allocation failure cannot strand one.
   guard.pins_.reserve(guard.pins_.size() + records->size());
+  const auto pin_locked = [this](WorkerStore& target,
+                                 const RetiredRecord& record) -> absl::Status {
+    const auto found = target.tx_blocks_.find(record.block_id_);
+    if (found == target.tx_blocks_.end() ||
+        found->second.allocation_epoch_ != record.allocation_epoch_)
+      return absl::AbortedError("group dependency moved before pin");
+    if (found->second.dependency_pins_ ==
+        std::numeric_limits<std::uint32_t>::max())
+      return absl::ResourceExhaustedError(
+          "group dependency pin count exhausted");
+    ++found->second.dependency_pins_;
+    found->second.NotePromotionProgress();
+    tx_cleaner_dirty_.store(true, std::memory_order_release);
+    return absl::OkStatus();
+  };
   for (auto& record : *records) {
     if (!record.tx_tagged_ || guard.Contains(record)) continue;
     const auto owner = record.block_owner_;
     if (owner >= worker_count_)
       co_return absl::DataLossError("group dependency has no owner");
-    auto pin = [this, owner, record]() -> Task<absl::Status> {
-      auto& target = *stores_[owner];
-      co_await target.store_state_mutex_.Lock();
-      UnlockGuard unlock(&target.store_state_mutex_, target.worker_);
-      const auto found = target.tx_blocks_.find(record.block_id_);
-      if (found == target.tx_blocks_.end() ||
-          found->second.allocation_epoch_ != record.allocation_epoch_)
-        co_return absl::AbortedError("group dependency moved before pin");
-      if (found->second.dependency_pins_ ==
-          std::numeric_limits<std::uint32_t>::max())
-        co_return absl::ResourceExhaustedError(
-            "group dependency pin count exhausted");
-      ++found->second.dependency_pins_;
-      found->second.NotePromotionProgress();
-      tx_cleaner_dirty_.store(true, std::memory_order_release);
-      co_return absl::OkStatus();
-    };
-    // No staging pointer or committed offset has been captured at this point.
-    // Reacquire the caller's mutex on every outcome, then its append loop must
-    // resolve the key/view and capacity again before root construction.
-    store.store_state_mutex_.Unlock(*store.worker_);
-    // if/else, not ?:, to keep the two co_awaits in separate full
-    // expressions. GCC 13 can reuse the wrong coroutine-frame slot when both
-    // arms of ?: contain co_await, which can run the pin on the wrong worker.
     absl::Status status;
     if (owner == store.worker_->id()) {
-      status = co_await pin();
+      // The caller already holds this owner's store state. Pin synchronously
+      // so a local dependency cannot hand the mutex to unrelated waiters and
+      // then queue twice to reacquire it. The epoch and overflow checks are
+      // identical to those performed after a remote owner hop.
+      status = pin_locked(store, record);
     } else {
+      auto pin = [this, owner, record, pin_locked]() -> Task<absl::Status> {
+        auto& target = *stores_[owner];
+        co_await target.store_state_mutex_.Lock();
+        UnlockGuard unlock(&target.store_state_mutex_, target.worker_);
+        co_return pin_locked(target, record);
+      };
+      // No staging pointer or committed offset has been captured yet. Remote
+      // pinning must release the caller's mutex and reacquire it on every
+      // outcome; the append loop then resolves the physical view again.
+      store.store_state_mutex_.Unlock(*store.worker_);
       status = co_await bycorf::SubmitTaskTo(owner, pin);
+      co_await store.store_state_mutex_.Lock();
     }
-    co_await store.store_state_mutex_.Lock();
     if (!status.ok()) {
       guard.Sort();
       co_return status;
