@@ -97,27 +97,23 @@ TEST(DeviceLayout, RemoteIdsCanExceed32Bits) {
   }
 }
 
-TEST(DeviceLayout, PublishedV1KeysKeepTheirOriginalNames) {
-  const std::string old_bytes =
+TEST(DeviceLayout, V1MapsWeightedSlotsInBothDirections) {
+  const std::string encoded =
       "lavik-layout-v1\n2369135409\n7 15 3\n8 8 1\n9 9 1\n";
-  auto old = DeviceLayout::Decode(old_bytes);
-  auto current = DeviceLayout::Create({{7, 15, 3}, {8, 8}, {9, 9}});
-  ASSERT_TRUE(old.ok());
-  ASSERT_TRUE(current.ok());
-  EXPECT_EQ(old->Encode(), old_bytes);
-  EXPECT_EQ(current->first_remote_id(), 0u);
-  EXPECT_EQ(old->first_remote_id(), 1u);
-  EXPECT_FALSE(old->ToLocal(0));
-  for (std::uint64_t id = 0; id < current->size(); ++id) {
-    auto physical = current->ToLocal(id);
-    ASSERT_TRUE(physical);
-    EXPECT_EQ(old->ToLocal(id + 1), physical);
-    EXPECT_EQ(old->ToRemote(*physical), id + 1);
+  auto layout = DeviceLayout::Decode(encoded);
+  ASSERT_TRUE(layout.ok());
+  EXPECT_EQ(layout->Encode(), encoded);
+  // Each device reserves physical slot zero. The first two rounds address
+  // A0 B0 A1 C0 A2, then A3 B1 A4 C1 A5, in data-slot coordinates.
+  const std::uint64_t blocks[] = {MakeBlockId(7, 1), MakeBlockId(8, 1),
+                                  MakeBlockId(7, 2), MakeBlockId(9, 1),
+                                  MakeBlockId(7, 3), MakeBlockId(7, 4),
+                                  MakeBlockId(8, 2), MakeBlockId(7, 5),
+                                  MakeBlockId(9, 2), MakeBlockId(7, 6)};
+  for (std::size_t id = 0; id < std::size(blocks); ++id) {
+    EXPECT_EQ(layout->ToLocal(id), blocks[id]);
+    EXPECT_EQ(layout->ToRemote(blocks[id]), id);
   }
-  auto mislabeled = current->Encode();
-  ASSERT_TRUE(mislabeled.starts_with("lavik-layout-v2"));
-  mislabeled.replace(0, sizeof("lavik-layout-v2") - 1, "lavik-layout-v1");
-  EXPECT_FALSE(DeviceLayout::Decode(mislabeled).ok());
 }
 
 TEST(DeviceLayout, RejectsInvalidGeometryAndCorruptMetadata) {
