@@ -5,7 +5,6 @@
 #include "lavik/object_store/device_layout.h"
 
 #include <charconv>
-#include <map>
 #include <numeric>
 
 #include "absl/strings/str_cat.h"
@@ -14,12 +13,6 @@
 namespace lavik::object_store {
 namespace {
 constexpr std::string_view kFormat = "lavik-layout-v1\n";
-
-std::uint64_t RoundShare(std::uint64_t count, std::uint64_t weight,
-                         std::uint64_t round) {
-  auto start = round * weight;
-  return start >= count ? 0 : std::min(weight, count - start);
-}
 
 // A round has one contiguous run per device laid out in rows, then read
 // down each column. Transposing the ragged final row uses constant space,
@@ -62,7 +55,7 @@ absl::StatusOr<DeviceLayout> DeviceLayout::Create(
   for (const auto& d : devices) divisor = std::gcd(divisor, d.weight);
   DeviceLayout layout;
   layout.devices_.reserve(devices.size());
-  layout.common_rounds_ = UINT32_MAX;
+  std::uint64_t last_round = 0;
   for (const auto& d : devices) {
     if (!d.weight || d.device_id >= storage::kDeviceIdLimit ||
         (!layout.devices_.empty() &&
@@ -81,77 +74,49 @@ absl::StatusOr<DeviceLayout> DeviceLayout::Create(
     layout.columns_ = std::max(layout.columns_, share);
     layout.full_width_ += share;
     layout.size_ += count;
-    layout.common_rounds_ = std::min(layout.common_rounds_, count / share);
+    last_round = std::max<std::uint64_t>(last_round, (count - 1) / share);
   }
-  layout.equal_ = layout.columns_ == 1;
-  layout.common_slots_ = layout.common_rounds_ * layout.full_width_;
-  if (layout.common_slots_ == layout.size_) return layout;
-
-  // At q = count / share the next round loses share - remainder slots.
-  // Its remaining slots disappear at q+1. At most two events per disk.
-  std::map<std::uint64_t, std::uint64_t> loss;
-  for (const auto& disk : layout.devices_) {
-    const auto q = disk.count / disk.share, rem = disk.count % disk.share;
-    loss[q] += disk.share - rem;
-    if (rem) loss[static_cast<std::uint64_t>(q) + 1] += rem;
-  }
-  std::uint64_t round = 0, index = 0, width = layout.full_width_;
-  for (auto [next, reduction] : loss) {
-    if (round != next) layout.tiers_.push_back({round, index, width});
-    index += (next - round) * width;
-    width -= reduction;
-    round = next;
-  }
+  // Every address in a round containing a physical slot must fit the object
+  // key.
+  if (last_round > (UINT64_MAX - (layout.full_width_ - 1)) / layout.full_width_)
+    return absl::OutOfRangeError(
+        "weighted device layout exceeds 64-bit remote IDs");
   return layout;
 }
 
 std::uint64_t DeviceLayout::RemoteInRound(std::size_t i,
                                           std::uint32_t local) const {
   const auto& disk = devices_[i];
-  const auto r = local / disk.share;
-  auto width = full_width_, prefix = disk.prefix;
-  std::uint64_t start = 0;
-  if (r < common_rounds_) {
-    start = r * width;
-  } else {
-    const auto& tier =
-        *std::prev(std::ranges::upper_bound(tiers_, r, {}, &Tier::round));
-    width = tier.width;
-    start = tier.index + (r - tier.round) * width;
-    prefix = 0;
-    for (std::size_t n = 0; n < i; ++n)
-      prefix += RoundShare(devices_[n].count, devices_[n].share, r);
-  }
-  if (equal_) return start + prefix;
-  return start + Round(width, columns_).Position(prefix + local % disk.share);
+  const std::uint64_t r = local / disk.share;
+  const auto cell = disk.prefix + local % disk.share;
+  return r * full_width_ + Round(full_width_, columns_).Position(cell);
 }
 
-std::uint64_t DeviceLayout::LocalInRound(std::uint64_t index) const {
-  std::uint64_t start = 0, width = full_width_, first_round = 0;
-  if (index >= common_slots_) {
-    const auto& tier =
-        *std::prev(std::ranges::upper_bound(tiers_, index, {}, &Tier::index));
-    start = tier.index;
-    width = tier.width;
-    first_round = tier.round;
-  }
-  const auto r = first_round + (index - start) / width;
-  const auto position = (index - start) % width;
-  const auto cell = equal_ ? position : Round(width, columns_).Cell(position);
-  auto it = devices_.begin();
-  std::uint64_t prefix = 0;
-  if (index < common_slots_) {
-    it = std::prev(std::ranges::upper_bound(devices_, cell, {}, &Disk::prefix));
-    prefix = it->prefix;
-  } else {
-    for (; it != devices_.end(); ++it) {
-      const auto next = prefix + RoundShare(it->count, it->share, r);
-      if (cell < next) break;
-      prefix = next;
-    }
-  }
-  return storage::MakeBlockId(it->label.device_id,
-                              it->first + r * it->share + (cell - prefix));
+std::optional<std::uint64_t> DeviceLayout::LocalInRound(
+    std::uint64_t id) const {
+  const auto cell = Round(full_width_, columns_).Cell(id % full_width_);
+  const auto& disk =
+      *std::prev(std::ranges::upper_bound(devices_, cell, {}, &Disk::prefix));
+  const auto start = (id / full_width_) * disk.share;
+  const auto offset = cell - disk.prefix;
+  if (start >= disk.count || offset >= disk.count - start) return {};
+  return storage::MakeBlockId(disk.label.device_id,
+                              disk.first + start + offset);
+}
+
+std::optional<std::uint64_t> DeviceLayout::NthRemoteId(
+    std::size_t i, std::uint32_t ordinal) const {
+  if (i >= devices_.size() || ordinal >= devices_[i].count) return {};
+  const auto& disk = devices_[i];
+  if (columns_ == 1) return ordinal * full_width_ + i;
+  const auto start = ordinal - ordinal % disk.share;
+  const auto count = std::min(disk.share, disk.count - start);
+  const auto rank = ordinal - start;
+  // A device's run is at most one row wide. If it crosses a row boundary,
+  // the wrapped cells occupy the leftmost columns and are read first.
+  const auto right = columns_ - disk.prefix % columns_;
+  const auto offset = right < count ? (rank + right) % count : rank;
+  return RemoteInRound(i, start + offset);
 }
 
 std::string DeviceLayout::Encode() const {

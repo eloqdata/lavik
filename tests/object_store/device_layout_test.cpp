@@ -4,6 +4,8 @@
  */
 #include "lavik/object_store/device_layout.h"
 
+#include <set>
+
 #include "gtest/gtest.h"
 
 namespace lavik::object_store {
@@ -17,18 +19,33 @@ TEST(DeviceLayout, EqualSharesUseEveryDataSlotInLabelOrder) {
   // These small geometries all reserve one block for metadata.
   auto layout = DeviceLayout::Create({{8, 5}, {2, 3}, {5, 4}});
   ASSERT_TRUE(layout.ok());
-  const std::uint64_t expected[] = {2, 5, 8, 2, 5, 8, 5, 8, 8};
+  const std::uint64_t expected[] = {2,
+                                    5,
+                                    8,
+                                    2,
+                                    5,
+                                    8,
+                                    storage::kInvalidBlockId,
+                                    5,
+                                    8,
+                                    storage::kInvalidBlockId,
+                                    storage::kInvalidBlockId,
+                                    8};
   auto explicit_equal = DeviceLayout::Create({{2, 3, 7}, {5, 4, 7}, {8, 5, 7}});
   ASSERT_TRUE(explicit_equal.ok());
-  EXPECT_EQ(layout->size(), std::size(expected));
+  EXPECT_EQ(layout->size(), 9u);
   for (unsigned i = 0; i < std::size(expected); ++i) {
     auto block = layout->ToLocal(i);
+    if (expected[i] == storage::kInvalidBlockId) {
+      EXPECT_FALSE(block);
+      continue;
+    }
     ASSERT_TRUE(block);
     EXPECT_EQ(DeviceIdForBlock(*block), expected[i]);
     EXPECT_EQ(explicit_equal->ToLocal(i), block);
     EXPECT_EQ(layout->ToRemote(*block), i);
   }
-  EXPECT_FALSE(layout->ToLocal(layout->size()));
+  EXPECT_FALSE(layout->ToLocal(std::size(expected)));
   EXPECT_FALSE(layout->ToLocal(UINT64_MAX));
   EXPECT_FALSE(layout->ToRemote(MakeBlockId(3, 1)));
   EXPECT_FALSE(layout->ToRemote(MakeBlockId(8, 0)));
@@ -36,8 +53,8 @@ TEST(DeviceLayout, EqualSharesUseEveryDataSlotInLabelOrder) {
 }
 
 TEST(DeviceLayout, AllPositionsSurviveEncodingAndRepartition) {
-  auto source = DeviceLayout::Create({{3, 30}});
-  auto target = DeviceLayout::Create({{7, 15, 3}, {8, 8}, {9, 9}});
+  auto source = DeviceLayout::Create({{3, 31}});
+  auto target = DeviceLayout::Create({{7, 19, 3}, {8, 7}, {9, 7}});
   ASSERT_TRUE(source.ok());
   ASSERT_TRUE(target.ok());
   ASSERT_EQ(source->size(), target->size());
@@ -65,22 +82,50 @@ TEST(DeviceLayout, PartialRoundsSparseIdsAndLargeRelativelyPrimeWeights) {
             {12, capacity, a}, {2, 13, b}, {7, 17, 3}};
         auto layout = DeviceLayout::Create(disks);
         ASSERT_TRUE(layout.ok());
-        std::vector<bool> seen(layout->size());
+        std::set<std::uint64_t> seen;
+        std::vector<std::vector<std::uint64_t>> per_disk;
+        std::ranges::sort(disks, {}, &LayoutDevice::device_id);
         for (auto d : disks) {
+          auto& ids = per_disk.emplace_back();
           for (unsigned slot = DataBlockBegin(d.capacity_blocks);
                slot < d.capacity_blocks; ++slot) {
             auto physical = MakeBlockId(d.device_id, slot);
             auto id = layout->ToRemote(physical);
             ASSERT_TRUE(id);
-            ASSERT_LT(*id, layout->size());
-            ASSERT_FALSE(seen[*id]);
-            seen[*id] = true;
+            ASSERT_TRUE(seen.insert(*id).second);
+            ids.push_back(*id);
             EXPECT_EQ(layout->ToLocal(*id), physical);
           }
+          std::ranges::sort(ids);
+          for (std::size_t n = 0; n < ids.size(); ++n)
+            EXPECT_EQ(layout->NthRemoteId(per_disk.size() - 1, n), ids[n]);
+          EXPECT_FALSE(layout->NthRemoteId(per_disk.size() - 1, ids.size()));
         }
+        EXPECT_EQ(seen.size(), layout->size());
       }
     }
   }
+}
+
+TEST(DeviceLayout, ShortDiskLeavesItsTurnsUnused) {
+  auto full = DeviceLayout::Create({{0, 16, 3}, {1, 16}, {2, 16}});
+  auto short_b = DeviceLayout::Create({{0, 16, 3}, {1, 2}, {2, 16}});
+  ASSERT_TRUE(full.ok());
+  ASSERT_TRUE(short_b.ok());
+  // ID 6 would address B1; B only has B0. A4 and C1 keep IDs 7 and 8.
+  EXPECT_FALSE(short_b->ToLocal(6));
+  for (auto id : {7u, 8u, 12u, 13u}) {
+    auto physical = full->ToLocal(id);
+    ASSERT_TRUE(physical);
+    EXPECT_EQ(short_b->ToRemote(*physical), id);
+    EXPECT_EQ(short_b->ToLocal(id), physical);
+  }
+}
+
+TEST(DeviceLayout, RejectsUnrepresentableRound) {
+  std::vector<LayoutDevice> disks{{0, storage::kLocalBlockIdLimit, 1}};
+  for (unsigned i = 1; i <= 64; ++i) disks.push_back({i, 2, UINT32_MAX});
+  EXPECT_FALSE(DeviceLayout::Create(std::move(disks)).ok());
 }
 
 TEST(DeviceLayout, RemoteIdsCanExceed32Bits) {
