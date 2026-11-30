@@ -116,3 +116,8 @@ commit decision to keep or discard tagged versions across the installed
 blocks. The publisher orders the record streams. Establishing dataset-wide
 completeness and restoring epochs, indirect keys and extents remain separate
 requirements.
+
+Offline provisioning owns local raw-device access on its calling thread. A
+dedicated Bycorf worker runs the same S3 or Azure requests used by live flush
+callbacks. The provisioner awaits each response without blocking a data worker.
+Credentials, TLS trust and the dial address are prepared before network work.
