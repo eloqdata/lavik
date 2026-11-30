@@ -51,6 +51,7 @@ absl::Status internal::SignAzureRequest(
   fields[3] = length;
   for (const auto& header : request.headers_) {
     if (header.name_ == "if-match") fields[8] = header.value_;
+    if (header.name_ == "if-none-match") fields[9] = header.value_;
   }
   std::string signed_text = absl::StrJoin(fields, "\n");
   signed_text += '\n';
@@ -188,6 +189,11 @@ bycorf::Task<absl::StatusOr<HttpResponse>> AzureBlobClient::Send(
   if (!status.ok()) co_return status;
   auto response = co_await http_.Send(std::move(request), options_);
   if (!response.ok()) co_return response.status();
+  // Azure can report a create-only PUT collision as BlobAlreadyExists
+  // (409) instead of a conditional request failure (412).
+  if (expected == 201 && response->status_ == 409 &&
+      response->Header("x-ms-error-code") == "BlobAlreadyExists")
+    co_return absl::FailedPreconditionError("Azure blob already exists");
   status = internal::CheckResponse("Azure Blob", response->status_, expected);
   if (!status.ok()) co_return status;
   co_return std::move(response);
@@ -195,10 +201,21 @@ bycorf::Task<absl::StatusOr<HttpResponse>> AzureBlobClient::Send(
 
 bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::Put(
     std::string key, std::string_view data, std::string if_match) const {
+  return PutConditional(std::move(key), data, "if-match", std::move(if_match));
+}
+
+bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::PutIfAbsent(
+    std::string key, std::string_view data) const {
+  return PutConditional(std::move(key), data, "if-none-match", "*");
+}
+
+bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::PutConditional(
+    std::string key, std::string_view data, std::string condition,
+    std::string value) const {
   HttpRequest request{
       .method_ = HttpMethod::kPut, .target_ = std::move(key), .body_ = data};
-  if (!if_match.empty())
-    request.headers_.push_back({"if-match", std::move(if_match)});
+  if (!value.empty())
+    request.headers_.push_back({std::move(condition), std::move(value)});
   auto response = co_await Send(std::move(request), 201);
   if (!response.ok()) co_return response.status();
   auto tag = response->Header("ETag");
@@ -208,10 +225,15 @@ bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::Put(
 }
 
 bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::Get(
-    std::string key) const {
+    std::string key, std::string* etag) const {
   HttpRequest request{.method_ = HttpMethod::kGet, .target_ = std::move(key)};
   auto response = co_await Send(std::move(request), 200);
   if (!response.ok()) co_return response.status();
+  if (etag) {
+    auto tag = response->Header("ETag");
+    if (!tag || tag->empty()) co_return absl::DataLossError("GET omitted ETag");
+    *etag = std::string(*tag);
+  }
   co_return std::move(response->body_);
 }
 

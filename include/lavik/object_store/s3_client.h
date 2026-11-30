@@ -50,9 +50,16 @@ class S3Client {
   [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> Put(
       std::string key, std::string_view data, std::string if_match = {}) const;
 
+  // Creates a missing object with If-None-Match: *. An existing object
+  // returns FailedPrecondition. Keep the payload alive until completion.
+  [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> PutIfAbsent(
+      std::string key, std::string_view data) const;
+
   // Returns the object's bytes, or NotFound for a missing key.
+  // When requested, returns the ETag of the same response for conditional
+  // writes.
   [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> Get(
-      std::string key) const;
+      std::string key, std::string* etag = nullptr) const;
 
   // Issues one DeleteObject request for this key.
   [[nodiscard]] bycorf::Task<absl::Status> Delete(std::string key) const;
@@ -63,6 +70,9 @@ class S3Client {
       unsigned max_keys = 1000) const;
 
  private:
+  bycorf::Task<absl::StatusOr<std::string>> PutConditional(
+      std::string key, std::string_view data, std::string condition,
+      std::string value) const;
   bycorf::Task<absl::StatusOr<net::HttpResponse>> Send(
       net::HttpRequest request, std::string query = {}) const;
 

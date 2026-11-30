@@ -1,0 +1,131 @@
+/*
+ * Copyright (C) 2026 EloqData Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include <algorithm>
+#include <set>
+#include <string_view>
+
+#include "absl/strings/str_cat.h"
+#include "lavik/object_store/generation.h"
+
+namespace lavik::object_store {
+namespace generation_internal {
+inline constexpr std::string_view kGenerationPrefix = "generation/";
+
+// A provider may return a short or empty page with an opaque continuation.
+// Only the final empty token marks the end of the listing.
+struct ListCursor {
+  std::string token;
+  std::set<std::string> seen;
+  bool done = false;
+
+  template <typename Client>
+  bycorf::Task<absl::StatusOr<std::vector<std::string>>> Next(
+      const Client& client, const std::string& prefix, unsigned size) {
+    do {
+      auto page = co_await client.List(prefix, token, size);
+      if (!page.ok()) co_return page.status();
+      token = std::move(page->next_token_);
+      done = token.empty();
+      if (!done && !seen.insert(token).second)
+        co_return absl::DataLossError("cyclic object listing");
+      for (const auto& key : page->keys_) {
+        if (!key.starts_with(prefix) || key.size() == prefix.size())
+          co_return absl::DataLossError("unexpected key in object listing");
+      }
+      if (!page->keys_.empty()) co_return std::move(page->keys_);
+    } while (!done);
+    co_return std::vector<std::string>{};
+  }
+};
+}  // namespace generation_internal
+
+template <typename Client>
+bycorf::Task<absl::StatusOr<GenerationId>> GenerationCatalog<Client>::Begin(
+    std::string layout) const {
+  auto id = GenerationId::Random();
+  if (!id.ok()) co_return id.status();
+  auto tag = co_await client_.PutIfAbsent(
+      absl::StrCat(generation_internal::kGenerationPrefix, id->str()), layout);
+  if (!tag.ok()) co_return tag.status();
+  co_return *std::move(id);
+}
+
+template <typename Client>
+bycorf::Task<absl::StatusOr<std::string>> GenerationCatalog<Client>::Layout(
+    const GenerationId& id) const {
+  return client_.Get(
+      absl::StrCat(generation_internal::kGenerationPrefix, id.str()));
+}
+
+template <typename Client>
+bycorf::Task<absl::StatusOr<GenerationId>> GenerationCatalog<Client>::Current(
+    std::string* etag) const {
+  auto current = co_await client_.Get("CURRENT", etag);
+  if (!current.ok()) co_return current.status();
+  co_return GenerationId::Parse(*std::move(current));
+}
+
+template <typename Client>
+bycorf::Task<absl::Status> GenerationCatalog<Client>::Publish(
+    GenerationId id, std::string etag) const {
+  auto layout = co_await Layout(id);
+  if (!layout.ok()) co_return layout.status();
+  auto put = etag.empty() ? client_.PutIfAbsent("CURRENT", id.str())
+                          : client_.Put("CURRENT", id.str(), std::move(etag));
+  auto published = co_await std::move(put);
+  co_return published.status();
+}
+
+template <typename Client>
+bycorf::Task<absl::StatusOr<std::vector<GenerationId>>>
+GenerationCatalog<Client>::List() const {
+  std::vector<GenerationId> generations;
+  std::string prefix(generation_internal::kGenerationPrefix);
+  generation_internal::ListCursor cursor;
+  do {
+    auto keys = co_await cursor.Next(client_, prefix, page_size_);
+    if (!keys.ok()) co_return keys.status();
+    for (const auto& key : *keys) {
+      auto id = GenerationId::Parse(key.substr(prefix.size()));
+      if (!id.ok()) co_return id.status();
+      generations.push_back(*std::move(id));
+    }
+  } while (!cursor.done);
+  co_return generations;
+}
+
+template <typename Client>
+bycorf::Task<absl::Status> GenerationCatalog<Client>::Collect() const {
+  auto current = co_await Current();
+  if (!current.ok()) co_return current.status();
+  auto generations = co_await List();
+  if (!generations.ok()) co_return generations.status();
+  if (std::ranges::find(*generations, *current) == generations->end())
+    co_return absl::DataLossError("CURRENT has no generation metadata");
+  for (const auto& id : *generations) {
+    if (id == *current) continue;
+    const auto prefix = id.BlockPrefix();
+    for (;;) {
+      // Deletion mutates the listing. Restart at the prefix after each
+      // batch so continuation tokens never refer to removed objects.
+      generation_internal::ListCursor cursor;
+      auto keys = co_await cursor.Next(client_, prefix, page_size_);
+      if (!keys.ok()) co_return keys.status();
+      if (keys->empty()) break;
+      for (auto& key : *keys) {
+        auto status = co_await client_.Delete(std::move(key));
+        if (!status.ok() && !absl::IsNotFound(status)) co_return status;
+      }
+    }
+    auto status = co_await client_.Delete(
+        absl::StrCat(generation_internal::kGenerationPrefix, id.str()));
+    if (!status.ok() && !absl::IsNotFound(status)) co_return status;
+  }
+  co_return absl::OkStatus();
+}
+
+}  // namespace lavik::object_store

@@ -50,6 +50,13 @@ RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
     : client_(client), prefix_(absl::StrCat(remote_block_id, "_")) {}
 
 template <typename Client>
+RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
+                                               const GenerationId& generation,
+                                               std::uint64_t remote_block_id)
+    : client_(client),
+      prefix_(absl::StrCat(generation.BlockPrefix(), remote_block_id, "_")) {}
+
+template <typename Client>
 bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
     storage::RecordBlockFlush flush) {
   if (!failure_.ok()) co_return failure_;

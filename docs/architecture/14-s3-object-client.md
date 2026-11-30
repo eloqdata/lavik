@@ -30,6 +30,9 @@ reading the request body. A deadline or transport failure before the final
 response headers arrive leaves the write outcome uncertain.
 The application owns reconciliation and retry policy.
 
+Create-only PUT uses `If-None-Match: *`. A GET can return object bytes and
+their ETag together for a subsequent conditional replacement.
+
 Each prefix listing returns one page of decoded keys and an opaque
 continuation token. A caller advances through the pages with the same prefix
 until the token is empty. Object bytes, keys and tokens are independent of

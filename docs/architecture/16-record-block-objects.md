@@ -37,7 +37,9 @@ command's existing commit-queue policy.
 `RecordBlockObjects` binds a caller-assigned remote ID to one source block
 allocation. The owner reserves a fresh ID, routes that allocation's flushes
 in order on one worker, and retains its objects through restore. The object
-key is the decimal remote ID, an underscore and the decimal starting offset.
+key ends in the decimal remote ID, an underscore and the decimal starting offset.
+A generation-scoped writer and reader use the prefix `blocks/<uuid>/`.
+The unscoped constructor addresses existing keys at the bucket or container root.
 Its body is the encoded header slot followed by the data from that offset to
 the header's committed boundary. The first data offset is 8192. Subsequent
 offsets and header sequences advance contiguously. A timed-out PUT gets one
@@ -58,7 +60,27 @@ syncs the data, and publishes the last encoded header in the slot selected by
 its sequence. A cold start discovers the restored block through the ordinary
 [recovery scan](04-storage-and-recovery.md#startup-and-recovery).
 
-The [public API](../../include/lavik/object_store/record_block_objects.h) has
+## Object storage generations
+
+A [generation catalog](../../include/lavik/object_store/generation.h) occupies
+one database's bucket or container. Each conversion registers its immutable
+layout bytes at `generation/<uuid>` before writing any `blocks/<uuid>/`
+objects. Once the caller has uploaded all required objects, it publishes the
+UUID at `CURRENT`. Initial publication uses create-if-absent. Replacement
+uses the ETag read with the previous UUID. An ambiguous publication is
+reconciled by reading `CURRENT` again.
+
+Offline maintenance has exclusive ownership across conversion and collection.
+After readers and writers of obsolete generations have stopped, collection
+lists every page under `generation/` and retains the published UUID. An
+empty continuation token establishes completion, including after short or
+empty pages. For each obsolete or abandoned generation it drains bounded
+batches of block keys and confirms the prefix is empty before deleting its
+registration. The registration makes interrupted collection discoverable on
+restart. Collection requires a valid, registered `CURRENT`; abandoned initial
+conversions can be collected after the first successful publication.
+
+The [block image API](../../include/lavik/object_store/record_block_objects.h) has
 single-allocation scope. Install every required image from the same quiesced
 namespace before starting the target. Cold recovery uses the original txid and
 commit decision to keep or discard tagged versions across the installed

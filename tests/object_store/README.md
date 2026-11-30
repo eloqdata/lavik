@@ -39,7 +39,9 @@ generates its own credentials and removes its containers on exit.
 ## Restore a flushed block on raw devices
 
 The record-block probe runs three real flushes of the same allocation. It
-downloads the block, checks rejection of a bad header and a missing middle
+registers three generations and forces one-entry pages while listing metadata
+and collecting old and unfinished generations. It downloads the surviving
+block, checks rejection of a bad header and a missing middle
 fragment, installs the valid image at a different physical slot, and reads
 all three records after a cold storage startup.
 
