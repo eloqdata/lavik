@@ -29,7 +29,7 @@ references rather than current architecture.
 | System composition | Process lifecycle, runtime dependency, cross-cutting flows, and integrations | [System overview](01-overview.md) |
 | S3 object storage client | Bucket-scoped SigV4 object operations, conditional writes and paginated prefix listing | [S3 object storage client](14-s3-object-client.md) |
 | Azure Blob client | Container-scoped Shared Key object operations, conditional writes and paginated prefix listing | [Azure Blob client](15-azure-blob-client.md) |
-| Record and transaction block flush objects | Per-allocation upload, transaction decision ordering, offline installation and object generation lifecycle | [Block flush objects](16-record-block-objects.md) |
+| Record and transaction block flush objects | Per-allocation upload, transaction decision ordering, offline installation, generation lifecycle and weighted device numbering | [Block flush objects](16-record-block-objects.md) |
 | Outbound HTTP | Worker-owned HTTP and HTTPS client exchanges, deadlines and response framing | [Outbound HTTP client](13-outbound-http.md) |
 | Request and Redis serving | TCP/TLS sessions, RESP2/RESP3 negotiation, command dispatch, connection state, Lua/Functions, Pub/Sub, replies, and command handlers | [Request and Redis serving](02-request-serving.md) |
 | Function catalog | Process-global Function ownership, hidden staging, crash-durable catalog commits, startup recovery, and replication integration | [Function catalog](07-function-catalog.md) |

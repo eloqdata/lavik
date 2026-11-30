@@ -513,6 +513,7 @@ add_library(lavik_module
 add_library(lavik::module ALIAS lavik_module)
 
 add_library(lavik_record_block_objects STATIC
+  src/object_store/device_layout.cpp
   src/object_store/generation.cpp
   src/object_store/record_block_objects.cpp
   src/object_store/record_block_install.cpp)
@@ -824,7 +825,8 @@ if (BUILD_TESTING)
   target_link_libraries(lavik_s3_protocol_test PRIVATE lavik::s3_client absl::time GTest::gtest_main)
   add_test(NAME lavik_s3_protocol COMMAND lavik_s3_protocol_test)
 
-  add_executable(lavik_record_block_objects_test tests/object_store/record_block_objects_test.cpp)
+  add_executable(lavik_record_block_objects_test tests/object_store/record_block_objects_test.cpp
+    tests/object_store/device_layout_test.cpp)
   target_include_directories(lavik_record_block_objects_test PRIVATE src/object_store)
   target_link_libraries(lavik_record_block_objects_test PRIVATE lavik::record_block_objects GTest::gtest_main)
   add_test(NAME lavik_record_block_objects COMMAND lavik_record_block_objects_test)

@@ -10,6 +10,7 @@
 
 #include "absl/status/statusor.h"
 #include "bycorf/runtime/task.h"
+#include "lavik/object_store/device_layout.h"
 
 namespace lavik::object_store {
 
@@ -38,6 +39,18 @@ class GenerationCatalog {
 
   // Registers opaque layout metadata before the first block upload.
   bycorf::Task<absl::StatusOr<GenerationId>> Begin(std::string layout) const;
+  // Registers the versioned device numbering used by source or target workers.
+  bycorf::Task<absl::StatusOr<GenerationId>> Begin(
+      const DeviceLayout& layout) const {
+    return Begin(layout.Encode());
+  }
+  // Loads and validates the generation's device mapping before use.
+  bycorf::Task<absl::StatusOr<DeviceLayout>> LoadDeviceLayout(
+      GenerationId id) const {
+    auto bytes = co_await Layout(id);
+    if (!bytes.ok()) co_return bytes.status();
+    co_return DeviceLayout::Decode(*bytes);
+  }
   // Retrieves the registered layout bytes for planning offline restoration.
   bycorf::Task<absl::StatusOr<std::string>> Layout(
       const GenerationId& id) const;

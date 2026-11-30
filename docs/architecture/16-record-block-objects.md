@@ -64,11 +64,29 @@ its sequence. A cold start discovers the restored block through the ordinary
 
 A [generation catalog](../../include/lavik/object_store/generation.h) occupies
 one database's bucket or container. Each conversion registers its immutable
-layout bytes at `generation/<uuid>` before writing any `blocks/<uuid>/`
+layout at `generation/<uuid>` before writing any `blocks/<uuid>/`
 objects. Once the caller has uploaded all required objects, it publishes the
 UUID at `CURRENT`. Initial publication uses create-if-absent. Replacement
 uses the ETag read with the previous UUID. An ambiguous publication is
 reconciled by reading `CURRENT` again.
+
+A [device layout](../../include/lavik/object_store/device_layout.h) assigns
+dense one-based remote IDs to physical data slots in one generation. The
+version-one encoding starts with `lavik-layout-v1`, a decimal CRC32C of the
+remaining bytes, and one decimal `device_id capacity_blocks weight` row per
+disk, in ascending label ID order. Each line ends with a newline. Capacity
+includes the version-two storage format's fixed metadata area, which is
+excluded from numbering. Weights are positive and default to one.
+
+A round takes one slot per unit of normalized weight from each disk in label
+order, up to its remaining capacity. Equal shares visit disks in label order.
+For weighted rounds these device runs fill rows with as many columns as the
+largest normalized weight (capped by round size). Remote IDs traverse the
+columns in order, skipping the unused end of the last row. For weights
+3, 1 and 1 this yields A, B, A, C, A. Weights are normalized by their
+greatest common divisor. Once published, a generation retains its geometry
+and numbering rule across restarts. A conversion can load the source and
+destination layouts independently and assign fresh IDs at the target.
 
 Offline maintenance has exclusive ownership across conversion and collection.
 After readers and writers of obsolete generations have stopped, collection
