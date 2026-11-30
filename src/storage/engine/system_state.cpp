@@ -588,8 +588,17 @@ Task<absl::Status> StorageEngine::Impl::WriteSystemStateRootOnDeviceLocal(
           "injected system-state root sync failure");
     }
   });
-  co_return co_await bycorf::Fdatasync(*store.worker_,
-                                       store.files_[device.file_index_]);
+  auto synced = co_await bycorf::Fdatasync(*store.worker_,
+                                           store.files_[device.file_index_]);
+  if (!synced.ok() || !options_.device_page_flush_) co_return synced;
+  // The DMA workspace is already released; the encoded root payload belongs
+  // to this commit and remains immutable across the network suspension.
+  std::array<std::byte, kDirectIoAlignment> page;
+  EncodeMetadataPage(MetadataPageKind::kSystemState, 0, root.generation_,
+                     payload, page);
+  co_return co_await options_.device_page_flush_(
+      device.id_,
+      MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, target_slot), page);
 }
 
 Task<absl::Status> StorageEngine::Impl::CommitSystemState(

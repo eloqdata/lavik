@@ -178,6 +178,25 @@ Task<absl::Status> StorageEngine::Impl::PersistBitmapPages(
     co_return synced;
   }
   for (std::size_t i = 0; i < page_indexes.size(); ++i) {
+    if (options_.device_page_flush_) {
+      // The allocator lock protects the source bitmap until publication.
+      const auto index = page_indexes[i];
+      const auto first = index * kMetadataPagePayloadBytes;
+      auto payload =
+          std::span<const std::byte>(allocator.scan_bitmap_).subspan(first);
+      std::span<std::byte, kDirectIoAlignment> page(buffer.data_,
+                                                    kDirectIoAlignment);
+      EncodeMetadataPage(
+          MetadataPageKind::kScanBitmap, index, committed[i].generation_,
+          payload.first(std::min(payload.size(), kMetadataPagePayloadBytes)),
+          page);
+      auto status = co_await options_.device_page_flush_(
+          device.id_,
+          MetadataPageSlotOffset(kScanBitmapMetadataOffset, index,
+                                 committed[i].active_slot_),
+          page);
+      if (!status.ok()) co_return status;
+    }
     allocator.bitmap_pages_[page_indexes[i]] = committed[i];
   }
   co_return absl::OkStatus();
@@ -409,6 +428,18 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     LatchRuntimeFailure();
     co_return persisted;
   }
+  if (options_.retire_remote_block_) {
+    // Once the remote scan bit is clear, restore ignores a partly deleted
+    // chain. Keep this slot out of the free pool until the last DELETE.
+    for (auto id : block_ids) {
+      auto removed = co_await options_.retire_remote_block_(id);
+      if (!removed.ok()) {
+        allocator.failed_ = removed;
+        LatchRuntimeFailure();
+        co_return removed;
+      }
+    }
+  }
   allocator.cold_free_.insert(allocator.cold_free_.end(), block_ids.begin(),
                               block_ids.end());
   co_return absl::OkStatus();
@@ -547,6 +578,12 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValueOnDeviceLocal(
                                          store.files_[device.file_index_]);
   };
   absl::Status synced = co_await sync();
+  if (synced.ok() && options_.device_page_flush_) {
+    synced = co_await options_.device_page_flush_(
+        device.id_,
+        MetadataPageSlotOffset(kEpochMetadataOffset, page_index, next_slot),
+        output);
+  }
   if (!synced.ok()) {
     epoch_metadata_failed_.store(true, std::memory_order_release);
     LatchRuntimeFailure();
@@ -706,6 +743,26 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
     const std::size_t page_byte_offset = page_index * kMetadataPagePayloadBytes;
     const std::size_t payload_bytes = std::min(
         kMetadataPagePayloadBytes, kEpochMetadataBytes - page_byte_offset);
+    if (options_.device_page_flush_) {
+      const auto state = next_states[page_index];
+      std::span<std::byte, kDirectIoAlignment> page(buffer.data_,
+                                                    kDirectIoAlignment);
+      EncodeMetadataPage(MetadataPageKind::kEpochs, page_index,
+                         state.generation_,
+                         std::as_bytes(std::span(allocator.epoch_values_))
+                             .subspan(page_byte_offset, payload_bytes),
+                         page);
+      auto published = co_await options_.device_page_flush_(
+          device.id_,
+          MetadataPageSlotOffset(kEpochMetadataOffset, page_index,
+                                 state.active_slot_),
+          page);
+      if (!published.ok()) {
+        epoch_metadata_failed_.store(true, std::memory_order_release);
+        LatchRuntimeFailure();
+        co_return published;
+      }
+    }
     const std::size_t first_value = page_byte_offset / sizeof(std::uint64_t);
     const std::size_t value_count = payload_bytes / sizeof(std::uint64_t);
     for (std::size_t i = 0; i < value_count; ++i) {

@@ -65,6 +65,12 @@ syncs the data, and publishes the last encoded header in the slot selected by
 its sequence. A cold start discovers the restored block through the ordinary
 [recovery scan](04-storage-and-recovery.md#startup-and-recovery).
 
+The device allocator can publish durable epoch pages, allocation bitmap pages
+and each committed system-root slot using their original device and offset.
+The bitmap is authoritative during retirement. Its cleared remote bit precedes
+fragment deletion, and the allocator releases the slot for reuse after deletion
+completes. A terminal retirement error stops allocation.
+
 ## Object storage generations
 
 A [generation catalog](../../include/lavik/object_store/generation.h) occupies
