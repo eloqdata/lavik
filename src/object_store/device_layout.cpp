@@ -13,17 +13,7 @@
 
 namespace lavik::object_store {
 namespace {
-constexpr std::string_view kFormatV1 = "lavik-layout-v1\n";
-constexpr std::string_view kFormatV2 = "lavik-layout-v2\n";
-
-// The v1 checksum covers only rows. Bind the numbering rule into the v2
-// checksum so a damaged version marker cannot silently rename every block.
-std::uint32_t LayoutChecksum(std::string_view format, std::string_view rows) {
-  if (format == kFormatV1)
-    return storage::Crc32c(std::as_bytes(std::span(rows)));
-  const auto payload = absl::StrCat(format, rows);
-  return storage::Crc32c(std::as_bytes(std::span(payload)));
-}
+constexpr std::string_view kFormat = "lavik-layout-v1\n";
 
 std::uint64_t RoundShare(std::uint64_t count, std::uint64_t weight,
                          std::uint64_t round) {
@@ -169,21 +159,21 @@ std::string DeviceLayout::Encode() const {
   for (const auto& disk : devices_)
     absl::StrAppend(&rows, disk.label.device_id, " ",
                     disk.label.capacity_blocks, " ", disk.label.weight, "\n");
-  const auto format = first_remote_id_ == 0 ? kFormatV2 : kFormatV1;
-  return absl::StrCat(format, LayoutChecksum(format, rows), "\n", rows);
+  return absl::StrCat(kFormat, storage::Crc32c(std::as_bytes(std::span(rows))),
+                      "\n", rows);
 }
 
 absl::StatusOr<DeviceLayout> DeviceLayout::Decode(std::string_view bytes) {
-  const auto format = bytes.substr(0, kFormatV2.size());
-  if (format != kFormatV2 && format != kFormatV1)
+  if (!bytes.starts_with(kFormat))
     return absl::DataLossError("unknown device layout format");
-  bytes.remove_prefix(format.size());
+  bytes.remove_prefix(kFormat.size());
   const auto newline = bytes.find('\n');
   std::uint32_t crc = 0;
   if (newline == bytes.npos || !Number(bytes.substr(0, newline), crc))
     return absl::DataLossError("invalid device layout checksum");
   bytes.remove_prefix(newline + 1);
-  if (LayoutChecksum(format, bytes) != crc || !bytes.ends_with('\n'))
+  if (storage::Crc32c(std::as_bytes(std::span(bytes))) != crc ||
+      !bytes.ends_with('\n'))
     return absl::DataLossError("incomplete device layout");
   bytes.remove_suffix(1);
   std::vector<LayoutDevice> devices;
@@ -197,7 +187,6 @@ absl::StatusOr<DeviceLayout> DeviceLayout::Decode(std::string_view bytes) {
   }
   auto layout = Create(std::move(devices));
   if (!layout.ok()) return absl::DataLossError(layout.status().message());
-  layout->first_remote_id_ = format == kFormatV1 ? 1 : 0;
   return layout;
 }
 }  // namespace lavik::object_store
