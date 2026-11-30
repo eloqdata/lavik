@@ -108,14 +108,17 @@ struct PagedStore {
   }
 };
 
-TEST(RecordBlockObjects, ValidatesLengthsAndAllocationAcrossListPages) {
+class RecordBlockChain : public testing::TestWithParam<BlockKind> {};
+
+TEST_P(RecordBlockChain, ValidatesLengthKindAndAllocationAcrossListPages) {
   PagedStore store;
   RecordBlockObjects reader(store, 1001);
   BlockHeader header{.allocation_epoch_ = 5,
                      .committed_bytes_ = kBlockHeaderBytes + kDirectIoAlignment,
                      .record_count_ = 1,
                      .header_sequence_ = 1,
-                     .layout_worker_count_ = 1};
+                     .layout_worker_count_ = 1,
+                     .kind_ = GetParam()};
   auto object = [&] {
     std::array<std::byte, kBlockHeaderSlotBytes> slot;
     EncodeBlockHeader(header, slot);
@@ -133,9 +136,17 @@ TEST(RecordBlockObjects, ValidatesLengthsAndAllocationAcrossListPages) {
   ASSERT_TRUE(complete.ok()) << complete.status();
   second.pop_back();
   EXPECT_TRUE(absl::IsDataLoss(RunImmediate(reader.Download()).status()));
+  header.kind_ = GetParam() == BlockKind::kRecords ? BlockKind::kTransaction
+                                                   : BlockKind::kRecords;
+  second = object();
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(reader.Download()).status()));
+  header.kind_ = GetParam();
   ++header.allocation_epoch_;
   second = object();
   EXPECT_TRUE(absl::IsDataLoss(RunImmediate(reader.Download()).status()));
 }
+INSTANTIATE_TEST_SUITE_P(FlushStreams, RecordBlockChain,
+                         testing::Values(BlockKind::kRecords,
+                                         BlockKind::kTransaction));
 }  // namespace
 }  // namespace lavik::object_store

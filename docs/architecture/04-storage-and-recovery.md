@@ -507,9 +507,11 @@ state, before engine-wide storage objects are released.
 
 ## Runtime read, write, and flush flows
 
-An optional [record block publisher](16-record-block-objects.md) receives each
-ordinary block's immutable flush snapshot after local header sync. The writer
-retains its staging slot until the asynchronous publication completes.
+The ordinary and transaction streams each support an optional
+[block publisher](16-record-block-objects.md). After local header sync, the
+writer retains the immutable staging prefix until publication completes.
+Participant durability fences advance only after the transaction publisher
+acknowledges the corresponding data.
 
 ### Append and index publication
 

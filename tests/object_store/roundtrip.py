@@ -56,7 +56,7 @@ def service(image, port, credentials, ready_path, ready_statuses, *command):
 
 
 @contextmanager
-def raw_test_devices():
+def raw_test_devices(size_mib):
     # Use fresh loop devices for every run. A private node avoids changing the
     # permissions on a shared /dev/loopN, even while another test is running.
     with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
@@ -65,7 +65,7 @@ def raw_test_devices():
         for name in ("source", "target"):
             image = Path(directory) / f"{name}.img"
             with image.open("xb") as f:
-                f.truncate(128 * 1024 * 1024)
+                f.truncate(size_mib * 1024 * 1024)
             loop = subprocess.check_output(
                 [*privileged, "losetup", "--find", "--show", image], text=True
             ).strip()
@@ -91,29 +91,41 @@ def raw_test_devices():
         yield nodes
 
 
-def run_probe(binary, provider, port, container, account, secret, raw_blocks):
-    with ExitStack() as cleanup:
-        devices = cleanup.enter_context(raw_test_devices()) if raw_blocks else []
-        subprocess.run(
-            [binary, provider, str(port), *devices],
-            input=f"{container}\n{account}\n{secret}\n",
-            text=True,
-            check=True,
-            timeout=60 if raw_blocks else 45,
-        )
-    if raw_blocks:
+def run_probe(binary, provider, port, container, account, secret, mode):
+    cases = (
+        ("committed", "participant-failure", "decision-failure", "decision-ack-lost")
+        if mode == "tx"
+        else (None,)
+    )
+    for case in cases:
+        with ExitStack() as cleanup:
+            devices = (
+                cleanup.enter_context(raw_test_devices(256 if case else 128))
+                if mode
+                else []
+            )
+            subprocess.run(
+                [binary, provider, str(port), *devices, *([case] if case else [])],
+                input=f"{container}\n{account}\n{secret}\n",
+                text=True,
+                check=True,
+                timeout=60 if mode else 45,
+            )
+        if case:
+            print(f"{provider}: {case} transaction cold recovery passed", flush=True)
+    if mode == "raw":
         print(
             f"{provider}: three flushes, gap and CRC checks, relocated raw-device cold recovery passed",
             flush=True,
         )
-    else:
+    elif not mode:
         print(
             f"{provider}: signed binary PUT/GET, conditional overwrite, paginated prefix list, signature rejection and DELETE passed",
             flush=True,
         )
 
 
-def rustfs(binary, raw_blocks):
+def rustfs(binary, mode):
     key = secrets.token_hex(12).upper()
     secret = secrets.token_hex(24)
     with service(
@@ -140,10 +152,10 @@ def rustfs(binary, raw_blocks):
         )
         bucket = "lavik-probe"
         client.create_bucket(Bucket=bucket)
-        run_probe(binary, "s3", port, bucket, key, secret, raw_blocks)
+        run_probe(binary, "s3", port, bucket, key, secret, mode)
 
 
-def azurite(binary, raw_blocks):
+def azurite(binary, mode):
     account = "lavikprobe"
     key = base64.b64encode(secrets.token_bytes(32)).decode()
     with service(
@@ -163,9 +175,7 @@ def azurite(binary, raw_blocks):
             use_env_settings=False,
         )
         container = client.create_container("lavik-probe")
-        run_probe(
-            binary, "azure", port, container.container_name, account, key, raw_blocks
-        )
+        run_probe(binary, "azure", port, container.container_name, account, key, mode)
 
 
 if __name__ == "__main__":
@@ -174,13 +184,23 @@ if __name__ == "__main__":
         "binary", help="path to the object client or record block probe"
     )
     parser.add_argument("--provider", choices=("s3", "azure", "both"), default="both")
-    parser.add_argument(
+    probes = parser.add_mutually_exclusive_group()
+    probes.add_argument(
         "--raw-blocks",
-        action="store_true",
+        dest="mode",
+        action="store_const",
+        const="raw",
         help="run lavik_record_block_probe on two new loop devices",
+    )
+    probes.add_argument(
+        "--tx-blocks",
+        dest="mode",
+        action="store_const",
+        const="tx",
+        help="run lavik_transaction_block_probe with fresh devices for each outcome",
     )
     args = parser.parse_args()
     if args.provider in ("s3", "both"):
-        rustfs(args.binary, args.raw_blocks)
+        rustfs(args.binary, args.mode)
     if args.provider in ("azure", "both"):
-        azurite(args.binary, args.raw_blocks)
+        azurite(args.binary, args.mode)

@@ -5,78 +5,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include <charconv>
-#include <iostream>
-
-#include "absl/strings/str_cat.h"
-#include "bycorf/io/storage.h"
-#include "bycorf/net/server.h"
-#include "lavik/metrics.h"
-#include "lavik/object_store/azure_blob_client.h"
-#include "lavik/object_store/record_block_objects.h"
-#include "lavik/object_store/s3_client.h"
-#include "lavik/storage/engine.h"
-#include "lavik/tx/tx_shard.h"
+#include "storage_probe.h"
 
 namespace {
-using namespace lavik;
-using namespace storage;
-using namespace object_store;
-using bycorf::Task;
-using bycorf::Worker;
-using Work = std::function<Task<absl::Status>(StorageEngine&, Worker&)>;
-
-class StorageRun final : public bycorf::Service {
- public:
-  StorageRun(StorageEngine& storage, const Work& work)
-      : storage_(storage), work_(work) {}
-  void Prepare(unsigned) override {}
-  void Stop() noexcept override {}
-  Task<absl::Status> Run(Worker& worker, bycorf::ServiceContext) override {
-    BindMemoryAccountingShard(worker.id());
-    tx::TxRuntime::Get()->shard(worker.id()).Bind(worker);
-    result_ = co_await storage_.InitializeWorker(worker);
-    if (result_.ok()) result_ = co_await work_(storage_, worker);
-    worker.RequestStop();
-    co_return result_;
-  }
-  void FinalizeWorker(Worker& worker) noexcept override {
-    storage_.FinalizeWorker(worker);
-  }
-  absl::Status result_ = absl::UnknownError("worker did not run");
-
- private:
-  StorageEngine& storage_;
-  const Work& work_;
-};
-
-StorageEngineOptions Options(const std::string& path) {
-  StorageEngineOptions options;
-  options.data_files_ = {path};
-  options.database_count_ = 1;
-  options.defrag_paused_ = true;
-  options.record_crc_ = true;
-  options.flush_max_ms_ = 5;
-  options.buffers_.storage_write_buffer_count_ = 2;
-  return options;
-}
-absl::Status RunStorage(StorageEngineOptions options, const Work& work) {
-  StorageEngine storage(std::move(options));
-  auto status = storage.Prepare(1);
-  if (!status.ok()) return status;
-  StorageRun service(storage, work);
-  bycorf::Server server;
-  server.AddService(&service);
-  bycorf::ServerOptions runtime;
-  runtime.thread_count_ = 1;
-  runtime.pin_workers_ = false;
-  runtime.recv_buffer_count_ = 0;
-  status = server.Start(runtime);
-  if (!status.ok()) return status;
-  server.WaitUntilStopped();
-  return service.result_;
-}
-
+using namespace block_probe;
 constexpr std::array<std::string_view, 3> keys{"first", "second", "third"};
 const std::array<std::string, 3> values{"one", std::string("two\0bytes", 9),
                                         "three"};
@@ -85,14 +17,8 @@ Task<absl::Status> WriteAndFlush(StorageEngine& storage, Worker& worker) {
   for (std::size_t i = 0; i < keys.size(); ++i) {
     auto set = co_await storage.Set(0, keys[i], values[i]);
     if (!set.ok()) co_return set.status();
-    for (;;) {
-      const auto stats = co_await storage.DurabilityStats();
-      if (stats.failed_) co_return absl::InternalError("storage flush failed");
-      if (!stats.pending()) break;
-      auto waited =
-          co_await bycorf::SleepFor(worker, std::chrono::milliseconds(1));
-      if (!waited.ok()) co_return waited;
-    }
+    auto status = co_await WaitForFlush(storage, worker);
+    if (!status.ok()) co_return status;
   }
   co_return absl::OkStatus();
 }
@@ -199,27 +125,7 @@ absl::Status Exercise(const Client& client, const std::string& source,
 
 int main(int argc, char** argv) {
   if (argc != 5) return 2;
-  std::string_view provider(argv[1]), port(argv[2]);
-  net::HttpEndpoint endpoint{.address_ = "127.0.0.1"};
-  auto [end, ec] = std::from_chars(port.begin(), port.end(), endpoint.port_);
-  if (ec != std::errc{} || end != port.end() || !endpoint.port_) return 2;
-  std::string container, account, secret;
-  for (auto* field : {&container, &account, &secret})
-    if (!std::getline(std::cin, *field) || field->empty()) return 2;
-  InitWorkerMetrics(1);
-  tx::TxRuntime::Create(1);
-  auto status = InitMemoryLimit(1024ULL * 1024 * 1024, 1);
-  if (!status.ok()) return 1;
-  if (provider == "azure") {
-    auto client = AzureBlobClient::Create(endpoint, account, container, secret,
-                                          AzureAccountAddressing::kPath);
-    status =
-        client.ok() ? Exercise(*client, argv[3], argv[4]) : client.status();
-  } else if (provider == "s3") {
-    S3Client client(endpoint, "us-east-1", container, {account, secret});
-    status = Exercise(client, argv[3], argv[4]);
-  } else
-    return 2;
-  if (!status.ok()) std::cerr << status << '\n';
-  return status.ok() ? 0 : 1;
+  return block_probe::ProbeMain(argv, 1, [&](const auto& client) {
+    return Exercise(client, argv[3], argv[4]);
+  });
 }

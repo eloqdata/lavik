@@ -56,3 +56,19 @@ ctest --test-dir build -R '^lavik_record_block_objects$' --output-on-failure
 
 The offline protocol test simulates a lost PUT acknowledgement and checks
 retry bytes, allocation identity, and terminal failure.
+
+## Cross-worker transaction recovery
+
+The transaction probe sets a key on each of two workers to `0`, then updates
+both to `1` in one storage transaction. Each worker publishes its ordinary
+and transaction streams under separate remote IDs. With both participant
+uploads acknowledged and the decision uploaded, cold recovery reads `1,1`.
+A failure at the second participant or immediately before the decision PUT
+leaves `0,0`. Losing the final acknowledgement after the service accepted
+the decision fails the local publisher and recovers `1,1`. Each case uses a
+new pair of raw devices.
+
+```sh
+cmake --build build --target lavik_transaction_block_probe
+/tmp/lavik-object-store-venv/bin/python tests/object_store/roundtrip.py --tx-blocks build/lavik_transaction_block_probe
+```

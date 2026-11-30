@@ -25,7 +25,7 @@ inline absl::StatusOr<BlockHeader> NextHeader(
     std::size_t data_size) {
   BlockHeader header;
   if (!DecodeBlockHeader(encoded, &header) ||
-      header.kind_ != BlockKind::kRecords || offset != last.committed_bytes_ ||
+      !IsRecordFlushKind(header.kind_) || offset != last.committed_bytes_ ||
       data_size == 0 || data_size % kDirectIoAlignment ||
       header.committed_bytes_ <= offset ||
       header.committed_bytes_ - offset != data_size ||
@@ -34,7 +34,8 @@ inline absl::StatusOr<BlockHeader> NextHeader(
       header.max_lsn_ < last.max_lsn_)
     return absl::DataLossError("invalid record block flush boundary or header");
   if (last.header_sequence_ &&
-      (header.allocation_epoch_ != last.allocation_epoch_ ||
+      (header.kind_ != last.kind_ ||
+       header.allocation_epoch_ != last.allocation_epoch_ ||
        header.writer_id_ != last.writer_id_ ||
        header.layout_worker_count_ != last.layout_worker_count_))
     return absl::DataLossError(

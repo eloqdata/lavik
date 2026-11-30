@@ -121,6 +121,11 @@ struct StorageEngineOptions {
   // A terminal error latches the writer's existing flush failure.
   std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>
       record_block_flush_;
+  // Optional publisher for the transaction stream (tagged participant values
+  // and commit decisions). Route every transaction allocation to its own
+  // writer. Its acknowledgement participates in the native durability fence.
+  std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>
+      transaction_block_flush_;
 };
 
 // Runtime pacing for the worker-local expiration/index-maintenance coroutine.
