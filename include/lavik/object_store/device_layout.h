@@ -24,9 +24,9 @@ struct LayoutDevice {
   std::uint32_t weight = 1;
 };
 
-// Immutable mapping of physical block IDs to dense remote IDs in generation
-// order. Create or decode once before starting workers and share by const
-// reference.
+// Immutable mapping of physical block IDs to dense zero-based remote IDs in
+// generation order. Create or decode once before starting workers and share by
+// const reference.
 class DeviceLayout {
  public:
   static absl::StatusOr<DeviceLayout> Create(std::vector<LayoutDevice> devices);
@@ -37,9 +37,6 @@ class DeviceLayout {
     for (const auto& disk : devices_) result.push_back(disk.label);
     return result;
   }
-  // New generations start at zero. A decoded v1 generation keeps its original
-  // keys.
-  std::uint64_t first_remote_id() const { return first_remote_id_; }
   std::uint64_t size() const { return size_; }
 
   // Returns nullopt for an unknown disk, metadata slot, or out-of-range slot.
@@ -57,22 +54,19 @@ class DeviceLayout {
     if (slot < disk.first || slot >= disk.label.capacity_blocks) return {};
     const auto local = slot - disk.first;
     if (equal_ && local < common_rounds_)
-      return static_cast<std::uint64_t>(local) * full_width_ + i +
-             first_remote_id_;
-    return RemoteInRound(i, local) + first_remote_id_;
+      return static_cast<std::uint64_t>(local) * full_width_ + i;
+    return RemoteInRound(i, local);
   }
 
   // Returns a physical block ID, including the device's metadata-slot offset.
   std::optional<std::uint64_t> ToLocal(std::uint64_t remote_id) const {
-    const auto index = remote_id - first_remote_id_;
-    if (index >= size_)
-      return {};  // Also rejects zero on one-based v1 layouts.
-    if (equal_ && index < common_slots_) {
-      const auto& disk = devices_[index % full_width_];
+    if (remote_id >= size_) return {};
+    if (equal_ && remote_id < common_slots_) {
+      const auto& disk = devices_[remote_id % full_width_];
       return storage::MakeBlockId(disk.label.device_id,
-                                  disk.first + index / full_width_);
+                                  disk.first + remote_id / full_width_);
     }
-    return LocalInRound(index);
+    return LocalInRound(remote_id);
   }
 
  private:
@@ -91,7 +85,6 @@ class DeviceLayout {
 
   std::vector<Disk> devices_;
   std::vector<Tier> tiers_;
-  std::uint64_t first_remote_id_ = 0;
   std::uint64_t size_ = 0, common_slots_ = 0, full_width_ = 0;
   std::uint32_t common_rounds_ = 0, columns_ = 1;
   bool equal_ = true;

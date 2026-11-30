@@ -82,22 +82,20 @@ uses the ETag read with the previous UUID. An ambiguous publication is
 reconciled by reading `CURRENT` again.
 
 A [device layout](../../include/lavik/object_store/device_layout.h) assigns
-dense remote IDs to physical data slots in one generation. New layouts use
-IDs from zero through the usable slot count minus one. A published v1 layout
-retains one-based numbering throughout its lifetime. The encoded layout
-contains a format line (`lavik-layout-v2` for new generations), a decimal
-CRC32C line, and one decimal `device_id capacity_blocks weight` row per disk
-in ascending label ID order. Each line ends with a newline. The v2 checksum
-covers the format line and rows. The v1 checksum covers only the rows. Capacity
-includes the version-two storage format's fixed metadata area, which is
-excluded from numbering. Weights are positive and default to one.
+remote IDs starting at zero to the data slots in a generation. The v1 encoding
+starts with `lavik-layout-v1`, followed by a decimal CRC32C of the device rows
+and one `device_id capacity_blocks weight` row per device in ascending label ID
+order. Each line ends in a newline. Numbering skips each device's fixed metadata
+area, so data slot zero is the first usable slot on that disk. Weights are positive and default to one.
 
 A round takes one slot per unit of normalized weight from each disk in label
 order, up to its remaining capacity. Equal shares visit disks in label order.
 For weighted rounds these device runs fill rows with as many columns as the
 largest normalized weight (capped by round size). Remote IDs traverse the
 columns in order, skipping the unused end of the last row. For weights
-3, 1 and 1 this yields A, B, A, C, A. Weights are normalized by their
+3, 1 and 1 the first row is A0, A1, A2 and the second is B0, C0. Reading
+columns gives IDs 0 through 4 to A0, B0, A1, C0, A2. The next round
+starts at ID 5 with A3, B1, A4, C1, A5. Weights are normalized by their
 greatest common divisor. Once published, a generation retains its geometry
 and numbering rule across restarts. A conversion can load the source and
 destination layouts independently and assign fresh IDs at the target.
