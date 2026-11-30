@@ -85,7 +85,7 @@ absl::StatusOr<std::set<std::uint64_t>> RemoteBlocks(
       std::uint64_t id;
       auto split = name.find('_');
       if (split == name.npos || !absl::SimpleAtoi(name.substr(0, split), &id) ||
-          id >= layout.size() || absl::StrCat(id) != name.substr(0, split))
+          !layout.ToLocal(id) || absl::StrCat(id) != name.substr(0, split))
         return absl::DataLossError("invalid generation block ID");
       ids.insert(id);
     }

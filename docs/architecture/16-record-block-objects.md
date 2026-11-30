@@ -88,15 +88,14 @@ and one `device_id capacity_blocks weight` row per device in ascending label ID
 order. Each line ends in a newline. Numbering skips each device's fixed metadata
 area, so data slot zero is the first usable slot on that disk. Weights are positive and default to one.
 
-A round takes one slot per unit of normalized weight from each disk in label
-order, up to its remaining capacity. Equal shares visit disks in label order.
-For weighted rounds these device runs fill rows with as many columns as the
-largest normalized weight (capped by round size). Remote IDs traverse the
-columns in order, skipping the unused end of the last row. For weights
-3, 1 and 1 the first row is A0, A1, A2 and the second is B0, C0. Reading
-columns gives IDs 0 through 4 to A0, B0, A1, C0, A2. The next round
-starts at ID 5 with A3, B1, A4, C1, A5. Weights are normalized by their
-greatest common divisor. Once published, a generation retains its geometry
+Weights are normalized by their greatest common divisor. The sum of the
+normalized weights fixes the width of every round. Within a round the device
+runs fill rows in device order with as many columns as the largest weight.
+Reading down the columns interleaves those runs. For weights 3, 1 and 1,
+IDs 0 through 4 map to A0, B0, A1, C0, A2. IDs 5 through 9 map to A3,
+B1, A4, C1, A5. If B has only one data slot, ID 6 is unused and A4 still
+maps to 7. The allocation bitmap and remaining disk capacity never change
+the numbering of other slots. Once published, a generation retains its geometry
 and numbering rule across restarts. A conversion can load the source and
 destination layouts independently and assign fresh IDs at the target.
 
