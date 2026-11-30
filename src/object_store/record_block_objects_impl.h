@@ -22,7 +22,7 @@ using namespace storage;
 inline absl::StatusOr<BlockHeader> NextHeader(
     const BlockHeader& last, std::uint32_t offset,
     std::span<const std::byte, kBlockHeaderSlotBytes> encoded,
-    std::span<const std::byte> data) {
+    std::span<const std::byte> data, bool snapshot = false) {
   const auto data_size = data.size();
   BlockHeader header;
   if (!DecodeBlockHeader(encoded, &header))
@@ -40,7 +40,8 @@ inline absl::StatusOr<BlockHeader> NextHeader(
       data_size == 0 || data_size % kDirectIoAlignment ||
       header.committed_bytes_ <= offset ||
       header.committed_bytes_ - offset != data_size ||
-      header.header_sequence_ != last.header_sequence_ + 1 ||
+      (!snapshot && header.header_sequence_ != last.header_sequence_ + 1) ||
+      header.header_sequence_ == 0 ||
       header.record_count_ <= last.record_count_ ||
       header.max_lsn_ < last.max_lsn_)
     return absl::DataLossError("invalid record block flush boundary or header");
@@ -147,8 +148,16 @@ RecordBlockObjects<Client>::Download() const {
     std::string_view data(*object);
     data.remove_prefix(image.header_.size());
     auto header = record_block_internal::NextHeader(
-        last, offset, image.header_, std::as_bytes(std::span(data)));
+        last, offset, image.header_, std::as_bytes(std::span(data)),
+        offset == storage::kBlockHeaderBytes);
     if (!header.ok()) co_return header.status();
+    // Offline seeding can atomically replace the first fragment with the
+    // complete local prefix. Earlier fragments are covered by this snapshot.
+    if (offset == storage::kBlockHeaderBytes && header->header_sequence_ > 1) {
+      for (auto at = offset + storage::kDirectIoAlignment;
+           at < header->committed_bytes_; at += storage::kDirectIoAlignment)
+        starts.reset(at / storage::kDirectIoAlignment);
+    }
     image.records_.append(data);
     last = *header;
   }

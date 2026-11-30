@@ -304,6 +304,20 @@ int main(int argc, char** argv) {
   app.add_option("--client-query-buffer-limit", client_query_buffer_limit,
                  "Per-connection request-buffer hard limit")
       ->capture_default_str();
+  auto& objects = options.object_store_;
+  app.add_option("--object-store", objects.provider,
+                 "Remote block provider (off, s3, azure)");
+  app.add_option("--object-endpoint", objects.endpoint,
+                 "Object service HTTP(S) origin");
+  app.add_option("--object-container", objects.container,
+                 "Dedicated database bucket or container");
+  app.add_option("--object-region", objects.region, "S3 signing region");
+  app.add_option("--object-ca-file", objects.ca_file,
+                 "Object service CA bundle");
+  app.add_option("--object-device-weights", objects.weights,
+                 "Device ID to weight list, e.g. 0=3,1=1,2=1");
+  app.add_flag("--object-azure-path-style", objects.azure_path_style,
+               "Address an Azure emulator by account path");
   app.add_option("--flush-max-ms", options.flush_max_ms_,
                  "Maximum age of a partial write block before flush")
       ->capture_default_str()

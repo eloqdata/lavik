@@ -77,6 +77,7 @@
 #include "lavik/memory.h"
 #include "lavik/metrics.h"
 #include "lavik/monitor.h"
+#include "lavik/object_store/database_archive.h"
 #include "lavik/password_authenticator.h"
 #include "lavik/pubsub.h"
 #include "lavik/rdb.h"
@@ -2493,7 +2494,21 @@ int RunServer(ServerOptions options) {
     return 1;
   }
 
+  std::optional<object_store::DatabaseArchive> archive;
   storage::StorageEngineOptions storage_options;
+  if (options.object_store_.provider != "off") {
+    auto client = object_store::ArchiveClient::Open(options.object_store_);
+    if (!client.ok() || options.storage_backend_ != "uring") {
+      spdlog::error(
+          "object archive requires raw io_uring devices and a valid endpoint: "
+          "{}",
+          client.status().message());
+      CleanupShutdownSignalHandler();
+      return 1;
+    }
+    archive.emplace(*std::move(client));
+    archive->Attach(storage_options);
+  }
   cluster::control::ServiceDeclaration service_declaration;
   auto service_capabilities = cluster::SupportedClientServiceCapabilities();
   if (options.meta_managed_) {
@@ -2526,7 +2541,7 @@ int RunServer(ServerOptions options) {
   storage_options.database_count_ = options.client_mode_ == ClientMode::kCluster
                                         ? 1
                                         : storage::kLogicalDatabaseCount;
-  storage_options.data_files_ = std::move(options.data_files_);
+  storage_options.data_files_ = options.data_files_;
   storage_options.reset_data_files_ = options.load_rdb_replace_;
   storage_options.record_crc_ = options.record_crc_;
   storage_options.shutdown_checkpoint_ = options.shutdown_checkpoint_;
@@ -2557,6 +2572,9 @@ int RunServer(ServerOptions options) {
   RecoveryMemoryBudget recovery_memory;
   storage::StorageEngine storage(std::move(storage_options));
   absl::Status storage_status = storage.Prepare(options.shard_count_);
+  if (storage_status.ok() && archive)
+    storage_status =
+        archive->Prepare(options.data_files_, options.object_store_);
   if (!storage_status.ok()) [[unlikely]] {
     spdlog::error("storage prepare failed: {}", storage_status.message());
     CleanupShutdownSignalHandler();

@@ -156,7 +156,32 @@ def rustfs(binary, mode):
         )
         bucket = "lavik-probe"
         client.create_bucket(Bucket=bucket)
-        run_probe(binary, "s3", port, bucket, key, secret, mode)
+        if mode == "live":
+            from server_probe import exercise
+
+            def keys(prefix):
+                pages = client.get_paginator("list_objects_v2").paginate(
+                    Bucket=bucket, Prefix=prefix
+                )
+                return [
+                    item["Key"] for page in pages for item in page.get("Contents", [])
+                ]
+
+            with raw_test_devices(512) as devices:
+                exercise(
+                    binary,
+                    "s3",
+                    port,
+                    bucket,
+                    key,
+                    secret,
+                    devices,
+                    keys,
+                    lambda k: client.delete_object(Bucket=bucket, Key=k),
+                    lambda k: client.get_object(Bucket=bucket, Key=k)["Body"].read(),
+                )
+        else:
+            run_probe(binary, "s3", port, bucket, key, secret, mode)
 
 
 def azurite(binary, mode):
@@ -179,7 +204,28 @@ def azurite(binary, mode):
             use_env_settings=False,
         )
         container = client.create_container("lavik-probe")
-        run_probe(binary, "azure", port, container.container_name, account, key, mode)
+        if mode == "live":
+            from server_probe import exercise
+
+            with raw_test_devices(512) as devices:
+                exercise(
+                    binary,
+                    "azure",
+                    port,
+                    container.container_name,
+                    account,
+                    key,
+                    devices,
+                    lambda p: [
+                        blob.name for blob in container.list_blobs(name_starts_with=p)
+                    ],
+                    container.delete_blob,
+                    lambda k: container.download_blob(k).readall(),
+                )
+        else:
+            run_probe(
+                binary, "azure", port, container.container_name, account, key, mode
+            )
 
 
 if __name__ == "__main__":
@@ -196,6 +242,7 @@ if __name__ == "__main__":
         const="raw",
         help="run lavik_record_block_probe from one source to three new target disks",
     )
+    probes.add_argument("--live", dest="mode", action="store_const", const="live")
     probes.add_argument(
         "--tx-blocks",
         dest="mode",

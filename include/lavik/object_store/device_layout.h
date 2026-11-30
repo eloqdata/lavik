@@ -31,6 +31,11 @@ class DeviceLayout {
   static absl::StatusOr<DeviceLayout> Create(std::vector<LayoutDevice> devices);
   static absl::StatusOr<DeviceLayout> Decode(std::string_view bytes);
   std::string Encode() const;
+  std::vector<LayoutDevice> devices() const {
+    std::vector<LayoutDevice> result;
+    for (const auto& disk : devices_) result.push_back(disk.label);
+    return result;
+  }
   std::uint64_t size() const { return size_; }
 
   // Returns nullopt for an unknown disk, metadata slot, or out-of-range slot.

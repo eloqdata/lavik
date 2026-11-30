@@ -42,8 +42,9 @@ absl::StatusOr<net::HttpEndpoint> Endpoint(const ArchiveOptions& options) {
     host = authority.substr(0, colon);
     if (colon != authority.npos) port = authority.substr(colon);
   }
-  net::HttpEndpoint result{.port_ = static_cast<std::uint16_t>(tls ? 443 : 80),
-                           .host_ = std::string(host)};
+  net::HttpEndpoint result;
+  result.port_ = tls ? 443 : 80;
+  result.host_ = std::string(host);
   if (!port.empty()) {
     if (port.front() != ':')
       return absl::InvalidArgumentError("invalid object endpoint port");
@@ -74,7 +75,9 @@ absl::StatusOr<net::HttpEndpoint> Endpoint(const ArchiveOptions& options) {
                        ? std::string(X509_get_default_cert_file())
                        : options.ca_file;
     auto context =
-        bycorf::TlsContext::CreateClient({.ca_cert_file_ = std::move(ca_file)});
+        bycorf::TlsContext::CreateClient({.ca_cert_file_ = std::move(ca_file),
+                                          .cert_file_ = {},
+                                          .key_file_ = {}});
     if (!context.ok()) return context.status();
     result.tls_ = *std::move(context);
   }

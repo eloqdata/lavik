@@ -1,0 +1,91 @@
+/*
+ * Copyright (C) 2026 EloqData Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "absl/strings/str_cat.h"
+#include "raw_archive.h"
+
+namespace lavik::object_store {
+using namespace storage;
+void DatabaseArchive::Attach(StorageEngineOptions& options) {
+  auto flush = [this](RecordBlockFlush part) { return Flush(part); };
+  options.record_block_flush_ = flush;
+  options.transaction_block_flush_ = flush;
+  options.dependency_block_flush_ = flush;
+  options.device_page_flush_ =
+      [this](std::uint64_t dev, std::uint64_t offset,
+             std::span<const std::byte> page) -> bycorf::Task<absl::Status> {
+    auto put = co_await client_.Put(
+        PageKey(*generation_, dev, offset),
+        {reinterpret_cast<const char*>(page.data()), page.size()});
+    co_return put.status();
+  };
+  options.retire_remote_block_ =
+      [this](std::uint64_t block) -> bycorf::Task<absl::Status> {
+    auto id = layout_->ToRemote(block);
+    if (!id) co_return absl::DataLossError("unmapped retired block");
+    co_return co_await client_.Drain(FragmentPrefix(*generation_, *id));
+  };
+}
+bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
+  auto id = layout_->ToRemote(part.source_block_id_);
+  if (!id) co_return absl::DataLossError("unmapped flush block");
+  auto key = absl::StrCat(FragmentPrefix(*generation_, *id), part.offset_);
+  std::string body(reinterpret_cast<const char*>(part.header_.data()),
+                   part.header_.size());
+  body.append(reinterpret_cast<const char*>(part.data_.data()),
+              part.data_.size());
+  auto put = co_await client_.Put(key, body);
+  if (absl::IsDeadlineExceeded(put.status()))
+    put = co_await client_.Put(key, body);
+  co_return put.status();
+}
+absl::Status DatabaseArchive::Prepare(const std::vector<std::string>& paths,
+                                      const ArchiveOptions& options) {
+  auto disks = ReadRawSet(paths);
+  if (!disks.ok()) return disks.status();
+  auto local = MakeLayout(*disks, options.weights);
+  if (!local.ok()) return local.status();
+  OfflineNetwork net;
+  auto status = net.Start();
+  if (!status.ok()) return status;
+  GenerationCatalog<ArchiveClient> catalog(client_);
+  auto current = net.Run(catalog.Current());
+  bool fresh = absl::IsNotFound(current.status());
+  if (fresh) current = net.Run(catalog.Begin(*local));
+  if (!current.ok()) return current.status();
+  auto key = absl::StrCat(current->BlockPrefix(), "meta/storage-set");
+  auto identity = SetIdentity(*disks);
+  if (fresh) {
+    auto tag = net.Run(client_.PutIfAbsent(key, identity));
+    if (!tag.ok()) return tag.status();
+  } else {
+    auto binding = net.Run(client_.Get(key));
+    if (!binding.ok()) return binding.status();
+    if (*binding != identity)
+      return absl::FailedPreconditionError(
+          "different local storage set; use offline object restore");
+    auto published = net.Run(catalog.LoadDeviceLayout(*current));
+    if (!published.ok()) return published.status();
+    auto expected = published->devices(), actual = local->devices();
+    if (expected.size() != actual.size())
+      return absl::FailedPreconditionError("generation disk count changed");
+    for (std::size_t i = 0; i < actual.size(); ++i)
+      if (actual[i].device_id != expected[i].device_id ||
+          actual[i].capacity_blocks != expected[i].capacity_blocks ||
+          (!options.weights.empty() && actual[i].weight != expected[i].weight))
+        return absl::FailedPreconditionError(
+            "published layout differs; convert to a new generation");
+    local = std::move(published);
+  }
+  status = Reconcile(net, client_, *current, *local, *disks, fresh);
+  if (!status.ok()) return status;
+  if (fresh) {
+    status = net.Run(catalog.Publish(*current));
+    if (!status.ok()) return status;
+  }
+  layout_.emplace(*std::move(local));
+  generation_.emplace(*std::move(current));
+  return absl::OkStatus();
+}
+}  // namespace lavik::object_store

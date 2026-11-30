@@ -439,6 +439,29 @@ absl::Status ApplyRedisConfigDirective(
     if (directive.size() != 2) return WrongArgumentCount(name);
     return option.apply(*options, directive[1], name, option.allow_zero);
   }
+  if (name.starts_with("object-")) {
+    if (directive.size() != 2) return WrongArgumentCount(name);
+    auto& archive = options->object_store_;
+    const auto& value = directive[1];
+    if (name == "object-store")
+      archive.provider = value;
+    else if (name == "object-endpoint")
+      archive.endpoint = value;
+    else if (name == "object-container")
+      archive.container = value;
+    else if (name == "object-region")
+      archive.region = value;
+    else if (name == "object-ca-file")
+      archive.ca_file = value;
+    else if (name == "object-device-weights")
+      archive.weights = value;
+    else if (name == "object-azure-path-style" &&
+             (value == "yes" || value == "no"))
+      archive.azure_path_style = value == "yes";
+    else
+      return absl::InvalidArgumentError("invalid object storage directive");
+    return absl::OkStatus();
+  }
   if (name == "bind") {
     if (directive.size() < 2) return WrongArgumentCount(name);
     std::vector<std::string> addresses(directive.begin() + 1, directive.end());

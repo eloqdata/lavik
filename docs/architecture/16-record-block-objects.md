@@ -121,3 +121,12 @@ Offline provisioning owns local raw-device access on its calling thread. A
 dedicated Bycorf worker runs the same S3 or Azure requests used by live flush
 callbacks. The provisioner awaits each response without blocking a data worker.
 Credentials, TLS trust and the dial address are prepared before network work.
+
+With a configured provider the data server binds the generation to the local
+storage-set identity before worker recovery. A baseline can store a complete
+committed block prefix at its first offset with its original header sequence.
+Subsequent increments extend that boundary. At local restart the offline
+scan compares block allocation, contents and header sequence, retransmits a
+missing last flush, synchronizes fixed metadata, and prunes retired objects
+before enabling normal publication. The initial baseline becomes visible
+only after all durable local dependencies and metadata have been uploaded.

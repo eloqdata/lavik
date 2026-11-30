@@ -18,6 +18,15 @@ namespace lavik::object_store {
 // allocation.
 class RecordBlockImage {
  public:
+  // Validated immutable image used by offline reconciliation and conversion.
+  std::span<const std::byte, storage::kBlockHeaderSlotBytes> encoded_header()
+      const {
+    return header_;
+  }
+  std::string_view data() const { return records_; }
+  static absl::StatusOr<RecordBlockImage> FromBytes(
+      std::span<const std::byte, storage::kBlockHeaderSlotBytes> header,
+      std::string data);
   // Writes a caller-selected empty slot on an exclusively owned, freshly
   // formatted offline device. Call from a provisioning thread before cold
   // startup. Holds one block in memory and publishes the header last.

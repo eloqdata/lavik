@@ -25,6 +25,7 @@
 #include "lavik/client_mode.h"
 #include "lavik/logging.h"
 #include "lavik/memory.h"
+#include "lavik/object_store/archive_options.h"
 #include "lavik/replication.h"
 #include "lavik/resp.h"
 #include "lavik/slowlog.h"
@@ -49,6 +50,7 @@ struct RdbSaveRule {
 };
 
 struct ServerOptions {
+  object_store::ArchiveOptions object_store_;
   // Startup-only choices; compiled-in capabilities remain optional.
   std::string network_backend_ = "kernel";
   std::string storage_backend_ = "uring";

@@ -5,15 +5,15 @@
 #include "offline_network.h"
 namespace lavik::object_store {
 absl::Status OfflineNetwork::Start() {
-  std::promise<absl::Status> initialized;
-  auto ready = initialized.get_future();
+  auto initialized = std::make_shared<std::promise<absl::Status>>();
+  auto ready = initialized->get_future();
   runtime_.Start(
       1,
-      [&](unsigned, bycorf::Worker& worker) {
+      [initialized](unsigned, bycorf::Worker& worker) {
         bycorf::WorkerOptions options;
         options.recv_buffer_count_ = 0;
         auto status = worker.Init(options);
-        initialized.set_value(status);
+        initialized->set_value(status);
         if (!status.ok()) return 1;
         worker.Run();
         worker.Shutdown();
