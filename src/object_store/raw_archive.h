@@ -26,7 +26,8 @@ std::string PageKey(const GenerationId& gen, std::uint64_t device,
                     std::uint64_t offset);
 std::string FragmentPrefix(const GenerationId& gen, std::uint64_t id);
 absl::StatusOr<std::set<std::uint64_t>> RemoteBlocks(
-    OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen);
+    OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
+    const DeviceLayout& layout);
 absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
                        const GenerationId& gen, const DeviceLayout& layout,
                        const RawSet& disks, bool fresh);

@@ -71,7 +71,8 @@ std::string FragmentPrefix(const GenerationId& gen, std::uint64_t id) {
 }
 
 absl::StatusOr<std::set<std::uint64_t>> RemoteBlocks(
-    OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen) {
+    OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
+    const DeviceLayout& layout) {
   const auto prefix = gen.BlockPrefix();
   generation_internal::ListCursor cursor;
   std::set<std::uint64_t> ids;
@@ -84,7 +85,8 @@ absl::StatusOr<std::set<std::uint64_t>> RemoteBlocks(
       std::uint64_t id;
       auto split = name.find('_');
       if (split == name.npos || !absl::SimpleAtoi(name.substr(0, split), &id) ||
-          !id || absl::StrCat(id) != name.substr(0, split))
+          id - layout.first_remote_id() >= layout.size() ||
+          absl::StrCat(id) != name.substr(0, split))
         return absl::DataLossError("invalid generation block ID");
       ids.insert(id);
     }
@@ -153,7 +155,7 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
                        const RawSet& disks, bool fresh) {
   std::set<std::uint64_t> stale;
   if (!fresh) {
-    auto listed = RemoteBlocks(net, client, gen);
+    auto listed = RemoteBlocks(net, client, gen, layout);
     if (!listed.ok()) return listed.status();
     stale = std::move(*listed);
   }
