@@ -23,7 +23,8 @@ Task<absl::Status> SetParticipant(StorageEngine& storage,
   auto lock = co_await tx::CurrentTxShard().AcquireKey(
       0, tx::FingerprintOf(digest), tx::LockMode::kExclusive);
   auto result = co_await storage.SetLocked(0, key, digest, "1", {}, &receipt);
-  co_return result.status();
+  if (!result.ok()) co_return result.status();
+  co_return co_await storage.FinishTxLocal(receipt);
 }
 
 template <typename Client>
