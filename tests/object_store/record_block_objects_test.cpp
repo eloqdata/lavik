@@ -6,6 +6,7 @@
 #include <map>
 #include <vector>
 
+#include "generation_impl.h"
 #include "gtest/gtest.h"
 #include "record_block_objects_impl.h"
 
@@ -107,6 +108,63 @@ struct PagedStore {
     co_return objects.at(key);
   }
 };
+
+// The first page is empty but has a continuation, and the final page can
+// fail. No caller may observe a partial successful result in either case.
+struct PagedCatalogStore {
+  static constexpr char kOld[] = "00000000-0000-4000-8000-000000000001";
+  static constexpr char kCurrent[] = "00000000-0000-4000-8000-000000000002";
+  bool fail_last_page = false;
+  bool current_missing = false;
+  mutable std::vector<std::string> deletes;
+
+  bycorf::Task<absl::StatusOr<std::string>> Get(std::string key,
+                                                std::string*) const {
+    EXPECT_EQ(key, "CURRENT");
+    if (current_missing) co_return absl::NotFoundError("no CURRENT");
+    co_return std::string(kCurrent);
+  }
+  bycorf::Task<absl::StatusOr<PagedStore::Page>> List(const std::string& prefix,
+                                                      const std::string& token,
+                                                      unsigned) const {
+    if (prefix != "generation/") {
+      EXPECT_EQ(prefix, absl::StrCat("blocks/", kOld, "/"));
+      co_return PagedStore::Page{};
+    }
+    if (token.empty()) co_return PagedStore::Page{{}, "first"};
+    if (token == "first")
+      co_return PagedStore::Page{{absl::StrCat(prefix, kOld)}, "last"};
+    EXPECT_EQ(token, "last");
+    if (fail_last_page)
+      co_return absl::UnavailableError("injected LIST failure");
+    co_return PagedStore::Page{{absl::StrCat(prefix, kCurrent)}, {}};
+  }
+  bycorf::Task<absl::Status> Delete(std::string key) const {
+    deletes.push_back(std::move(key));
+    co_return absl::OkStatus();
+  }
+};
+
+TEST(GenerationCatalog, FinishesEveryMetadataPageBeforeCollecting) {
+  PagedCatalogStore store;
+  GenerationCatalog catalog(store);
+  store.current_missing = true;
+  EXPECT_TRUE(absl::IsNotFound(RunImmediate(catalog.Collect())));
+  EXPECT_TRUE(store.deletes.empty());
+  store.current_missing = false;
+  store.fail_last_page = true;
+  EXPECT_TRUE(absl::IsUnavailable(RunImmediate(catalog.List()).status()));
+  EXPECT_TRUE(absl::IsUnavailable(RunImmediate(catalog.Collect())));
+  EXPECT_TRUE(store.deletes.empty());
+  store.fail_last_page = false;
+  auto generations = RunImmediate(catalog.List());
+  ASSERT_TRUE(generations.ok());
+  ASSERT_EQ(generations->size(), 2u);
+  EXPECT_EQ(generations->back().str(), PagedCatalogStore::kCurrent);
+  ASSERT_TRUE(RunImmediate(catalog.Collect()).ok());
+  EXPECT_EQ(store.deletes, std::vector<std::string>{absl::StrCat(
+                               "generation/", PagedCatalogStore::kOld)});
+}
 
 class RecordBlockChain : public testing::TestWithParam<BlockKind> {};
 

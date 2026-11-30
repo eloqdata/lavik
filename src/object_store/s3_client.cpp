@@ -214,10 +214,21 @@ bycorf::Task<absl::StatusOr<HttpResponse>> S3Client::Send(
 
 bycorf::Task<absl::StatusOr<std::string>> S3Client::Put(
     std::string key, std::string_view data, std::string if_match) const {
+  return PutConditional(std::move(key), data, "if-match", std::move(if_match));
+}
+
+bycorf::Task<absl::StatusOr<std::string>> S3Client::PutIfAbsent(
+    std::string key, std::string_view data) const {
+  return PutConditional(std::move(key), data, "if-none-match", "*");
+}
+
+bycorf::Task<absl::StatusOr<std::string>> S3Client::PutConditional(
+    std::string key, std::string_view data, std::string condition,
+    std::string value) const {
   HttpRequest request{
       .method_ = HttpMethod::kPut, .target_ = std::move(key), .body_ = data};
-  if (!if_match.empty())
-    request.headers_.push_back({"if-match", std::move(if_match)});
+  if (!value.empty())
+    request.headers_.push_back({std::move(condition), std::move(value)});
   auto response = co_await Send(std::move(request));
   if (!response.ok()) co_return response.status();
   auto tag = response->Header("ETag");
@@ -226,10 +237,16 @@ bycorf::Task<absl::StatusOr<std::string>> S3Client::Put(
   co_return std::string(*tag);
 }
 
-bycorf::Task<absl::StatusOr<std::string>> S3Client::Get(std::string key) const {
+bycorf::Task<absl::StatusOr<std::string>> S3Client::Get(
+    std::string key, std::string* etag) const {
   HttpRequest request{.method_ = HttpMethod::kGet, .target_ = std::move(key)};
   auto response = co_await Send(std::move(request));
   if (!response.ok()) co_return response.status();
+  if (etag) {
+    auto tag = response->Header("ETag");
+    if (!tag || tag->empty()) co_return absl::DataLossError("GET omitted ETag");
+    *etag = std::string(*tag);
+  }
   co_return std::move(response->body_);
 }
 

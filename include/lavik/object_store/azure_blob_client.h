@@ -52,9 +52,16 @@ class AzureBlobClient {
   // Keep the binary payload immutable until the task completes.
   [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> Put(
       std::string key, std::string_view data, std::string if_match = {}) const;
+  // Creates a missing object with If-None-Match: *. An existing object
+  // returns FailedPrecondition. Keep the payload alive until completion.
+  [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> PutIfAbsent(
+      std::string key, std::string_view data) const;
+
   // Reads the blob bytes. A missing blob returns NotFound.
+  // When requested, returns the ETag of the same response for conditional
+  // writes.
   [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> Get(
-      std::string key) const;
+      std::string key, std::string* etag = nullptr) const;
   // Deletes one blob. A missing blob returns NotFound.
   [[nodiscard]] bycorf::Task<absl::Status> Delete(std::string key) const;
   // Reads one flat List Blobs page. Pass the marker back with the same prefix.
@@ -63,6 +70,9 @@ class AzureBlobClient {
       unsigned max_keys = 5000) const;
 
  private:
+  bycorf::Task<absl::StatusOr<std::string>> PutConditional(
+      std::string key, std::string_view data, std::string condition,
+      std::string value) const;
   AzureBlobClient(net::HttpEndpoint endpoint, std::string account,
                   std::string path, std::string key,
                   net::HttpRequestOptions options);

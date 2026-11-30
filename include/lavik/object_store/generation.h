@@ -1,0 +1,66 @@
+/*
+ * Copyright (C) 2026 EloqData Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "absl/status/statusor.h"
+#include "bycorf/runtime/task.h"
+
+namespace lavik::object_store {
+
+// Canonical lowercase UUID. A validated ID can name exactly one generation.
+class GenerationId {
+ public:
+  static absl::StatusOr<GenerationId> Parse(std::string text);
+  static absl::StatusOr<GenerationId> Random();
+  const std::string& str() const { return text_; }
+  std::string BlockPrefix() const;
+  bool operator==(const GenerationId&) const = default;
+
+ private:
+  explicit GenerationId(std::string text) : text_(std::move(text)) {}
+  std::string text_;
+};
+
+// Offline generation administration for one database in a dedicated bucket
+// or container. The caller serializes conversions and collection, stops old
+// readers/writers before collection and retains the client across awaits.
+template <typename Client>
+class GenerationCatalog {
+ public:
+  explicit GenerationCatalog(const Client& client, unsigned page_size = 1000)
+      : client_(client), page_size_(page_size) {}
+
+  // Registers opaque layout metadata before the first block upload.
+  bycorf::Task<absl::StatusOr<GenerationId>> Begin(std::string layout) const;
+  // Retrieves the registered layout bytes for planning offline restoration.
+  bycorf::Task<absl::StatusOr<std::string>> Layout(
+      const GenerationId& id) const;
+  // Reads the published ID and optionally the ETag of the same response.
+  bycorf::Task<absl::StatusOr<GenerationId>> Current(
+      std::string* etag = nullptr) const;
+  // After all data is durable, replace CURRENT at its observed ETag or
+  // create it if absent (empty ETag). Re-read CURRENT after an ambiguous PUT.
+  bycorf::Task<absl::Status> Publish(GenerationId id,
+                                     std::string etag = {}) const;
+  // Reads every page of metadata; block count does not affect the result size.
+  bycorf::Task<absl::StatusOr<std::vector<GenerationId>>> List() const;
+  // Deletes quiesced generations other than CURRENT, metadata last. Retry
+  // after interruption. Requires a registered CURRENT before deleting anything.
+  bycorf::Task<absl::Status> Collect() const;
+
+ private:
+  const Client& client_;
+  unsigned page_size_;
+};
+
+class S3Client;
+class AzureBlobClient;
+extern template class GenerationCatalog<S3Client>;
+extern template class GenerationCatalog<AzureBlobClient>;
+}  // namespace lavik::object_store

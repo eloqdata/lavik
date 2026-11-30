@@ -29,6 +29,9 @@ to replace the blob only while that ETag is current. A stale ETag returns
 `FailedPrecondition`. If the connection fails before the final response
 headers arrive, the caller owns reconciliation of the write outcome.
 
+Create-only PUT uses `If-None-Match: *`. A GET can return the object bytes
+and their ETag together for a subsequent conditional replacement.
+
 List returns one page of blob names and the service's opaque marker. The
 caller passes the marker back with the same prefix until it receives an empty
 marker. Page length alone cannot establish that enumeration is complete.

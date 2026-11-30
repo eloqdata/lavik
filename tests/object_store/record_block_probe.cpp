@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+
 #include "storage_probe.h"
 
 namespace {
@@ -44,18 +46,77 @@ absl::Status SeedInactiveSlot(const std::string& target, std::uint32_t slot) {
   return absl::OkStatus();
 }
 
+// A one-entry page forces continuation on both services. Stale and
+// unpublished generations deliberately reuse the active block number.
+template <typename Client>
+Task<absl::Status> CheckCollection(const Client& client,
+                                   const GenerationCatalog<Client>& catalog,
+                                   const GenerationId& active) {
+  auto old = co_await catalog.Begin("old layout");
+  if (!old.ok()) co_return old.status();
+  auto abandoned = co_await catalog.Begin("unfinished layout");
+  if (!abandoned.ok()) co_return abandoned.status();
+  for (const auto& id : {*old, *abandoned}) {
+    for (auto offset : {8192, 12288, 16384}) {
+      auto tag = co_await client.Put(
+          absl::StrCat(id.BlockPrefix(), "1001_", offset), "old");
+      if (!tag.ok()) co_return tag.status();
+    }
+  }
+  auto listed = co_await catalog.List();
+  if (!listed.ok()) co_return listed.status();
+  if (listed->size() != 3 ||
+      std::ranges::find(*listed, active) == listed->end())
+    co_return absl::DataLossError("incomplete generation listing");
+  auto status = co_await catalog.Publish(*old);
+  if (!status.ok()) co_return status;
+  status = co_await catalog.Publish(active);
+  if (!absl::IsFailedPrecondition(status))
+    co_return absl::DataLossError(absl::StrCat(
+        "unexpected create-only CURRENT result: ", status.ToString()));
+  std::string etag;
+  auto current = co_await catalog.Current(&etag);
+  if (!current.ok()) co_return current.status();
+  if (*current != *old) co_return absl::DataLossError("wrong initial CURRENT");
+  status = co_await catalog.Publish(active, etag);
+  if (!status.ok()) co_return status;
+  status = co_await catalog.Publish(*old, etag);
+  if (!absl::IsFailedPrecondition(status))
+    co_return absl::DataLossError(
+        absl::StrCat("unexpected stale CURRENT result: ", status.ToString()));
+  status = co_await catalog.Collect();
+  if (!status.ok()) co_return status;
+  listed = co_await catalog.List();
+  if (!listed.ok()) co_return listed.status();
+  if (listed->size() != 1 || listed->front() != active)
+    co_return absl::DataLossError("wrong surviving generation");
+  auto layout = co_await catalog.Layout(active);
+  if (!layout.ok()) co_return layout.status();
+  if (*layout != "active layout")
+    co_return absl::DataLossError("wrong layout bytes");
+  for (const auto& id : {*old, *abandoned}) {
+    auto page = co_await client.List(id.BlockPrefix());
+    if (!page.ok()) co_return page.status();
+    if (!page->keys_.empty() || !page->next_token_.empty())
+      co_return absl::DataLossError(
+          "retired generation still has block objects");
+  }
+  co_return absl::OkStatus();
+}
+
 template <typename Client>
 absl::Status Exercise(const Client& client, const std::string& source,
                       const std::string& target) {
   constexpr std::uint64_t remote_id = 1001;
-  RecordBlockObjects<Client> writer(client, remote_id);
+  GenerationCatalog<Client> catalog(client, 1);
+  std::optional<RecordBlockObjects<Client>> writer;
   std::vector<std::uint32_t> offsets;
   std::uint64_t source_id = 0;
   std::optional<RecordBlockImage> saved;
   auto options = Options(source);
   options.record_block_flush_ =
       [&](RecordBlockFlush flush) -> Task<absl::Status> {
-    auto status = co_await writer.Upload(flush);
+    auto status = co_await writer->Upload(flush);
     if (!status.ok()) co_return status;
     offsets.push_back(flush.offset_);
     source_id = flush.source_block_id_;
@@ -64,16 +125,22 @@ absl::Status Exercise(const Client& client, const std::string& source,
   auto status = RunStorage(
       std::move(options),
       [&](StorageEngine& storage, Worker& worker) -> Task<absl::Status> {
+        auto generation = co_await catalog.Begin("active layout");
+        if (!generation.ok()) co_return generation.status();
+        writer.emplace(client, *generation, remote_id);
         auto status = co_await WriteAndFlush(storage, worker);
         if (!status.ok()) co_return status;
         if (offsets.size() != keys.size())
           co_return absl::DataLossError("expected three real flushes");
-        RecordBlockObjects<Client> reader(client, remote_id);
+        status = co_await CheckCollection(client, catalog, *generation);
+        if (!status.ok()) co_return status;
+        RecordBlockObjects<Client> reader(client, *generation, remote_id);
         auto image = co_await reader.Download();
         if (!image.ok()) co_return image.status();
         saved.emplace(*std::move(image));
 
-        const std::string middle = absl::StrCat(remote_id, "_", offsets[1]);
+        const std::string middle =
+            absl::StrCat(generation->BlockPrefix(), remote_id, "_", offsets[1]);
         auto original = co_await client.Get(middle);
         if (!original.ok()) co_return original.status();
         original->at(0) ^= 1;

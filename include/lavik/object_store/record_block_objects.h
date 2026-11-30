@@ -9,6 +9,7 @@
 
 #include "absl/status/statusor.h"
 #include "bycorf/runtime/task.h"
+#include "lavik/object_store/generation.h"
 #include "lavik/storage/record_block_flush.h"
 
 namespace lavik::object_store {
@@ -37,6 +38,10 @@ template <typename Client>
 class RecordBlockObjects {
  public:
   RecordBlockObjects(const Client& client, std::uint64_t remote_block_id);
+  // Scopes reads and writes to blocks/<generation>/, preserving the original
+  // constructor for callers with existing unprefixed objects.
+  RecordBlockObjects(const Client& client, const GenerationId& generation,
+                     std::uint64_t remote_block_id);
   RecordBlockObjects(const RecordBlockObjects&) = delete;
   RecordBlockObjects& operator=(const RecordBlockObjects&) = delete;
 
