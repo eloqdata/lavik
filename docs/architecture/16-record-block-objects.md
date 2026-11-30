@@ -82,10 +82,13 @@ uses the ETag read with the previous UUID. An ambiguous publication is
 reconciled by reading `CURRENT` again.
 
 A [device layout](../../include/lavik/object_store/device_layout.h) assigns
-dense one-based remote IDs to physical data slots in one generation. The
-version-one encoding starts with `lavik-layout-v1`, a decimal CRC32C of the
-remaining bytes, and one decimal `device_id capacity_blocks weight` row per
-disk, in ascending label ID order. Each line ends with a newline. Capacity
+dense remote IDs to physical data slots in one generation. New layouts use
+IDs from zero through the usable slot count minus one. A published v1 layout
+retains one-based numbering throughout its lifetime. The encoded layout
+contains a format line (`lavik-layout-v2` for new generations), a decimal
+CRC32C line, and one decimal `device_id capacity_blocks weight` row per disk
+in ascending label ID order. Each line ends with a newline. The v2 checksum
+covers the format line and rows. The v1 checksum covers only the rows. Capacity
 includes the version-two storage format's fixed metadata area, which is
 excluded from numbering. Weights are positive and default to one.
 
