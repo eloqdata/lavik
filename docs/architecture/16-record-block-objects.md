@@ -14,14 +14,25 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Ordinary block flush objects
+# Record and transaction block flush objects
 
-A storage engine embedding can attach an asynchronous publisher to ordinary
-record block flushes. The flusher lends it the encoded 4 KiB header slot and
-the new aligned bytes after both local syncs, while staging remains pinned and
-the store lock is released. Flush completion waits for the publisher. A
-terminal error latches the writer's flush failure even though the local block
-has already crossed its durability boundary.
+A storage engine embedding can attach separate asynchronous publishers to the
+ordinary record stream and the transaction stream. After both local syncs,
+the flusher lends the selected publisher the encoded 4 KiB header slot and
+the new aligned bytes. Staging remains pinned and the store lock is released.
+Flush completion waits for the publisher. A terminal error latches the
+writer's flush failure even though the local block is already durable.
+
+Transaction blocks carry both tagged participant values and keyless
+`kTxCommit` decisions. The transaction publisher must route every allocation
+in that stream and await its remote PUT. Each worker advances its durable
+byte boundary after the callback succeeds. The commit coordinator waits for
+all participant boundaries before it appends the decision, including when
+the participants live on different workers. A terminal participant upload
+failure therefore prevents the decision append. If the decision PUT loses
+its response, the service may already hold it, with all its participant
+record prefixes. Foreground Redis acknowledgement continues to follow the
+command's existing commit-queue policy.
 
 `RecordBlockObjects` binds a caller-assigned remote ID to one source block
 allocation. The owner reserves a fresh ID, routes that allocation's flushes
@@ -34,8 +45,8 @@ retry with the same key and bytes. A terminal request error stops the writer.
 
 A reader enumerates a quiesced remote ID using either the [S3](14-s3-object-client.md)
 or [Azure Blob](15-azure-blob-client.md) adapter. It checks offsets in numeric
-order, each slot's CRC, sequence, allocation identity and data length, and
-assembles at most one 8 MiB block. The header CRC covers the slot. Records
+order, each slot's CRC, sequence, block kind, allocation identity and data
+length, and assembles at most one 8 MiB block. The header CRC covers the slot. Records
 retain their original data-checksum policy. A gap before a listed fragment
 invalidates the image. Determining whether a whole trailing flush or another
 block is absent requires information outside that block's objects.
@@ -48,5 +59,9 @@ its sequence. A cold start discovers the restored block through the ordinary
 [recovery scan](04-storage-and-recovery.md#startup-and-recovery).
 
 The [public API](../../include/lavik/object_store/record_block_objects.h) has
-single-allocation scope. A database-wide restore must also coordinate epochs,
-referenced blocks and transaction decisions across allocations.
+single-allocation scope. Install every required image from the same quiesced
+namespace before starting the target. Cold recovery uses the original txid and
+commit decision to keep or discard tagged versions across the installed
+blocks. The publisher orders the record streams. Establishing dataset-wide
+completeness and restoring epochs, indirect keys and extents remain separate
+requirements.

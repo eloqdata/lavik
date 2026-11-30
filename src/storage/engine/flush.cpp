@@ -478,7 +478,10 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_return co_await fail_flush(synced);
     }
 
-    if (options_.record_block_flush_ && pending->kind_ == BlockKind::kRecords) {
+    const auto& publisher = pending->kind_ == BlockKind::kTransaction
+                                ? options_.transaction_block_flush_
+                                : options_.record_block_flush_;
+    if (publisher && IsRecordFlushKind(pending->kind_)) {
       // New appends start beyond this padded boundary. The header and this
       // prefix stay pinned until the flusher releases its staging slot.
       RecordBlockFlush snapshot{
@@ -488,7 +491,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
               kBlockHeaderSlotBytes),
           std::span<const std::byte>(staging.data_ + pending->durable_bytes_,
                                      write_bytes - pending->durable_bytes_)};
-      auto published = co_await options_.record_block_flush_(snapshot);
+      // A participant fence observes staging.durable_bytes_ below. Waiting
+      // here also orders the coordinator's TxCommit after remote data ACKs.
+      auto published = co_await publisher(snapshot);
       if (!published.ok()) co_return co_await fail_flush(std::move(published));
     }
 

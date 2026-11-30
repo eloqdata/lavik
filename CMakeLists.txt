@@ -787,6 +787,8 @@ if (BUILD_TESTING)
   set_tests_properties(lavik_http_client_protocol PROPERTIES TIMEOUT 20)
 
   # Local protocol test with disposable RustFS and Azurite services.
+  add_executable(lavik_transaction_block_probe EXCLUDE_FROM_ALL tests/object_store/transaction_block_probe.cpp)
+  target_link_libraries(lavik_transaction_block_probe PRIVATE lavik::record_block_objects)
   add_executable(lavik_record_block_probe EXCLUDE_FROM_ALL tests/object_store/record_block_probe.cpp)
   target_link_libraries(lavik_record_block_probe PRIVATE lavik::record_block_objects)
   add_executable(lavik_object_store_probe EXCLUDE_FROM_ALL

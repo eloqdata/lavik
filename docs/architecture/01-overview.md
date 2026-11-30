@@ -66,7 +66,7 @@ on the calling Bycorf worker. The [S3](14-s3-object-client.md) and
 [Azure Blob](15-azure-blob-client.md) clients use this transport for signed
 object reads, conditional writes, deletion and prefix listing. The
 [record block publisher](16-record-block-objects.md) can use either provider
-to transfer one allocation’s flushes to an offline raw-device restore.
+to transfer ordinary and transaction block flushes to an offline raw-device restore.
 
 A separate `lavik-meta` executable runs the [Raft-backed meta control
 plane](08-meta-control-plane.md). It owns committed cluster metadata,

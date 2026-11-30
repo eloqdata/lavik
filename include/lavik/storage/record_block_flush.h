@@ -9,8 +9,15 @@
 
 namespace lavik::storage {
 
-// One immutable ordinary-block flush. Both spans borrow the pinned staging
-// buffer until the asynchronous consumer completes. offset_ starts after A/B.
+// Both streams use the same append-and-flush framing. A transaction block
+// may contain participant values and commit decisions within the same prefix.
+constexpr bool IsRecordFlushKind(BlockKind kind) noexcept {
+  return kind == BlockKind::kRecords || kind == BlockKind::kTransaction;
+}
+
+// One immutable record or transaction block flush. Both spans borrow the pinned
+// staging buffer until the asynchronous consumer completes. offset_ starts
+// after A/B.
 struct RecordBlockFlush {
   std::uint64_t source_block_id_;
   std::uint32_t offset_;

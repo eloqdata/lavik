@@ -13,7 +13,8 @@
 
 namespace lavik::object_store {
 
-// A complete, contiguous image downloaded for one ordinary block allocation.
+// A complete, contiguous image downloaded for one ordinary or transaction block
+// allocation.
 class RecordBlockImage {
  public:
   // Writes a caller-selected empty slot on an exclusively owned, freshly
