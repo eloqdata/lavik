@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
+
 #include "bycorf/runtime/cross_core.h"
 #include "storage_probe.h"
 
@@ -66,7 +68,12 @@ absl::Status Exercise(const Client& client, const std::string& source,
       }
     } else if (owner == 1 && scenario == Scenario::kParticipantFailure) {
       // Leave exactly one acknowledged participant on the remote service.
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(10);
       while (!(participant_acks.load() & 1)) {
+        if (std::chrono::steady_clock::now() >= deadline)
+          co_return absl::DeadlineExceededError(
+              "timed out waiting for owner 0's participant upload");
         auto wait = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
                                               std::chrono::milliseconds(1));
         if (!wait.ok()) co_return wait;
