@@ -478,7 +478,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_return co_await fail_flush(synced);
     }
 
-    const auto& publisher = pending->kind_ == BlockKind::kTransaction
+    const auto& publisher = pending->kind_ == BlockKind::kIndirectKeys
+                                ? options_.dependency_block_flush_
+                            : pending->kind_ == BlockKind::kTransaction
                                 ? options_.transaction_block_flush_
                                 : options_.record_block_flush_;
     if (publisher && IsRecordFlushKind(pending->kind_)) {

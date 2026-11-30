@@ -16,7 +16,8 @@ absl::Status RecordBlockImage::Install(const std::string& device,
         "install requires an offline provisioning thread");
   BlockHeader header;
   if (!DecodeBlockHeader(header_, &header) ||
-      !IsRecordFlushKind(header.kind_) ||
+      (!IsRecordFlushKind(header.kind_) &&
+       header.kind_ != BlockKind::kPayloadExtent) ||
       header.committed_bytes_ != kBlockHeaderBytes + records_.size())
     return absl::FailedPreconditionError("incomplete record block image");
 

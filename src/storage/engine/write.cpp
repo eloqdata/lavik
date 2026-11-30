@@ -2120,6 +2120,15 @@ StorageEngine::Impl::WriteExtentValueLocked(
         write_status =
             co_await bycorf::Fdatasync(*store.worker_, store.files_[file_id]);
       }
+      if (write_status.ok() && options_.dependency_block_flush_) {
+        // The extent is still private and pinned. A referencing record or
+        // system root can become visible only after this acknowledgement.
+        write_status = co_await options_.dependency_block_flush_(
+            {reserved->block_id_, kBlockHeaderBytes,
+             std::span<const std::byte, kBlockHeaderSlotBytes>(
+                 staging.data_, kBlockHeaderSlotBytes),
+             payload});
+      }
       co_return write_status;
     };
     store.store_state_mutex_.Unlock(*store.worker_);

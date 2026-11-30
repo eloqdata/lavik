@@ -22,10 +22,21 @@ using namespace storage;
 inline absl::StatusOr<BlockHeader> NextHeader(
     const BlockHeader& last, std::uint32_t offset,
     std::span<const std::byte, kBlockHeaderSlotBytes> encoded,
-    std::size_t data_size) {
+    std::span<const std::byte> data) {
+  const auto data_size = data.size();
   BlockHeader header;
-  if (!DecodeBlockHeader(encoded, &header) ||
-      !IsRecordFlushKind(header.kind_) || offset != last.committed_bytes_ ||
+  if (!DecodeBlockHeader(encoded, &header))
+    return absl::DataLossError("invalid flush header");
+  if (header.kind_ == BlockKind::kPayloadExtent) {
+    if (last.header_sequence_ || offset != kBlockHeaderBytes ||
+        header.header_sequence_ != 1 ||
+        data_size != header.extent_payload_bytes_ ||
+        (!header.extent_no_crc_ &&
+         Crc32c(data) != header.extent_payload_checksum_))
+      return absl::DataLossError("invalid extent object");
+    return header;
+  }
+  if (!IsRecordFlushKind(header.kind_) || offset != last.committed_bytes_ ||
       data_size == 0 || data_size % kDirectIoAlignment ||
       header.committed_bytes_ <= offset ||
       header.committed_bytes_ - offset != data_size ||
@@ -62,8 +73,8 @@ bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
   if (!failure_.ok()) co_return failure_;
   if (last_.header_sequence_ && source_block_id_ != flush.source_block_id_)
     co_return absl::FailedPreconditionError("remote block already assigned");
-  auto header = record_block_internal::NextHeader(
-      last_, flush.offset_, flush.header_, flush.data_.size());
+  auto header = record_block_internal::NextHeader(last_, flush.offset_,
+                                                  flush.header_, flush.data_);
   if (!header.ok()) co_return header.status();
   const auto key = absl::StrCat(prefix_, flush.offset_);
   std::string object(reinterpret_cast<const char*>(flush.header_.data()),
@@ -120,6 +131,9 @@ RecordBlockObjects<Client>::Download() const {
   RecordBlockImage image;
   storage::BlockHeader last;
   while (starts.any()) {
+    if (last.kind_ == storage::BlockKind::kPayloadExtent ||
+        last.committed_bytes_ >= storage::kStorageBlockBytes)
+      co_return absl::DataLossError("unexpected fragment after complete block");
     const auto offset = last.committed_bytes_;
     auto index = offset / storage::kDirectIoAlignment;
     if (index >= starts.size() || !starts.test(index))
@@ -132,8 +146,8 @@ RecordBlockObjects<Client>::Download() const {
     std::memcpy(image.header_.data(), object->data(), image.header_.size());
     std::string_view data(*object);
     data.remove_prefix(image.header_.size());
-    auto header = record_block_internal::NextHeader(last, offset, image.header_,
-                                                    data.size());
+    auto header = record_block_internal::NextHeader(
+        last, offset, image.header_, std::as_bytes(std::span(data)));
     if (!header.ok()) co_return header.status();
     image.records_.append(data);
     last = *header;

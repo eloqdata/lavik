@@ -69,6 +69,27 @@ TEST(RecordBlockObjects, RetriesSameObjectAndAdvancesAfterAcknowledgement) {
   EXPECT_EQ(store.puts.back().first, "1001_12288");
 }
 
+TEST(RecordBlockObjects, ExtentChecksumsCoverOnlyItsLogicalPayload) {
+  MemoryStore store;
+  RecordBlockObjects writer(store, 1001);
+  std::array<std::byte, kBlockHeaderSlotBytes> encoded;
+  std::array<std::byte, 17> data{};
+  BlockHeader header{.allocation_epoch_ = 1,
+                     .committed_bytes_ = kBlockHeaderBytes + data.size(),
+                     .header_sequence_ = 1,
+                     .layout_worker_count_ = 1,
+                     .kind_ = BlockKind::kPayloadExtent,
+                     .extent_payload_bytes_ = data.size(),
+                     .extent_payload_checksum_ = Crc32c(data)};
+  EncodeBlockHeader(header, encoded);
+  RecordBlockFlush flush{1, kBlockHeaderBytes, encoded, data};
+  data.front() = std::byte{1};
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(writer.Upload(flush))));
+  data.front() = std::byte{0};
+  EXPECT_TRUE(RunImmediate(writer.Upload(flush)).ok());
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(writer.Upload(flush))));
+}
+
 TEST(RecordBlockObjects, AmbiguousFailureStopsLaterWrites) {
   MemoryStore store;
   store.timeouts = 2;
@@ -205,6 +226,7 @@ TEST_P(RecordBlockChain, ValidatesLengthKindAndAllocationAcrossListPages) {
 }
 INSTANTIATE_TEST_SUITE_P(FlushStreams, RecordBlockChain,
                          testing::Values(BlockKind::kRecords,
+                                         BlockKind::kIndirectKeys,
                                          BlockKind::kTransaction));
 }  // namespace
 }  // namespace lavik::object_store
