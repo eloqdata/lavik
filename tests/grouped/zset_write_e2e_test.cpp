@@ -2015,6 +2015,9 @@ TEST(GroupedSortedSetWriteE2e, SourcePrefetchRevalidatesAfterReleasedHold) {
       }
     }
     ASSERT_FALSE(b.empty());
+    // Aim just below b so a concurrent edit changes the prefetched
+    // destination revision without moving its upper bound past our route.
+    const double target_score = change_source ? 900.5 : expected.at(b) - 0.5;
     {
       const auto gate = disk.path() + ".prefetch-gate";
       std::ofstream(gate).put('1');
@@ -2026,7 +2029,8 @@ TEST(GroupedSortedSetWriteE2e, SourcePrefetchRevalidatesAfterReleasedHold) {
       absl::Cleanup release = [&] { ::unlink(gate.c_str()); };
       first = std::async(std::launch::async, [&] {
         Client client(server.port());
-        return client.Command({"ZADD", key, "CH", "900.5", a});
+        return client.Command(
+            {"ZADD", key, "CH", std::to_string(target_score), a});
       });
       bool ready = false;
       for (unsigned i = 0; i < 200; ++i) {
@@ -2038,19 +2042,24 @@ TEST(GroupedSortedSetWriteE2e, SourcePrefetchRevalidatesAfterReleasedHold) {
       ASSERT_TRUE(ready) << server.Log();
       other = std::async(std::launch::async, [&] {
         Client client(server.port());
-        return client.Command({"ZINCRBY", key, "0.25", b});
+        return client.Command({"ZINCRBY", key, "-0.25", b});
       });
       ASSERT_EQ(other.wait_for(3s), std::future_status::ready) << server.Log();
-      ASSERT_EQ(std::stod(other.get().text_), expected.at(b) + 0.25);
-      expected[b] += 0.25;
+      ASSERT_EQ(std::stod(other.get().text_), expected.at(b) - 0.25);
+      expected[b] -= 0.25;
       EXPECT_EQ(first.wait_for(0ms), std::future_status::timeout);
       ::unlink(gate.c_str());
       ASSERT_EQ(first.get().text_, "1") << server.Log();
-      expected[a] = 900.5;
+      expected[a] = target_score;
       EXPECT_NE(
           server.Log().find(change_source ? "zset source prefetch reuse=0"
                                           : "zset source prefetch reuse=1"),
           std::string::npos)
+          << server.Log();
+      EXPECT_NE(server.Log().find(change_source
+                                      ? "zset destination prefetch reuse=1"
+                                      : "zset destination prefetch reuse=0"),
+                std::string::npos)
           << server.Log();
       Client client(server.port());
       ExpectDenseZSet(client, key, expected);

@@ -282,10 +282,13 @@ recheck its representation after acquisition. The worker lazily owns one group
 lock table. Writers acquire all requested member leaves exclusively, resolve source and
 destination ordered pages, and acquire those pages exclusively and their
 immediate routing neighbours shared, in identity order. Routes are rechecked
-after waits. Cross-page point edits may first read their source under a temporary
-shared page hold, release that hold, then acquire the complete ordered set.
-The request owns and admits the snapshot until use; its logical page revision
-must still match under the exclusive hold, otherwise the source is reloaded.
+after waits. Cross-page point edits can prefetch the source and destination concurrently
+when both may require storage reads. Pages in the local staging buffer can
+be consumed under the final hold.
+Each read takes one temporary shared hold and returns an owned, memory-admitted
+snapshot. Both reads finish before acquisition of the complete ordered set.
+Each snapshot must still match the routed page identity and logical revision
+under its exclusive hold. Missing or stale snapshots are read under that hold.
 Population, routing and commit-decision checks remain required. Final group
 holds span remaining page IO, private preparation and publication; unrelated
 groups can perform IO concurrently. Page reads refresh physical

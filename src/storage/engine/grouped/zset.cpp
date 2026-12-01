@@ -1782,42 +1782,76 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
   const auto source_id = locate(object, state.before_);
   auto destination_id = locate(object, state.after_);
   if (!source_id || !destination_id) co_return std::nullopt;
-  // Cross-page edits can wait for a cold source without holding the shared
-  // destination hot spot. This temporary S hold is released before acquiring
-  // the complete ordered lock set; retaining it could invert the global lock
-  // order or require an S-to-X upgrade. Only owned bytes survive the hold.
-  MemoryReservation source_admission;
-  std::optional<LoadedOrderedGroup> prefetched_source;
-  if (*source_id && *destination_id && *source_id != *destination_id) {
-    {
-      auto source_hold = store.group_locks_->MakeLockSet(
+  // Speculative reads have independent short S holds. Neither child waits
+  // for another page lock, and both finish before acquiring the ordered X set.
+  using Prefetch = std::optional<AdmittedScanPage<LoadedOrderedGroup>>;
+  std::array<Prefetch, 2> prefetched;
+  // A retained directory entry can keep its in-memory bit after a flush.
+  // Consult only this worker's active staging tail. This is a scheduling
+  // hint: the loader still resolves and validates the location under a hold.
+  const auto locally_staged = [&](std::uint64_t id) {
+    const auto* entry = object->FindGroup({id, 0});
+    if (!entry || !entry->in_memory() || entry->external()) return false;
+    const auto* block = FindBlockState(store, entry->block_id());
+    if (!block || !block->in_memory_ || block->freeing_) return false;
+    const auto* staging = StagingFor(store, *block);
+    return staging && entry->record_offset() >= staging->buffer_begin_;
+  };
+  const bool cross_page =
+      *source_id && *destination_id && *source_id != *destination_id;
+  const bool read_source = cross_page && !locally_staged(*source_id);
+  const bool read_destination = cross_page && !locally_staged(*destination_id);
+  if (read_source || read_destination) {
+    const auto read =
+        [&](std::uint64_t id, std::optional<double> score,
+            GroupReadLimiter* limiter) -> Task<absl::StatusOr<Prefetch>> {
+      auto hold = store.group_locks_->MakeLockSet(
           {db_id, tx::FingerprintOf(digest), object->incarnation()});
-      co_await source_hold.Acquire(
-          {GroupedLockIndex::kOrdered, {*source_id, 0}},
-          GroupedLockMode::kShared);
-      refreshed = RefreshLockedGroup(partition, db_id, key, object, member_id);
-      if (!refreshed.ok()) co_return refreshed.status();
-      object = std::move(*refreshed);
-      if (locate(object, state.before_) != source_id) co_return std::nullopt;
-      physical = object->FindGroup({*source_id, 0});
-      if (!physical) co_return absl::DataLossError("missing source point page");
+      co_await hold.Acquire({GroupedLockIndex::kOrdered, {id, 0}},
+                            GroupedLockMode::kShared);
+      auto view = RefreshLockedGroup(partition, db_id, key, object, member_id);
+      if (!view.ok()) co_return view.status();
+      if (locate(*view, score) != id) co_return Prefetch{};
+      const auto* group = (*view)->FindGroup({id, 0});
+      if (!group) co_return absl::DataLossError("missing point prefetch page");
       GroupedScratchBudget budget;
-      status = budget.AddGroup(*physical, object->ExtentsFor({*source_id, 0}));
-      if (!status.ok()) co_return status;
-      // Optional headroom: memory pressure keeps the original locked loader,
-      // rather than turning speculative retention into a new command OOM.
+      auto checked = budget.AddGroup(*group, (*view)->ExtentsFor({id, 0}));
+      if (!checked.ok()) co_return checked;
       auto admission = TryReserveMemory(budget.bytes());
-      if (admission) {
-        source_admission = std::move(*admission);
-        auto page = co_await LoadEncodedSortedSetGroupSnapshot(
-            store, partition, db_id, key, digest, object, *source_id, nullptr,
-            true, operation.diagnostics_);
-        if (!page.ok()) co_return page.status();
-        prefetched_source.emplace(std::move(*page));
-      }
+      if (!admission) co_return Prefetch{};
+      auto page = co_await LoadEncodedSortedSetGroupSnapshot(
+          store, partition, db_id, key, digest, *view, id, limiter, true,
+          operation.diagnostics_);
+      if (!page.ok()) co_return page.status();
+      co_return Prefetch{AdmittedScanPage<LoadedOrderedGroup>{
+          std::move(*admission), std::move(*page)}};
+    };
+    using Window = GroupReadWindow<Prefetch>;
+    auto window_admission =
+        read_source && read_destination
+            ? TryReserveMemory(Window::StorageBytes(worker_count_, 2) + 4096)
+            : std::nullopt;
+    if (window_admission) {
+      Window window(store.worker_, worker_count_, 2);
+      window.Add(read(*source_id, state.before_, window.limiter()), 0);
+      window.Add(read(*destination_id, state.after_, window.limiter()), 1);
+      co_await window.Join();
+      status = window.Collect([&](std::size_t ordinal, Prefetch result) {
+        prefetched[ordinal] = std::move(result);
+        return absl::OkStatus();
+      });
+      if (!status.ok()) co_return status;
+    } else {
+      // With one cold page, avoid scheduling a window. If the optional
+      // window did not fit, keep the original one-page memory floor.
+      auto page =
+          co_await read(read_source ? *source_id : *destination_id,
+                        read_source ? state.before_ : state.after_, nullptr);
+      if (!page.ok()) co_return page.status();
+      prefetched[read_source ? 0 : 1] = std::move(*page);
     }
     LAVIK_FAULT_INJECT({
-      if (prefetched_source &&
+      if (prefetched[0] &&
           LAVIK_FAULT_MATCHES("LAVIK_ZSET_PREFETCH_PAUSE_MEMBER", member)) {
         spdlog::info("zset source prefetch released member={} page={}", member,
                      *source_id);
@@ -1827,7 +1861,7 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
       }
     });
     // No ordered hold remains, so a destination boundary changed during the
-    // source read does not require whole-key X. Rebase the unlocked route now;
+    // prefetch does not require whole-key X. Rebase the unlocked route now;
     // the complete lock set below still revalidates it after any lock waits.
     refreshed = RefreshLockedGroup(partition, db_id, key, object, member_id);
     if (!refreshed.ok()) co_return refreshed.status();
@@ -1888,15 +1922,14 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
   status = pages_budget.AddBytes(member.size() + 256);
   if (!status.ok()) co_return status;
   // Speculation must not consume headroom required by the original planner.
-  // If the normal scratch would no longer fit, discard the optional source
+  // If the normal scratch would no longer fit, discard optional snapshots
   // before ordinary admission, without recording a rejected command.
   std::optional<MemoryReservation> prepaid_pages;
-  if (prefetched_source &&
+  if ((prefetched[0] || prefetched[1]) &&
       pages_budget.bytes() <= std::numeric_limits<std::size_t>::max() / 4) {
     prepaid_pages = TryReserveMemory(pages_budget.bytes() * 4);
     if (!prepaid_pages) {
-      prefetched_source.reset();
-      source_admission.Release();
+      prefetched = {};
     }
   }
   auto pages_admission =
@@ -1922,30 +1955,31 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
             "injected Sorted Set plan page read failure");
     });
     const auto* current_page = object->FindGroup({id, 0});
-    const bool reuse_source =
-        prefetched_source && id == *source_id &&
-        prefetched_source->sequence_ == current_page->mutation_sequence_;
-    if (reuse_source) {
+    auto& cached = prefetched[id == *source_id ? 0 : 1];
+    const bool reusable =
+        cached && cached->page_.snapshot_.id_ == id &&
+        cached->page_.sequence_ == current_page->mutation_sequence_;
+    if (reusable) {
       // Other page loads may have suspended since the common routing check.
       // Preserve the ordinary loader's population and failed-decision checks.
       auto checked = RefreshLockedGroup(partition, db_id, key, object, {id, 0});
       if (!checked.ok()) co_return checked.status();
     }
     LAVIK_FAULT_INJECT({
-      if (prefetched_source && id == *source_id &&
+      if (cached &&
           LAVIK_FAULT_MATCHES("LAVIK_TRACE_ZSET_PREFETCH_MEMBER", member))
-        spdlog::info("zset source prefetch reuse={} member={}",
-                     unsigned(reuse_source), member);
+        spdlog::info("zset {} prefetch reuse={} member={}",
+                     id == *source_id ? "source" : "destination",
+                     unsigned(reusable), member);
     });
-    // A writer may have changed another member in our source page while its
+    // A writer may have changed another member in this page while its
     // S hold was released. Reload under X when the logical version changed;
     // physical relocation alone does not invalidate this owned snapshot.
     absl::StatusOr<LoadedOrderedGroup> page =
-        reuse_source
-            ? absl::StatusOr<LoadedOrderedGroup>(std::move(*prefetched_source))
-            : co_await LoadEncodedSortedSetGroupSnapshot(
-                  store, partition, db_id, key, digest, object, id, nullptr,
-                  true, operation.diagnostics_);
+        reusable ? absl::StatusOr<LoadedOrderedGroup>(std::move(cached->page_))
+                 : co_await LoadEncodedSortedSetGroupSnapshot(
+                       store, partition, db_id, key, digest, object, id,
+                       nullptr, true, operation.diagnostics_);
     if (!page.ok()) co_return page.status();
     auto edited = EditEncodedSortedSetGroup(
         page->snapshot_, member,
