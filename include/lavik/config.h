@@ -28,6 +28,10 @@
 
 namespace lavik {
 
+// Parses the object-store setting shared by the CLI and Redis config file.
+absl::StatusOr<object_store::ArchiveProvider> ParseArchiveProvider(
+    std::string_view text);
+
 // Parses Redis-style binary memory sizes such as "67108864", "64mb", and
 // "1gb". A suffix is optional; unsuffixed values are bytes.
 absl::StatusOr<std::size_t> ParseMemorySize(std::string_view text);

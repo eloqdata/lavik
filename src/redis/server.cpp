@@ -2496,7 +2496,7 @@ int RunServer(ServerOptions options) {
 
   std::optional<object_store::DatabaseArchive> archive;
   storage::StorageEngineOptions storage_options;
-  if (options.object_store_.provider != "off") {
+  if (options.object_store_.provider != object_store::ArchiveProvider::kOff) {
     auto client = object_store::ArchiveClient::Open(options.object_store_);
     if (!client.ok() || options.storage_backend_ != "uring") {
       spdlog::error(

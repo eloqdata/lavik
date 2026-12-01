@@ -291,6 +291,15 @@ std::string ParentDirectory(std::string_view path) {
 
 }  // namespace
 
+absl::StatusOr<object_store::ArchiveProvider> ParseArchiveProvider(
+    std::string_view text) {
+  using object_store::ArchiveProvider;
+  if (text == "off") return ArchiveProvider::kOff;
+  if (text == "s3") return ArchiveProvider::kS3;
+  if (text == "azure") return ArchiveProvider::kAzure;
+  return absl::InvalidArgumentError("object-store must be off, s3 or azure");
+}
+
 absl::StatusOr<std::size_t> ParseMemorySize(std::string_view text) {
   if (text.empty()) {
     return absl::InvalidArgumentError("memory size must not be empty");
@@ -443,9 +452,13 @@ absl::Status ApplyRedisConfigDirective(
     if (directive.size() != 2) return WrongArgumentCount(name);
     auto& archive = options->object_store_;
     const auto& value = directive[1];
-    if (name == "object-store")
-      archive.provider = value;
-    else if (name == "object-endpoint")
+    if (name == "object-store") {
+      auto provider = ParseArchiveProvider(value);
+      if (!provider.ok()) return provider.status();
+      archive.provider = *provider;
+      return absl::OkStatus();
+    }
+    if (name == "object-endpoint")
       archive.endpoint = value;
     else if (name == "object-container")
       archive.container = value;

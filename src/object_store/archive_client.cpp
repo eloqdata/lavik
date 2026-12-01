@@ -86,15 +86,15 @@ absl::StatusOr<net::HttpEndpoint> Endpoint(const ArchiveOptions& options) {
 }  // namespace
 absl::StatusOr<ArchiveClient> ArchiveClient::Open(
     const ArchiveOptions& options) {
-  if (options.provider != "s3" && options.provider != "azure")
-    return absl::InvalidArgumentError("object-store must be off, s3 or azure");
+  if (options.provider == ArchiveProvider::kOff)
+    return absl::InvalidArgumentError("object storage is disabled");
   if (options.container.empty() ||
       options.container.find('/') != std::string::npos)
     return absl::InvalidArgumentError(
         "expected one object bucket/container name");
   auto endpoint = Endpoint(options);
   if (!endpoint.ok()) return endpoint.status();
-  if (options.provider == "s3") {
+  if (options.provider == ArchiveProvider::kS3) {
     S3Credentials credentials{Env("AWS_ACCESS_KEY_ID"),
                               Env("AWS_SECRET_ACCESS_KEY"),
                               Env("AWS_SESSION_TOKEN")};

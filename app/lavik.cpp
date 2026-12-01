@@ -305,8 +305,16 @@ int main(int argc, char** argv) {
                  "Per-connection request-buffer hard limit")
       ->capture_default_str();
   auto& objects = options.object_store_;
-  app.add_option("--object-store", objects.provider,
-                 "Remote block provider (off, s3, azure)");
+  app.add_option_function<std::string>(
+      "--object-store",
+      [&objects](const std::string& value) {
+        auto provider = lavik::ParseArchiveProvider(value);
+        if (!provider.ok())
+          throw CLI::ValidationError("--object-store",
+                                     std::string(provider.status().message()));
+        objects.provider = *provider;
+      },
+      "Remote block provider (off, s3, azure)");
   app.add_option("--object-endpoint", objects.endpoint,
                  "Object service HTTP(S) origin");
   app.add_option("--object-container", objects.container,
