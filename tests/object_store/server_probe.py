@@ -16,11 +16,10 @@ from tx_commit_retry_e2e import command, drain, wait_for
 
 
 @contextmanager
-def server(binary, arguments, devices, env, directory, *, crash=False, clean=None):
+def server(binary, arguments, devices, env, directory, *, crash=False):
     port, metrics = free_ports()
     log_path = Path(directory) / "server.log"
     with log_path.open("ab") as log:
-        start = log.tell()
         proc = subprocess.Popen(
             [
                 binary,
@@ -54,13 +53,6 @@ def server(binary, arguments, devices, env, directory, *, crash=False, clean=Non
                     return False
 
             wait_for(connected, "server did not start", timeout=90)
-            if clean is not None:
-                message = (
-                    b"verified clean object archive shutdown"
-                    if clean
-                    else b"reconciling local blocks with the object archive"
-                )
-                assert message in log_path.read_bytes()[start:]
             yield client
         finally:
             if client:
@@ -174,6 +166,28 @@ def exercise(
             assert disk.read(4096) == label
         assert get("CURRENT").decode() == current
         prefix = f"blocks/{current}/"
+
+        def binding_pages():
+            # Both local archive slots live in the first 8 MiB on these disks.
+            with devices[0].open("rb") as disk:
+                metadata = disk.read(8 * 1024 * 1024)
+            return {
+                offset: metadata[offset : offset + 4096]
+                for offset in range(0, len(metadata), 4096)
+                if current.encode() in metadata[offset : offset + 128]
+            }
+
+        # A normal shutdown drains the WAL. Even with an empty WAL the next
+        # start repairs fixed pages, without rotating the local binding.
+        binding = binding_pages()
+        assert binding and not list_keys(prefix + "wal/")
+        fixed_page = min(list_keys(prefix + "meta/0/"))
+        original_page = get(fixed_page)
+        remove(fixed_page)
+        with server(binary, args, devices[:1], env, directory):
+            assert get(fixed_page) == original_page
+            assert binding_pages() == binding
+        assert binding_pages() == binding
         if restore:
             # An ordinary start with an extra blank disk must fail before
             # native device discovery can expand and relabel the source set.
@@ -209,7 +223,7 @@ def exercise(
             ), wrong.stderr[-4000:]
             assert labels() == original
             with server(
-                binary, args, devices[:1], env, directory, crash=True, clean=True
+                binary, args, devices[:1], env, directory, crash=True
             ) as client:
                 assert command(client, "DEFRAG", "PAUSE") == b"OK"
                 payload = b"archive-defrag-" * 18000
@@ -267,9 +281,7 @@ def exercise(
                 return tail
 
             leftover = inject_tail()
-            with server(
-                binary, args, devices[:1], env, directory, clean=False
-            ) as client:
+            with server(binary, args, devices[:1], env, directory) as client:
                 assert not list_keys(leftover)
                 assert command(client, "GET", "replaced") == b"new"
                 assert command(client, "GET", "churn-0") == b"new"
@@ -278,9 +290,7 @@ def exercise(
                 for i in range(5):
                     assert command(client, "SET", f"extent-{i}", large_value) == b"OK"
         before = set(list_keys(prefix))
-        with server(
-            binary, args, devices[:1], env, directory, crash=True, clean=True
-        ) as client:
+        with server(binary, args, devices[:1], env, directory, crash=True) as client:
             verify(client)
             assert command(client, "SET", "repair", "survives") == b"OK"
 
@@ -314,7 +324,7 @@ def exercise(
         remove(missing)
         missing_page = min(list_keys(prefix + "meta/0/"))
         remove(missing_page)
-        with server(binary, args, devices[:1], env, directory, clean=False) as client:
+        with server(binary, args, devices[:1], env, directory) as client:
             verify(client)
             assert command(client, "GET", "repair") == b"survives"
             assert missing in list_keys(prefix)
@@ -442,7 +452,7 @@ def exercise(
                 disk.seek(root_offsets[1])
                 generation = struct.unpack_from("<Q", disk.read(4096), 24)[0]
                 assert generation == root_generation, generation
-            with server(binary, args, striped, env, directory, clean=True) as client:
+            with server(binary, args, striped, env, directory) as client:
                 verify(client)
                 if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
                     assert command(client, "GET", "between-attempts") == b"new source"

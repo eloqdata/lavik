@@ -86,8 +86,9 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   const auto& anchor = ArchiveAnchor(*disks);
   auto state = ReadArchiveState(anchor.path, anchor.label);
   if (!state.ok()) return state.status();
-  const bool detached = state->stamp.phase == ArchivePhase::kDetached;
-  bool clean = false;
+  const auto& uuid = state->stamp.generation;
+  const bool matches =
+      !fresh && std::string_view(uuid.data(), uuid.size()) == current->str();
   if (!fresh) {
     auto key = absl::StrCat(current->BlockPrefix(), "meta/storage-set");
     auto binding = net.Run(client_.Get(key));
@@ -101,40 +102,34 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
       return absl::FailedPreconditionError(
           "published layout differs; convert to a new generation");
     local = std::move(published);
-    const auto& uuid = state->stamp.generation;
-    const bool matches =
-        std::string_view(uuid.data(), uuid.size()) == current->str();
-    if (state->stamp.phase == ArchivePhase::kRestoring && !matches)
-      return absl::FailedPreconditionError(
-          "incomplete object restore; rerun --object-restore");
-    clean = matches && state->stamp.phase == ArchivePhase::kClean;
-    if (!detached) {
-      // Consume the certificate before native recovery or any local writes.
+    if (state->stamp.phase == ArchivePhase::kRestoring) {
+      // CURRENT can only name this candidate after all target data is durable.
+      if (!matches)
+        return absl::FailedPreconditionError(
+            "incomplete object restore; rerun --object-restore");
       status = WriteArchiveState(anchor.path, anchor.label, *state,
-                                 ArchivePhase::kDirty, current->str());
+                                 ArchivePhase::kBound, current->str());
       if (!status.ok()) return status;
     }
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
   }
-  if (fresh || detached) {
-    // Keep the detached stamp until publication succeeds: unmarked writes
-    // and retired slots cannot be reconciled from the old generation's WAL.
+  if (!matches || state->stamp.phase == ArchivePhase::kDetached) {
+    // WAL covers writes made with this generation attached. Keep the old
+    // binding until the full local baseline has been published.
     current = PublishLocalGeneration(net, client_, *local, *disks, etag);
     if (!current.ok()) return current.status();
-    if (detached && !fresh) {
+    if (!fresh) {
       status = net.Run(catalog.Collect());
       if (!status.ok()) return status;
     }
     status = WriteArchiveState(anchor.path, anchor.label, *state,
-                               ArchivePhase::kDirty, current->str());
+                               ArchivePhase::kBound, current->str());
     if (!status.ok()) return status;
-  } else if (!clean) {
+  } else {
     spdlog::info("reconciling local blocks with the object archive");
     status = Reconcile(net, client_, *current, *local, *disks);
     if (!status.ok()) return status;
-  } else {
-    spdlog::info("verified clean object archive shutdown");
   }
   auto run = GenerationId::Random();
   if (!run.ok()) return run.status();
@@ -156,21 +151,10 @@ absl::Status DatabaseArchive::FinishCleanShutdown(
     return absl::FailedPreconditionError(
         "published generation changed during server run");
   // Native shutdown can update checkpoint fields in the epoch pages after
-  // the last data flush. Publish the final metadata before certifying the set.
+  // the last data flush. Remote-only restore needs these final pages.
   status = PublishRawMetadata(net, client_, *current, *disks, false);
   if (!status.ok()) return status;
   // Workers are stopped and all local writes and uploads have drained.
-  status = net.Run(client_.Drain(absl::StrCat(current->BlockPrefix(), "wal/")));
-  if (!status.ok()) return status;
-  const auto& anchor = ArchiveAnchor(*disks);
-  auto state = ReadArchiveState(anchor.path, anchor.label);
-  if (!state.ok()) return state.status();
-  const auto& uuid = state->stamp.generation;
-  if (state->stamp.phase != ArchivePhase::kDirty ||
-      std::string_view(uuid.data(), uuid.size()) != current->str())
-    return absl::FailedPreconditionError(
-        "archive shutdown marker disagrees with running generation");
-  return WriteArchiveState(anchor.path, anchor.label, *state,
-                           ArchivePhase::kClean, current->str());
+  return net.Run(client_.Drain(absl::StrCat(current->BlockPrefix(), "wal/")));
 }
 }  // namespace lavik::object_store

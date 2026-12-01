@@ -456,7 +456,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
         return absl::FailedPreconditionError(
             "target restore marker disagrees with CURRENT");
       status = WriteArchiveState(anchor.path, anchor.label, *state,
-                                 ArchivePhase::kClean, source->str());
+                                 ArchivePhase::kBound, source->str());
       if (!status.ok()) return status;
     }
     if (options.weights.empty() ||
@@ -468,9 +468,6 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     state = ReadArchiveState(anchor.path, anchor.label);
     if (!state.ok()) return state.status();
     if (state->stamp.phase != ArchivePhase::kDetached) {
-      status = WriteArchiveState(anchor.path, anchor.label, *state,
-                                 ArchivePhase::kDirty, source->str());
-      if (!status.ok()) return status;
       status = Reconcile(net, client, *source, *source_layout, *targets);
       if (!status.ok()) return status;
     }
@@ -479,7 +476,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     state = ReadArchiveState(anchor.path, anchor.label);
     if (!state.ok()) return state.status();
     status = WriteArchiveState(anchor.path, anchor.label, *state,
-                               ArchivePhase::kClean, next->str());
+                               ArchivePhase::kBound, next->str());
     if (!status.ok()) return status;
     return net.Run(catalog.Collect());
   }
@@ -561,7 +558,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   state = ReadArchiveState(anchor.path, anchor.label);
   if (!state.ok()) return state.status();
   status = WriteArchiveState(anchor.path, anchor.label, *state,
-                             ArchivePhase::kClean, target->str());
+                             ArchivePhase::kBound, target->str());
   if (!status.ok()) return status;
   return net.Run(catalog.Collect());
 }

@@ -136,20 +136,18 @@ devices. An existing generation must match the storage-set identity and disk
 geometry. A replacement RDB can reset local devices only for a fresh archive.
 A baseline can store a complete
 committed block prefix at its first offset with its original header sequence.
-Subsequent increments extend that boundary. Ordinary startup consumes a local
-clean marker before native recovery can write. A clean marker for CURRENT and
-the matching disk set allows the server to skip the block comparison. Opening
+Subsequent increments extend that boundary. The lowest-ID disk records the
+bound generation. Ordinary starts and stops preserve that binding. Opening
 tracked raw disks without a provider marks them detached before native writes,
 including through SPDK. Reattachment publishes a complete baseline from the
 local allocation bitmaps into a new generation before switching CURRENT.
-An interrupted baseline can be retried from the local disks. After an
-unclean archived shutdown, the offline
-provisioner lists all pages under the generation's `wal/` prefix, checks
+An interrupted baseline can be retried from the local disks. On every restart
+of a bound generation, the provisioner lists all pages under its `wal/` prefix, checks
 marked slots against the local allocation bitmap and committed headers,
 repairs missing flushes, synchronizes fixed metadata, and removes retired fragments
 before enabling normal publication. After admission closes, outstanding writes
-and uploads drain and the workers stop. A successful final metadata sync then
-certifies the current generation as clean. A block is visible in the archive while its
+and uploads drain and the workers stop. Shutdown synchronizes final fixed
+metadata and removes remaining slot markers. A block is visible in the archive while its
 first fragment exists. Retirement deletes that fragment first, then drains the
 remaining offsets before the local slot can be reused. Restart cleans up
 headless tails before republishing any locally committed block at the same ID. The initial baseline becomes visible

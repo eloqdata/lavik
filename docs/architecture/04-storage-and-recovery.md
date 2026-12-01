@@ -165,10 +165,11 @@ offset 0
   ...
 ```
 
-Object-archive raw sets keep their restore and shutdown state in two
+Object-archive raw sets keep their archive generation and restore state in two
 checksummed pages following the fixed metadata on the lowest-ID device.
 These pages fit before the label-upgrade shadow. Native raw-device startup
-rejects incomplete restores and consumes clean archive state before recovery.
+rejects incomplete restores and marks bound disks detached before allowing
+writes without an archive provider.
 
 The checksummed device label contains the storage-set ID, immutable device ID,
 persisted capacity, member count, format version, and block size. Block IDs

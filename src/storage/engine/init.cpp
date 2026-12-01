@@ -469,9 +469,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
             state->stamp.phase == ArchivePhase::kUnknown)
           return absl::FailedPreconditionError(
               "incomplete object restore; rerun --object-restore");
-        if (!options_.archive_ &&
-            (state->stamp.phase == ArchivePhase::kClean ||
-             state->stamp.phase == ArchivePhase::kDirty)) {
+        if (!options_.archive_ && state->stamp.phase == ArchivePhase::kBound) {
           // Both native backends can write without recording remote WAL
           // markers. Persist this before admitting any such writes.
           auto status = WriteArchiveState(
