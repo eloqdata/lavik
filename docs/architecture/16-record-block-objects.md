@@ -117,7 +117,9 @@ block image at a time.
 Before overwriting target data, the converter records the candidate UUID and
 a restoring flag on the lowest-ID target disk. Native startup rejects that
 set. A retry reads CURRENT again and stages all blocks into a fresh candidate.
-After staging it writes the target scan bitmaps, epochs and system root. Once
+After staging it writes the target scan bitmaps, epochs and system root.
+The root occupies the same generation-selected A/B slot on every disk, so a
+partial first native commit still leaves a common root for recovery. Once
 all local and remote writes complete, it conditionally switches CURRENT and
 marks the target complete. CURRENT matching the candidate proves publication
 if a crash interrupted the local completion write. On the original disks, changing weights

@@ -335,13 +335,16 @@ absl::Status WriteFixed(const RawSet& disks, const SourceMetadata& metadata,
       EncodeMetadataPage(MetadataPageKind::kSystemState, 0, root->generation_,
                          bytes, page);
     }
+    // The next native commit must retain the previous common root even
+    // if it stops after updating only the first target device.
+    const unsigned slot = root ? (root->generation_ - 1) & 1 : 0;
     auto status = WriteExactlyAt(
         disk.path, page,
-        MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, 0), true);
+        MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, slot), true);
     if (!status.ok()) return status;
     status = WriteExactlyAt(
         disk.path, zero,
-        MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, 1), true);
+        MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, 1 - slot), true);
     if (!status.ok()) return status;
   }
   return absl::OkStatus();

@@ -148,6 +148,13 @@ def exercise(
             assert command(client, "SET", long_key, b"external key") == b"OK"
             assert command(client, "SET", "large", large_value) == b"OK"
             assert command(client, "FUNCTION", "LOAD", library) == b"archived"
+            if restore:
+                # Preserve the function but advance the system root to an even generation.
+                revised = library + b"\n-- revision 2"
+                assert (
+                    command(client, "FUNCTION", "LOAD", "REPLACE", revised)
+                    == b"archived"
+                )
         current = get("CURRENT").decode()
         with devices[0].open("rb", buffering=0) as disk:
             label = disk.read(4096)
@@ -425,6 +432,17 @@ def exercise(
             assert all(slot < 10 for dev, slot in restored_slots if dev == 1)
             assert list_keys("generation/") == [f"generation/{converted}"]
             assert not list_keys(prefix)
+            # Model the first post-restore commit losing its write on device
+            # zero before the remaining devices publish. The prior common root
+            # must still be readable on every device.
+            root_offsets = [int(key.rsplit("/", 1)[1]) for key in pages[-2:]]
+            with striped[0].open("r+b", buffering=0) as disk:
+                disk.seek(root_offsets[0])
+                disk.write(bytes(4096))
+                os.fsync(disk.fileno())
+                disk.seek(root_offsets[1])
+                generation = struct.unpack_from("<Q", disk.read(4096), 24)[0]
+                assert generation > 0 and generation % 2 == 0, generation
             with server(binary, args, striped, env, directory, clean=True) as client:
                 verify(client)
                 if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
