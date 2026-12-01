@@ -470,11 +470,13 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         if (!state.ok()) return state.status();
         if (state->stamp.phase == ArchivePhase::kLocalRestore)
           return absl::FailedPreconditionError(
-              "incomplete local restore; rerun --object-restore=local");
-        if (state->stamp.phase == ArchivePhase::kRestoring ||
-            state->stamp.phase == ArchivePhase::kUnknown)
+              "incomplete local restore; rerun --object-restore-local");
+        if (state->stamp.phase == ArchivePhase::kUnknown)
           return absl::FailedPreconditionError(
-              "incomplete object restore; rerun --object-restore");
+              "unreadable archive state; rerun the intended offline restore");
+        if (state->stamp.phase == ArchivePhase::kRestoring)
+          return absl::FailedPreconditionError(
+              "incomplete object restore; rerun --object-restore-and-publish");
         if (!options_.archive_ && state->stamp.phase == ArchivePhase::kBound) {
           // Both native backends can write without recording remote WAL
           // markers. Persist this before admitting any such writes.

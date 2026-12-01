@@ -8,7 +8,8 @@
 #include "lavik/storage/engine.h"
 
 namespace lavik::object_store {
-// Restores CURRENT onto exclusively owned raw devices. Local mode preserves
+// Restores CURRENT onto exclusively owned raw devices with exactly one of
+// the two restore flags enabled. Local restore preserves
 // physical slots and only reads the archive. Conversion publishes the rebuilt
 // layout in a new generation and collects obsolete generations.
 absl::Status RestoreDatabase(const ArchiveOptions&,

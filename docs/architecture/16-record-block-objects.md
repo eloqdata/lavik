@@ -104,9 +104,10 @@ registration. The registration makes interrupted collection discoverable on
 restart. Collection requires a valid, registered `CURRENT`; abandoned initial
 conversions can be collected after the first successful publication.
 
-Offline database restore reads the published layout, epochs and highest common
-system-state root. It discovers blocks by their first fragment and builds the
-target scan bitmaps from the installed blocks. Local restore adopts the archive's
+Local restore and layout conversion are mutually exclusive offline operations.
+Each exits before the server starts accepting requests. Both read the published
+layout, epochs and highest common system-state root. Both discover blocks by their first
+fragment and build the target scan bitmaps from the installed blocks. Local restore adopts the archive's
 storage-set identity on matching blank disks and installs each block in its
 original device and slot. It preserves extent references and reads CURRENT
 again before releasing the local restore marker. Even a matching CURRENT

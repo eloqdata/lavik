@@ -353,12 +353,14 @@ def exercise(
             striped = devices[1:4]
 
             def restore_disks(
-                weights=None, crash=None, *, target=striped, mode="convert", error=None
+                weights=None, crash=None, *, target=striped, local=False, error=None
             ):
                 argv = [
                     binary,
                     *args,
-                    f"--object-restore={mode}" if mode else "--object-restore",
+                    "--object-restore-local"
+                    if local
+                    else "--object-restore-and-publish",
                     "--threads=2",
                     "--logtostderr",
                     *[f"--data-file={p}" for p in target],
@@ -387,17 +389,34 @@ def exercise(
             with server(binary, [], devices[:1], env, directory) as client:
                 assert command(client, "SET", "local-only", "discard") == b"OK"
             archived = set(list_keys(""))
+            conflict = subprocess.run(
+                [
+                    binary,
+                    "--object-restore-local",
+                    "--object-restore-and-publish",
+                    "--threads=2",
+                    "--logtostderr",
+                ],
+                env=env,
+                cwd=directory,
+                capture_output=True,
+                timeout=15,
+            )
+            assert conflict.returncode != 0 and (
+                b"exactly one of --object-restore-local and --object-restore-and-publish"
+                in conflict.stderr
+            ), conflict.stderr
             wrong = devices[2:3]
             with wrong[0].open("rb") as disk:
                 untouched = disk.read(4096)
-            restore_disks(target=wrong, mode="local", error=b"matching disk capacities")
+            restore_disks(target=wrong, local=True, error=b"matching disk capacities")
             with wrong[0].open("rb") as disk:
                 assert disk.read(4096) == untouched
             if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
                 restore_disks(
                     crash="object-restore-block-installed",
                     target=devices[:1],
-                    mode="local",
+                    local=True,
                 )
                 # CURRENT still matches the source. It cannot authorize serving
                 # a partially restored disk in either native startup mode.
@@ -420,7 +439,7 @@ def exercise(
                     assert (
                         refused.returncode == 1 and b"incomplete" in refused.stderr
                     ), refused.stderr[-4000:]
-            restore_disks(target=devices[:1], mode="local")
+            restore_disks(target=devices[:1], local=True)
             assert get("CURRENT").decode() == current and set(list_keys("")) == archived
             with server(binary, args, devices[:1], env, directory) as client:
                 verify(client)
@@ -479,7 +498,7 @@ def exercise(
                 restore_disks(weights, "object-restore-after-publish")
                 published = get("CURRENT").decode()
                 assert published != replacement
-                restore_disks(mode=None)
+                restore_disks()
                 assert get("CURRENT").decode() == published
             else:
                 restore_disks(weights)
@@ -542,9 +561,9 @@ def exercise(
             previous = get("CURRENT")
             archived = set(list_keys(""))
             restore_disks(
-                "0=5", target=mixed, mode="local", error=b"change published weights"
+                "0=5", target=mixed, local=True, error=b"change published weights"
             )
-            restore_disks(target=mixed, mode="local")
+            restore_disks(target=mixed, local=True)
             assert get("CURRENT") == previous and set(list_keys("")) == archived
             with server(binary, args, mixed, env, directory) as client:
                 verify(client)

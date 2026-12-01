@@ -525,7 +525,7 @@ absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
     if (!requested.ok()) return requested.status();
     if (!CompatibleLayout(*requested, layout, true))
       return absl::InvalidArgumentError(
-          "use convert to change published weights");
+          "use --object-restore-and-publish to change published weights");
   }
   auto meta = ReadSourceMetadata(net, client, source, layout);
   if (!meta.ok()) return meta.status();
@@ -622,6 +622,10 @@ absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
 absl::Status RestoreDatabase(const ArchiveOptions& options,
                              const std::vector<std::string>& paths,
                              unsigned workers) {
+  if (options.restore_local == options.restore_and_publish)
+    return absl::InvalidArgumentError(
+        "specify exactly one of --object-restore-local and "
+        "--object-restore-and-publish");
   auto provider = ArchiveClient::Open(options);
   if (!provider.ok()) return provider.status();
   auto& client = *provider;
@@ -637,7 +641,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   auto source_identity = net.Run(
       client.Get(absl::StrCat(source->BlockPrefix(), "meta/storage-set")));
   if (!source_identity.ok()) return source_identity.status();
-  if (options.restore == RestoreMode::kLocal)
+  if (options.restore_local)
     return RestoreLocal(net, client, *source, *source_layout, paths,
                         *source_identity, options.weights);
 
@@ -651,7 +655,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   if (!state.ok()) return state.status();
   if (state->stamp.phase == ArchivePhase::kLocalRestore)
     return absl::FailedPreconditionError(
-        "incomplete local restore; rerun --object-restore=local");
+        "incomplete local restore; rerun --object-restore-local");
   const bool interrupted = state->stamp.phase == ArchivePhase::kRestoring;
   std::string saved_id(state->stamp.generation.begin(),
                        state->stamp.generation.end());
