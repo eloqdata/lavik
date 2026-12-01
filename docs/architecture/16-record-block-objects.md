@@ -65,9 +65,11 @@ syncs the data, and publishes the last encoded header in the slot selected by
 its sequence. A cold start discovers the restored block through the ordinary
 [recovery scan](04-storage-and-recovery.md#startup-and-recovery).
 
-The device allocator can publish durable epoch pages and committed system-root
-slots using their original device and offset. The scan bitmap is local to each
-disk. During reclamation the allocator persists the cleared bit, awaits remote
+When object storage is enabled, the storage engine writes synced epoch pages
+and committed system-root slots to the server's database archive. The archive
+maps the original device and offset to an object in the current generation
+and submits the PUT through its configured provider. The scan bitmap is local
+to each disk. During reclamation the allocator persists the cleared bit, awaits remote
 retirement if configured, then returns the slot to the free pool. A terminal
 retirement error stops allocation. After a crash, the allocator rebuilds its
 free slots from the local bitmap. An archive writer must reconcile any
