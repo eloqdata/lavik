@@ -57,6 +57,10 @@ class ReplicationHistory;
 struct OnlineLatencyTrace;
 }  // namespace lavik
 
+namespace lavik::object_store {
+class DatabaseArchive;
+}  // namespace lavik::object_store
+
 namespace lavik::storage {
 
 class InlineRecordPayload;
@@ -130,17 +134,9 @@ struct StorageEngineOptions {
   // pinned. Completion precedes the referencing user record or system root.
   std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>
       dependency_block_flush_;
-  // Epoch and system-root publications follow the local sync and retain the
-  // encoded A/B slot identity.
-  std::function<bycorf::Task<absl::Status>(std::uint64_t device_id,
-                                           std::uint64_t offset,
-                                           std::span<const std::byte> page)>
-      device_page_flush_;
-  // When configured, live reclamation waits for this callback before reuse.
-  // A crash can leave old remote fragments for a locally free slot. The
-  // caller must reconcile interrupted retirements before starting workers.
-  std::function<bycorf::Task<absl::Status>(std::uint64_t block_id)>
-      retire_remote_block_;
+  // The server owns the configured archive until all workers have stopped.
+  // Epoch and system-root pages are published after their local sync.
+  const object_store::DatabaseArchive* archive_ = nullptr;
 };
 
 // Runtime pacing for the worker-local expiration/index-maintenance coroutine.

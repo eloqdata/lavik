@@ -42,8 +42,9 @@ absl::StatusOr<net::HttpEndpoint> Endpoint(const ArchiveOptions& options) {
     host = authority.substr(0, colon);
     if (colon != authority.npos) port = authority.substr(colon);
   }
-  net::HttpEndpoint result{.port_ = static_cast<std::uint16_t>(tls ? 443 : 80),
-                           .host_ = std::string(host)};
+  net::HttpEndpoint result;
+  result.port_ = tls ? 443 : 80;
+  result.host_ = std::string(host);
   if (!port.empty()) {
     if (port.front() != ':')
       return absl::InvalidArgumentError("invalid object endpoint port");
@@ -74,7 +75,9 @@ absl::StatusOr<net::HttpEndpoint> Endpoint(const ArchiveOptions& options) {
                        ? std::string(X509_get_default_cert_file())
                        : options.ca_file;
     auto context =
-        bycorf::TlsContext::CreateClient({.ca_cert_file_ = std::move(ca_file)});
+        bycorf::TlsContext::CreateClient({.ca_cert_file_ = std::move(ca_file),
+                                          .cert_file_ = {},
+                                          .key_file_ = {}});
     if (!context.ok()) return context.status();
     result.tls_ = *std::move(context);
   }
@@ -83,15 +86,15 @@ absl::StatusOr<net::HttpEndpoint> Endpoint(const ArchiveOptions& options) {
 }  // namespace
 absl::StatusOr<ArchiveClient> ArchiveClient::Open(
     const ArchiveOptions& options) {
-  if (options.provider != "s3" && options.provider != "azure")
-    return absl::InvalidArgumentError("object-store must be off, s3 or azure");
+  if (options.provider == ArchiveProvider::kOff)
+    return absl::InvalidArgumentError("object storage is disabled");
   if (options.container.empty() ||
       options.container.find('/') != std::string::npos)
     return absl::InvalidArgumentError(
         "expected one object bucket/container name");
   auto endpoint = Endpoint(options);
   if (!endpoint.ok()) return endpoint.status();
-  if (options.provider == "s3") {
+  if (options.provider == ArchiveProvider::kS3) {
     S3Credentials credentials{Env("AWS_ACCESS_KEY_ID"),
                               Env("AWS_SECRET_ACCESS_KEY"),
                               Env("AWS_SESSION_TOKEN")};

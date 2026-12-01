@@ -18,6 +18,15 @@ namespace lavik::object_store {
 // allocation.
 class RecordBlockImage {
  public:
+  // Validated immutable image used by offline reconciliation and conversion.
+  std::span<const std::byte, storage::kBlockHeaderSlotBytes> encoded_header()
+      const {
+    return header_;
+  }
+  std::string_view data() const { return records_; }
+  static absl::StatusOr<RecordBlockImage> FromBytes(
+      std::span<const std::byte, storage::kBlockHeaderSlotBytes> header,
+      std::string data);
   // Writes a caller-selected empty slot on an exclusively owned, freshly
   // formatted offline device. Call from a provisioning thread before cold
   // startup. Holds one block in memory and publishes the header last.
@@ -31,17 +40,14 @@ class RecordBlockImage {
   std::string records_;
 };
 
-// Worker-local writer for one source allocation and one fresh remote ID in
-// an existing bucket/container. The owner serializes Upload calls, retains
-// the client for their lifetime, and reserves the ID through restoration.
+// Worker-local writer for one physical block allocation in a generation.
+// The owner serializes uploads and keeps the client alive across awaits.
 template <typename Client>
 class RecordBlockObjects {
  public:
-  RecordBlockObjects(const Client& client, std::uint64_t remote_block_id);
-  // Scopes reads and writes to blocks/<generation>/, preserving the original
-  // constructor for callers with existing unprefixed objects.
+  // Scopes a physical block to its persistent device and slot in a generation.
   RecordBlockObjects(const Client& client, const GenerationId& generation,
-                     std::uint64_t remote_block_id);
+                     std::uint64_t block_id);
   RecordBlockObjects(const RecordBlockObjects&) = delete;
   RecordBlockObjects& operator=(const RecordBlockObjects&) = delete;
 
@@ -58,7 +64,7 @@ class RecordBlockObjects {
  private:
   const Client& client_;
   std::string prefix_;
-  std::uint64_t source_block_id_ = 0;
+  const std::uint64_t source_block_id_;
   storage::BlockHeader last_{};
   absl::Status failure_;
 };

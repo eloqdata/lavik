@@ -262,3 +262,28 @@ capacity and process-open unlinked files when diagnosing conversion failures.
 Scratch files close automatically on success, failure or process exit. The
 synchronous reorder work can delay the executing worker, so schedule large RDB
 imports or DUMP operations with that latency cost in mind.
+
+## Object storage
+
+Set `--object-store=s3` or `--object-store=azure`, `--object-endpoint` to an
+HTTP(S) origin, and `--object-container` to a dedicated bucket or container.
+Only one storage set writes to that namespace. For S3 supply
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optionally
+`AWS_SESSION_TOKEN` in the environment. Set `--object-region` to the signing
+region. For Azure supply `AZURE_STORAGE_ACCOUNT` and `AZURE_STORAGE_KEY`.
+Azurite uses `--object-azure-path-style`. HTTPS uses the default CA bundle
+or the bundle at `--object-ca-file`. These settings also have Redis-style
+configuration directives with the same names.
+Generation objects use physical device IDs and local slots. RDB replacement
+with `--load-rdb-replace` requires an archive namespace without a published
+`CURRENT`. Startup checks this before resetting local devices.
+
+On first activation the process scans its raw io_uring devices, uploads the
+committed blocks and fixed metadata, then publishes CURRENT. On subsequent
+starts the same labels and geometry are required. Before admitting requests,
+the provisioner lists the generation’s write markers, checks the corresponding local block headers,
+repairs missing uploads, and completes interrupted retirement. Startup reads
+marked local slots, their remote fragments, and the fixed metadata pages. Budget recovery time
+and object requests accordingly. The default weights are equal. Explicit
+weights such as `--object-device-weights=0=3,1=1,2=1` apply at creation;
+normal starts load the published layout.

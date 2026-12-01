@@ -3,25 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
-#include <map>
 #include <variant>
 
+#include "lavik/object_store/archive_options.h"
 #include "lavik/object_store/azure_blob_client.h"
 #include "lavik/object_store/s3_client.h"
 
 namespace lavik::object_store {
-
-// Startup-only settings for a dedicated database bucket or container.
-// Service keys are read from the environment before entering a worker.
-struct ArchiveOptions {
-  std::string provider = "off";
-  std::string endpoint;
-  std::string container;
-  std::string region = "us-east-1";
-  std::string ca_file;
-  std::string weights;
-  bool azure_path_style = false;
-};
 
 // Immutable provider adapter shared by the offline provisioner and the live
 // data workers. DNS resolution and TLS initialization take place in Open().

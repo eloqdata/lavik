@@ -55,7 +55,7 @@ Task<absl::Status> CheckCollection(const Client& client,
                                    const GenerationCatalog<Client>& catalog,
                                    const GenerationId& active,
                                    const DeviceLayout& expected,
-                                   std::uint64_t remote_id) {
+                                   std::uint64_t source_block_id) {
   auto old = co_await catalog.Begin("old layout");
   if (!old.ok()) co_return old.status();
   auto abandoned = co_await catalog.Begin("unfinished layout");
@@ -63,7 +63,7 @@ Task<absl::Status> CheckCollection(const Client& client,
   for (const auto& id : {*old, *abandoned}) {
     for (auto offset : {8192, 12288, 16384}) {
       auto tag = co_await client.Put(
-          absl::StrCat(id.BlockPrefix(), remote_id, "_", offset), "old");
+          absl::StrCat(id.FragmentPrefix(source_block_id), offset), "old");
       if (!tag.ok()) co_return tag.status();
     }
   }
@@ -148,7 +148,7 @@ absl::Status Exercise(const Client& client, const std::string& source,
   std::optional<GenerationId> generation, converted;
   std::optional<RecordBlockObjects<Client>> writer;
   std::vector<std::uint32_t> offsets;
-  std::uint64_t remote_id = 0;
+  std::uint64_t source_block_id = 0;
   const std::uint64_t destination_id = 2;
   std::string previous_etag;
   std::optional<RecordBlockImage> saved;
@@ -156,11 +156,9 @@ absl::Status Exercise(const Client& client, const std::string& source,
   options.record_block_flush_ =
       [&](RecordBlockFlush flush) -> Task<absl::Status> {
     if (!writer) {
-      auto id = source_layout->ToRemote(flush.source_block_id_);
-      if (!id || !generation)
-        co_return absl::DataLossError("unmapped source block");
-      remote_id = *id;
-      writer.emplace(client, *generation, remote_id);
+      if (!generation) co_return absl::DataLossError("unmapped source block");
+      source_block_id = flush.source_block_id_;
+      writer.emplace(client, *generation, source_block_id);
     }
     auto status = co_await writer->Upload(flush);
     if (!status.ok()) co_return status;
@@ -178,13 +176,13 @@ absl::Status Exercise(const Client& client, const std::string& source,
         if (offsets.size() != keys.size())
           co_return absl::DataLossError("expected three real flushes");
         status = co_await CheckCollection(client, catalog, *generation,
-                                          *source_layout, remote_id);
+                                          *source_layout, source_block_id);
         if (!status.ok()) co_return status;
         auto current = co_await catalog.Current(&previous_etag);
         if (!current.ok()) co_return current.status();
         if (*current != *generation)
           co_return absl::DataLossError("wrong source generation");
-        RecordBlockObjects<Client> reader(client, *generation, remote_id);
+        RecordBlockObjects<Client> reader(client, *generation, source_block_id);
         auto image = co_await reader.Download();
         if (!image.ok()) co_return image.status();
 
@@ -199,23 +197,21 @@ absl::Status Exercise(const Client& client, const std::string& source,
         if (!destination)
           co_return absl::DataLossError("unmapped target block");
         for (auto offset : offsets) {
-          auto body = co_await client.Get(
-              absl::StrCat(generation->BlockPrefix(), remote_id, "_", offset));
+          auto body = co_await client.Get(absl::StrCat(
+              generation->FragmentPrefix(source_block_id), offset));
           if (!body.ok()) co_return body.status();
-          auto copied =
-              co_await client.Put(absl::StrCat(converted->BlockPrefix(),
-                                               destination_id, "_", offset),
-                                  *body);
+          auto copied = co_await client.Put(
+              absl::StrCat(converted->FragmentPrefix(*destination), offset),
+              *body);
           if (!copied.ok()) co_return copied.status();
         }
-        RecordBlockObjects<Client> new_reader(client, *converted,
-                                              destination_id);
+        RecordBlockObjects<Client> new_reader(client, *converted, *destination);
         auto relocated = co_await new_reader.Download();
         if (!relocated.ok()) co_return relocated.status();
         saved.emplace(*std::move(relocated));
 
-        const std::string middle =
-            absl::StrCat(generation->BlockPrefix(), remote_id, "_", offsets[1]);
+        const std::string middle = absl::StrCat(
+            generation->FragmentPrefix(source_block_id), offsets[1]);
         auto original = co_await client.Get(middle);
         if (!original.ok()) co_return original.status();
         original->at(0) ^= 1;

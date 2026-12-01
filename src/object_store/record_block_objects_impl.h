@@ -17,8 +17,8 @@ namespace lavik::object_store {
 namespace record_block_internal {
 using namespace storage;
 
-// A contiguous run starts with the first flush (sequence 1, offset 8192).
-// Later headers describe the entire prefix, including earlier fragments.
+// The first record fragment may contain the whole committed prefix of an
+// existing block. Each later fragment must advance the sequence by one.
 inline absl::StatusOr<BlockHeader> NextHeader(
     const BlockHeader& last, std::uint32_t offset,
     std::span<const std::byte, kBlockHeaderSlotBytes> encoded,
@@ -40,7 +40,9 @@ inline absl::StatusOr<BlockHeader> NextHeader(
       data_size == 0 || data_size % kDirectIoAlignment ||
       header.committed_bytes_ <= offset ||
       header.committed_bytes_ - offset != data_size ||
-      header.header_sequence_ != last.header_sequence_ + 1 ||
+      (last.header_sequence_ &&
+       header.header_sequence_ != last.header_sequence_ + 1) ||
+      header.header_sequence_ == 0 ||
       header.record_count_ <= last.record_count_ ||
       header.max_lsn_ < last.max_lsn_)
     return absl::DataLossError("invalid record block flush boundary or header");
@@ -57,25 +59,23 @@ inline absl::StatusOr<BlockHeader> NextHeader(
 
 template <typename Client>
 RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
-                                               std::uint64_t remote_block_id)
-    : client_(client), prefix_(absl::StrCat(remote_block_id, "_")) {}
-
-template <typename Client>
-RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
                                                const GenerationId& generation,
-                                               std::uint64_t remote_block_id)
+                                               std::uint64_t block_id)
     : client_(client),
-      prefix_(absl::StrCat(generation.BlockPrefix(), remote_block_id, "_")) {}
+      prefix_(generation.FragmentPrefix(block_id)),
+      source_block_id_(block_id) {}
 
 template <typename Client>
 bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
     storage::RecordBlockFlush flush) {
   if (!failure_.ok()) co_return failure_;
-  if (last_.header_sequence_ && source_block_id_ != flush.source_block_id_)
-    co_return absl::FailedPreconditionError("remote block already assigned");
+  if (source_block_id_ != flush.source_block_id_)
+    co_return absl::FailedPreconditionError("flush belongs to another block");
   auto header = record_block_internal::NextHeader(last_, flush.offset_,
                                                   flush.header_, flush.data_);
   if (!header.ok()) co_return header.status();
+  if (!last_.header_sequence_ && header->header_sequence_ != 1)
+    co_return absl::DataLossError("first flush must have sequence 1");
   const auto key = absl::StrCat(prefix_, flush.offset_);
   std::string object(reinterpret_cast<const char*>(flush.header_.data()),
                      flush.header_.size());
@@ -88,7 +88,6 @@ bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
     failure_ = written.status();
     co_return failure_;
   }
-  source_block_id_ = flush.source_block_id_;
   last_ = *header;
   co_return absl::OkStatus();
 }
@@ -149,6 +148,13 @@ RecordBlockObjects<Client>::Download() const {
     auto header = record_block_internal::NextHeader(
         last, offset, image.header_, std::as_bytes(std::span(data)));
     if (!header.ok()) co_return header.status();
+    // Offline seeding can atomically replace the first fragment with the
+    // complete local prefix. Earlier fragments are covered by this snapshot.
+    if (offset == storage::kBlockHeaderBytes && header->header_sequence_ > 1) {
+      for (auto at = offset + storage::kDirectIoAlignment;
+           at < header->committed_bytes_; at += storage::kDirectIoAlignment)
+        starts.reset(at / storage::kDirectIoAlignment);
+    }
     image.records_.append(data);
     last = *header;
   }

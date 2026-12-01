@@ -944,6 +944,78 @@ TEST(StorageCapacityTest, RetriesInterruptedDeviceLabelUpgrade) {
   EXPECT_TRUE(IsZero(page));
 }
 
+TEST(StorageCapacityTest, ResumesInterruptedFirstTimeLabeling) {
+  using namespace lavik::storage;
+  const std::string prefix = lavik::test::TestDataPath(
+      "lavik-label-bootstrap-" + std::to_string(::getpid()));
+  const std::array<std::byte, kDirectIoAlignment> blank{};
+
+  // A retired device can have a blank label but still carry valid epochs
+  // from the former set and a damaged system-state root.
+  auto seed_old_metadata = [](const std::string& path) {
+    std::array<std::byte, kMetadataPagePayloadBytes> payload;
+    payload.fill(std::byte{0x5a});
+    std::array<std::byte, kDirectIoAlignment> page;
+    EncodeMetadataPage(MetadataPageKind::kEpochs, 0, 99, payload, page);
+    ASSERT_TRUE(
+        WriteExactlyAt(path, page,
+                       MetadataPageSlotOffset(kEpochMetadataOffset, 0, 1), true)
+            .ok());
+    page.fill(std::byte{0xff});
+    ASSERT_TRUE(
+        WriteExactlyAt(path, page, kSystemStateMetadataOffset, true).ok());
+  };
+
+  for (const auto written : {1u, 2u}) {
+    SCOPED_TRACE(written);
+    Cleanup cleanup{{prefix + "-0", prefix + "-1", prefix + "-2"}};
+    const auto& paths = cleanup.paths_;
+    for (const auto& path : paths) {
+      ASSERT_TRUE(CreateFile(path, 10 * kStorageBlockBytes));
+      ASSERT_NO_FATAL_FAILURE(seed_old_metadata(path));
+    }
+    // Capture the labels written by real bootstrap before the final member
+    // count is published, then reproduce a stop after each possible prefix.
+    {
+      StorageEngineOptions options;
+      options.data_files_ = paths;
+      options.flush_size_bytes_ = 1;
+      StorageEngine engine(std::move(options));
+      ASSERT_TRUE(absl::IsInvalidArgument(engine.Prepare(1)));
+    }
+    for (std::size_t i = written; i < paths.size(); ++i) {
+      ASSERT_TRUE(
+          WriteExactlyAt(paths[i], blank, kDeviceLabelOffset, true).ok());
+      ASSERT_NO_FATAL_FAILURE(seed_old_metadata(paths[i]));
+    }
+    std::array<std::byte, kDirectIoAlignment> page;
+    DeviceLabel first;
+    ASSERT_TRUE(ReadExactlyAt(paths.front(), page, kDeviceLabelOffset).ok());
+    ASSERT_TRUE(DecodeDeviceLabel(page, &first));
+    ASSERT_TRUE(Prepare(paths).ok());
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+      DeviceLabel label;
+      ASSERT_TRUE(ReadExactlyAt(paths[i], page, kDeviceLabelOffset).ok());
+      ASSERT_TRUE(DecodeDeviceLabel(page, &label));
+      EXPECT_EQ(label.storage_set_id_, first.storage_set_id_);
+      EXPECT_EQ(label.device_id_, i);
+      EXPECT_EQ(label.device_count_, paths.size());
+      auto epochs = ReadMetadataPagePair(paths[i], kEpochMetadataOffset,
+                                         MetadataPageKind::kEpochs, 0,
+                                         kMetadataPagePayloadBytes);
+      ASSERT_TRUE(epochs.ok()) << epochs.status();
+      std::uint64_t db_epoch;
+      std::memcpy(&db_epoch, epochs->payload_.data(), sizeof(db_epoch));
+      // Fresh all-zero pages represent the initial epoch; expansion persists
+      // that epoch explicitly on each added device.
+      EXPECT_EQ(db_epoch, i < written ? 0u : 1u);
+    }
+    ASSERT_TRUE(
+        WriteExactlyAt(paths.back(), blank, kDeviceLabelOffset, true).ok());
+    EXPECT_TRUE(absl::IsFailedPrecondition(Prepare(paths)));
+  }
+}
+
 TEST(StorageCapacityTest, ExpandsAnInitializedStorageSet) {
   const std::string prefix = lavik::test::TestDataPath(
       "lavik-storage-expansion-" + std::to_string(::getpid()));

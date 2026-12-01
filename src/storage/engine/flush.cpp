@@ -16,6 +16,7 @@
 
 #include "flush_policy.h"
 #include "impl.h"
+#include "lavik/object_store/database_archive.h"
 
 namespace lavik::storage {
 
@@ -222,6 +223,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     std::uint16_t write_buffer_id_ = 0;
     std::uint8_t slot_ = 0;
     BlockKind kind_;
+    bool open_archive_marker_;
     StagedRecordBatch staged_records_;
   };
 
@@ -284,6 +286,24 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
         state->flush_queued_ = false;
         if (!IsActiveBlock(*store, block_id) ||
             staging_state.yield_requested_) {
+          if (staging_state.archive_marked_) {
+            // This flusher exclusively owns the marker through its DELETE.
+            // Recheck the slot after yielding; staging_slots_ can reallocate.
+            state->flush_in_progress_ = true;
+            guard.Unlock();
+            auto status = co_await options_.archive_->UnmarkBlock(block_id);
+            co_await store->store_state_mutex_.Lock();
+            guard.Adopt();
+            state->flush_in_progress_ = false;
+            if (!status.ok()) {
+              LatchRuntimeFailure(*store);
+              store->flush_running_ = false;
+              co_return finish(status);
+            }
+            StagingFor(*store, *state)->archive_marked_ = false;
+            RequestFlush(*store, block_id);
+            continue;
+          }
           // Yielding can retire an already-durable active buffer while
           // readers still hold its staging memory. Match normal flush
           // completion: only the last pin can return that buffer.
@@ -341,6 +361,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
           .write_buffer_id_ = staging_state.write_buffer_id_,
           .slot_ = slot,
           .kind_ = header.kind_,
+          .open_archive_marker_ = options_.archive_ &&
+                                  IsRecordFlushKind(header.kind_) &&
+                                  !staging_state.archive_marked_,
           .staged_records_ = {},
       });
       if (auto found = store->staged_records_.find(block_id);
@@ -405,38 +428,6 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
           absl::InternalError("invalid pending flush staging buffer"));
     }
 
-    for (std::size_t write_offset = write_begin; write_offset < write_bytes;) {
-      const std::size_t chunk_bytes =
-          std::min(kMaxFlushWriteBytes, write_bytes - write_offset);
-      LAVIK_FAULT_INJECT(
-          if (std::getenv("LAVIK_TRACE_FLUSH_SUBMISSIONS") != nullptr)
-              spdlog::info("test flush data submission bytes={}",
-                           chunk_bytes););
-      auto written = co_await WriteStorageBuffer(
-          *store->worker_, store->files_[file_id],
-          std::span<const std::byte>(staging.data_ + write_offset, chunk_bytes),
-          store->buffers_.buffer_registered(pending->write_buffer_id_), staging,
-          block_offset + write_offset);
-      if (!written.ok() || *written != chunk_bytes) {
-        co_await store->store_state_mutex_.Lock();
-        UnlockGuard guard(&store->store_state_mutex_, store->worker_);
-        BlockState* state = FindBlockState(*store, pending->block_id_);
-        if (state != nullptr) {
-          state->flush_in_progress_ = false;
-          state->flush_queued_ = false;
-        }
-        LatchRuntimeFailure(*store);
-        store->flush_running_ = false;
-        if (!written.ok()) {
-          co_return finish(written.status());
-        }
-        co_return finish(absl::InternalError("short block flush write"));
-      }
-      write_offset += chunk_bytes;
-    }
-    // The header is the block's commit record, so it must land strictly
-    // after the data it describes is durable. Otherwise a crash between the
-    // two can leave a header advertising records that were never written.
     auto fail_flush = [&](absl::Status status) -> Task<absl::Status> {
       co_await store->store_state_mutex_.Lock();
       UnlockGuard guard(&store->store_state_mutex_, store->worker_);
@@ -450,6 +441,32 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_return finish(status);
     };
 
+    if (pending->open_archive_marker_) {
+      auto marked = co_await options_.archive_->MarkBlock(pending->block_id_);
+      if (!marked.ok()) co_return co_await fail_flush(marked);
+    }
+    for (std::size_t write_offset = write_begin; write_offset < write_bytes;) {
+      const std::size_t chunk_bytes =
+          std::min(kMaxFlushWriteBytes, write_bytes - write_offset);
+      LAVIK_FAULT_INJECT(
+          if (std::getenv("LAVIK_TRACE_FLUSH_SUBMISSIONS") != nullptr)
+              spdlog::info("test flush data submission bytes={}",
+                           chunk_bytes););
+      auto written = co_await WriteStorageBuffer(
+          *store->worker_, store->files_[file_id],
+          std::span<const std::byte>(staging.data_ + write_offset, chunk_bytes),
+          store->buffers_.buffer_registered(pending->write_buffer_id_), staging,
+          block_offset + write_offset);
+      if (!written.ok() || *written != chunk_bytes) {
+        if (!written.ok()) co_return co_await fail_flush(written.status());
+        co_return co_await fail_flush(
+            absl::InternalError("short block flush write"));
+      }
+      write_offset += chunk_bytes;
+    }
+    // The header is the block's commit record, so it must land strictly
+    // after the data it describes is durable. Otherwise a crash between the
+    // two can leave a header advertising records that were never written.
     auto synced =
         co_await bycorf::Fdatasync(*store->worker_, store->files_[file_id]);
     if (!synced.ok()) {
@@ -612,6 +629,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
 
     if (StagingSlot* slot = StagingFor(*store, *state); slot != nullptr) {
       slot->durable_bytes_ = pending->committed_bytes_;
+      if (pending->open_archive_marker_) slot->archive_marked_ = true;
     }
     state->flush_in_progress_ = false;
     state->flush_queued_ = false;
@@ -651,6 +669,11 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       continue;
     }
 
+    if (StagingFor(*store, *state)->archive_marked_) {
+      // The clean-slot pass closes the marker before releasing this buffer.
+      RequestFlush(*store, pending->block_id_);
+      continue;
+    }
     state->in_memory_ = false;
     if (state->kind_ == BlockKind::kTransaction) {
       tx_cleaner_dirty_.store(true, std::memory_order_release);

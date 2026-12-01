@@ -21,6 +21,9 @@ class GenerationId {
   static absl::StatusOr<GenerationId> Random();
   const std::string& str() const { return text_; }
   std::string BlockPrefix() const;
+  // Physical device and slot within this generation, followed by the flush
+  // offset. Placement weights apply only when choosing restore destinations.
+  std::string FragmentPrefix(std::uint64_t block_id) const;
   bool operator==(const GenerationId&) const = default;
 
  private:
@@ -39,7 +42,7 @@ class GenerationCatalog {
 
   // Registers opaque layout metadata before the first block upload.
   bycorf::Task<absl::StatusOr<GenerationId>> Begin(std::string layout) const;
-  // Registers the versioned device numbering used by source or target workers.
+  // Registers device geometry and weighted restore placement.
   bycorf::Task<absl::StatusOr<GenerationId>> Begin(
       const DeviceLayout& layout) const {
     return Begin(layout.Encode());

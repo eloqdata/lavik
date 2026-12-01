@@ -24,6 +24,7 @@
 #include "lavik/error_detail.h"
 #include "lavik/memory.h"
 #include "lavik/metrics.h"
+#include "lavik/object_store/database_archive.h"
 #include "lavik/replication_command.h"
 #include "tx_commit_test_hook.h"
 
@@ -2079,6 +2080,11 @@ StorageEngine::Impl::WriteExtentValueLocked(
       const std::size_t write_begin = kBlockHeaderSlotBytes;
       const std::size_t write_bytes =
           kBlockHeaderBytes + AlignDirect(payload_bytes);
+      if (options_.archive_) {
+        auto status =
+            co_await options_.archive_->MarkBlock(reserved->block_id_);
+        if (!status.ok()) co_return status;
+      }
       bool write_ok = true;
       absl::Status write_status = absl::OkStatus();
       for (std::size_t offset = write_begin; offset < write_bytes;) {
@@ -2129,6 +2135,9 @@ StorageEngine::Impl::WriteExtentValueLocked(
                  staging.data_, kBlockHeaderSlotBytes),
              payload});
       }
+      if (write_status.ok() && options_.archive_)
+        write_status =
+            co_await options_.archive_->UnmarkBlock(reserved->block_id_);
       co_return write_status;
     };
     store.store_state_mutex_.Unlock(*store.worker_);

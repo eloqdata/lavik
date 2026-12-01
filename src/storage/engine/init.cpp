@@ -243,30 +243,6 @@ SelectCommonSystemStateRoot(const std::vector<std::string>& paths,
   return selected;
 }
 
-absl::Status InstallSystemStateRoot(
-    const std::string& path, const std::optional<MirroredSystemStateRoot>& root,
-    FixedBuffer write_buffer) {
-  std::array<std::byte, kDirectIoAlignment> zero{};
-  for (unsigned slot = 0; slot < 2; ++slot) {
-    absl::Status cleared = WriteExactlyAt(
-        path, zero, MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, slot),
-        false, write_buffer);
-    if (!cleared.ok()) return cleared;
-  }
-  if (!root.has_value()) {
-    return WriteExactlyAt(
-        path, zero, MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, 1),
-        true, write_buffer);
-  }
-  std::array<std::byte, kDirectIoAlignment> page{};
-  EncodeMetadataPage(MetadataPageKind::kSystemState, 0, root->generation_,
-                     root->payload_, page);
-  const unsigned slot = static_cast<unsigned>((root->generation_ - 1) & 1);
-  return WriteExactlyAt(
-      path, page, MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, slot),
-      true, write_buffer);
-}
-
 absl::Status ResetStorageMetadata(const std::string& path,
                                   std::uint64_t capacity_blocks,
                                   FixedBuffer write_buffer) {
@@ -317,25 +293,19 @@ absl::Status ResetStorageMetadata(const std::string& path,
 
 absl::Status InitializeAddedDeviceMetadata(
     const std::string& path, std::uint64_t capacity_blocks,
-    const std::vector<std::uint64_t>& epoch_values, FixedBuffer write_buffer) {
-  std::array<std::byte, kDirectIoAlignment> zero{};
-  absl::Status status =
-      WriteExactlyAt(path, zero, kDeviceLabelOffset, true, write_buffer);
-  if (!status.ok()) {
-    return status;
-  }
+    const std::vector<std::uint64_t>& epoch_values,
+    const std::optional<MirroredSystemStateRoot>& root,
+    FixedBuffer write_buffer) {
+  // A zero label says nothing about either slot of the old metadata pages.
+  // Start with an empty prefix before installing the inherited state.
+  auto status = ResetStorageMetadata(path, capacity_blocks, write_buffer);
+  if (!status.ok()) return status;
 
   for (std::size_t page_index = 0; page_index < kEpochMetadataPageCount;
        ++page_index) {
     const std::size_t byte_offset = page_index * kMetadataPagePayloadBytes;
     const std::size_t payload_bytes =
         std::min(kMetadataPagePayloadBytes, kEpochMetadataBytes - byte_offset);
-    status = WriteExactlyAt(
-        path, zero, MetadataPageSlotOffset(kEpochMetadataOffset, page_index, 1),
-        false, write_buffer);
-    if (!status.ok()) {
-      return status;
-    }
     std::array<std::byte, kDirectIoAlignment> page{};
     EncodeMetadataPage(
         MetadataPageKind::kEpochs, static_cast<std::uint32_t>(page_index), 1,
@@ -352,48 +322,14 @@ absl::Status InitializeAddedDeviceMetadata(
     }
   }
 
-  const std::size_t bitmap_pages = ScanBitmapPageCount(capacity_blocks);
-  for (std::size_t page_index = 0; page_index < bitmap_pages; ++page_index) {
-    status = WriteExactlyAt(
-        path, zero,
-        MetadataPageSlotOffset(kScanBitmapMetadataOffset, page_index, 0), false,
-        write_buffer);
-    if (!status.ok()) {
-      return status;
-    }
-    status = WriteExactlyAt(
-        path, zero,
-        MetadataPageSlotOffset(kScanBitmapMetadataOffset, page_index, 1), true,
-        write_buffer);
-    if (!status.ok()) {
-      return status;
-    }
-  }
-  const std::uint64_t checkpoint_bitmap_offset =
-      CheckpointBitmapMetadataOffset(capacity_blocks);
-  for (std::size_t page_index = 0; page_index < bitmap_pages; ++page_index) {
-    status = WriteExactlyAt(
-        path, zero,
-        MetadataPageSlotOffset(checkpoint_bitmap_offset, page_index, 0), false,
-        write_buffer);
-    if (!status.ok()) {
-      return status;
-    }
-    status = WriteExactlyAt(
-        path, zero,
-        MetadataPageSlotOffset(checkpoint_bitmap_offset, page_index, 1), true,
-        write_buffer);
-    if (!status.ok()) {
-      return status;
-    }
-  }
-  for (unsigned slot = 0; slot < 2; ++slot) {
-    status = WriteExactlyAt(
-        path, zero, MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, slot),
-        slot == 1, write_buffer);
-    if (!status.ok()) return status;
-  }
-  return absl::OkStatus();
+  if (!root) return absl::OkStatus();
+  std::array<std::byte, kDirectIoAlignment> page{};
+  EncodeMetadataPage(MetadataPageKind::kSystemState, 0, root->generation_,
+                     root->payload_, page);
+  const unsigned slot = static_cast<unsigned>((root->generation_ - 1) & 1);
+  return WriteExactlyAt(
+      path, page, MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, slot),
+      true, write_buffer);
 }
 
 }  // namespace
@@ -800,14 +736,11 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       }
       absl::Status initialized = InitializeAddedDeviceMetadata(
           options_.data_files_[i], capacity_by_path[i], canonical_epochs,
+          *inherited_system_state,
           device_allocators_[assigned_device_ids[i]]->metadata_write_buffer_);
       if (!initialized.ok()) {
         return initialized;
       }
-      absl::Status system_state_installed = InstallSystemStateRoot(
-          options_.data_files_[i], *inherited_system_state,
-          device_allocators_[assigned_device_ids[i]]->metadata_write_buffer_);
-      if (!system_state_installed.ok()) return system_state_installed;
       DeviceLabel label{
           .magic_ = kDeviceLabelMagic,
           .version_ = kStorageFormatVersion,
@@ -827,7 +760,16 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       labels[i] = label;
     }
   } else if (!has_existing_device) {
+    // Device 0 starts as a complete one-member set. Until all other labels
+    // are durable, a restart can finish the ordinary expansion from that set.
+    // PublishDeviceLabel advances its count before workers can write data.
     for (std::size_t i = 0; i < labels.size(); ++i) {
+      const auto buffer = device_allocators_[i]->metadata_write_buffer_;
+      if (!options_.reset_data_files_) {
+        auto status = ResetStorageMetadata(options_.data_files_[i],
+                                           capacity_by_path[i], buffer);
+        if (!status.ok()) return status;
+      }
       DeviceLabel label{
           .magic_ = kDeviceLabelMagic,
           .version_ = kStorageFormatVersion,
@@ -835,12 +777,11 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
           .storage_set_id_ = storage_set_id,
           .device_id_ = assigned_device_ids[i],
           .capacity_blocks_ = capacity_by_path[i],
-          .device_count_ = configured_device_count,
+          .device_count_ = i == 0 ? 1u : configured_device_count,
           .block_bytes_ = kStorageBlockBytes,
       };
-      absl::Status written = WriteDeviceLabel(
-          options_.data_files_[i], label,
-          device_allocators_[assigned_device_ids[i]]->metadata_write_buffer_);
+      absl::Status written =
+          WriteDeviceLabel(options_.data_files_[i], label, buffer);
       if (!written.ok()) {
         return written;
       }

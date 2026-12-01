@@ -22,7 +22,7 @@ class OfflineNetwork {
   T Run(bycorf::Task<T> task) {
     std::promise<T> result;
     auto future = result.get_future();
-    auto complete = Complete(std::move(task), &result);
+    auto complete = Complete(std::move(task), std::move(result));
     if (!executor_.Notify([job = std::move(complete)]() mutable noexcept {
           bycorf::ThisWorker().self_->Spawn(std::move(job));
         }))
@@ -33,11 +33,11 @@ class OfflineNetwork {
  private:
   template <typename T>
   static bycorf::Task<absl::Status> Complete(bycorf::Task<T> job,
-                                             std::promise<T>* result) {
+                                             std::promise<T> result) {
     try {
-      result->set_value(co_await std::move(job));
+      result.set_value(co_await std::move(job));
     } catch (...) {
-      result->set_exception(std::current_exception());
+      result.set_exception(std::current_exception());
     }
     co_return absl::OkStatus();
   }

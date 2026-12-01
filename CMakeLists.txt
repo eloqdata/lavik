@@ -505,6 +505,14 @@ add_library(lavik_module
   src/redis/stream_command.cpp
   src/redis/zset_command.cpp
   src/redis/command_table.cpp
+  src/object_store/archive_client.cpp
+  src/object_store/offline_network.cpp
+  src/object_store/device_layout.cpp
+  src/object_store/generation.cpp
+  src/object_store/record_block_objects.cpp
+  src/object_store/record_block_install.cpp
+  src/object_store/raw_archive.cpp
+  src/object_store/database_archive.cpp
   src/redis/server.cpp
   src/tx/tx_shard.cpp
   src/tx/transaction.cpp
@@ -512,15 +520,9 @@ add_library(lavik_module
 
 add_library(lavik::module ALIAS lavik_module)
 
-add_library(lavik_record_block_objects STATIC
-  src/object_store/archive_client.cpp
-  src/object_store/offline_network.cpp
-  src/object_store/device_layout.cpp
-  src/object_store/generation.cpp
-  src/object_store/record_block_objects.cpp
-  src/object_store/record_block_install.cpp)
+add_library(lavik_record_block_objects INTERFACE)
 add_library(lavik::record_block_objects ALIAS lavik_record_block_objects)
-target_link_libraries(lavik_record_block_objects PUBLIC lavik::module
+target_link_libraries(lavik_record_block_objects INTERFACE lavik::module
   lavik::s3_client lavik::azure_blob_client)
 
 target_include_directories(lavik_module
@@ -541,6 +543,7 @@ target_compile_definitions(lavik_module PUBLIC
   LAVIK_ENABLE_TEST_FAULTS=$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>
 )
 target_link_libraries(lavik_module PUBLIC
+  lavik::s3_client lavik::azure_blob_client
   lavik::http_client
   lavik_sync_transport
   lavik_resp_protocol
