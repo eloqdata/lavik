@@ -410,11 +410,11 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     LatchRuntimeFailure();
     co_return persisted;
   }
-  if (options_.retire_remote_block_) {
+  if (options_.archive_) {
     // Keep these slots out of the live free pool until deletion completes.
-    // A restart sees the cleared bits even if the callback never finished.
+    // A restart sees the cleared bits even if remote retirement never finished.
     for (auto id : block_ids) {
-      auto removed = co_await options_.retire_remote_block_(id);
+      auto removed = co_await options_.archive_->RetireRemoteBlock(id);
       if (!removed.ok()) {
         allocator.failed_ = removed;
         LatchRuntimeFailure();

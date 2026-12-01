@@ -137,11 +137,6 @@ struct StorageEngineOptions {
   // The server owns the configured archive until all workers have stopped.
   // Epoch and system-root pages are published after their local sync.
   const object_store::DatabaseArchive* archive_ = nullptr;
-  // When configured, live reclamation waits for this callback before reuse.
-  // A crash can leave old remote fragments for a locally free slot. The
-  // caller must reconcile interrupted retirements before starting workers.
-  std::function<bycorf::Task<absl::Status>(std::uint64_t block_id)>
-      retire_remote_block_;
 };
 
 // Runtime pacing for the worker-local expiration/index-maintenance coroutine.

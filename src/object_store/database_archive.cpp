@@ -13,12 +13,13 @@ void DatabaseArchive::Attach(StorageEngineOptions& options) {
   options.transaction_block_flush_ = flush;
   options.dependency_block_flush_ = flush;
   options.archive_ = this;
-  options.retire_remote_block_ =
-      [this](std::uint64_t block) -> bycorf::Task<absl::Status> {
-    auto id = layout_->ToRemote(block);
-    if (!id) co_return absl::DataLossError("unmapped retired block");
-    co_return co_await RetireBlock(client_, FragmentPrefix(*generation_, *id));
-  };
+}
+
+bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
+    std::uint64_t block_id) const {
+  auto id = layout_->ToRemote(block_id);
+  if (!id) co_return absl::DataLossError("unmapped retired block");
+  co_return co_await RetireBlock(client_, FragmentPrefix(*generation_, *id));
 }
 bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
     std::uint64_t device_id, std::uint64_t offset,

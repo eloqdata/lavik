@@ -19,6 +19,8 @@ class DatabaseArchive {
   bycorf::Task<absl::Status> WriteDevicePage(
       std::uint64_t device_id, std::uint64_t offset,
       std::span<const std::byte> page) const;
+  // Removes the current generation's fragments for a local block before reuse.
+  bycorf::Task<absl::Status> RetireRemoteBlock(std::uint64_t block_id) const;
   // Bootstrap an existing local set or repair the published generation using
   // authoritative local headers, then let workers enter normal recovery.
   absl::Status Prepare(const std::vector<std::string>& paths,
