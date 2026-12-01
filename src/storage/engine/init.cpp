@@ -827,6 +827,9 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       labels[i] = label;
     }
   } else if (!has_existing_device) {
+    // Device 0 starts as a complete one-member set. Until all other labels
+    // are durable, a restart can finish the ordinary expansion from that set.
+    // PublishDeviceLabel advances its count before workers can write data.
     for (std::size_t i = 0; i < labels.size(); ++i) {
       DeviceLabel label{
           .magic_ = kDeviceLabelMagic,
@@ -835,7 +838,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
           .storage_set_id_ = storage_set_id,
           .device_id_ = assigned_device_ids[i],
           .capacity_blocks_ = capacity_by_path[i],
-          .device_count_ = configured_device_count,
+          .device_count_ = i == 0 ? 1u : configured_device_count,
           .block_bytes_ = kStorageBlockBytes,
       };
       absl::Status written = WriteDeviceLabel(

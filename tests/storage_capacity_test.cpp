@@ -944,6 +944,51 @@ TEST(StorageCapacityTest, RetriesInterruptedDeviceLabelUpgrade) {
   EXPECT_TRUE(IsZero(page));
 }
 
+TEST(StorageCapacityTest, ResumesInterruptedFirstTimeLabeling) {
+  using namespace lavik::storage;
+  const std::string prefix = lavik::test::TestDataPath(
+      "lavik-label-bootstrap-" + std::to_string(::getpid()));
+  const std::array<std::byte, kDirectIoAlignment> blank{};
+
+  for (const auto written : {1u, 2u}) {
+    SCOPED_TRACE(written);
+    Cleanup cleanup{{prefix + "-0", prefix + "-1", prefix + "-2"}};
+    const auto& paths = cleanup.paths_;
+    for (const auto& path : paths) {
+      ASSERT_TRUE(CreateFile(path, 80 * kMiB));
+    }
+    // Capture the labels written by real bootstrap before the final member
+    // count is published, then reproduce a stop after each possible prefix.
+    {
+      StorageEngineOptions options;
+      options.data_files_ = paths;
+      options.flush_size_bytes_ = 1;
+      StorageEngine engine(std::move(options));
+      ASSERT_TRUE(absl::IsInvalidArgument(engine.Prepare(1)));
+    }
+    for (std::size_t i = written; i < paths.size(); ++i) {
+      ASSERT_TRUE(
+          WriteExactlyAt(paths[i], blank, kDeviceLabelOffset, true).ok());
+    }
+    std::array<std::byte, kDirectIoAlignment> page;
+    DeviceLabel first;
+    ASSERT_TRUE(ReadExactlyAt(paths.front(), page, kDeviceLabelOffset).ok());
+    ASSERT_TRUE(DecodeDeviceLabel(page, &first));
+    ASSERT_TRUE(Prepare(paths).ok());
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+      DeviceLabel label;
+      ASSERT_TRUE(ReadExactlyAt(paths[i], page, kDeviceLabelOffset).ok());
+      ASSERT_TRUE(DecodeDeviceLabel(page, &label));
+      EXPECT_EQ(label.storage_set_id_, first.storage_set_id_);
+      EXPECT_EQ(label.device_id_, i);
+      EXPECT_EQ(label.device_count_, paths.size());
+    }
+    ASSERT_TRUE(
+        WriteExactlyAt(paths.back(), blank, kDeviceLabelOffset, true).ok());
+    EXPECT_TRUE(absl::IsFailedPrecondition(Prepare(paths)));
+  }
+}
+
 TEST(StorageCapacityTest, ExpandsAnInitializedStorageSet) {
   const std::string prefix = lavik::test::TestDataPath(
       "lavik-storage-expansion-" + std::to_string(::getpid()));

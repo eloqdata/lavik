@@ -356,7 +356,9 @@ to record that absence. Catalog bodies and manifests use the ordinary
 foreground allocator; insufficient capacity rejects the state-changing
 operation without replacing the current durable or runtime catalog.
 
-Fresh paths receive a storage-set label. Startup can add zero-label devices to
+On first initialization, device 0 records a one-member set until all other
+device labels are durable. An interrupted bootstrap can therefore resume as
+an expansion. Startup can add zero-label devices to
 a complete initialized set: it derives canonical epochs from existing members,
 initializes the added devices' fixed metadata, publishes all new labels, and
 only then advances existing labels' member counts. Interrupted expansion is
