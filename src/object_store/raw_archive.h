@@ -25,7 +25,11 @@ std::string SetIdentity(const RawSet& disks);
 std::string PageKey(const GenerationId& gen, std::uint64_t device,
                     std::uint64_t offset);
 std::string FragmentPrefix(const GenerationId& gen, std::uint64_t id);
-absl::StatusOr<std::set<std::uint64_t>> RemoteBlocks(
+// Delete the first fragment before any tail, and drain the prefix before reuse.
+bycorf::Task<absl::Status> RetireBlock(const ArchiveClient& client,
+                                       std::string prefix);
+// Per remote ID, records whether listing found the first fragment on any page.
+absl::StatusOr<std::map<std::uint64_t, bool>> RemoteBlocks(
     OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
     const DeviceLayout& layout);
 absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,

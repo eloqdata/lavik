@@ -127,5 +127,8 @@ committed block prefix at its first offset with its original header sequence.
 Subsequent increments extend that boundary. At local restart the offline
 scan compares block allocation, contents and header sequence, retransmits a
 missing last flush, synchronizes fixed metadata, and prunes retired objects
-before enabling normal publication. The initial baseline becomes visible
+before enabling normal publication. A block is visible in the archive while its
+first fragment exists. Retirement deletes that fragment first, then drains the
+remaining offsets before the local slot can be reused. Restart cleans up
+headless tails before republishing any locally committed block at the same ID. The initial baseline becomes visible
 only after all durable local dependencies and metadata have been uploaded.

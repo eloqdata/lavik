@@ -24,7 +24,7 @@ void DatabaseArchive::Attach(StorageEngineOptions& options) {
       [this](std::uint64_t block) -> bycorf::Task<absl::Status> {
     auto id = layout_->ToRemote(block);
     if (!id) co_return absl::DataLossError("unmapped retired block");
-    co_return co_await client_.Drain(FragmentPrefix(*generation_, *id));
+    co_return co_await RetireBlock(client_, FragmentPrefix(*generation_, *id));
   };
 }
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {

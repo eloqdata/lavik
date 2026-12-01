@@ -70,12 +70,19 @@ std::string FragmentPrefix(const GenerationId& gen, std::uint64_t id) {
   return absl::StrCat(gen.BlockPrefix(), id, "_");
 }
 
-absl::StatusOr<std::set<std::uint64_t>> RemoteBlocks(
+bycorf::Task<absl::Status> RetireBlock(const ArchiveClient& client,
+                                       std::string prefix) {
+  auto status = co_await client.Delete(absl::StrCat(prefix, kBlockHeaderBytes));
+  if (!status.ok() && !absl::IsNotFound(status)) co_return status;
+  co_return co_await client.Drain(std::move(prefix));
+}
+
+absl::StatusOr<std::map<std::uint64_t, bool>> RemoteBlocks(
     OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
     const DeviceLayout& layout) {
   const auto prefix = gen.BlockPrefix();
   generation_internal::ListCursor cursor;
-  std::set<std::uint64_t> ids;
+  std::map<std::uint64_t, bool> ids;
   do {
     auto keys = net.Run(cursor.Next(client, prefix, 1000));
     if (!keys.ok()) return keys.status();
@@ -87,7 +94,16 @@ absl::StatusOr<std::set<std::uint64_t>> RemoteBlocks(
       if (split == name.npos || !absl::SimpleAtoi(name.substr(0, split), &id) ||
           !layout.ToLocal(id) || absl::StrCat(id) != name.substr(0, split))
         return absl::DataLossError("invalid generation block ID");
-      ids.insert(id);
+      const auto suffix = name.substr(split + 1);
+      std::uint32_t offset;
+      if (!absl::SimpleAtoi(suffix, &offset) ||
+          absl::StrCat(offset) != suffix || offset < kBlockHeaderBytes ||
+          offset >= kStorageBlockBytes || offset % kDirectIoAlignment)
+        return absl::DataLossError("invalid flush object offset");
+      if (offset == kBlockHeaderBytes)
+        ids[id] = true;
+      else
+        ids.try_emplace(id, false);
     }
   } while (!cursor.done);
   return ids;
@@ -156,7 +172,16 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
   if (!fresh) {
     auto listed = RemoteBlocks(net, client, gen, layout);
     if (!listed.ok()) return listed.status();
-    stale = std::move(*listed);
+    for (const auto& [id, has_first] : *listed) {
+      if (has_first) {
+        stale.insert(id);
+      } else {
+        // Interrupted retirement. Clear the tail before a local baseline can
+        // make this ID visible again with a new first fragment.
+        auto status = net.Run(client.Drain(FragmentPrefix(gen, id)));
+        if (!status.ok()) return status;
+      }
+    }
   }
   for (const auto& disk : disks) {
     const auto capacity = disk.label.capacity_blocks_;
@@ -212,7 +237,7 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
     }
   }
   // A new root may reference any disk. All block repairs precede publishing
-  // fixed metadata, and cleared remote allocation bits precede all deletions.
+  // its epoch and system-root pages.
   for (const auto& disk : disks) {
     for (std::size_t p = 0; p < kEpochMetadataPageCount; ++p) {
       auto s = MirrorPagePair(net, client, gen, disk, kEpochMetadataOffset, p,
@@ -222,15 +247,9 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
     auto s = MirrorPagePair(net, client, gen, disk, kSystemStateMetadataOffset,
                             0, fresh);
     if (!s.ok()) return s;
-    for (std::size_t p = 0;
-         p < ScanBitmapPageCount(disk.label.capacity_blocks_); ++p) {
-      s = MirrorPagePair(net, client, gen, disk, kScanBitmapMetadataOffset, p,
-                         fresh);
-      if (!s.ok()) return s;
-    }
   }
   for (auto id : stale) {
-    auto status = net.Run(client.Drain(FragmentPrefix(gen, id)));
+    auto status = net.Run(RetireBlock(client, FragmentPrefix(gen, id)));
     if (!status.ok()) return status;
   }
   return absl::OkStatus();
