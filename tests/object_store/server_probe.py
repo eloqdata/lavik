@@ -148,13 +148,6 @@ def exercise(
             assert command(client, "SET", long_key, b"external key") == b"OK"
             assert command(client, "SET", "large", large_value) == b"OK"
             assert command(client, "FUNCTION", "LOAD", library) == b"archived"
-            if restore:
-                # Preserve the function but advance the system root to an even generation.
-                revised = library + b"\n-- revision 2"
-                assert (
-                    command(client, "FUNCTION", "LOAD", "REPLACE", revised)
-                    == b"archived"
-                )
         current = get("CURRENT").decode()
         with devices[0].open("rb", buffering=0) as disk:
             label = disk.read(4096)
@@ -343,6 +336,12 @@ def exercise(
             )
             kinds = [struct.unpack_from("<H", get(key), 12)[0] for key in pages]
             assert set(kinds) <= {0, 1, 4} and 4 in kinds[-2:], kinds
+            # Import and FUNCTION LOAD leave an even source generation. Its
+            # first post-restore update must target the other metadata slot.
+            root_generation = max(
+                struct.unpack_from("<Q", get(k), 24)[0] for k in pages[-2:]
+            )
+            assert root_generation > 0 and root_generation % 2 == 0, root_generation
             striped = devices[1:4]
 
             def convert(weights=None, crash=None, *, target=striped):
@@ -442,7 +441,7 @@ def exercise(
                 os.fsync(disk.fileno())
                 disk.seek(root_offsets[1])
                 generation = struct.unpack_from("<Q", disk.read(4096), 24)[0]
-                assert generation > 0 and generation % 2 == 0, generation
+                assert generation == root_generation, generation
             with server(binary, args, striped, env, directory, clean=True) as client:
                 verify(client)
                 if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
