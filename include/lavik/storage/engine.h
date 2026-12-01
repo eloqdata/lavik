@@ -126,6 +126,10 @@ struct StorageEngineOptions {
   // writer. Its acknowledgement participates in the native durability fence.
   std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>
       transaction_block_flush_;
+  // Publishes indirect-key blocks and payload extents while their buffers are
+  // pinned. Completion precedes the referencing user record or system root.
+  std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>
+      dependency_block_flush_;
 };
 
 // Runtime pacing for the worker-local expiration/index-maintenance coroutine.

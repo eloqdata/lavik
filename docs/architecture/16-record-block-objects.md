@@ -23,6 +23,11 @@ the new aligned bytes. Staging remains pinned and the store lock is released.
 Flush completion waits for the publisher. A terminal error latches the
 writer's flush failure even though the local block is already durable.
 
+The dependency publisher covers indirect-key records and single-object payload
+extents. Extent objects carry the exact logical payload and its on-disk CRC
+policy. Publication completes before a referencing record or system-state root
+can advance.
+
 Transaction blocks carry both tagged participant values and keyless
 `kTxCommit` decisions. The transaction publisher must route every allocation
 in that stream and await its remote PUT. Each worker advances its durable
