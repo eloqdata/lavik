@@ -67,8 +67,11 @@ its sequence. A cold start discovers the restored block through the ordinary
 
 The device allocator can publish durable epoch pages and committed system-root
 slots using their original device and offset. The scan bitmap is local to each
-disk. The allocator waits for remote retirement to complete before returning a
-slot to the free pool. A terminal retirement error stops allocation.
+disk. During reclamation the allocator persists the cleared bit, awaits remote
+retirement if configured, then returns the slot to the free pool. A terminal
+retirement error stops allocation. After a crash, the allocator rebuilds its
+free slots from the local bitmap. An archive writer must reconcile any
+remaining remote fragments for those slots before starting workers.
 
 ## Object storage generations
 
