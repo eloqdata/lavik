@@ -18,7 +18,7 @@ limitations under the License.
 
 Lavik can use multiple local files or raw block devices for online data.
 Embedders can publish ordinary and transaction blocks through the
-[object mirror](../architecture/16-record-block-objects.md). Its restore target is a free data slot on an offline raw device.
+[object mirror](../architecture/16-record-block-objects.md). A database restore installs the published generation on an offline set of raw devices.
 
 ## Configuration
 
@@ -280,10 +280,44 @@ with `--load-rdb-replace` requires an archive namespace without a published
 
 On first activation the process scans its raw io_uring devices, uploads the
 committed blocks and fixed metadata, then publishes CURRENT. On subsequent
-starts the same labels and geometry are required. Before admitting requests,
-the provisioner lists the generation’s write markers, checks the corresponding local block headers,
+starts the same labels and geometry are required. A clean shutdown on that set and generation skips the block scan.
+After an unclean shutdown the provisioner lists the generation’s write markers, checks the corresponding local block headers,
 repairs missing uploads, and completes interrupted retirement. Startup reads
 marked local slots, their remote fragments, and the fixed metadata pages. Budget recovery time
-and object requests accordingly. The default weights are equal. Explicit
+and object requests accordingly. If the same disks have been opened without
+object storage, reattaching them uploads a complete new generation before
+serving. Allow time and space for that baseline. The default weights are equal. Explicit
 weights such as `--object-device-weights=0=3,1=1,2=1` apply at creation;
 normal starts load the published layout.
+
+### Recover to a different set of raw devices
+
+Stop every server or other provisioner using this namespace. Supply the same
+provider, endpoint and dedicated container as the source. Run the following
+once on the target host with fresh raw data devices. Their combined usable data
+slots must cover every allocated source block with published data. The example
+uses three target disks and gives device 0 three shares per round.
+
+```sh
+lavik --object-store=s3 --object-endpoint=https://s3.us-east-1.amazonaws.com \
+  --object-container=lavik-data --object-restore \
+  --data-file=/dev/nvme1n1 --data-file=/dev/nvme2n1 --data-file=/dev/nvme3n1 \
+  --object-device-weights=0=3,1=1,2=1
+```
+
+On success, start the server with the same object service configuration and
+target devices. Omit `--object-restore` and the weights. Use the same procedure
+with Azure Blob by supplying the Azure provider, endpoint and credentials.
+For a retry after a crash, keep the source stopped and rerun the restore on the
+same target devices. Before publication, a retry rebuilds every block from the
+then-current source in a new generation. It reuses the previous target weights
+if its registration still exists; supply the weights again if that registration
+was collected. Startup rejects an unfinished target. A retry after publication
+can finish the local marker and collection without recopying the data. Successful restore collects other
+generations, including interrupted candidates, from the dedicated namespace.
+
+To change weights on the original devices, stop the server and run
+`--object-restore` on those devices with the new weights. This writes a new
+object generation while keeping all local block positions. Running the command
+on the published devices with the current weights or with weights omitted
+finishes collection, including after an interrupted initial upload or switch.

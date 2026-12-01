@@ -27,9 +27,6 @@ class ArchiveClient {
   bycorf::Task<absl::StatusOr<S3ListPage>> List(std::string prefix,
                                                 std::string token = {},
                                                 unsigned limit = 1000) const;
-  // Lists every page. A service failure never yields a partial result.
-  bycorf::Task<absl::StatusOr<std::vector<std::string>>> Keys(
-      std::string prefix) const;
   // Drains a quiescent prefix in bounded batches. A retry resumes removal.
   bycorf::Task<absl::Status> Drain(std::string prefix) const;
 

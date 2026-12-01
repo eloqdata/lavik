@@ -68,6 +68,16 @@ absl::StatusOr<DeviceLayout> MakeLayout(const RawSet& disks,
     return absl::InvalidArgumentError("weight supplied for unknown disk");
   return DeviceLayout::Create(std::move(devices));
 }
+bool CompatibleLayout(const DeviceLayout& actual, const DeviceLayout& saved,
+                      bool compare_weights) {
+  return std::ranges::equal(
+      actual.devices(), saved.devices(),
+      [compare_weights](const LayoutDevice& lhs, const LayoutDevice& rhs) {
+        return lhs.device_id == rhs.device_id &&
+               lhs.capacity_blocks == rhs.capacity_blocks &&
+               (!compare_weights || lhs.weight == rhs.weight);
+      });
+}
 std::string SetIdentity(const RawSet& disks) {
   return absl::StrCat(disks.front().label.storage_set_id_);
 }
@@ -100,6 +110,39 @@ bycorf::Task<absl::Status> RetireBlock(const ArchiveClient& client,
   auto status = co_await client.Delete(absl::StrCat(prefix, kBlockHeaderBytes));
   if (!status.ok() && !absl::IsNotFound(status)) co_return status;
   co_return co_await client.Drain(std::move(prefix));
+}
+
+absl::StatusOr<std::map<std::uint64_t, bool>> RemoteBlocks(
+    OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
+    const DeviceLayout& layout) {
+  const auto prefix = gen.BlockPrefix();
+  auto devices = layout.devices();
+  generation_internal::ListCursor cursor;
+  std::map<std::uint64_t, bool> ids;
+  do {
+    auto keys = net.Run(cursor.Next(client, prefix, 1000));
+    if (!keys.ok()) return keys.status();
+    for (const auto& key : *keys) {
+      const auto name = std::string_view(key).substr(prefix.size());
+      if (name.starts_with("meta/") || name.starts_with("wal/")) continue;
+      auto split = name.find('_');
+      if (split == name.npos)
+        return absl::DataLossError("invalid block fragment");
+      auto id = ParseSlot(name.substr(0, split), devices);
+      if (!id.ok()) return id.status();
+      const auto suffix = name.substr(split + 1);
+      std::uint32_t offset;
+      if (!absl::SimpleAtoi(suffix, &offset) ||
+          absl::StrCat(offset) != suffix || offset < kBlockHeaderBytes ||
+          offset >= kStorageBlockBytes || offset % kDirectIoAlignment)
+        return absl::DataLossError("invalid flush object offset");
+      if (offset == kBlockHeaderBytes)
+        ids[*id] = true;
+      else
+        ids.try_emplace(*id, false);
+    }
+  } while (!cursor.done);
+  return ids;
 }
 
 namespace {
@@ -239,13 +282,7 @@ absl::Status PublishBaseline(OfflineNetwork& net, const ArchiveClient& client,
 
 absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
                        const GenerationId& gen, const DeviceLayout& layout,
-                       const RawSet& disks, bool fresh) {
-  if (fresh) {
-    auto status = PublishBaseline(net, client, gen, disks);
-    if (!status.ok()) return status;
-    return PublishRawMetadata(net, client, gen, disks, true);
-  }
-
+                       const RawSet& disks) {
   // Finish the entire listing before deleting markers. Multiple crashed
   // processes may have registered the same slot; reconcile its bytes once.
   const auto prefix = absl::StrCat(gen.BlockPrefix(), "wal/");
@@ -324,5 +361,25 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
     }
   }
   return absl::OkStatus();
+}
+absl::StatusOr<GenerationId> PublishLocalGeneration(OfflineNetwork& net,
+                                                    const ArchiveClient& client,
+                                                    const DeviceLayout& layout,
+                                                    const RawSet& disks,
+                                                    const std::string& etag) {
+  GenerationCatalog<ArchiveClient> catalog(client);
+  auto next = net.Run(catalog.Begin(layout));
+  if (!next.ok()) return next.status();
+  auto bound = net.Run(
+      client.PutIfAbsent(absl::StrCat(next->BlockPrefix(), "meta/storage-set"),
+                         SetIdentity(disks)));
+  if (!bound.ok()) return bound.status();
+  auto status = PublishBaseline(net, client, *next, disks);
+  if (!status.ok()) return status;
+  status = PublishRawMetadata(net, client, *next, disks, true);
+  if (!status.ok()) return status;
+  status = net.Run(catalog.Publish(*next, etag));
+  if (!status.ok()) return status;
+  return next;
 }
 }  // namespace lavik::object_store

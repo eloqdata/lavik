@@ -1449,6 +1449,11 @@ class StorageEngine {
   // per-worker state. It does not create, extend, truncate, or preallocate a
   // configured file; the parallel data-block scan begins in InitializeWorker.
   absl::Status Prepare(unsigned worker_count);
+  // Offline relayout reuses the native system manifest codec to translate
+  // catalog extent addresses while preserving replication and catalog state.
+  static absl::StatusOr<std::string> RelocateSystemManifest(
+      std::string_view bytes,
+      const std::function<absl::Status(ExtentRef&)>& relocate);
 
   // Runs once on each worker before its listener is opened. Registers the
   // complete fixed-file table, opens every file with O_DIRECT into its fixed

@@ -148,17 +148,6 @@ bycorf::Task<absl::StatusOr<S3ListPage>> ArchiveClient::List(
   if (!page.ok()) co_return page.status();
   co_return S3ListPage{std::move(page->keys_), std::move(page->next_token_)};
 }
-bycorf::Task<absl::StatusOr<std::vector<std::string>>> ArchiveClient::Keys(
-    std::string prefix) const {
-  std::vector<std::string> keys;
-  generation_internal::ListCursor cursor;
-  do {
-    auto page = co_await cursor.Next(*this, prefix, 1000);
-    if (!page.ok()) co_return page.status();
-    for (auto& key : *page) keys.push_back(std::move(key));
-  } while (!cursor.done);
-  co_return keys;
-}
 bycorf::Task<absl::Status> ArchiveClient::Drain(std::string prefix) const {
   if (prefix.empty())
     co_return absl::InvalidArgumentError("empty block prefix");
@@ -172,6 +161,17 @@ bycorf::Task<absl::Status> ArchiveClient::Drain(std::string prefix) const {
       if (!status.ok() && !absl::IsNotFound(status)) co_return status;
     }
   }
+}
+absl::StatusOr<RecordBlockImage> RecordBlockImage::FromBytes(
+    std::span<const std::byte, storage::kBlockHeaderSlotBytes> bytes,
+    std::string data) {
+  auto header = record_block_internal::NextHeader(
+      {}, storage::kBlockHeaderBytes, bytes, std::as_bytes(std::span(data)));
+  if (!header.ok()) return header.status();
+  RecordBlockImage image;
+  std::ranges::copy(bytes, image.header_.begin());
+  image.records_ = std::move(data);
+  return image;
 }
 template class GenerationCatalog<ArchiveClient>;
 template class RecordBlockObjects<ArchiveClient>;

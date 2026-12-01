@@ -841,6 +841,16 @@ bool EncodeRecordHeader(const RecordHeader& header, std::string_view key,
   return true;
 }
 
+void RefreshRecordChecksums(const RecordHeader& record,
+                            std::span<std::byte> bytes,
+                            std::span<const std::byte> payload) {
+  assert(bytes.size() == record.header_bytes_ &&
+         payload.size() == record.payload_bytes_);
+  if (record.no_crc_) return;
+  StoreRecordField(bytes, kRecordPayloadChecksumOffset, Crc32c(payload));
+  StoreRecordField(bytes, kRecordHeaderChecksumOffset, std::uint32_t{0});
+  StoreRecordField(bytes, kRecordHeaderChecksumOffset, Crc32c(bytes));
+}
 bool DecodeRecordHeader(std::span<const std::byte> input, RecordHeader* header,
                         std::string_view* key) noexcept {
   if (header == nullptr || key == nullptr ||

@@ -78,6 +78,7 @@ enum class MetadataPageKind : std::uint16_t {
   kScanBitmap = 2,
   kCheckpointBitmap = 3,
   kSystemState = 4,
+  kArchiveState = 5,
 };
 
 struct MetadataPageHeader {
@@ -570,6 +571,11 @@ bool DecodeBlockHeaderPages(std::span<const std::byte, kBlockHeaderBytes> input,
 
 bool EncodeRecordHeader(const RecordHeader& header, std::string_view key,
                         std::span<std::byte> output) noexcept;
+// Refresh checksums after offline relocation rewrites a validated payload.
+// Retains the exact original header bytes, including an indirect key UUID.
+void RefreshRecordChecksums(const RecordHeader& record,
+                            std::span<std::byte> encoded_header,
+                            std::span<const std::byte> payload);
 bool DecodeRecordHeader(std::span<const std::byte> input, RecordHeader* header,
                         std::string_view* key) noexcept;
 

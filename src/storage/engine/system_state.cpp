@@ -351,6 +351,23 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
   return state;
 }
 
+absl::StatusOr<std::string> StorageEngine::RelocateSystemManifest(
+    std::string_view bytes,
+    const std::function<absl::Status(ExtentRef&)>& relocate) {
+  auto state = Impl::DecodeSystemStateManifest(bytes);
+  if (!state.ok()) return state.status();
+  if (state->catalog_extents_) {
+    auto refs =
+        std::make_shared<std::vector<ExtentRef>>(*state->catalog_extents_);
+    for (auto& ref : *refs) {
+      auto status = relocate(ref);
+      if (!status.ok()) return status;
+    }
+    state->catalog_extents_ = std::move(refs);
+  }
+  return Impl::EncodeSystemStateManifest(*state);
+}
+
 absl::Status StorageEngine::Impl::LoadSystemState(FixedBuffer read_buffer) {
   if (read_buffer.data_ == nullptr || read_buffer.size_ < kStorageBlockBytes)
     return absl::FailedPreconditionError(

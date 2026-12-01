@@ -156,7 +156,7 @@ def rustfs(binary, mode):
         )
         bucket = "lavik-probe"
         client.create_bucket(Bucket=bucket)
-        if mode == "live":
+        if mode in ("live", "restore"):
             from server_probe import exercise
 
             def keys(prefix):
@@ -167,7 +167,9 @@ def rustfs(binary, mode):
                     item["Key"] for page in pages for item in page.get("Contents", [])
                 ]
 
-            with raw_test_devices(512) as devices:
+            with raw_test_devices(
+                512, (80, 256, 512) if mode == "restore" else ()
+            ) as devices:
                 exercise(
                     binary,
                     "s3",
@@ -180,6 +182,7 @@ def rustfs(binary, mode):
                     lambda k: client.delete_object(Bucket=bucket, Key=k),
                     lambda k: client.get_object(Bucket=bucket, Key=k)["Body"].read(),
                     lambda k, v: client.put_object(Bucket=bucket, Key=k, Body=v),
+                    mode == "restore",
                 )
         else:
             run_probe(binary, "s3", port, bucket, key, secret, mode)
@@ -205,10 +208,12 @@ def azurite(binary, mode):
             use_env_settings=False,
         )
         container = client.create_container("lavik-probe")
-        if mode == "live":
+        if mode in ("live", "restore"):
             from server_probe import exercise
 
-            with raw_test_devices(512) as devices:
+            with raw_test_devices(
+                512, (80, 256, 512) if mode == "restore" else ()
+            ) as devices:
                 exercise(
                     binary,
                     "azure",
@@ -223,6 +228,7 @@ def azurite(binary, mode):
                     container.delete_blob,
                     lambda k: container.download_blob(k).readall(),
                     lambda k, v: container.upload_blob(k, v, overwrite=True),
+                    mode == "restore",
                 )
         else:
             run_probe(
@@ -244,6 +250,7 @@ if __name__ == "__main__":
         const="raw",
         help="run lavik_record_block_probe from one source to three new target disks",
     )
+    probes.add_argument("--restore", dest="mode", action="store_const", const="restore")
     probes.add_argument("--live", dest="mode", action="store_const", const="live")
     probes.add_argument(
         "--tx-blocks",
@@ -253,6 +260,7 @@ if __name__ == "__main__":
         help="run lavik_transaction_block_probe with fresh devices for each outcome",
     )
     args = parser.parse_args()
+    args.binary = str(Path(args.binary).resolve(strict=True))
     if args.provider in ("s3", "both"):
         rustfs(args.binary, args.mode)
     if args.provider in ("azure", "both"):
