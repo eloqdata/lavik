@@ -244,6 +244,8 @@ SelectCommonSystemStateRoot(const std::vector<std::string>& paths,
   return selected;
 }
 
+}  // namespace
+
 absl::Status ResetStorageMetadata(const std::string& path,
                                   std::uint64_t capacity_blocks,
                                   FixedBuffer write_buffer) {
@@ -292,6 +294,7 @@ absl::Status ResetStorageMetadata(const std::string& path,
   return status;
 }
 
+namespace {
 absl::Status InitializeAddedDeviceMetadata(
     const std::string& path, std::uint64_t capacity_blocks,
     const std::vector<std::uint64_t>& epoch_values,
@@ -465,6 +468,9 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         auto state =
             ReadArchiveState(options_.data_files_[i], disk, startup_read);
         if (!state.ok()) return state.status();
+        if (state->stamp.phase == ArchivePhase::kLocalRestore)
+          return absl::FailedPreconditionError(
+              "incomplete local restore; rerun --object-restore=local");
         if (state->stamp.phase == ArchivePhase::kRestoring ||
             state->stamp.phase == ArchivePhase::kUnknown)
           return absl::FailedPreconditionError(

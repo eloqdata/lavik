@@ -9,6 +9,8 @@
 namespace lavik::object_store {
 enum class ArchiveProvider : std::uint8_t { kOff, kS3, kAzure };
 
+enum class RestoreMode : std::uint8_t { kOff, kLocal, kConvert };
+
 // Startup-only settings for a dedicated database bucket or container.
 // Service keys are read from the environment before entering a worker.
 struct ArchiveOptions {
@@ -18,7 +20,7 @@ struct ArchiveOptions {
   std::string region = "us-east-1";
   std::string ca_file;
   std::string weights;
-  bool restore = false;
+  RestoreMode restore = RestoreMode::kOff;
   bool azure_path_style = false;
 };
 

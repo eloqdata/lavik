@@ -290,17 +290,40 @@ serving. Allow time and space for that baseline. The default weights are equal. 
 weights such as `--object-device-weights=0=3,1=1,2=1` apply at creation;
 normal starts load the published layout.
 
-### Recover to a different set of raw devices
+### Restore the published layout locally
+
+Stop all writers using the archive. Run `--object-restore=local` to overwrite
+the specified disks with the contents of CURRENT. This discards writes present
+only on the local disks. Supply the original disks or zero-label replacements with the
+same capacities in 8 MiB blocks. Existing labels identify their devices
+regardless of argument order. Blank disks take the remaining IDs of matching
+capacity in argument order. The command checks the entire target layout
+before installing data, preserves physical block IDs and reads the archive
+using GET and LIST. It does not upload objects or change CURRENT.
+
+```sh
+lavik --object-store=s3 --object-endpoint=https://s3.us-east-1.amazonaws.com \
+  --object-container=lavik-data --object-restore=local \
+  --data-file=/dev/nvme0n1 --data-file=/dev/nvme1n1
+```
+
+After exit status 0, start Lavik with the same archive configuration and omit
+the restore option. After an interruption, rerun the same local restore.
+Keep the previous host stopped when bringing replacement disks online: both
+sets carry the same archived storage-set identity.
+
+### Convert to a different raw-device layout
 
 Stop every server or other provisioner using this namespace. Supply the same
 provider, endpoint and dedicated container as the source. Run the following
-once on the target host with fresh raw data devices. Their combined usable data
-slots must cover every allocated source block with published data. The example
+once on the target host with fresh raw data devices. Their combined usable
+data slots must cover every allocated source block with published data. The
+bare `--object-restore` flag also selects `convert`. The example
 uses three target disks and gives device 0 three shares per round.
 
 ```sh
 lavik --object-store=s3 --object-endpoint=https://s3.us-east-1.amazonaws.com \
-  --object-container=lavik-data --object-restore \
+  --object-container=lavik-data --object-restore=convert \
   --data-file=/dev/nvme1n1 --data-file=/dev/nvme2n1 --data-file=/dev/nvme3n1 \
   --object-device-weights=0=3,1=1,2=1
 ```
@@ -310,7 +333,7 @@ target devices. Omit `--object-restore` and the weights. Use the same procedure
 with Azure Blob by supplying the Azure provider, endpoint and credentials.
 If it fails or the host restarts before success is reported, keep the source
 stopped and rerun the restore on the
-same target devices. Before publication, a retry rebuilds every block from the
+same target devices. Before conversion publication, a retry rebuilds every block from the
 then-current source in a new generation. It reuses the previous target weights
 if its registration still exists; supply the weights again if that registration
 was collected. Startup rejects an unfinished target. A retry after publication
@@ -318,7 +341,7 @@ can finish the local marker and collection without recopying the data. Successfu
 generations, including interrupted candidates, from the dedicated namespace.
 
 To change weights on the original devices, stop the server and run
-`--object-restore` on those devices with the new weights. This writes a new
+`--object-restore=convert` on those devices with the new weights. This writes a new
 object generation while keeping all local block positions. Running the command
 on the published devices with the current weights or with weights omitted
 finishes collection, including after an interrupted initial upload or switch.

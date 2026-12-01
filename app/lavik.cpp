@@ -305,9 +305,22 @@ int main(int argc, char** argv) {
                  "Per-connection request-buffer hard limit")
       ->capture_default_str();
   auto& objects = options.object_store_;
-  app.add_flag("--object-restore", objects.restore,
-               "Restore the published generation onto offline target raw "
-               "devices and exit");
+  app.add_option_function<std::string>(
+         "--object-restore",
+         [&objects](const std::string& mode) {
+           using lavik::object_store::RestoreMode;
+           if (mode == "local")
+             objects.restore = RestoreMode::kLocal;
+           else if (mode == "convert")
+             objects.restore = RestoreMode::kConvert;
+           else
+             throw CLI::ValidationError("--object-restore",
+                                        "expected local or convert");
+         },
+         "Restore CURRENT offline and exit: local preserves slots; convert "
+         "publishes a new layout")
+      ->expected(0, 1)
+      ->default_str("convert");
   app.add_option_function<std::string>(
       "--object-store",
       [&objects](const std::string& value) {

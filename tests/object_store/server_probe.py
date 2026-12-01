@@ -334,8 +334,6 @@ def exercise(
             assert missing_page in list_keys(prefix)
         assert get("CURRENT").decode() == current
         if restore:
-            # Restore must ignore a tail even when no source disk is available.
-            inject_tail()
             # A nonempty scan bitmap exists locally after this workload. Only
             # epoch and system-root pages should have reached object storage.
             # The system-root A/B pair is the final archived pair; the local
@@ -354,12 +352,15 @@ def exercise(
             assert root_generation > 0 and root_generation % 2 == 0, root_generation
             striped = devices[1:4]
 
-            def convert(weights=None, crash=None, *, target=striped):
+            def restore_disks(
+                weights=None, crash=None, *, target=striped, mode="convert", error=None
+            ):
                 argv = [
                     binary,
                     *args,
-                    "--object-restore",
+                    f"--object-restore={mode}" if mode else "--object-restore",
                     "--threads=2",
+                    "--logtostderr",
                     *[f"--data-file={p}" for p in target],
                 ]
                 if weights:
@@ -371,15 +372,68 @@ def exercise(
                     capture_output=True,
                     timeout=180,
                 )
+                if error:
+                    assert result.returncode != 0 and error in result.stderr, (
+                        result.stderr[-4000:]
+                    )
+                    return
                 assert result.returncode == (86 if crash else 0), (
                     result.stdout + result.stderr
                 )[-4000:]
 
+            # Explicit local recovery is cloud-authoritative even on the old
+            # disks. A standalone write must disappear, with CURRENT and all
+            # remote objects preserved throughout staging and retry.
+            with server(binary, [], devices[:1], env, directory) as client:
+                assert command(client, "SET", "local-only", "discard") == b"OK"
+            archived = set(list_keys(""))
+            wrong = devices[2:3]
+            with wrong[0].open("rb") as disk:
+                untouched = disk.read(4096)
+            restore_disks(target=wrong, mode="local", error=b"matching disk capacities")
+            with wrong[0].open("rb") as disk:
+                assert disk.read(4096) == untouched
+            if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
+                restore_disks(
+                    crash="object-restore-block-installed",
+                    target=devices[:1],
+                    mode="local",
+                )
+                # CURRENT still matches the source. It cannot authorize serving
+                # a partially restored disk in either native startup mode.
+                for archive_args in (args, []):
+                    refused = subprocess.run(
+                        [
+                            binary,
+                            *archive_args,
+                            f"--data-file={devices[0]}",
+                            "--threads=2",
+                            "--no-pin-workers",
+                            "--max-memory=2G",
+                            "--logtostderr",
+                        ],
+                        cwd=directory,
+                        env=env,
+                        capture_output=True,
+                        timeout=40,
+                    )
+                    assert (
+                        refused.returncode == 1 and b"incomplete" in refused.stderr
+                    ), refused.stderr[-4000:]
+            restore_disks(target=devices[:1], mode="local")
+            assert get("CURRENT").decode() == current and set(list_keys("")) == archived
+            with server(binary, args, devices[:1], env, directory) as client:
+                verify(client)
+                assert command(client, "GET", "local-only") is None
+            assert get("CURRENT").decode() == current
+
+            # Conversion must ignore a retired tail without the source disks.
+            inject_tail()
             # Disk 1 exhausts its nine physical data slots in the first weighted
             # round. The remaining placement must reach disk 2.
             weights = "0=1,1=127,2=1"
             if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
-                convert(weights, "object-restore-block-installed")
+                restore_disks(weights, "object-restore-block-installed")
                 assert get("CURRENT").decode() == current
                 # A failed image is disposable. Damage its staged bytes to
                 # ensure the next attempt rewrites them from CURRENT.
@@ -409,7 +463,7 @@ def exercise(
                     blocked.returncode == 1
                     and b"incomplete object restore" in blocked.stderr
                 ), blocked.stderr[-4000:]
-                convert(None, "object-restore-before-publish")
+                restore_disks(None, "object-restore-before-publish")
                 assert set(list_keys("generation/")) > first_candidates
                 assert get("CURRENT").decode() == current
                 # Another completed conversion can change CURRENT and collect
@@ -419,16 +473,16 @@ def exercise(
                         command(client, "SET", "between-attempts", "new source")
                         == b"OK"
                     )
-                convert("0=2", target=devices[:1])
+                restore_disks("0=2", target=devices[:1])
                 replacement = get("CURRENT").decode()
                 assert replacement != current
-                convert(weights, "object-restore-after-publish")
+                restore_disks(weights, "object-restore-after-publish")
                 published = get("CURRENT").decode()
                 assert published != replacement
-                convert()
+                restore_disks(mode=None)
                 assert get("CURRENT").decode() == published
             else:
-                convert(weights)
+                restore_disks(weights)
             converted = get("CURRENT").decode()
             assert converted != current
             block_prefix = f"blocks/{converted}/"
@@ -458,7 +512,7 @@ def exercise(
                     assert command(client, "GET", "between-attempts") == b"new source"
                 assert command(client, "GET", "replaced") == b"new"
                 assert command(client, "GET", "repair") == b"survives"
-            convert("0=3,1=1,2=1")
+            restore_disks("0=3,1=1,2=1")
             reweighted = get("CURRENT").decode()
             assert reweighted != converted
             assert list_keys("generation/") == [f"generation/{reweighted}"]
@@ -482,11 +536,27 @@ def exercise(
                 with server(binary, args, striped, env, directory):
                     pass
                 assert get("CURRENT") != previous
+            # Replace one disk with a blank disk of the same capacity, and
+            # reorder paths. The archived IDs and set identity must survive.
+            mixed = [striped[2], devices[5], striped[1]]
+            previous = get("CURRENT")
+            archived = set(list_keys(""))
+            restore_disks(
+                "0=5", target=mixed, mode="local", error=b"change published weights"
+            )
+            restore_disks(target=mixed, mode="local")
+            assert get("CURRENT") == previous and set(list_keys("")) == archived
+            with server(binary, args, mixed, env, directory) as client:
+                verify(client)
+                assert (
+                    command(client, "GET", "after-restore") == b"written on three disks"
+                )
+            assert get("CURRENT") == previous
             # Recover without the three source devices. This exercises the
             # canonical epoch/root across multiple disks and a live append to
             # the previously restored generation.
-            single = devices[4:]
-            convert(target=single)
+            single = devices[4:5]
+            restore_disks(target=single)
             assert get("CURRENT").decode() != reweighted
             with server(binary, args, single, env, directory) as client:
                 verify(client)
@@ -498,7 +568,7 @@ def exercise(
                     b"dirty",
                 ]
             print(
-                f"{provider}: cross-layout raw restore and in-place reweight passed",
+                f"{provider}: same-layout local restore, cross-layout conversion and in-place reweight passed",
                 flush=True,
             )
     print(

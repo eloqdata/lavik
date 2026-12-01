@@ -18,7 +18,8 @@ enum class ArchivePhase : std::uint32_t {
   kBound,
   kRestoring = 3,
   kDetached,  // Native writes without a provider leave no remote slot markers.
-  kUnknown    // Read result only: no intact copy of a recognized marker.
+  kLocalRestore,  // CURRENT names the source and cannot certify completion.
+  kUnknown        // Read result only: no intact copy of a recognized marker.
 };
 struct ArchiveStamp {
   std::uint64_t storage_set = 0;
@@ -63,7 +64,7 @@ inline absl::StatusOr<ArchiveState> ReadArchiveState(const std::string& path,
         stamp.device != label.device_id_)
       continue;
     if (stamp.phase < ArchivePhase::kBound ||
-        stamp.phase > ArchivePhase::kDetached)
+        stamp.phase > ArchivePhase::kLocalRestore)
       return absl::DataLossError("invalid local archive state");
     // Both earlier normal-running and normal-shutdown encodings identify
     // a bound generation. Neither affects WAL reconciliation.

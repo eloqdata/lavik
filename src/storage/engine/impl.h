@@ -1264,6 +1264,23 @@ inline absl::Status WriteExactlyAt(const std::string& path,
   return status;
 }
 
+// System extents always carry a checksum, including when user payload CRCs
+// are disabled. Check the allocation and ordinal before following the root.
+inline bool MatchesSystemExtent(const BlockHeader& header, const ExtentRef& ref,
+                                std::size_t index) {
+  return header.kind_ == BlockKind::kPayloadExtent && !header.extent_no_crc_ &&
+         header.allocation_epoch_ == ref.allocation_epoch_ &&
+         header.extent_index_ == index &&
+         header.extent_payload_bytes_ == ref.payload_bytes_ &&
+         header.extent_payload_checksum_ == ref.payload_checksum_;
+}
+
+// Zero and sync the fixed metadata prefix of a disk selected for
+// initialization.
+absl::Status ResetStorageMetadata(const std::string& path,
+                                  std::uint64_t capacity_blocks,
+                                  FixedBuffer write_buffer);
+
 inline absl::Status WriteDeviceLabel(const std::string& path,
                                      const DeviceLabel& label,
                                      FixedBuffer scratch = {}) {
