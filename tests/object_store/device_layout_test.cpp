@@ -143,7 +143,7 @@ TEST(DeviceLayout, RemoteIdsCanExceed32Bits) {
 
 TEST(DeviceLayout, V1MapsWeightedSlotsInBothDirections) {
   const std::string encoded =
-      "lavik-device-slots-v1\n2369135409\n7 15 3\n8 8 1\n9 9 1\n";
+      "lavik-layout-v1\n2369135409\n7 15 3\n8 8 1\n9 9 1\n";
   auto layout = DeviceLayout::Decode(encoded);
   ASSERT_TRUE(layout.ok());
   EXPECT_EQ(layout->Encode(), encoded);

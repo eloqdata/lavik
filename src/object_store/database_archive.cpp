@@ -55,18 +55,32 @@ bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
     put = co_await client_.Put(key, body);
   co_return put.status();
 }
-absl::Status DatabaseArchive::Prepare(const std::vector<std::string>& paths,
-                                      const ArchiveOptions& options) {
-  auto disks = ReadRawSet(paths);
-  if (!disks.ok()) return disks.status();
-  auto local = MakeLayout(*disks, options.weights);
-  if (!local.ok()) return local.status();
+absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
+                                      const std::vector<std::string>& paths,
+                                      const ArchiveOptions& options,
+                                      bool reset_devices) {
   OfflineNetwork net;
   auto status = net.Start();
   if (!status.ok()) return status;
   GenerationCatalog<ArchiveClient> catalog(client_);
   auto current = net.Run(catalog.Current());
-  bool fresh = absl::IsNotFound(current.status());
+  const bool fresh = absl::IsNotFound(current.status());
+  if (!fresh && !current.ok()) return current.status();
+  if (fresh) {
+    // Provisioning may format blank targets. Check all paths before the
+    // native prepare can create files or change an existing device label.
+    status = CheckRawDevices(paths);
+    if (!status.ok()) return status;
+    status = storage.Prepare(workers);
+    if (!status.ok()) return status;
+  } else if (reset_devices) {
+    return absl::FailedPreconditionError(
+        "replacing a local storage set requires a fresh object namespace");
+  }
+  auto disks = ReadRawSet(paths);
+  if (!disks.ok()) return disks.status();
+  auto local = MakeLayout(*disks, options.weights);
+  if (!local.ok()) return local.status();
   if (fresh) current = net.Run(catalog.Begin(*local));
   if (!current.ok()) return current.status();
   auto key = absl::StrCat(current->BlockPrefix(), "meta/storage-set");
@@ -92,6 +106,8 @@ absl::Status DatabaseArchive::Prepare(const std::vector<std::string>& paths,
         return absl::FailedPreconditionError(
             "published layout differs; convert to a new generation");
     local = std::move(published);
+    status = storage.Prepare(workers);
+    if (!status.ok()) return status;
   }
   status = Reconcile(net, client_, *current, *local, *disks, fresh);
   if (!status.ok()) return status;

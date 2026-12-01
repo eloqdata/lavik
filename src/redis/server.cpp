@@ -2571,10 +2571,11 @@ int RunServer(ServerOptions options) {
       options.storage_read_buffer_bytes_;
   RecoveryMemoryBudget recovery_memory;
   storage::StorageEngine storage(std::move(storage_options));
-  absl::Status storage_status = storage.Prepare(options.shard_count_);
-  if (storage_status.ok() && archive)
-    storage_status =
-        archive->Prepare(options.data_files_, options.object_store_);
+  absl::Status storage_status =
+      archive
+          ? archive->Prepare(storage, options.shard_count_, options.data_files_,
+                             options.object_store_, options.load_rdb_replace_)
+          : storage.Prepare(options.shard_count_);
   if (!storage_status.ok()) [[unlikely]] {
     spdlog::error("storage prepare failed: {}", storage_status.message());
     CleanupShutdownSignalHandler();

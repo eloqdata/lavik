@@ -102,7 +102,12 @@ def exercise(
         assert command(client, "SELECT", 0) == b"OK"
 
     with tempfile.TemporaryDirectory() as directory:
-        with server(binary, args, devices[:1], env, directory) as client:
+        # Empty RDB with its optional checksum disabled. Replacement is allowed
+        # on initial publication and must be rejected once CURRENT exists.
+        rdb = Path(directory) / "empty.rdb"
+        rdb.write_bytes(b"REDIS0010\xff" + bytes(8))
+        replace = [*args, f"--load-rdb={rdb}", "--load-rdb-replace"]
+        with server(binary, replace, devices[:1], env, directory) as client:
             assert command(client, "SELECT", 1) == b"OK"
             assert command(client, "SET", "obsolete", "value") == b"OK"
             assert command(client, "FLUSHDB") == b"OK"
@@ -111,6 +116,30 @@ def exercise(
             assert command(client, "SET", long_key, b"external key") == b"OK"
             assert command(client, "FUNCTION", "LOAD", library) == b"archived"
         current = get("CURRENT").decode()
+        with devices[0].open("rb", buffering=0) as disk:
+            label = disk.read(4096)
+            rejected = subprocess.run(
+                [
+                    binary,
+                    *replace,
+                    f"--data-file={devices[0]}",
+                    "--threads=2",
+                    "--no-pin-workers",
+                    "--max-memory=2G",
+                    "--logtostderr",
+                ],
+                cwd=directory,
+                env=env,
+                capture_output=True,
+                timeout=40,
+            )
+            assert rejected.returncode == 1 and (
+                b"replacing a local storage set requires a fresh object namespace"
+                in rejected.stderr
+            ), rejected.stderr[-4000:]
+            disk.seek(0)
+            assert disk.read(4096) == label
+        assert get("CURRENT").decode() == current
         prefix = f"blocks/{current}/"
         before = set(list_keys(prefix))
         with server(binary, args, devices[:1], env, directory) as client:

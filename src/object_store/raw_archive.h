@@ -17,6 +17,7 @@ struct RawDisk {
   storage::DeviceLabel label;
 };
 using RawSet = std::vector<RawDisk>;
+absl::Status CheckRawDevices(const std::vector<std::string>& paths);
 absl::StatusOr<RawSet> ReadRawSet(const std::vector<std::string>& paths);
 absl::StatusOr<DeviceLayout> MakeLayout(const RawSet& disks,
                                         std::string_view weights);

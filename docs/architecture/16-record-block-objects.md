@@ -89,7 +89,7 @@ reconciled by reading `CURRENT` again.
 
 The [device layout](../../include/lavik/object_store/device_layout.h) records
 capacity and placement weight for each persistent device ID in ascending order.
-The encoding starts with `lavik-device-slots-v1`, followed by a decimal CRC32C
+The encoding starts with `lavik-layout-v1`, followed by a decimal CRC32C
 and newline-terminated `device_id capacity_blocks weight` rows. Restore uses
 the target weights to distribute blocks across available data slots, skipping
 metadata and exhausted disks. A block's object key always names its physical
@@ -118,8 +118,9 @@ dedicated Bycorf worker runs the same S3 or Azure requests used by live flush
 callbacks. The provisioner awaits each response without blocking a data worker.
 Credentials, TLS trust and the dial address are prepared before network work.
 
-With a configured provider the data server binds the generation to the local
-storage-set identity before worker recovery. A baseline can store a complete
+With a configured provider the server reads CURRENT before preparing local
+devices. An existing generation must match the storage-set identity and disk
+geometry. A replacement RDB can reset local devices only for a fresh archive. A baseline can store a complete
 committed block prefix at its first offset with its original header sequence.
 Subsequent increments extend that boundary. At local restart the offline
 provisioner lists all pages under the generation's `wal/` prefix, checks

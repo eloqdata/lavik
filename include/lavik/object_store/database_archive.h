@@ -27,8 +27,9 @@ class DatabaseArchive {
   bycorf::Task<absl::Status> RetireRemoteBlock(std::uint64_t block_id) const;
   // Bootstrap an existing local set or repair the published generation using
   // authoritative local headers, then let workers enter normal recovery.
-  absl::Status Prepare(const std::vector<std::string>& paths,
-                       const ArchiveOptions& options);
+  absl::Status Prepare(storage::StorageEngine& storage, unsigned workers,
+                       const std::vector<std::string>& paths,
+                       const ArchiveOptions& options, bool reset_devices);
 
  private:
   bycorf::Task<absl::Status> Flush(storage::RecordBlockFlush flush) const;

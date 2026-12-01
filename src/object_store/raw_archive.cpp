@@ -12,6 +12,15 @@
 namespace lavik::object_store {
 using namespace storage;
 
+absl::Status CheckRawDevices(const std::vector<std::string>& paths) {
+  if (paths.empty())
+    return absl::InvalidArgumentError("archive requires explicit raw devices");
+  for (const auto& path : paths) {
+    auto geometry = storage::ProbeBlockDevice(path);
+    if (!geometry.ok()) return geometry.status();
+  }
+  return absl::OkStatus();
+}
 absl::StatusOr<RawSet> ReadRawSet(const std::vector<std::string>& paths) {
   RawSet disks;
   std::set<std::uint64_t> ids;

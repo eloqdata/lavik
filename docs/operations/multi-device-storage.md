@@ -274,11 +274,9 @@ region. For Azure supply `AZURE_STORAGE_ACCOUNT` and `AZURE_STORAGE_KEY`.
 Azurite uses `--object-azure-path-style`. HTTPS uses the default CA bundle
 or the bundle at `--object-ca-file`. These settings also have Redis-style
 configuration directives with the same names.
-Generation objects use physical device IDs and local slots. The generation
-layout signature is `lavik-device-slots-v1`. A bucket initialized with the
-earlier development build's flat numeric keys requires a fresh baseline in
-a new bucket or container from the intact local storage set.
-
+Generation objects use physical device IDs and local slots. RDB replacement
+with `--load-rdb-replace` requires an archive namespace without a published
+`CURRENT`. Startup checks this before resetting local devices.
 
 On first activation the process scans its raw io_uring devices, uploads the
 committed blocks and fixed metadata, then publishes CURRENT. On subsequent
