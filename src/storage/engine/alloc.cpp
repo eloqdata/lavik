@@ -410,8 +410,8 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     co_return persisted;
   }
   if (options_.retire_remote_block_) {
-    // Keep this slot out of the free pool until remote retirement has
-    // removed every fragment belonging to the previous allocation.
+    // Keep these slots out of the live free pool until deletion completes.
+    // A restart sees the cleared bits even if the callback never finished.
     for (auto id : block_ids) {
       auto removed = co_await options_.retire_remote_block_(id);
       if (!removed.ok()) {
