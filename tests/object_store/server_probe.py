@@ -30,6 +30,8 @@ def server(binary, arguments, devices, env, directory):
                 "--max-memory=2G",
                 "--logtostderr",
                 "--record-crc",
+                # The repair assertion addresses a particular physical slot.
+                "--defrag-paused",
                 *[f"--data-file={p}" for p in devices],
             ],
             cwd=directory,
