@@ -625,14 +625,20 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
       dirty_pages[byte_offset / kMetadataPagePayloadBytes] = true;
     }
   }
-  if (std::none_of(dirty_pages.begin(), dirty_pages.end(),
-                   [](bool dirty) { return dirty; })) {
+  const std::size_t dirty_count =
+      std::count(dirty_pages.begin(), dirty_pages.end(), true);
+  if (dirty_count == 0) {
     co_return absl::OkStatus();
   }
 
   WorkerStore& store = *stores_[allocator.owner_];
   FixedBuffer buffer = allocator.metadata_write_buffer_;
   buffer.size_ = kDirectIoAlignment;
+  // All writes share one registered buffer. The allocator lock keeps the last
+  // encoded page there through fdatasync and publication; save only pages that
+  // the next write will overwrite.
+  std::vector<std::array<std::byte, kDirectIoAlignment>> earlier_pages;
+  if (options_.device_page_flush_) earlier_pages.reserve(dirty_count - 1);
   std::vector<MetadataPageState> next_states = allocator.epoch_pages_;
   const StorageDevice& device = devices_[device_index];
   LAVIK_FAULT_INJECT(if (!mutation.started_) {
@@ -688,6 +694,8 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
                          "short write of device epoch metadata batch")
           : written.status();
     }
+    if (options_.device_page_flush_ && earlier_pages.size() < dirty_count - 1)
+      std::ranges::copy(output, earlier_pages.emplace_back().begin());
     next_states[page_index] = MetadataPageState{
         .generation_ = next_generation,
         .active_slot_ = next_slot,
@@ -717,6 +725,7 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
         "LAVIK_FLUSH_AFTER_EPOCH_SYNC_HOLD_FILE");
     if (!paused.ok()) co_return paused;
   });
+  auto saved = earlier_pages.cbegin();
   for (std::size_t page_index = 0; page_index < dirty_pages.size();
        ++page_index) {
     if (!dirty_pages[page_index]) continue;
@@ -726,13 +735,8 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
         kMetadataPagePayloadBytes, kEpochMetadataBytes - page_byte_offset);
     if (options_.device_page_flush_) {
       const auto state = next_states[page_index];
-      std::span<std::byte, kDirectIoAlignment> page(buffer.data_,
-                                                    kDirectIoAlignment);
-      EncodeMetadataPage(MetadataPageKind::kEpochs, page_index,
-                         state.generation_,
-                         std::as_bytes(std::span(allocator.epoch_values_))
-                             .subspan(page_byte_offset, payload_bytes),
-                         page);
+      std::span<const std::byte> page(buffer.data_, kDirectIoAlignment);
+      if (saved != earlier_pages.cend()) page = *saved++;
       auto published = co_await options_.device_page_flush_(
           device.id_,
           MetadataPageSlotOffset(kEpochMetadataOffset, page_index,
