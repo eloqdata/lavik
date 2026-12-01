@@ -118,3 +118,9 @@ commit decision to keep or discard tagged versions across the installed
 blocks. The publisher orders the record streams. Establishing dataset-wide
 completeness and restoring epochs, indirect keys and extents remain separate
 requirements.
+
+The archive client selects S3 or Azure once, resolves the endpoint, and sets
+up credentials and TLS before submitting requests. Its object operations run
+on the calling Bycorf worker. The `OfflineNetwork` helper provides a dedicated
+worker for callers outside the runtime. Its caller waits for the submitted
+coroutine's result.

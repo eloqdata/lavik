@@ -137,6 +137,7 @@ struct PagedCatalogStore {
   static constexpr char kCurrent[] = "00000000-0000-4000-8000-000000000002";
   bool fail_last_page = false;
   bool current_missing = false;
+  std::vector<std::string> block_keys;
   mutable std::vector<std::string> deletes;
 
   bycorf::Task<absl::StatusOr<std::string>> Get(std::string key,
@@ -150,7 +151,8 @@ struct PagedCatalogStore {
                                                       unsigned) const {
     if (prefix != "generation/") {
       EXPECT_EQ(prefix, absl::StrCat("blocks/", kOld, "/"));
-      co_return PagedStore::Page{};
+      co_return PagedStore::Page{
+          deletes.empty() ? block_keys : std::vector<std::string>{}, {}};
     }
     if (token.empty()) co_return PagedStore::Page{{}, "first"};
     if (token == "first")
@@ -165,6 +167,24 @@ struct PagedCatalogStore {
     co_return absl::OkStatus();
   }
 };
+
+TEST(GenerationCatalog, ExactPrefixIsListableButNotAGenerationBlockName) {
+  PagedCatalogStore store;
+  const std::string prefix = absl::StrCat("blocks/", store.kOld, "/");
+  store.block_keys = {prefix, prefix + "1_8192"};
+  generation_internal::ListCursor cursor;
+  auto keys = RunImmediate(cursor.Next(store, prefix, 1000));
+  ASSERT_TRUE(keys.ok()) << keys.status();
+  EXPECT_EQ(*keys, store.block_keys);
+  GenerationCatalog catalog(store);
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(catalog.Collect())));
+  EXPECT_TRUE(store.deletes.empty());
+
+  store.block_keys = {"outside"};
+  generation_internal::ListCursor invalid;
+  EXPECT_TRUE(absl::IsDataLoss(
+      RunImmediate(invalid.Next(store, prefix, 1000)).status()));
+}
 
 TEST(GenerationCatalog, FinishesEveryMetadataPageBeforeCollecting) {
   PagedCatalogStore store;

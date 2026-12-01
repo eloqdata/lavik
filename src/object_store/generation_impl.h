@@ -33,7 +33,7 @@ struct ListCursor {
       if (!done && !seen.insert(token).second)
         co_return absl::DataLossError("cyclic object listing");
       for (const auto& key : page->keys_) {
-        if (!key.starts_with(prefix) || key.size() == prefix.size())
+        if (!key.starts_with(prefix))
           co_return absl::DataLossError("unexpected key in object listing");
       }
       if (!page->keys_.empty()) co_return std::move(page->keys_);
@@ -116,6 +116,9 @@ bycorf::Task<absl::Status> GenerationCatalog<Client>::Collect() const {
       auto keys = co_await cursor.Next(client_, prefix, page_size_);
       if (!keys.ok()) co_return keys.status();
       if (keys->empty()) break;
+      // Generation contents must have a name below blocks/<uuid>/.
+      if (std::ranges::find(*keys, prefix) != keys->end())
+        co_return absl::DataLossError("empty generation object name");
       for (auto& key : *keys) {
         auto status = co_await client_.Delete(std::move(key));
         if (!status.ok() && !absl::IsNotFound(status)) co_return status;

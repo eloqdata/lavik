@@ -513,6 +513,8 @@ add_library(lavik_module
 add_library(lavik::module ALIAS lavik_module)
 
 add_library(lavik_record_block_objects STATIC
+  src/object_store/archive_client.cpp
+  src/object_store/offline_network.cpp
   src/object_store/device_layout.cpp
   src/object_store/generation.cpp
   src/object_store/record_block_objects.cpp
