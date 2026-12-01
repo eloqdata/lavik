@@ -39,18 +39,16 @@ its response, the service may already hold it, with all its participant
 record prefixes. Foreground Redis acknowledgement continues to follow the
 command's existing commit-queue policy.
 
-`RecordBlockObjects` binds a caller-assigned remote ID to one source block
-allocation. The owner reserves a fresh ID, routes that allocation's flushes
-in order on one worker, and retains its objects through restore. The object
-key ends in the decimal remote ID, an underscore and the decimal starting offset.
-A generation-scoped writer and reader use the prefix `blocks/<uuid>/`.
-The unscoped constructor addresses existing keys at the bucket or container root.
+Generation-scoped record fragments use
+`blocks/<generation>/<device_id>/<local_slot>_<offset>`. The durable device
+label and physical slot identify the same object across ordinary restarts.
+The unscoped block adapter accepts a caller-assigned numeric prefix.
 Its body is the encoded header slot followed by the data from that offset to
 the header's committed boundary. The first data offset is 8192. Subsequent
 offsets and header sequences advance contiguously. A timed-out PUT gets one
 retry with the same key and bytes. A terminal request error stops the writer.
 
-A reader enumerates a quiesced remote ID using either the [S3](14-s3-object-client.md)
+A reader enumerates a quiesced block prefix using either the [S3](14-s3-object-client.md)
 or [Azure Blob](15-azure-blob-client.md) adapter. It checks offsets in numeric
 order, each slot's CRC, sequence, block kind, allocation identity and data
 length, and assembles at most one 8 MiB block. The header CRC covers the slot. Records
@@ -71,9 +69,13 @@ maps the original device and offset to an object in the current generation
 and submits the PUT through its configured provider. The scan bitmap is local
 to each disk. During reclamation the allocator persists the cleared bit, awaits remote
 retirement if configured, then returns the slot to the free pool. A terminal
-retirement error stops allocation. After a crash, the allocator rebuilds its
-free slots from the local bitmap. An archive writer must reconcile any
-remaining remote fragments for those slots before starting workers.
+retirement error stops allocation. Before a local record stream first writes a staging buffer, the owner creates
+an empty `blocks/<generation>/wal/<run_uuid>/<device_id>/<local_slot>` object.
+The marker covers every flush until the sealed or yielded buffer has finished
+uploading. Single-write extents close their markers after publication.
+Retirement opens a marker before clearing the local allocation bit and closes
+it after removing the remote fragments, before reuse. The run UUID isolates
+a restarted writer from delayed marker deletes by its predecessor.
 
 ## Object storage generations
 
@@ -85,23 +87,13 @@ UUID at `CURRENT`. Initial publication uses create-if-absent. Replacement
 uses the ETag read with the previous UUID. An ambiguous publication is
 reconciled by reading `CURRENT` again.
 
-A [device layout](../../include/lavik/object_store/device_layout.h) assigns
-remote IDs starting at zero to the data slots in a generation. The v1 encoding
-starts with `lavik-layout-v1`, followed by a decimal CRC32C of the device rows
-and one `device_id capacity_blocks weight` row per device in ascending label ID
-order. Each line ends in a newline. Numbering skips each device's fixed metadata
-area, so data slot zero is the first usable slot on that disk. Weights are positive and default to one.
-
-Weights are normalized by their greatest common divisor. The sum of the
-normalized weights fixes the width of every round.
-Each device receives a contiguous range in persistent device ID order. Its
-range begins at the sum of the preceding devices' normalized weights. For
-weights 3, 1 and 1, IDs 0 through 4 map to A0, A1, A2, B0, C0, and IDs 5
-through 9 map to A3, A4, A5, B1, C1. If B has only one data slot, ID 8 is
-unused and C1 still maps to 9. The allocation bitmap and remaining disk capacity never change
-the numbering of other slots. Once published, a generation retains its geometry
-and numbering rule across restarts. A conversion can load the source and
-destination layouts independently and assign fresh IDs at the target.
+The [device layout](../../include/lavik/object_store/device_layout.h) records
+capacity and placement weight for each persistent device ID in ascending order.
+The encoding starts with `lavik-device-slots-v1`, followed by a decimal CRC32C
+and newline-terminated `device_id capacity_blocks weight` rows. Restore uses
+the target weights to distribute blocks across available data slots, skipping
+metadata and exhausted disks. A block's object key always names its physical
+slot on the devices belonging to that generation.
 
 Offline maintenance has exclusive ownership across conversion and collection.
 After readers and writers of obsolete generations have stopped, collection
@@ -130,8 +122,9 @@ With a configured provider the data server binds the generation to the local
 storage-set identity before worker recovery. A baseline can store a complete
 committed block prefix at its first offset with its original header sequence.
 Subsequent increments extend that boundary. At local restart the offline
-scan compares block allocation, contents and header sequence, retransmits a
-missing last flush, synchronizes fixed metadata, and prunes retired objects
+provisioner lists all pages under the generation's `wal/` prefix, checks
+marked slots against the local allocation bitmap and committed headers,
+repairs missing flushes, synchronizes fixed metadata, and removes retired fragments
 before enabling normal publication. A block is visible in the archive while its
 first fragment exists. Retirement deletes that fragment first, then drains the
 remaining offsets before the local slot can be reused. Restart cleans up

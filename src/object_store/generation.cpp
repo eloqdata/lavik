@@ -43,6 +43,11 @@ std::string GenerationId::BlockPrefix() const {
   return absl::StrCat("blocks/", text_, "/");
 }
 
+std::string GenerationId::FragmentPrefix(std::uint64_t block_id) const {
+  return absl::StrCat(BlockPrefix(), storage::DeviceIdForBlock(block_id), "/",
+                      storage::LocalBlockId(block_id), "_");
+}
+
 template class GenerationCatalog<S3Client>;
 template class GenerationCatalog<AzureBlobClient>;
 }  // namespace lavik::object_store

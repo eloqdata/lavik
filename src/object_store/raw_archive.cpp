@@ -66,47 +66,31 @@ std::string PageKey(const GenerationId& gen, std::uint64_t device,
                     std::uint64_t offset) {
   return absl::StrCat(gen.BlockPrefix(), "meta/", device, "/", offset);
 }
-std::string FragmentPrefix(const GenerationId& gen, std::uint64_t id) {
-  return absl::StrCat(gen.BlockPrefix(), id, "_");
+namespace {
+absl::StatusOr<std::uint64_t> ParseSlot(std::string_view name,
+                                        std::span<const LayoutDevice> devices) {
+  auto slash = name.find('/');
+  std::uint64_t device;
+  std::uint32_t slot;
+  if (slash == name.npos || !absl::SimpleAtoi(name.substr(0, slash), &device) ||
+      !absl::SimpleAtoi(name.substr(slash + 1), &slot) ||
+      absl::StrCat(device, "/", slot) != name)
+    return absl::DataLossError("invalid archive device/slot");
+  auto disk =
+      std::ranges::lower_bound(devices, device, {}, &LayoutDevice::device_id);
+  if (disk == devices.end() || disk->device_id != device ||
+      slot < DataBlockBegin(disk->capacity_blocks) ||
+      slot >= disk->capacity_blocks)
+    return absl::DataLossError("archive slot outside device geometry");
+  return MakeBlockId(device, slot);
 }
+}  // namespace
 
 bycorf::Task<absl::Status> RetireBlock(const ArchiveClient& client,
                                        std::string prefix) {
   auto status = co_await client.Delete(absl::StrCat(prefix, kBlockHeaderBytes));
   if (!status.ok() && !absl::IsNotFound(status)) co_return status;
   co_return co_await client.Drain(std::move(prefix));
-}
-
-absl::StatusOr<std::map<std::uint64_t, bool>> RemoteBlocks(
-    OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
-    const DeviceLayout& layout) {
-  const auto prefix = gen.BlockPrefix();
-  generation_internal::ListCursor cursor;
-  std::map<std::uint64_t, bool> ids;
-  do {
-    auto keys = net.Run(cursor.Next(client, prefix, 1000));
-    if (!keys.ok()) return keys.status();
-    for (const auto& key : *keys) {
-      const auto name = std::string_view(key).substr(prefix.size());
-      if (name.starts_with("meta/")) continue;
-      std::uint64_t id;
-      auto split = name.find('_');
-      if (split == name.npos || !absl::SimpleAtoi(name.substr(0, split), &id) ||
-          !layout.ToLocal(id) || absl::StrCat(id) != name.substr(0, split))
-        return absl::DataLossError("invalid generation block ID");
-      const auto suffix = name.substr(split + 1);
-      std::uint32_t offset;
-      if (!absl::SimpleAtoi(suffix, &offset) ||
-          absl::StrCat(offset) != suffix || offset < kBlockHeaderBytes ||
-          offset >= kStorageBlockBytes || offset % kDirectIoAlignment)
-        return absl::DataLossError("invalid flush object offset");
-      if (offset == kBlockHeaderBytes)
-        ids[id] = true;
-      else
-        ids.try_emplace(id, false);
-    }
-  } while (!cursor.done);
-  return ids;
 }
 
 namespace {
@@ -138,8 +122,7 @@ absl::Status SyncBlock(OfflineNetwork& net, const ArchiveClient& client,
   }
   std::string body(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   body.append(local.data().substr(offset - kBlockHeaderBytes));
-  return net
-      .Run(client.Put(absl::StrCat(FragmentPrefix(gen, id), offset), body))
+  return net.Run(client.Put(absl::StrCat(gen.FragmentPrefix(id), offset), body))
       .status();
 }
 absl::Status MirrorPagePair(OfflineNetwork& net, const ArchiveClient& client,
@@ -155,8 +138,8 @@ absl::Status MirrorPagePair(OfflineNetwork& net, const ArchiveClient& client,
     auto key = PageKey(gen, disk.label.device_id_, offset);
     if (!fresh) {
       auto prev = net.Run(client.Get(key));
-      if (!prev.ok()) return prev.status();
-      if (*prev == contents) continue;
+      if (!prev.ok() && !absl::IsNotFound(prev.status())) return prev.status();
+      if (prev.ok() && *prev == contents) continue;
     }
     auto put = net.Run(client.Put(key, contents));
     if (!put.ok()) return put.status();
@@ -165,77 +148,10 @@ absl::Status MirrorPagePair(OfflineNetwork& net, const ArchiveClient& client,
 }
 }  // namespace
 
-absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
-                       const GenerationId& gen, const DeviceLayout& layout,
-                       const RawSet& disks, bool fresh) {
-  std::set<std::uint64_t> stale;
-  if (!fresh) {
-    auto listed = RemoteBlocks(net, client, gen, layout);
-    if (!listed.ok()) return listed.status();
-    for (const auto& [id, has_first] : *listed) {
-      if (has_first) {
-        stale.insert(id);
-      } else {
-        // Interrupted retirement. Clear the tail before a local baseline can
-        // make this ID visible again with a new first fragment.
-        auto status = net.Run(client.Drain(FragmentPrefix(gen, id)));
-        if (!status.ok()) return status;
-      }
-    }
-  }
-  for (const auto& disk : disks) {
-    const auto capacity = disk.label.capacity_blocks_;
-    for (std::size_t index = 0; index < ScanBitmapPageCount(capacity);
-         ++index) {
-      const auto start = index * kMetadataPagePayloadBytes;
-      const auto bytes = std::min(kMetadataPagePayloadBytes,
-                                  ScanBitmapBytes(capacity) - start);
-      auto bitmap =
-          ReadMetadataPagePair(disk.path, kScanBitmapMetadataOffset,
-                               MetadataPageKind::kScanBitmap, index, bytes);
-      if (!bitmap.ok()) return bitmap.status();
-      for (std::uint64_t slot =
-               std::max<std::uint64_t>(start * 8, DataBlockBegin(capacity));
-           slot < std::min(capacity, (start + bytes) * 8); ++slot) {
-        if ((bitmap->payload_[slot / 8 - start] &
-             std::byte(1u << (slot % 8))) == std::byte{})
-          continue;
-        std::array<std::byte, kBlockHeaderBytes> headers;
-        auto status = ReadExactlyAt(disk.path, headers, LocalBlockOffset(slot));
-        if (!status.ok()) return status;
-        BlockHeader h;
-        std::uint8_t copy;
-        auto id = layout.ToRemote(MakeBlockId(disk.label.device_id_, slot));
-        if (!id)
-          return absl::DataLossError(
-              "allocated block is outside its generation layout");
-        if (!DecodeBlockHeaderPages(headers, &h, &copy)) {
-          if (stale.contains(*id))
-            return absl::DataLossError(
-                "local scan bit is set but a published block lost its local "
-                "header");
-          // Activated slots may crash before a first committed header.
-          continue;
-        }
-        if (!IsRecordFlushKind(h.kind_) && h.kind_ != BlockKind::kPayloadExtent)
-          continue;
-        std::string data(h.committed_bytes_ - kBlockHeaderBytes, '\0');
-        status =
-            ReadExactlyAt(disk.path, std::as_writable_bytes(std::span(data)),
-                          LocalBlockOffset(slot) + kBlockHeaderBytes);
-        if (!status.ok()) return status;
-        auto local = RecordBlockImage::FromBytes(
-            std::span<const std::byte>(headers)
-                .subspan(copy * kBlockHeaderSlotBytes)
-                .first<kBlockHeaderSlotBytes>(),
-            std::move(data));
-        if (!local.ok()) return local.status();
-        status =
-            SyncBlock(net, client, gen, *id, *local, stale.erase(*id) != 0);
-        if (!status.ok()) return status;
-      }
-    }
-  }
+absl::Status PublishRawMetadata(OfflineNetwork& net,
+                                const ArchiveClient& client,
+                                const GenerationId& gen, const RawSet& disks,
+                                bool fresh) {
   // A new root may reference any disk. All block repairs precede publishing
   // its epoch and system-root pages.
   for (const auto& disk : disks) {
@@ -248,9 +164,155 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
                             0, fresh);
     if (!s.ok()) return s;
   }
-  for (auto id : stale) {
-    auto status = net.Run(RetireBlock(client, FragmentPrefix(gen, id)));
+  return absl::OkStatus();
+}
+
+namespace {
+absl::Status SyncAllocatedSlot(OfflineNetwork& net, const ArchiveClient& client,
+                               const GenerationId& gen, const RawDisk& disk,
+                               std::uint32_t slot, bool has_first) {
+  const auto id = MakeBlockId(disk.label.device_id_, slot);
+  std::array<std::byte, kBlockHeaderBytes> headers;
+  auto status = ReadExactlyAt(disk.path, headers, LocalBlockOffset(slot));
+  if (!status.ok()) return status;
+  BlockHeader h;
+  std::uint8_t copy;
+  if (!DecodeBlockHeaderPages(headers, &h, &copy)) {
+    if (has_first)
+      return absl::DataLossError(
+          "local scan bit is set but a published block lost its local "
+          "header");
+    // Activated slots may crash before a first committed header.
+    return absl::OkStatus();
+  }
+  if (!IsRecordFlushKind(h.kind_) && h.kind_ != BlockKind::kPayloadExtent)
+    return absl::OkStatus();
+  std::string data(h.committed_bytes_ - kBlockHeaderBytes, '\0');
+  status = ReadExactlyAt(disk.path, std::as_writable_bytes(std::span(data)),
+                         LocalBlockOffset(slot) + kBlockHeaderBytes);
+  if (!status.ok()) return status;
+  auto local =
+      RecordBlockImage::FromBytes(std::span<const std::byte>(headers)
+                                      .subspan(copy * kBlockHeaderSlotBytes)
+                                      .first<kBlockHeaderSlotBytes>(),
+                                  std::move(data));
+  if (!local.ok()) return local.status();
+  return SyncBlock(net, client, gen, id, *local, has_first);
+}
+
+absl::Status PublishBaseline(OfflineNetwork& net, const ArchiveClient& client,
+                             const GenerationId& gen, const RawSet& disks) {
+  for (const auto& disk : disks) {
+    const auto capacity = disk.label.capacity_blocks_;
+    for (std::size_t index = 0; index < ScanBitmapPageCount(capacity);
+         ++index) {
+      const auto start = index * kMetadataPagePayloadBytes;
+      const auto bytes = std::min(kMetadataPagePayloadBytes,
+                                  ScanBitmapBytes(capacity) - start);
+      auto bitmap =
+          ReadMetadataPagePair(disk.path, kScanBitmapMetadataOffset,
+                               MetadataPageKind::kScanBitmap, index, bytes);
+      if (!bitmap.ok()) return bitmap.status();
+      for (auto slot =
+               std::max<std::uint64_t>(start * 8, DataBlockBegin(capacity));
+           slot < std::min(capacity, (start + bytes) * 8); ++slot) {
+        if ((bitmap->payload_[slot / 8 - start] &
+             std::byte(1u << (slot % 8))) == std::byte{})
+          continue;
+        auto status = SyncAllocatedSlot(net, client, gen, disk, slot, false);
+        if (!status.ok()) return status;
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+}  // namespace
+
+absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
+                       const GenerationId& gen, const DeviceLayout& layout,
+                       const RawSet& disks, bool fresh) {
+  if (fresh) {
+    auto status = PublishBaseline(net, client, gen, disks);
     if (!status.ok()) return status;
+    return PublishRawMetadata(net, client, gen, disks, true);
+  }
+
+  // Finish the entire listing before deleting markers. Multiple crashed
+  // processes may have registered the same slot; reconcile its bytes once.
+  const auto prefix = absl::StrCat(gen.BlockPrefix(), "wal/");
+  auto devices = layout.devices();
+  std::map<std::uint64_t, std::vector<std::string>> marked;
+  generation_internal::ListCursor cursor;
+  do {
+    auto keys = net.Run(cursor.Next(client, prefix, 1000));
+    if (!keys.ok()) return keys.status();
+    for (auto& key : *keys) {
+      auto name = std::string_view(key).substr(prefix.size());
+      auto split = name.find('/');
+      if (split == name.npos ||
+          !GenerationId::Parse(std::string(name.substr(0, split))).ok())
+        return absl::DataLossError("invalid archive marker");
+      auto id = ParseSlot(name.substr(split + 1), devices);
+      if (!id.ok()) return id.status();
+      marked[*id].push_back(std::move(key));
+    }
+  } while (!cursor.done);
+
+  std::vector<std::uint64_t> retired;
+  for (const auto& [id, keys] : marked) {
+    const auto& disk = *std::ranges::find_if(disks, [&](const RawDisk& d) {
+      return d.label.device_id_ == DeviceIdForBlock(id);
+    });
+    const auto slot = LocalBlockId(id);
+    const auto byte = slot / 8;
+    const auto page_index = byte / kMetadataPagePayloadBytes;
+    const auto bytes = std::min(kMetadataPagePayloadBytes,
+                                ScanBitmapBytes(disk.label.capacity_blocks_) -
+                                    page_index * kMetadataPagePayloadBytes);
+    auto bitmap =
+        ReadMetadataPagePair(disk.path, kScanBitmapMetadataOffset,
+                             MetadataPageKind::kScanBitmap, page_index, bytes);
+    if (!bitmap.ok()) return bitmap.status();
+    if ((bitmap->payload_[byte % kMetadataPagePayloadBytes] &
+         std::byte(1u << (slot % 8))) == std::byte{}) {
+      retired.push_back(id);
+      continue;
+    }
+    const auto fragments = gen.FragmentPrefix(id);
+    const auto first = absl::StrCat(fragments, kBlockHeaderBytes);
+    generation_internal::ListCursor fragments_cursor;
+    bool has_first = false;
+    bool has_tail = false;
+    do {
+      auto page = net.Run(fragments_cursor.Next(client, fragments, 1000));
+      if (!page.ok()) return page.status();
+      for (const auto& key : *page) {
+        if (key == first)
+          has_first = true;
+        else
+          has_tail = true;
+      }
+    } while (!fragments_cursor.done && !has_first);
+    if (has_tail && !has_first) {
+      // The missing first fragment makes a retired chain invisible. Remove
+      // its tails before a newly activated slot can publish another baseline.
+      auto status = net.Run(client.Drain(fragments));
+      if (!status.ok()) return status;
+    }
+    auto status = SyncAllocatedSlot(net, client, gen, disk, slot, has_first);
+    if (!status.ok()) return status;
+  }
+  auto status = PublishRawMetadata(net, client, gen, disks, false);
+  if (!status.ok()) return status;
+  for (auto id : retired) {
+    status = net.Run(RetireBlock(client, gen.FragmentPrefix(id)));
+    if (!status.ok()) return status;
+  }
+  for (const auto& [id, keys] : marked) {
+    for (const auto& key : keys) {
+      status = net.Run(client.Delete(key));
+      if (!status.ok() && !absl::IsNotFound(status)) return status;
+    }
   }
   return absl::OkStatus();
 }

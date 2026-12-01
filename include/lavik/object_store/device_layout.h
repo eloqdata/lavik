@@ -24,9 +24,8 @@ struct LayoutDevice {
   std::uint32_t weight = 1;
 };
 
-// Immutable mapping of physical block IDs to zero-based remote IDs in
-// generation order. Create or decode once before starting workers and share by
-// const reference.
+// Immutable device geometry and weighted slot order for restore placement.
+// Generation object keys use the physical device ID and local slot directly.
 class DeviceLayout {
  public:
   static absl::StatusOr<DeviceLayout> Create(std::vector<LayoutDevice> devices);

@@ -393,6 +393,18 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
   if (allocator.failed_.has_value()) {
     co_return *allocator.failed_;
   }
+  // A crash after bitmap persistence must leave every remote retirement
+  // discoverable, including when a batch spans several bitmap pages.
+  if (options_.archive_) {
+    for (auto id : block_ids) {
+      auto status = co_await options_.archive_->MarkBlock(id);
+      if (!status.ok()) {
+        allocator.failed_ = status;
+        LatchRuntimeFailure();
+        co_return status;
+      }
+    }
+  }
   std::vector<std::size_t> dirty_pages;
   dirty_pages.reserve(block_ids.size());
   for (const std::uint64_t block_id : block_ids) {

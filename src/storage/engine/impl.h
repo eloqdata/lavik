@@ -332,6 +332,7 @@ struct StagingSlot {
   std::uint32_t buffer_begin_ = kBlockHeaderBytes;
   // Stop appending until all dirty bytes and existing readers have drained.
   bool yield_requested_ = false;
+  bool archive_marked_ = false;
   // Bytes already written and fdatasynced. Direct-I/O aligned, so appends
   // never land in a durable page and a flush only writes the new tail.
   std::uint32_t durable_bytes_ = kBlockHeaderBytes;

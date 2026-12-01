@@ -179,6 +179,7 @@ def rustfs(binary, mode):
                     keys,
                     lambda k: client.delete_object(Bucket=bucket, Key=k),
                     lambda k: client.get_object(Bucket=bucket, Key=k)["Body"].read(),
+                    lambda k, v: client.put_object(Bucket=bucket, Key=k, Body=v),
                 )
         else:
             run_probe(binary, "s3", port, bucket, key, secret, mode)
@@ -221,6 +222,7 @@ def azurite(binary, mode):
                     ],
                     container.delete_blob,
                     lambda k: container.download_blob(k).readall(),
+                    lambda k, v: container.upload_blob(k, v, overwrite=True),
                 )
         else:
             run_probe(

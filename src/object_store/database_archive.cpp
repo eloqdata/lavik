@@ -15,11 +15,25 @@ void DatabaseArchive::Attach(StorageEngineOptions& options) {
   options.archive_ = this;
 }
 
+bycorf::Task<absl::Status> DatabaseArchive::MarkBlock(std::uint64_t id) const {
+  auto put = co_await client_.Put(MarkerKey(id), "");
+  co_return put.status();
+}
+std::string DatabaseArchive::MarkerKey(std::uint64_t id) const {
+  return absl::StrCat(generation_->BlockPrefix(), "wal/", run_id_, "/",
+                      DeviceIdForBlock(id), "/", LocalBlockId(id));
+}
+bycorf::Task<absl::Status> DatabaseArchive::UnmarkBlock(
+    std::uint64_t id) const {
+  auto status = co_await client_.Delete(MarkerKey(id));
+  co_return absl::IsNotFound(status) ? absl::OkStatus() : status;
+}
 bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
     std::uint64_t block_id) const {
-  auto id = layout_->ToRemote(block_id);
-  if (!id) co_return absl::DataLossError("unmapped retired block");
-  co_return co_await RetireBlock(client_, FragmentPrefix(*generation_, *id));
+  auto status =
+      co_await RetireBlock(client_, generation_->FragmentPrefix(block_id));
+  if (!status.ok()) co_return status;
+  co_return co_await UnmarkBlock(block_id);
 }
 bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
     std::uint64_t device_id, std::uint64_t offset,
@@ -30,9 +44,8 @@ bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
   co_return put.status();
 }
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
-  auto id = layout_->ToRemote(part.source_block_id_);
-  if (!id) co_return absl::DataLossError("unmapped flush block");
-  auto key = absl::StrCat(FragmentPrefix(*generation_, *id), part.offset_);
+  auto key = absl::StrCat(generation_->FragmentPrefix(part.source_block_id_),
+                          part.offset_);
   std::string body(reinterpret_cast<const char*>(part.header_.data()),
                    part.header_.size());
   body.append(reinterpret_cast<const char*>(part.data_.data()),
@@ -86,7 +99,9 @@ absl::Status DatabaseArchive::Prepare(const std::vector<std::string>& paths,
     status = net.Run(catalog.Publish(*current));
     if (!status.ok()) return status;
   }
-  layout_.emplace(*std::move(local));
+  auto run = GenerationId::Random();
+  if (!run.ok()) return run.status();
+  run_id_ = run->str();
   generation_.emplace(*std::move(current));
   return absl::OkStatus();
 }

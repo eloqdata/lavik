@@ -65,9 +65,8 @@ RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
 template <typename Client>
 RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
                                                const GenerationId& generation,
-                                               std::uint64_t remote_block_id)
-    : client_(client),
-      prefix_(absl::StrCat(generation.BlockPrefix(), remote_block_id, "_")) {}
+                                               std::uint64_t block_id)
+    : client_(client), prefix_(generation.FragmentPrefix(block_id)) {}
 
 template <typename Client>
 bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(

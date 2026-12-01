@@ -67,7 +67,17 @@ def server(binary, arguments, devices, env, directory):
 
 
 def exercise(
-    binary, provider, port, container, account, secret, devices, list_keys, remove, get
+    binary,
+    provider,
+    port,
+    container,
+    account,
+    secret,
+    devices,
+    list_keys,
+    remove,
+    get,
+    put,
 ):
     args = [
         f"--object-store={provider}",
@@ -106,15 +116,41 @@ def exercise(
         with server(binary, args, devices[:1], env, directory) as client:
             verify(client)
             assert command(client, "SET", "repair", "survives") == b"OK"
+
+            def repair_is_marked():
+                for mark in list_keys(prefix + "wal/"):
+                    device, slot = mark.rsplit("/", 2)[-2:]
+                    for fragment in list_keys(f"{prefix}{device}/{slot}_"):
+                        if b"survives" in get(fragment):
+                            assert get(mark) == b""
+                            return True
+                return False
+
+            wait_for(repair_is_marked, "active flush has no slot marker")
         # Recreate the observable state after local fdatasync and before PUT.
-        new = [k for k in set(list_keys(prefix)) - before if "/meta/" not in k]
+        new = [
+            k
+            for k in set(list_keys(prefix)) - before
+            if "/meta/" not in k and "/wal/" not in k
+        ]
         chain = next(k.rsplit("_", 1)[0] + "_" for k in new if b"survives" in get(k))
         missing = max(list_keys(chain), key=lambda k: int(k.rsplit("_", 1)[1]))
+        slot = missing.removeprefix(prefix).split("_")[0]
+        assert len(slot.split("/")) == 2
+        marker = prefix + "wal/00000000-0000-4000-8000-000000000001/" + slot
+        put(marker, b"")
+        # Deliberately malformed, unmarked fragment: ordinary reconciliation
+        # must never enumerate the generation-wide block prefix.
+        unmarked = prefix + "unmarked-canary"
+        put(unmarked, b"")
         remove(missing)
         with server(binary, args, devices[:1], env, directory) as client:
             verify(client)
             assert command(client, "GET", "repair") == b"survives"
             assert missing in list_keys(prefix)
+            assert not list_keys(marker)
+            assert list_keys(unmarked) == [unmarked]
+            remove(unmarked)
         assert get("CURRENT").decode() == current
     print(
         f"{provider}: server publication, restart and local flush reconciliation passed",

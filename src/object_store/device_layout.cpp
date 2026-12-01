@@ -12,7 +12,7 @@
 
 namespace lavik::object_store {
 namespace {
-constexpr std::string_view kFormat = "lavik-layout-v1\n";
+constexpr std::string_view kFormat = "lavik-device-slots-v1\n";
 
 template <typename T>
 bool Number(std::string_view text, T& value) {

@@ -47,10 +47,9 @@ template <typename Client>
 class RecordBlockObjects {
  public:
   RecordBlockObjects(const Client& client, std::uint64_t remote_block_id);
-  // Scopes reads and writes to blocks/<generation>/, preserving the original
-  // constructor for callers with existing unprefixed objects.
+  // Scopes a physical block to its persistent device and slot in a generation.
   RecordBlockObjects(const Client& client, const GenerationId& generation,
-                     std::uint64_t remote_block_id);
+                     std::uint64_t block_id);
   RecordBlockObjects(const RecordBlockObjects&) = delete;
   RecordBlockObjects& operator=(const RecordBlockObjects&) = delete;
 
