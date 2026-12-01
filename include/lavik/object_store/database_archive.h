@@ -8,8 +8,10 @@
 #include "lavik/storage/engine.h"
 
 namespace lavik::object_store {
-// Offline conversion to exclusively owned target raw devices. Publishes a new
-// generation after installation, then collects quiesced obsolete generations.
+// Restores CURRENT onto exclusively owned raw devices with exactly one of
+// the two restore flags enabled. Local restore preserves
+// physical slots and only reads the archive. Conversion publishes the rebuilt
+// layout in a new generation and collects obsolete generations.
 absl::Status RestoreDatabase(const ArchiveOptions&,
                              const std::vector<std::string>& paths,
                              unsigned workers);

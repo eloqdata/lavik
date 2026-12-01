@@ -5,6 +5,7 @@
 #include <queue>
 
 #include "../storage/engine/archive_state.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "lavik/fault_injection.h"
 #include "raw_archive.h"
@@ -185,9 +186,9 @@ absl::Status Translate(ExtentRef& ref, const Plan& plan,
   return absl::OkStatus();
 }
 
-absl::Status RewriteRecords(const BlockHeader& h, std::string& bytes,
-                            const Plan& plan, std::uint64_t target_block) {
-  auto data = std::as_writable_bytes(std::span(bytes));
+template <typename Byte, typename Visit>
+absl::Status VisitRecords(const BlockHeader& h, std::span<Byte> data,
+                          Visit visit_external) {
   unsigned count = 0;
   for (std::uint32_t at = 0; at < data.size();) {
     if (data.size() - at < sizeof(std::uint64_t))
@@ -217,16 +218,9 @@ absl::Status RewriteRecords(const BlockHeader& h, std::string& bytes,
                              (record.value_type_ == ValueType::kString &&
                               !record.grouped_ && !record.auxiliary_group_));
       if (!refs.ok()) return refs.status();
-      auto relocated = **refs;
-      for (auto& ref : relocated) {
-        auto status = Translate(ref, plan, target_block);
-        if (!status.ok()) return status;
-      }
-      auto encoded = EncodeManifest(relocated);
-      if (encoded.size() != payload.size())
-        return absl::DataLossError("relocated manifest changed size");
-      std::memcpy(payload.data(), encoded.data(), encoded.size());
-      RefreshRecordChecksums(record, tail.first(record.header_bytes_), payload);
+      auto status = visit_external(record, tail.first(record.header_bytes_),
+                                   payload, **refs);
+      if (!status.ok()) return status;
     }
     at += record.total_disk_bytes_;
     ++count;
@@ -252,7 +246,22 @@ absl::StatusOr<RecordBlockImage> RewriteImage(
     header.extent_payload_checksum_ = Crc32c(std::as_bytes(std::span(bytes)));
     target_root->manifest_.payload_checksum_ = header.extent_payload_checksum_;
   } else if (IsRecordFlushKind(header.kind_)) {
-    auto status = RewriteRecords(header, bytes, plan, target_block);
+    auto status = VisitRecords(
+        header, std::as_writable_bytes(std::span(bytes)),
+        [&](RecordHeader& record, std::span<std::byte> encoded_header,
+            std::span<std::byte> payload,
+            std::vector<ExtentRef> relocated) -> absl::Status {
+          for (auto& ref : relocated) {
+            auto status = Translate(ref, plan, target_block);
+            if (!status.ok()) return status;
+          }
+          auto encoded = EncodeManifest(relocated);
+          if (encoded.size() != payload.size())
+            return absl::DataLossError("relocated manifest changed size");
+          std::memcpy(payload.data(), encoded.data(), encoded.size());
+          RefreshRecordChecksums(record, encoded_header, payload);
+          return absl::OkStatus();
+        });
     if (!status.ok()) return status;
   }
   std::array<std::byte, kBlockHeaderSlotBytes> encoded;
@@ -281,19 +290,24 @@ absl::Status StageBlock(const RecordBlockImage& image, const RawDisk& disk,
   return WriteExactlyAt(disk.path, headers, base, true);
 }
 
-absl::Status WriteFixed(const RawSet& disks, const SourceMetadata& metadata,
-                        const std::optional<SystemStateRoot>& root,
-                        const Plan& plan) {
-  std::map<std::uint64_t, std::vector<std::byte>> bitmaps;
+using Bitmaps = std::map<std::uint64_t, std::vector<std::byte>>;
+Bitmaps EmptyBitmaps(const RawSet& disks) {
+  Bitmaps bitmaps;
   for (const auto& disk : disks)
     bitmaps[disk.label.device_id_].resize(
         ScanBitmapBytes(disk.label.capacity_blocks_));
-  for (const auto& [source, placement] : plan) {
-    const auto slot = LocalBlockId(placement.target_block);
-    bitmaps.at(DeviceIdForBlock(placement.target_block))[slot / 8] |=
-        std::byte(1u << (slot % 8));
-  }
+  return bitmaps;
+}
+void MarkAllocated(Bitmaps& bitmaps, std::uint64_t block) {
+  const auto slot = LocalBlockId(block);
+  bitmaps.at(DeviceIdForBlock(block))[slot / 8] |= std::byte(1u << (slot % 8));
+}
+
+absl::Status WriteFixed(const RawSet& disks, const SourceMetadata& metadata,
+                        const std::optional<SystemStateRoot>& root,
+                        const Bitmaps& bitmaps) {
   Page page{}, zero{};
+  const std::array<std::byte, 2 * kDirectIoAlignment> empty_pair{};
   for (const auto& disk : disks) {
     const auto bitmap = std::span(bitmaps.at(disk.label.device_id_));
     for (std::size_t i = 0;
@@ -309,6 +323,15 @@ absl::Status WriteFixed(const RawSet& disks, const SourceMetadata& metadata,
       status = WriteExactlyAt(
           disk.path, zero,
           MetadataPageSlotOffset(kScanBitmapMetadataOffset, i, 1), true);
+      if (!status.ok()) return status;
+      // The rebuilt scan bitmap is authoritative. A reused disk can still
+      // carry valid checkpoint discovery pages describing its previous image.
+      status = WriteExactlyAt(
+          disk.path, empty_pair,
+          MetadataPageSlotOffset(
+              CheckpointBitmapMetadataOffset(disk.label.capacity_blocks_), i,
+              0),
+          true);
       if (!status.ok()) return status;
     }
     for (std::size_t i = 0; i < kEpochMetadataPageCount; ++i) {
@@ -415,11 +438,194 @@ absl::StatusOr<RawSet> PrepareTargets(const std::vector<std::string>& paths,
   }
   return ReadRawSet(paths);
 }
+// Existing labels determine device IDs even when paths are reordered. Assign
+// blank replacements only after reserving all surviving members' IDs.
+struct LocalTargets {
+  RawSet disks;  // Indexed by the native, dense device ID.
+  std::vector<bool> blank;
+};
+
+absl::StatusOr<LocalTargets> MatchLocalTargets(
+    const std::vector<std::string>& paths, const DeviceLayout& layout,
+    std::string_view identity) {
+  std::uint64_t set_id;
+  if (!absl::SimpleAtoi(identity, &set_id) || !set_id ||
+      absl::StrCat(set_id) != identity)
+    return absl::DataLossError("invalid archived storage-set ID");
+  const auto members = layout.devices();
+  if (paths.size() != members.size())
+    return absl::InvalidArgumentError(
+        "local restore requires the published device count");
+  LocalTargets targets{RawSet(members.size()),
+                       std::vector<bool>(members.size())};
+  for (std::size_t i = 0; i < members.size(); ++i) {
+    if (members[i].device_id != i)
+      return absl::DataLossError("invalid native device IDs in archive layout");
+    targets.disks[i].label = DeviceLabel{
+        .storage_set_id_ = set_id,
+        .device_id_ = i,
+        .capacity_blocks_ = members[i].capacity_blocks,
+        .device_count_ = static_cast<std::uint32_t>(members.size())};
+  }
+  std::set<dev_t> seen;
+  std::vector<std::pair<std::string, std::uint64_t>> blanks;
+  for (const auto& path : paths) {
+    auto info = ProbeBlockDevice(path);
+    if (!info.ok()) return info.status();
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0)
+      return absl::InternalError("cannot stat restore disk: " + path);
+    if (!seen.insert(st.st_rdev).second)
+      return absl::InvalidArgumentError("duplicate local restore device: " +
+                                        path);
+    const auto capacity = info->size_bytes_ / kStorageBlockBytes;
+    Page page;
+    auto status = ReadExactlyAt(path, page, kDeviceLabelOffset);
+    if (!status.ok()) return status;
+    if (IsZero(page)) {
+      blanks.emplace_back(path, capacity);
+      continue;
+    }
+    DeviceLabel label;
+    if (!DecodeDeviceLabel(page, &label) ||
+        label.version_ != kStorageFormatVersion ||
+        label.storage_set_id_ != set_id ||
+        label.device_count_ != members.size() ||
+        label.device_id_ >= members.size() ||
+        capacity < label.capacity_blocks_ ||
+        label.capacity_blocks_ != members[label.device_id_].capacity_blocks ||
+        !targets.disks[label.device_id_].path.empty())
+      return absl::FailedPreconditionError(
+          "local restore target label differs from the archive: " + path);
+    targets.disks[label.device_id_].path = path;
+  }
+  for (const auto& [path, capacity] : blanks) {
+    auto disk = std::ranges::find_if(targets.disks, [&](const RawDisk& d) {
+      return d.path.empty() && d.label.capacity_blocks_ == capacity;
+    });
+    if (disk == targets.disks.end())
+      return absl::InvalidArgumentError(
+          "local restore requires matching disk capacities: " + path);
+    disk->path = path;
+    targets.blank[disk->label.device_id_] = true;
+  }
+  return targets;
+}
+
+absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
+                          const GenerationId& source,
+                          const DeviceLayout& layout,
+                          const std::vector<std::string>& paths,
+                          std::string_view identity, std::string_view weights) {
+  auto targets = MatchLocalTargets(paths, layout, identity);
+  if (!targets.ok()) return targets.status();
+  const auto& disks = targets->disks;
+  if (!weights.empty()) {
+    auto requested = MakeLayout(disks, weights);
+    if (!requested.ok()) return requested.status();
+    if (!CompatibleLayout(*requested, layout, true))
+      return absl::InvalidArgumentError(
+          "use --object-restore-and-publish to change published weights");
+  }
+  auto meta = ReadSourceMetadata(net, client, source, layout);
+  if (!meta.ok()) return meta.status();
+  auto blocks = RemoteBlocks(net, client, source, layout);
+  if (!blocks.ok()) return blocks.status();
+
+  if (meta->root) {
+    auto pos = blocks->find(meta->root->manifest_.block_id_);
+    if (pos == blocks->end() || !pos->second)
+      return absl::DataLossError("archived system manifest is missing");
+  }
+  // Never interpret leftover metadata on a zero-label replacement as part
+  // of the archive. All labeled targets have passed preflight at this point.
+  std::vector<std::byte> scratch;
+  for (const auto& disk : disks) {
+    if (!targets->blank[disk.label.device_id_]) continue;
+    scratch.resize(1024 * 1024);
+    auto status = ResetStorageMetadata(disk.path, disk.label.capacity_blocks_,
+                                       {scratch.data(), scratch.size()});
+    if (!status.ok()) return status;
+  }
+  const auto& anchor = disks.front();
+  auto state = ReadArchiveState(anchor.path, anchor.label);
+  if (!state.ok()) return state.status();
+  auto status = WriteArchiveState(anchor.path, anchor.label, *state,
+                                  ArchivePhase::kLocalRestore, source.str());
+  if (!status.ok()) return status;
+  // Persist the anchor label first so every subsequent partially installed
+  // image is fenced, including when replacement disks adopt the source ID.
+  for (const auto& disk : disks) {
+    if (!targets->blank[disk.label.device_id_]) continue;
+    status = WriteDeviceLabel(disk.path, disk.label);
+    if (!status.ok()) return status;
+  }
+  auto bitmaps = EmptyBitmaps(disks);
+  std::vector<ExtentRef> catalog_extents;
+  for (const auto& [block, has_first] : *blocks) {
+    if (!has_first) continue;
+    RecordBlockObjects<ArchiveClient> reader(client, source, block);
+    auto image = net.Run(reader.Download());
+    if (!image.ok()) return image.status();
+    BlockHeader header;
+    if (!DecodeBlockHeader(image->encoded_header(), &header))
+      return absl::DataLossError("invalid restored block header");
+    if (meta->root && block == meta->root->manifest_.block_id_) {
+      if (!MatchesSystemExtent(header, meta->root->manifest_, 0))
+        return absl::DataLossError("invalid archived system manifest extent");
+      auto refs = StorageEngine::SystemCatalogExtents(image->data(),
+                                                      meta->root->generation_);
+      if (!refs.ok()) return refs.status();
+      catalog_extents = *std::move(refs);
+    } else if (IsRecordFlushKind(header.kind_)) {
+      status = VisitRecords(header, std::as_bytes(std::span(image->data())),
+                            [](const auto&...) { return absl::OkStatus(); });
+      if (!status.ok()) return status;
+    }
+    status = StageBlock(*image, disks[DeviceIdForBlock(block)], block);
+    if (!status.ok()) return status;
+    MarkAllocated(bitmaps, block);
+    LAVIK_MAYBE_CRASH_AT("object-restore-block-installed");
+  }
+  // Catalog extents can precede their manifest in device order. Check the
+  // staged headers after the single download pass. The remote first-fragment
+  // check excludes stale headers left in free slots on a reused disk.
+  for (std::size_t i = 0; i < catalog_extents.size(); ++i) {
+    const auto& ref = catalog_extents[i];
+    auto pos = blocks->find(ref.block_id_);
+    if (pos == blocks->end() || !pos->second)
+      return absl::DataLossError("archived system catalog extent is missing");
+    std::array<std::byte, kBlockHeaderBytes> pages;
+    status = ReadExactlyAt(disks[DeviceIdForBlock(ref.block_id_)].path, pages,
+                           LocalBlockOffset(LocalBlockId(ref.block_id_)));
+    if (!status.ok()) return status;
+    BlockHeader header;
+    if (!DecodeBlockHeaderPages(pages, &header) ||
+        !MatchesSystemExtent(header, ref, i))
+      return absl::DataLossError("invalid archived system catalog extent");
+  }
+  status = WriteFixed(disks, *meta, meta->root, bitmaps);
+  if (!status.ok()) return status;
+  GenerationCatalog<ArchiveClient> catalog(client);
+  auto current = net.Run(catalog.Current());
+  if (!current.ok()) return current.status();
+  if (*current != source)
+    return absl::AbortedError(
+        "CURRENT changed during local restore; rerun local restore");
+  state = ReadArchiveState(anchor.path, anchor.label);
+  if (!state.ok()) return state.status();
+  return WriteArchiveState(anchor.path, anchor.label, *state,
+                           ArchivePhase::kBound, source.str());
+}
 }  // namespace
 
 absl::Status RestoreDatabase(const ArchiveOptions& options,
                              const std::vector<std::string>& paths,
                              unsigned workers) {
+  if (options.restore_local == options.restore_and_publish)
+    return absl::InvalidArgumentError(
+        "specify exactly one of --object-restore-local and "
+        "--object-restore-and-publish");
   auto provider = ArchiveClient::Open(options);
   if (!provider.ok()) return provider.status();
   auto& client = *provider;
@@ -435,6 +641,10 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   auto source_identity = net.Run(
       client.Get(absl::StrCat(source->BlockPrefix(), "meta/storage-set")));
   if (!source_identity.ok()) return source_identity.status();
+  if (options.restore_local)
+    return RestoreLocal(net, client, *source, *source_layout, paths,
+                        *source_identity, options.weights);
+
   auto targets = PrepareTargets(paths, workers, *source_identity);
   if (!targets.ok()) return targets.status();
   const auto identity = SetIdentity(*targets);
@@ -443,6 +653,9 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   const auto& anchor = ArchiveAnchor(*targets);
   auto state = ReadArchiveState(anchor.path, anchor.label);
   if (!state.ok()) return state.status();
+  if (state->stamp.phase == ArchivePhase::kLocalRestore)
+    return absl::FailedPreconditionError(
+        "incomplete local restore; rerun --object-restore-local");
   const bool interrupted = state->stamp.phase == ArchivePhase::kRestoring;
   std::string saved_id(state->stamp.generation.begin(),
                        state->stamp.generation.end());
@@ -521,6 +734,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   status = WriteArchiveState(anchor.path, anchor.label, *state,
                              ArchivePhase::kRestoring, target->str());
   if (!status.ok()) return status;
+  auto bitmaps = EmptyBitmaps(*targets);
   for (const auto& [old, where] : *plan) {
     RecordBlockObjects<ArchiveClient> reader(client, *source, old);
     auto image = net.Run(reader.Download());
@@ -534,6 +748,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     });
     if (dev == targets->end())
       return absl::DataLossError("unmapped target device");
+    MarkAllocated(bitmaps, where.target_block);
     status = StageBlock(*changed, *dev, where.target_block);
     if (!status.ok()) return status;
     std::string body(
@@ -547,7 +762,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     if (!put.ok()) return put.status();
     LAVIK_MAYBE_CRASH_AT("object-restore-block-installed");
   }
-  status = WriteFixed(*targets, *meta, root, *plan);
+  status = WriteFixed(*targets, *meta, root, bitmaps);
   if (!status.ok()) return status;
   status = PublishRawMetadata(net, client, *target, *targets, true);
   if (!status.ok()) return status;

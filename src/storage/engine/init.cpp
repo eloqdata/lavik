@@ -244,6 +244,8 @@ SelectCommonSystemStateRoot(const std::vector<std::string>& paths,
   return selected;
 }
 
+}  // namespace
+
 absl::Status ResetStorageMetadata(const std::string& path,
                                   std::uint64_t capacity_blocks,
                                   FixedBuffer write_buffer) {
@@ -292,6 +294,7 @@ absl::Status ResetStorageMetadata(const std::string& path,
   return status;
 }
 
+namespace {
 absl::Status InitializeAddedDeviceMetadata(
     const std::string& path, std::uint64_t capacity_blocks,
     const std::vector<std::uint64_t>& epoch_values,
@@ -465,10 +468,15 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         auto state =
             ReadArchiveState(options_.data_files_[i], disk, startup_read);
         if (!state.ok()) return state.status();
-        if (state->stamp.phase == ArchivePhase::kRestoring ||
-            state->stamp.phase == ArchivePhase::kUnknown)
+        if (state->stamp.phase == ArchivePhase::kLocalRestore)
           return absl::FailedPreconditionError(
-              "incomplete object restore; rerun --object-restore");
+              "incomplete local restore; rerun --object-restore-local");
+        if (state->stamp.phase == ArchivePhase::kUnknown)
+          return absl::FailedPreconditionError(
+              "unreadable archive state; rerun the intended offline restore");
+        if (state->stamp.phase == ArchivePhase::kRestoring)
+          return absl::FailedPreconditionError(
+              "incomplete object restore; rerun --object-restore-and-publish");
         if (!options_.archive_ && state->stamp.phase == ArchivePhase::kBound) {
           // Both native backends can write without recording remote WAL
           // markers. Persist this before admitting any such writes.

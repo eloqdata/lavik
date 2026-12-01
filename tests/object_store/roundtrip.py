@@ -168,7 +168,7 @@ def rustfs(binary, mode):
                 ]
 
             with raw_test_devices(
-                512, (80, 256, 512) if mode == "restore" else ()
+                512, (80, 256, 512, 512) if mode == "restore" else ()
             ) as devices:
                 exercise(
                     binary,
@@ -212,7 +212,7 @@ def azurite(binary, mode):
             from server_probe import exercise
 
             with raw_test_devices(
-                512, (80, 256, 512) if mode == "restore" else ()
+                512, (80, 256, 512, 512) if mode == "restore" else ()
             ) as devices:
                 exercise(
                     binary,

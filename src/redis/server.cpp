@@ -2269,7 +2269,8 @@ int RunServer(ServerOptions options) {
     spdlog::error("CPU placement failed: {}", cpu_ids.status().message());
     return 1;
   }
-  if (options.object_store_.restore) {
+  if (options.object_store_.restore_local ||
+      options.object_store_.restore_and_publish) {
     if (options.storage_backend_ != "uring") {
       spdlog::error("object restore requires raw io_uring devices");
       return 1;

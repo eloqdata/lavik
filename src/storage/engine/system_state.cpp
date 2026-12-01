@@ -351,6 +351,16 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
   return state;
 }
 
+absl::StatusOr<std::vector<ExtentRef>> StorageEngine::SystemCatalogExtents(
+    std::string_view bytes, std::uint64_t generation) {
+  auto state = Impl::DecodeSystemStateManifest(bytes);
+  if (!state.ok()) return state.status();
+  if (state->generation_ != generation)
+    return absl::DataLossError("system-state root and manifest disagree");
+  if (state->catalog_extents_) return *state->catalog_extents_;
+  return std::vector<ExtentRef>{};
+}
+
 absl::StatusOr<std::string> StorageEngine::RelocateSystemManifest(
     std::string_view bytes,
     const std::function<absl::Status(ExtentRef&)>& relocate) {
@@ -454,12 +464,7 @@ absl::Status StorageEngine::Impl::LoadSystemState(FixedBuffer read_buffer) {
     if (!DecodeBlockHeaderPages(std::span<const std::byte, kBlockHeaderBytes>(
                                     bytes.data(), kBlockHeaderBytes),
                                 &header) ||
-        header.kind_ != BlockKind::kPayloadExtent ||
-        header.extent_no_crc_ != 0 ||
-        header.allocation_epoch_ != ref.allocation_epoch_ ||
-        header.extent_index_ != expected_index ||
-        header.extent_payload_bytes_ != ref.payload_bytes_ ||
-        header.extent_payload_checksum_ != ref.payload_checksum_) {
+        !MatchesSystemExtent(header, ref, expected_index)) {
       return absl::InternalError(
           "system-state extent does not match its durable reference");
     }

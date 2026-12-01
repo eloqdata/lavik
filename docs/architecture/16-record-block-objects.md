@@ -104,17 +104,25 @@ registration. The registration makes interrupted collection discoverable on
 restart. Collection requires a valid, registered `CURRENT`; abandoned initial
 conversions can be collected after the first successful publication.
 
-Offline database restore reads the published layout, epochs and highest common
-system-state root. It discovers blocks by their first fragment and builds the
-target scan bitmaps from the placement plan. It assigns those blocks to
-available physical slots in target weight order. Restore rewrites physical extent references
-in records and the Function catalog manifest, recomputes their checksums, and
+Local restore and layout conversion are mutually exclusive offline operations.
+Each exits before the server starts accepting requests. Both read the published
+layout, epochs and highest common system-state root. Both discover blocks by their first
+fragment and build the target scan bitmaps from the installed blocks. Local restore adopts the archive's
+storage-set identity on matching blank disks and installs each block in its
+original device and slot. It preserves extent references and reads CURRENT
+again before releasing the local restore marker. Even a matching CURRENT
+cannot prove completion of a local restore because this path only reads the
+archive. Native startup rejects that marker until a local restore finishes.
+
+Layout conversion assigns the archived blocks to available physical slots
+in target weight order. It rewrites physical extent references in records and
+the Function catalog manifest, recomputes their checksums, and
 preserves transaction IDs and commit decisions. The target starts with a cold
 scan. Checkpoint indexes describe positions in the old storage set and are
 discarded. A conversion keeps placement metadata in memory and processes one
 block image at a time.
 
-Before overwriting target data, the converter records the candidate UUID and
+Before overwriting target data, the layout converter records the candidate UUID and
 a restoring flag on the lowest-ID target disk. Native startup rejects that
 set. A retry reads CURRENT again and stages all blocks into a fresh candidate.
 After staging it writes the target scan bitmaps, epochs and system root.

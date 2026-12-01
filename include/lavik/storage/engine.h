@@ -1449,6 +1449,10 @@ class StorageEngine {
   // per-worker state. It does not create, extend, truncate, or preallocate a
   // configured file; the parallel data-block scan begins in InitializeWorker.
   absl::Status Prepare(unsigned worker_count);
+  // Decodes the system manifest for physical restore, verifying its root
+  // generation and returning the catalog extents in durable order.
+  static absl::StatusOr<std::vector<ExtentRef>> SystemCatalogExtents(
+      std::string_view bytes, std::uint64_t generation);
   // Offline relayout reuses the native system manifest codec to translate
   // catalog extent addresses while preserving replication and catalog state.
   static absl::StatusOr<std::string> RelocateSystemManifest(

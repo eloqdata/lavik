@@ -106,7 +106,7 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
       // CURRENT can only name this candidate after all target data is durable.
       if (!matches)
         return absl::FailedPreconditionError(
-            "incomplete object restore; rerun --object-restore");
+            "incomplete object restore; rerun --object-restore-and-publish");
       status = WriteArchiveState(anchor.path, anchor.label, *state,
                                  ArchivePhase::kBound, current->str());
       if (!status.ok()) return status;
