@@ -409,6 +409,18 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     LatchRuntimeFailure();
     co_return persisted;
   }
+  if (options_.retire_remote_block_) {
+    // Keep these slots out of the live free pool until deletion completes.
+    // A restart sees the cleared bits even if the callback never finished.
+    for (auto id : block_ids) {
+      auto removed = co_await options_.retire_remote_block_(id);
+      if (!removed.ok()) {
+        allocator.failed_ = removed;
+        LatchRuntimeFailure();
+        co_return removed;
+      }
+    }
+  }
   allocator.cold_free_.insert(allocator.cold_free_.end(), block_ids.begin(),
                               block_ids.end());
   co_return absl::OkStatus();
@@ -547,6 +559,12 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValueOnDeviceLocal(
                                          store.files_[device.file_index_]);
   };
   absl::Status synced = co_await sync();
+  if (synced.ok() && options_.device_page_flush_) {
+    synced = co_await options_.device_page_flush_(
+        device.id_,
+        MetadataPageSlotOffset(kEpochMetadataOffset, page_index, next_slot),
+        output);
+  }
   if (!synced.ok()) {
     epoch_metadata_failed_.store(true, std::memory_order_release);
     LatchRuntimeFailure();
@@ -607,14 +625,20 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
       dirty_pages[byte_offset / kMetadataPagePayloadBytes] = true;
     }
   }
-  if (std::none_of(dirty_pages.begin(), dirty_pages.end(),
-                   [](bool dirty) { return dirty; })) {
+  const std::size_t dirty_count =
+      std::count(dirty_pages.begin(), dirty_pages.end(), true);
+  if (dirty_count == 0) {
     co_return absl::OkStatus();
   }
 
   WorkerStore& store = *stores_[allocator.owner_];
   FixedBuffer buffer = allocator.metadata_write_buffer_;
   buffer.size_ = kDirectIoAlignment;
+  // All writes share one registered buffer. The allocator lock keeps the last
+  // encoded page there through fdatasync and publication; save only pages that
+  // the next write will overwrite.
+  std::vector<std::array<std::byte, kDirectIoAlignment>> earlier_pages;
+  if (options_.device_page_flush_) earlier_pages.reserve(dirty_count - 1);
   std::vector<MetadataPageState> next_states = allocator.epoch_pages_;
   const StorageDevice& device = devices_[device_index];
   LAVIK_FAULT_INJECT(if (!mutation.started_) {
@@ -670,6 +694,8 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
                          "short write of device epoch metadata batch")
           : written.status();
     }
+    if (options_.device_page_flush_ && earlier_pages.size() < dirty_count - 1)
+      std::ranges::copy(output, earlier_pages.emplace_back().begin());
     next_states[page_index] = MetadataPageState{
         .generation_ = next_generation,
         .active_slot_ = next_slot,
@@ -699,6 +725,7 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
         "LAVIK_FLUSH_AFTER_EPOCH_SYNC_HOLD_FILE");
     if (!paused.ok()) co_return paused;
   });
+  auto saved = earlier_pages.cbegin();
   for (std::size_t page_index = 0; page_index < dirty_pages.size();
        ++page_index) {
     if (!dirty_pages[page_index]) continue;
@@ -706,6 +733,21 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
     const std::size_t page_byte_offset = page_index * kMetadataPagePayloadBytes;
     const std::size_t payload_bytes = std::min(
         kMetadataPagePayloadBytes, kEpochMetadataBytes - page_byte_offset);
+    if (options_.device_page_flush_) {
+      const auto state = next_states[page_index];
+      std::span<const std::byte> page(buffer.data_, kDirectIoAlignment);
+      if (saved != earlier_pages.cend()) page = *saved++;
+      auto published = co_await options_.device_page_flush_(
+          device.id_,
+          MetadataPageSlotOffset(kEpochMetadataOffset, page_index,
+                                 state.active_slot_),
+          page);
+      if (!published.ok()) {
+        epoch_metadata_failed_.store(true, std::memory_order_release);
+        LatchRuntimeFailure();
+        co_return published;
+      }
+    }
     const std::size_t first_value = page_byte_offset / sizeof(std::uint64_t);
     const std::size_t value_count = payload_bytes / sizeof(std::uint64_t);
     for (std::size_t i = 0; i < value_count; ++i) {

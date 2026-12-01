@@ -548,12 +548,14 @@ Task<absl::Status> StorageEngine::Impl::WriteSystemStateRootOnDeviceLocal(
   UnlockGuard buffer_unlock(&allocator.mutex_, store.worker_);
   FixedBuffer buffer = allocator.metadata_write_buffer_;
   buffer.size_ = kDirectIoAlignment;
+  std::span<std::byte, kDirectIoAlignment> page(buffer.data_,
+                                                kDirectIoAlignment);
+  const auto offset =
+      MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, target_slot);
   std::array<std::byte, sizeof(SystemStateRoot)> payload{};
   EncodeSystemStateRoot(root, payload);
   EncodeMetadataPage(MetadataPageKind::kSystemState, 0, root.generation_,
-                     payload,
-                     std::span<std::byte, kDirectIoAlignment>(
-                         buffer.data_, kDirectIoAlignment));
+                     payload, page);
   const StorageDevice& device = devices_[device_index];
   // The allocator lock and hop to this device's owner may suspend. This is
   // the first irreversible root write, not the earlier extent preparation.
@@ -566,18 +568,20 @@ Task<absl::Status> StorageEngine::Impl::WriteSystemStateRootOnDeviceLocal(
     root_write_started = true;
   }
   auto written = co_await WriteStorageBuffer(
-      *store.worker_, store.files_[device.file_index_],
-      std::span<const std::byte>(buffer.data_, kDirectIoAlignment),
-      store.buffers_.workspace_registered(buffer), buffer,
-      MetadataPageSlotOffset(kSystemStateMetadataOffset, 0, target_slot));
-  // Completion ends the DMA borrow. system_state_mutex_ still serializes root
-  // commits, so allocation can use the workspace while this root is synced.
-  buffer_unlock.Unlock();
+      *store.worker_, store.files_[device.file_index_], page,
+      store.buffers_.workspace_registered(buffer), buffer, offset);
   if (!written.ok() || *written != kDirectIoAlignment) {
     co_return written.ok()
         ? absl::InternalError("short system-state root write")
         : written.status();
   }
+  // The allocator may overwrite its workspace as soon as we unlock. Keep the
+  // exact on-disk bytes for the callback without holding the lock across sync
+  // or PUT.
+  std::array<std::byte, kDirectIoAlignment> archive_page;
+  if (options_.device_page_flush_)
+    std::ranges::copy(page, archive_page.begin());
+  buffer_unlock.Unlock();
   LAVIK_FAULT_INJECT(if (device_index == 0) {
     auto paused = co_await fault_injection::PauseWhileFileExists(
         "LAVIK_FUNCTION_CATALOG_AFTER_ROOT_WRITE_HOLD_FILE");
@@ -588,8 +592,11 @@ Task<absl::Status> StorageEngine::Impl::WriteSystemStateRootOnDeviceLocal(
           "injected system-state root sync failure");
     }
   });
-  co_return co_await bycorf::Fdatasync(*store.worker_,
-                                       store.files_[device.file_index_]);
+  auto synced = co_await bycorf::Fdatasync(*store.worker_,
+                                           store.files_[device.file_index_]);
+  if (!synced.ok() || !options_.device_page_flush_) co_return synced;
+  co_return co_await options_.device_page_flush_(device.id_, offset,
+                                                 archive_page);
 }
 
 Task<absl::Status> StorageEngine::Impl::CommitSystemState(
