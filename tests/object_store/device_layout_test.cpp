@@ -61,7 +61,7 @@ TEST(DeviceLayout, AllPositionsSurviveEncodingAndRepartition) {
   auto loaded = DeviceLayout::Decode(target->Encode());
   ASSERT_TRUE(loaded.ok());
   EXPECT_EQ(loaded->Encode(), target->Encode());
-  const unsigned first_two_rounds[] = {7, 8, 7, 9, 7, 7, 8, 7, 9, 7};
+  const unsigned first_two_rounds[] = {7, 7, 7, 8, 9, 7, 7, 7, 8, 9};
   for (unsigned i = 0; i < source->size(); ++i) {
     auto id = source->ToRemote(MakeBlockId(3, i + 1));
     ASSERT_TRUE(id);
@@ -83,23 +83,22 @@ TEST(DeviceLayout, PartialRoundsSparseIdsAndLargeRelativelyPrimeWeights) {
         auto layout = DeviceLayout::Create(disks);
         ASSERT_TRUE(layout.ok());
         std::set<std::uint64_t> seen;
-        std::vector<std::vector<std::uint64_t>> per_disk;
         std::ranges::sort(disks, {}, &LayoutDevice::device_id);
-        for (auto d : disks) {
-          auto& ids = per_disk.emplace_back();
-          for (unsigned slot = DataBlockBegin(d.capacity_blocks);
-               slot < d.capacity_blocks; ++slot) {
+        for (std::size_t i = 0; i < disks.size(); ++i) {
+          const auto& d = disks[i];
+          const auto first = DataBlockBegin(d.capacity_blocks);
+          std::optional<std::uint64_t> previous;
+          for (unsigned slot = first; slot < d.capacity_blocks; ++slot) {
             auto physical = MakeBlockId(d.device_id, slot);
             auto id = layout->ToRemote(physical);
             ASSERT_TRUE(id);
             ASSERT_TRUE(seen.insert(*id).second);
-            ids.push_back(*id);
+            if (previous) EXPECT_LT(*previous, *id);
+            previous = *id;
+            EXPECT_EQ(layout->NthRemoteId(i, slot - first), id);
             EXPECT_EQ(layout->ToLocal(*id), physical);
           }
-          std::ranges::sort(ids);
-          for (std::size_t n = 0; n < ids.size(); ++n)
-            EXPECT_EQ(layout->NthRemoteId(per_disk.size() - 1, n), ids[n]);
-          EXPECT_FALSE(layout->NthRemoteId(per_disk.size() - 1, ids.size()));
+          EXPECT_FALSE(layout->NthRemoteId(i, d.capacity_blocks - first));
         }
         EXPECT_EQ(seen.size(), layout->size());
       }
@@ -112,9 +111,9 @@ TEST(DeviceLayout, ShortDiskLeavesItsTurnsUnused) {
   auto short_b = DeviceLayout::Create({{0, 16, 3}, {1, 2}, {2, 16}});
   ASSERT_TRUE(full.ok());
   ASSERT_TRUE(short_b.ok());
-  // ID 6 would address B1; B only has B0. A4 and C1 keep IDs 7 and 8.
-  EXPECT_FALSE(short_b->ToLocal(6));
-  for (auto id : {7u, 8u, 12u, 13u}) {
+  // B only has B0. Its second-round ID 8 is a hole; A4 and C1 keep IDs 6 and 9.
+  EXPECT_FALSE(short_b->ToLocal(8));
+  for (auto id : {6u, 9u, 11u, 14u}) {
     auto physical = full->ToLocal(id);
     ASSERT_TRUE(physical);
     EXPECT_EQ(short_b->ToRemote(*physical), id);
@@ -149,12 +148,12 @@ TEST(DeviceLayout, V1MapsWeightedSlotsInBothDirections) {
   ASSERT_TRUE(layout.ok());
   EXPECT_EQ(layout->Encode(), encoded);
   // Each device reserves physical slot zero. The first two rounds address
-  // A0 B0 A1 C0 A2, then A3 B1 A4 C1 A5, in data-slot coordinates.
-  const std::uint64_t blocks[] = {MakeBlockId(7, 1), MakeBlockId(8, 1),
-                                  MakeBlockId(7, 2), MakeBlockId(9, 1),
-                                  MakeBlockId(7, 3), MakeBlockId(7, 4),
-                                  MakeBlockId(8, 2), MakeBlockId(7, 5),
-                                  MakeBlockId(9, 2), MakeBlockId(7, 6)};
+  // A0 A1 A2 B0 C0, then A3 A4 A5 B1 C1, in data-slot coordinates.
+  const std::uint64_t blocks[] = {MakeBlockId(7, 1), MakeBlockId(7, 2),
+                                  MakeBlockId(7, 3), MakeBlockId(8, 1),
+                                  MakeBlockId(9, 1), MakeBlockId(7, 4),
+                                  MakeBlockId(7, 5), MakeBlockId(7, 6),
+                                  MakeBlockId(8, 2), MakeBlockId(9, 2)};
   for (std::size_t id = 0; id < std::size(blocks); ++id) {
     EXPECT_EQ(layout->ToLocal(id), blocks[id]);
     EXPECT_EQ(layout->ToRemote(blocks[id]), id);
