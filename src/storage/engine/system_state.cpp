@@ -22,6 +22,7 @@
 
 #include "impl.h"
 #include "lavik/fault_pause.h"
+#include "lavik/object_store/database_archive.h"
 
 namespace lavik::storage {
 namespace {
@@ -579,8 +580,7 @@ Task<absl::Status> StorageEngine::Impl::WriteSystemStateRootOnDeviceLocal(
   // exact on-disk bytes for the callback without holding the lock across sync
   // or PUT.
   std::array<std::byte, kDirectIoAlignment> archive_page;
-  if (options_.device_page_flush_)
-    std::ranges::copy(page, archive_page.begin());
+  if (options_.archive_) std::ranges::copy(page, archive_page.begin());
   buffer_unlock.Unlock();
   LAVIK_FAULT_INJECT(if (device_index == 0) {
     auto paused = co_await fault_injection::PauseWhileFileExists(
@@ -594,9 +594,9 @@ Task<absl::Status> StorageEngine::Impl::WriteSystemStateRootOnDeviceLocal(
   });
   auto synced = co_await bycorf::Fdatasync(*store.worker_,
                                            store.files_[device.file_index_]);
-  if (!synced.ok() || !options_.device_page_flush_) co_return synced;
-  co_return co_await options_.device_page_flush_(device.id_, offset,
-                                                 archive_page);
+  if (!synced.ok() || !options_.archive_) co_return synced;
+  co_return co_await options_.archive_->WriteDevicePage(device.id_, offset,
+                                                        archive_page);
 }
 
 Task<absl::Status> StorageEngine::Impl::CommitSystemState(

@@ -14,6 +14,11 @@ class DatabaseArchive {
  public:
   explicit DatabaseArchive(ArchiveClient client) : client_(std::move(client)) {}
   void Attach(storage::StorageEngineOptions& options);
+  // Publishes a durable epoch or system-root page at its original A/B offset.
+  // The caller keeps the encoded page alive until the PUT completes.
+  bycorf::Task<absl::Status> WriteDevicePage(
+      std::uint64_t device_id, std::uint64_t offset,
+      std::span<const std::byte> page) const;
   // Bootstrap an existing local set or repair the published generation using
   // authoritative local headers, then let workers enter normal recovery.
   absl::Status Prepare(const std::vector<std::string>& paths,

@@ -12,20 +12,21 @@ void DatabaseArchive::Attach(StorageEngineOptions& options) {
   options.record_block_flush_ = flush;
   options.transaction_block_flush_ = flush;
   options.dependency_block_flush_ = flush;
-  options.device_page_flush_ =
-      [this](std::uint64_t dev, std::uint64_t offset,
-             std::span<const std::byte> page) -> bycorf::Task<absl::Status> {
-    auto put = co_await client_.Put(
-        PageKey(*generation_, dev, offset),
-        {reinterpret_cast<const char*>(page.data()), page.size()});
-    co_return put.status();
-  };
+  options.archive_ = this;
   options.retire_remote_block_ =
       [this](std::uint64_t block) -> bycorf::Task<absl::Status> {
     auto id = layout_->ToRemote(block);
     if (!id) co_return absl::DataLossError("unmapped retired block");
     co_return co_await RetireBlock(client_, FragmentPrefix(*generation_, *id));
   };
+}
+bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
+    std::uint64_t device_id, std::uint64_t offset,
+    std::span<const std::byte> page) const {
+  auto put = co_await client_.Put(
+      PageKey(*generation_, device_id, offset),
+      {reinterpret_cast<const char*>(page.data()), page.size()});
+  co_return put.status();
 }
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
   auto id = layout_->ToRemote(part.source_block_id_);

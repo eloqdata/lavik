@@ -17,6 +17,7 @@
 #include "impl.h"
 #include "lavik/error_detail.h"
 #include "lavik/fault_pause.h"
+#include "lavik/object_store/database_archive.h"
 
 namespace lavik::storage {
 
@@ -559,8 +560,8 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValueOnDeviceLocal(
                                          store.files_[device.file_index_]);
   };
   absl::Status synced = co_await sync();
-  if (synced.ok() && options_.device_page_flush_) {
-    synced = co_await options_.device_page_flush_(
+  if (synced.ok() && options_.archive_) {
+    synced = co_await options_.archive_->WriteDevicePage(
         device.id_,
         MetadataPageSlotOffset(kEpochMetadataOffset, page_index, next_slot),
         output);
@@ -638,7 +639,7 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
   // encoded page there through fdatasync and publication; save only pages that
   // the next write will overwrite.
   std::vector<std::array<std::byte, kDirectIoAlignment>> earlier_pages;
-  if (options_.device_page_flush_) earlier_pages.reserve(dirty_count - 1);
+  if (options_.archive_) earlier_pages.reserve(dirty_count - 1);
   std::vector<MetadataPageState> next_states = allocator.epoch_pages_;
   const StorageDevice& device = devices_[device_index];
   LAVIK_FAULT_INJECT(if (!mutation.started_) {
@@ -694,7 +695,7 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
                          "short write of device epoch metadata batch")
           : written.status();
     }
-    if (options_.device_page_flush_ && earlier_pages.size() < dirty_count - 1)
+    if (options_.archive_ && earlier_pages.size() < dirty_count - 1)
       std::ranges::copy(output, earlier_pages.emplace_back().begin());
     next_states[page_index] = MetadataPageState{
         .generation_ = next_generation,
@@ -733,11 +734,11 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
     const std::size_t page_byte_offset = page_index * kMetadataPagePayloadBytes;
     const std::size_t payload_bytes = std::min(
         kMetadataPagePayloadBytes, kEpochMetadataBytes - page_byte_offset);
-    if (options_.device_page_flush_) {
+    if (options_.archive_) {
       const auto state = next_states[page_index];
       std::span<const std::byte> page(buffer.data_, kDirectIoAlignment);
       if (saved != earlier_pages.cend()) page = *saved++;
-      auto published = co_await options_.device_page_flush_(
+      auto published = co_await options_.archive_->WriteDevicePage(
           device.id_,
           MetadataPageSlotOffset(kEpochMetadataOffset, page_index,
                                  state.active_slot_),
