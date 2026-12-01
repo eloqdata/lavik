@@ -955,7 +955,7 @@ TEST(StorageCapacityTest, ResumesInterruptedFirstTimeLabeling) {
     Cleanup cleanup{{prefix + "-0", prefix + "-1", prefix + "-2"}};
     const auto& paths = cleanup.paths_;
     for (const auto& path : paths) {
-      ASSERT_TRUE(CreateFile(path, 80 * kMiB));
+      ASSERT_TRUE(CreateFile(path, 10 * kStorageBlockBytes));
     }
     // Capture the labels written by real bootstrap before the final member
     // count is published, then reproduce a stop after each possible prefix.
