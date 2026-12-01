@@ -59,21 +59,18 @@ inline absl::StatusOr<BlockHeader> NextHeader(
 
 template <typename Client>
 RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
-                                               std::uint64_t remote_block_id)
-    : client_(client), prefix_(absl::StrCat(remote_block_id, "_")) {}
-
-template <typename Client>
-RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
                                                const GenerationId& generation,
                                                std::uint64_t block_id)
-    : client_(client), prefix_(generation.FragmentPrefix(block_id)) {}
+    : client_(client),
+      prefix_(generation.FragmentPrefix(block_id)),
+      source_block_id_(block_id) {}
 
 template <typename Client>
 bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
     storage::RecordBlockFlush flush) {
   if (!failure_.ok()) co_return failure_;
-  if (last_.header_sequence_ && source_block_id_ != flush.source_block_id_)
-    co_return absl::FailedPreconditionError("remote block already assigned");
+  if (source_block_id_ != flush.source_block_id_)
+    co_return absl::FailedPreconditionError("flush belongs to another block");
   auto header = record_block_internal::NextHeader(last_, flush.offset_,
                                                   flush.header_, flush.data_);
   if (!header.ok()) co_return header.status();
@@ -91,7 +88,6 @@ bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
     failure_ = written.status();
     co_return failure_;
   }
-  source_block_id_ = flush.source_block_id_;
   last_ = *header;
   co_return absl::OkStatus();
 }

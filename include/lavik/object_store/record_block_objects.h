@@ -40,13 +40,11 @@ class RecordBlockImage {
   std::string records_;
 };
 
-// Worker-local writer for one source allocation and one fresh remote ID in
-// an existing bucket/container. The owner serializes Upload calls, retains
-// the client for their lifetime, and reserves the ID through restoration.
+// Worker-local writer for one physical block allocation in a generation.
+// The owner serializes uploads and keeps the client alive across awaits.
 template <typename Client>
 class RecordBlockObjects {
  public:
-  RecordBlockObjects(const Client& client, std::uint64_t remote_block_id);
   // Scopes a physical block to its persistent device and slot in a generation.
   RecordBlockObjects(const Client& client, const GenerationId& generation,
                      std::uint64_t block_id);
@@ -66,7 +64,7 @@ class RecordBlockObjects {
  private:
   const Client& client_;
   std::string prefix_;
-  std::uint64_t source_block_id_ = 0;
+  const std::uint64_t source_block_id_;
   storage::BlockHeader last_{};
   absl::Status failure_;
 };

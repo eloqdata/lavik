@@ -32,12 +32,14 @@ Task<absl::Status> SetParticipant(StorageEngine& storage,
 template <typename Client>
 absl::Status Exercise(const Client& client, const std::string& source,
                       const std::string& target, Scenario scenario) {
-  // Each worker owns one ordinary allocation and one transaction allocation.
-  // Use disjoint IDs for the independent crash cuts in this test container.
-  const unsigned base = 2000 + 4 * static_cast<unsigned>(scenario);
+  auto generation = GenerationId::Random();
+  if (!generation.ok()) return generation.status();
+  // Each worker owns one record and one transaction stream in this scenario.
   std::array<std::optional<RecordBlockObjects<Client>>, 4> writers;
-  for (unsigned i = 0; i < writers.size(); ++i)
-    writers[i].emplace(client, base + i);
+  auto stream = [&](unsigned index, std::uint64_t block_id) -> auto& {
+    if (!writers[index]) writers[index].emplace(client, *generation, block_id);
+    return *writers[index];
+  };
   std::array<std::string, 2> keys;
   std::array<std::optional<RecordBlockImage>, 4> images;
   std::atomic<unsigned> participant_acks{0}, decisions{0};
@@ -46,11 +48,13 @@ absl::Status Exercise(const Client& client, const std::string& source,
   auto options = Options(source);
   options.tx_cleaner_cooldown_ms_ = 0;
   options.record_block_flush_ = [&](RecordBlockFlush flush) {
-    return writers[bycorf::ThisWorker().id_]->Upload(flush);
+    return stream(bycorf::ThisWorker().id_, flush.source_block_id_)
+        .Upload(flush);
   };
   options.transaction_block_flush_ =
       [&](RecordBlockFlush flush) -> Task<absl::Status> {
     const auto owner = bycorf::ThisWorker().id_;
+    auto& writer = stream(2 + owner, flush.source_block_id_);
     RecordHeader first;
     std::string_view key;
     if (!DecodeRecordHeader(flush.data_, &first, &key) || !first.txid_)
@@ -82,7 +86,7 @@ absl::Status Exercise(const Client& client, const std::string& source,
       co_return absl::UnavailableError(
           "injected participant publication failure");
     }
-    auto status = co_await writers[2 + owner]->Upload(flush);
+    auto status = co_await writer.Upload(flush);
     if (status.ok() && decision && scenario == Scenario::kDecisionAckLost) {
       // The service holds the decision but the storage flusher never sees OK.
       injected = true;
@@ -135,8 +139,8 @@ absl::Status Exercise(const Client& client, const std::string& source,
                            ", decisions ", decisions.load()));
 
         for (unsigned i = 0; i < images.size(); ++i) {
-          RecordBlockObjects<Client> reader(client, base + i);
-          auto image = co_await reader.Download();
+          if (!writers[i]) co_return absl::DataLossError("missing test block");
+          auto image = co_await writers[i]->Download();
           if (missing_participant && i == 3) {
             if (!absl::IsNotFound(image.status()))
               co_return absl::DataLossError("rejected participant present");

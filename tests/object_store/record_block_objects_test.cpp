@@ -14,6 +14,10 @@ namespace lavik::object_store {
 namespace {
 using namespace storage;
 
+const GenerationId kGeneration =
+    GenerationId::Parse("00000000-0000-4000-8000-000000000001").value();
+constexpr auto kBlock = MakeBlockId(3, 1001);
+
 struct MemoryStore {
   mutable std::vector<std::pair<std::string, std::string>> puts;
   mutable int timeouts = 0;
@@ -39,10 +43,10 @@ T RunImmediate(bycorf::Task<T> task) {
 TEST(RecordBlockObjects, RetriesSameObjectAndAdvancesAfterAcknowledgement) {
   MemoryStore store;
   store.timeouts = 1;
-  RecordBlockObjects writer(store, 1001);
+  RecordBlockObjects writer(store, kGeneration, kBlock);
   std::array<std::byte, kBlockHeaderSlotBytes> encoded;
   std::array<std::byte, kDirectIoAlignment> data{};
-  RecordBlockFlush flush{91, kBlockHeaderBytes, encoded, data};
+  RecordBlockFlush flush{kBlock, kBlockHeaderBytes, encoded, data};
   BlockHeader header{.allocation_epoch_ = 7,
                      .committed_bytes_ = kBlockHeaderBytes + kDirectIoAlignment,
                      .record_count_ = 1,
@@ -52,7 +56,8 @@ TEST(RecordBlockObjects, RetriesSameObjectAndAdvancesAfterAcknowledgement) {
   ASSERT_TRUE(RunImmediate(writer.Upload(flush)).ok());
   ASSERT_EQ(store.puts.size(), 2u);
   EXPECT_EQ(store.puts[0], store.puts[1]);
-  EXPECT_EQ(store.puts[0].first, "1001_8192");
+  EXPECT_EQ(store.puts[0].first,
+            absl::StrCat(kGeneration.BlockPrefix(), "3/1001_8192"));
 
   flush.offset_ = header.committed_bytes_;
   header.committed_bytes_ += kDirectIoAlignment;
@@ -66,12 +71,13 @@ TEST(RecordBlockObjects, RetriesSameObjectAndAdvancesAfterAcknowledgement) {
   --header.allocation_epoch_;
   EncodeBlockHeader(header, encoded);
   ASSERT_TRUE(RunImmediate(writer.Upload(flush)).ok());
-  EXPECT_EQ(store.puts.back().first, "1001_12288");
+  EXPECT_EQ(store.puts.back().first,
+            absl::StrCat(kGeneration.BlockPrefix(), "3/1001_12288"));
 }
 
 TEST(RecordBlockObjects, ExtentChecksumsCoverOnlyItsLogicalPayload) {
   MemoryStore store;
-  RecordBlockObjects writer(store, 1001);
+  RecordBlockObjects writer(store, kGeneration, kBlock);
   std::array<std::byte, kBlockHeaderSlotBytes> encoded;
   std::array<std::byte, 17> data{};
   BlockHeader header{.allocation_epoch_ = 1,
@@ -82,7 +88,7 @@ TEST(RecordBlockObjects, ExtentChecksumsCoverOnlyItsLogicalPayload) {
                      .extent_payload_bytes_ = data.size(),
                      .extent_payload_checksum_ = Crc32c(data)};
   EncodeBlockHeader(header, encoded);
-  RecordBlockFlush flush{1, kBlockHeaderBytes, encoded, data};
+  RecordBlockFlush flush{kBlock, kBlockHeaderBytes, encoded, data};
   data.front() = std::byte{1};
   EXPECT_TRUE(absl::IsDataLoss(RunImmediate(writer.Upload(flush))));
   data.front() = std::byte{0};
@@ -93,7 +99,7 @@ TEST(RecordBlockObjects, ExtentChecksumsCoverOnlyItsLogicalPayload) {
 TEST(RecordBlockObjects, AmbiguousFailureStopsLaterWrites) {
   MemoryStore store;
   store.timeouts = 2;
-  RecordBlockObjects writer(store, 1001);
+  RecordBlockObjects writer(store, kGeneration, kBlock);
   std::array<std::byte, kBlockHeaderSlotBytes> encoded;
   std::array<std::byte, kDirectIoAlignment> data{};
   EncodeBlockHeader({.allocation_epoch_ = 1,
@@ -102,7 +108,7 @@ TEST(RecordBlockObjects, AmbiguousFailureStopsLaterWrites) {
                      .header_sequence_ = 1,
                      .layout_worker_count_ = 1},
                     encoded);
-  RecordBlockFlush flush{1, kBlockHeaderBytes, encoded, data};
+  RecordBlockFlush flush{kBlock, kBlockHeaderBytes, encoded, data};
   EXPECT_TRUE(absl::IsDeadlineExceeded(RunImmediate(writer.Upload(flush))));
   data[0] = std::byte{1};
   EXPECT_TRUE(absl::IsDeadlineExceeded(RunImmediate(writer.Upload(flush))));
@@ -132,9 +138,9 @@ struct PagedStore {
 
 TEST(RecordBlockObjects, OnlyRecoveryAcceptsAnExistingBlockPrefix) {
   MemoryStore writes;
-  RecordBlockObjects writer(writes, 1001);
+  RecordBlockObjects writer(writes, kGeneration, kBlock);
   PagedStore archive;
-  RecordBlockObjects reader(archive, 1001);
+  RecordBlockObjects reader(archive, kGeneration, kBlock);
   std::array<std::byte, kBlockHeaderSlotBytes> slot;
   constexpr auto first_bytes = 2 * kDirectIoAlignment;
   std::array<std::byte, first_bytes> prefix{};
@@ -144,7 +150,7 @@ TEST(RecordBlockObjects, OnlyRecoveryAcceptsAnExistingBlockPrefix) {
                      .header_sequence_ = 2,
                      .layout_worker_count_ = 1};
   EncodeBlockHeader(header, slot);
-  RecordBlockFlush flush{91, kBlockHeaderBytes, slot, prefix};
+  RecordBlockFlush flush{kBlock, kBlockHeaderBytes, slot, prefix};
   EXPECT_TRUE(absl::IsDataLoss(RunImmediate(writer.Upload(flush))));
   EXPECT_TRUE(writes.puts.empty());
 
@@ -153,8 +159,10 @@ TEST(RecordBlockObjects, OnlyRecoveryAcceptsAnExistingBlockPrefix) {
     std::string bytes(reinterpret_cast<const char*>(slot.data()), slot.size());
     return bytes.append(data_size, 'x');
   };
-  archive.objects["1001_8192"] = object(first_bytes);
-  auto& next = archive.objects[absl::StrCat("1001_", header.committed_bytes_)];
+  archive.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001_8192")] =
+      object(first_bytes);
+  auto& next = archive.objects[absl::StrCat(kGeneration.FragmentPrefix(kBlock),
+                                            header.committed_bytes_)];
   header.committed_bytes_ += kDirectIoAlignment;
   ++header.record_count_;
   ++header.header_sequence_;
@@ -209,7 +217,7 @@ struct PagedCatalogStore {
 TEST(GenerationCatalog, ExactPrefixIsListableButNotAGenerationBlockName) {
   PagedCatalogStore store;
   const std::string prefix = absl::StrCat("blocks/", store.kOld, "/");
-  store.block_keys = {prefix, prefix + "1_8192"};
+  store.block_keys = {prefix, prefix + "0/1_8192"};
   generation_internal::ListCursor cursor;
   auto keys = RunImmediate(cursor.Next(store, prefix, 1000));
   ASSERT_TRUE(keys.ok()) << keys.status();
@@ -249,7 +257,7 @@ class RecordBlockChain : public testing::TestWithParam<BlockKind> {};
 
 TEST_P(RecordBlockChain, ValidatesLengthKindAndAllocationAcrossListPages) {
   PagedStore store;
-  RecordBlockObjects reader(store, 1001);
+  RecordBlockObjects reader(store, kGeneration, kBlock);
   BlockHeader header{.allocation_epoch_ = 5,
                      .committed_bytes_ = kBlockHeaderBytes + kDirectIoAlignment,
                      .record_count_ = 1,
@@ -263,11 +271,13 @@ TEST_P(RecordBlockChain, ValidatesLengthKindAndAllocationAcrossListPages) {
     result.append(kDirectIoAlignment, 'x');
     return result;
   };
-  store.objects["1001_8192"] = object();
+  store.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001_8192")] =
+      object();
   ++header.header_sequence_;
   ++header.record_count_;
   header.committed_bytes_ += kDirectIoAlignment;
-  auto& second = store.objects["1001_12288"];
+  auto& second =
+      store.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001_12288")];
   second = object();
   auto complete = RunImmediate(reader.Download());
   ASSERT_TRUE(complete.ok()) << complete.status();

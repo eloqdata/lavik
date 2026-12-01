@@ -42,8 +42,7 @@ command's existing commit-queue policy.
 Generation-scoped record fragments use
 `blocks/<generation>/<device_id>/<local_slot>_<offset>`. The durable device
 label and physical slot identify the same object across ordinary restarts.
-The unscoped block adapter accepts a caller-assigned numeric prefix.
-Its body is the encoded header slot followed by the data from that offset to
+The fragment body is the encoded header slot followed by the data from that offset to
 the header's committed boundary. The first data offset is 8192. Subsequent
 offsets and header sequences advance contiguously. A timed-out PUT gets one
 retry with the same key and bytes. A terminal request error stops the writer.
@@ -120,8 +119,8 @@ Credentials, TLS trust and the dial address are prepared before network work.
 
 With a configured provider the server reads CURRENT before preparing local
 devices. An existing generation must match the storage-set identity and disk
-geometry. A replacement RDB can reset local devices only for a fresh archive. A baseline can store a complete
-committed block prefix at its first offset with its original header sequence.
+geometry. A replacement RDB can reset local devices only for a fresh archive.
+A baseline can store a complete committed block prefix at its first offset with its original header sequence.
 Subsequent increments extend that boundary. At local restart the offline
 provisioner lists all pages under the generation's `wal/` prefix, checks
 marked slots against the local allocation bitmap and committed headers,
