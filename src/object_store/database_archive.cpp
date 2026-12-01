@@ -64,7 +64,8 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   auto status = net.Start();
   if (!status.ok()) return status;
   GenerationCatalog<ArchiveClient> catalog(client_);
-  auto current = net.Run(catalog.Current());
+  std::string etag;
+  auto current = net.Run(catalog.Current(&etag));
   const bool fresh = absl::IsNotFound(current.status());
   if (!fresh && !current.ok()) return current.status();
   if (fresh) {
@@ -82,21 +83,16 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   if (!disks.ok()) return disks.status();
   auto local = MakeLayout(*disks, options.weights);
   if (!local.ok()) return local.status();
-  if (fresh) current = net.Run(catalog.Begin(*local));
-  if (!current.ok()) return current.status();
-  auto key = absl::StrCat(current->BlockPrefix(), "meta/storage-set");
-  auto identity = SetIdentity(*disks);
   const auto& anchor = ArchiveAnchor(*disks);
   auto state = ReadArchiveState(anchor.path, anchor.label);
   if (!state.ok()) return state.status();
+  const bool detached = state->stamp.phase == ArchivePhase::kDetached;
   bool clean = false;
-  if (fresh) {
-    auto tag = net.Run(client_.PutIfAbsent(key, identity));
-    if (!tag.ok()) return tag.status();
-  } else {
+  if (!fresh) {
+    auto key = absl::StrCat(current->BlockPrefix(), "meta/storage-set");
     auto binding = net.Run(client_.Get(key));
     if (!binding.ok()) return binding.status();
-    if (*binding != identity)
+    if (*binding != SetIdentity(*disks))
       return absl::FailedPreconditionError(
           "different local storage set; use offline object restore");
     auto published = net.Run(catalog.LoadDeviceLayout(*current));
@@ -112,29 +108,33 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
       return absl::FailedPreconditionError(
           "incomplete object restore; rerun --object-restore");
     clean = matches && state->stamp.phase == ArchivePhase::kClean;
-  }
-  if (!fresh) {
-    // Consume the certificate before native recovery or any local writes.
-    status = WriteArchiveState(anchor.path, anchor.label, *state,
-                               ArchivePhase::kDirty, current->str());
-    if (!status.ok()) return status;
+    if (!detached) {
+      // Consume the certificate before native recovery or any local writes.
+      status = WriteArchiveState(anchor.path, anchor.label, *state,
+                                 ArchivePhase::kDirty, current->str());
+      if (!status.ok()) return status;
+    }
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
   }
-  if (!clean) {
-    spdlog::info("reconciling local blocks with the object archive");
-    status = Reconcile(net, client_, *current, *local, *disks, fresh);
-    if (!status.ok()) return status;
-  } else {
-    spdlog::info("verified clean object archive shutdown");
-  }
-  if (fresh) {
-    status = net.Run(catalog.Publish(*current));
-    if (!status.ok()) return status;
-    // A torn first stamp can now be reconciled against a bound CURRENT.
+  if (fresh || detached) {
+    // Keep the detached stamp until publication succeeds: unmarked writes
+    // and retired slots cannot be reconciled from the old generation's WAL.
+    current = PublishLocalGeneration(net, client_, *local, *disks, etag);
+    if (!current.ok()) return current.status();
+    if (detached && !fresh) {
+      status = net.Run(catalog.Collect());
+      if (!status.ok()) return status;
+    }
     status = WriteArchiveState(anchor.path, anchor.label, *state,
                                ArchivePhase::kDirty, current->str());
     if (!status.ok()) return status;
+  } else if (!clean) {
+    spdlog::info("reconciling local blocks with the object archive");
+    status = Reconcile(net, client_, *current, *local, *disks);
+    if (!status.ok()) return status;
+  } else {
+    spdlog::info("verified clean object archive shutdown");
   }
   auto run = GenerationId::Random();
   if (!run.ok()) return run.status();

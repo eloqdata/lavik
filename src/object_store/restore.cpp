@@ -467,20 +467,15 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     // through a crash on either side of CURRENT publication.
     state = ReadArchiveState(anchor.path, anchor.label);
     if (!state.ok()) return state.status();
-    status = WriteArchiveState(anchor.path, anchor.label, *state,
-                               ArchivePhase::kDirty, source->str());
-    if (!status.ok()) return status;
-    status = Reconcile(net, client, *source, *source_layout, *targets, false);
-    if (!status.ok()) return status;
-    auto next = net.Run(catalog.Begin(*layout));
+    if (state->stamp.phase != ArchivePhase::kDetached) {
+      status = WriteArchiveState(anchor.path, anchor.label, *state,
+                                 ArchivePhase::kDirty, source->str());
+      if (!status.ok()) return status;
+      status = Reconcile(net, client, *source, *source_layout, *targets);
+      if (!status.ok()) return status;
+    }
+    auto next = PublishLocalGeneration(net, client, *layout, *targets, etag);
     if (!next.ok()) return next.status();
-    auto bound = net.Run(client.PutIfAbsent(
-        absl::StrCat(next->BlockPrefix(), "meta/storage-set"), identity));
-    if (!bound.ok()) return bound.status();
-    status = Reconcile(net, client, *next, *layout, *targets, true);
-    if (!status.ok()) return status;
-    status = net.Run(catalog.Publish(*next, etag));
-    if (!status.ok()) return status;
     state = ReadArchiveState(anchor.path, anchor.label);
     if (!state.ok()) return state.status();
     status = WriteArchiveState(anchor.path, anchor.label, *state,

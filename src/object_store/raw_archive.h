@@ -49,5 +49,12 @@ absl::Status PublishRawMetadata(OfflineNetwork& net,
                                 bool fresh);
 absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
                        const GenerationId& gen, const DeviceLayout& layout,
-                       const RawSet& disks, bool fresh);
+                       const RawSet& disks);
+// Publish a full local baseline in an isolated generation. CURRENT keeps its
+// old value until every allocated slot and fixed page is durable.
+absl::StatusOr<GenerationId> PublishLocalGeneration(OfflineNetwork& net,
+                                                    const ArchiveClient& client,
+                                                    const DeviceLayout& layout,
+                                                    const RawSet& disks,
+                                                    const std::string& etag);
 }  // namespace lavik::object_store

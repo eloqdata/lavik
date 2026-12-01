@@ -282,13 +282,7 @@ absl::Status PublishBaseline(OfflineNetwork& net, const ArchiveClient& client,
 
 absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
                        const GenerationId& gen, const DeviceLayout& layout,
-                       const RawSet& disks, bool fresh) {
-  if (fresh) {
-    auto status = PublishBaseline(net, client, gen, disks);
-    if (!status.ok()) return status;
-    return PublishRawMetadata(net, client, gen, disks, true);
-  }
-
+                       const RawSet& disks) {
   // Finish the entire listing before deleting markers. Multiple crashed
   // processes may have registered the same slot; reconcile its bytes once.
   const auto prefix = absl::StrCat(gen.BlockPrefix(), "wal/");
@@ -367,5 +361,25 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
     }
   }
   return absl::OkStatus();
+}
+absl::StatusOr<GenerationId> PublishLocalGeneration(OfflineNetwork& net,
+                                                    const ArchiveClient& client,
+                                                    const DeviceLayout& layout,
+                                                    const RawSet& disks,
+                                                    const std::string& etag) {
+  GenerationCatalog<ArchiveClient> catalog(client);
+  auto next = net.Run(catalog.Begin(layout));
+  if (!next.ok()) return next.status();
+  auto bound = net.Run(
+      client.PutIfAbsent(absl::StrCat(next->BlockPrefix(), "meta/storage-set"),
+                         SetIdentity(disks)));
+  if (!bound.ok()) return bound.status();
+  auto status = PublishBaseline(net, client, *next, disks);
+  if (!status.ok()) return status;
+  status = PublishRawMetadata(net, client, *next, disks, true);
+  if (!status.ok()) return status;
+  status = net.Run(catalog.Publish(*next, etag));
+  if (!status.ok()) return status;
+  return next;
 }
 }  // namespace lavik::object_store

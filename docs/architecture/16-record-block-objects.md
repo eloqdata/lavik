@@ -138,8 +138,12 @@ A baseline can store a complete
 committed block prefix at its first offset with its original header sequence.
 Subsequent increments extend that boundary. Ordinary startup consumes a local
 clean marker before native recovery can write. A clean marker for CURRENT and
-the matching disk set allows the server to skip the block comparison. After
-an unclean shutdown or without a matching marker, the offline
+the matching disk set allows the server to skip the block comparison. Opening
+tracked raw disks without a provider marks them detached before native writes,
+including through SPDK. Reattachment publishes a complete baseline from the
+local allocation bitmaps into a new generation before switching CURRENT.
+An interrupted baseline can be retried from the local disks. After an
+unclean archived shutdown, the offline
 provisioner lists all pages under the generation's `wal/` prefix, checks
 marked slots against the local allocation bitmap and committed headers,
 repairs missing flushes, synchronizes fixed metadata, and removes retired fragments

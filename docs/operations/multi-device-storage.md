@@ -284,7 +284,9 @@ starts the same labels and geometry are required. A clean shutdown on that set a
 After an unclean shutdown the provisioner lists the generation’s write markers, checks the corresponding local block headers,
 repairs missing uploads, and completes interrupted retirement. Startup reads
 marked local slots, their remote fragments, and the fixed metadata pages. Budget recovery time
-and object requests accordingly. The default weights are equal. Explicit
+and object requests accordingly. If the same disks have been opened without
+object storage, reattaching them uploads a complete new generation before
+serving. Allow time and space for that baseline. The default weights are equal. Explicit
 weights such as `--object-device-weights=0=3,1=1,2=1` apply at creation;
 normal starts load the published layout.
 

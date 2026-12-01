@@ -459,6 +459,20 @@ def exercise(
                     command(client, "SET", "after-restore", "written on three disks")
                     == b"OK"
                 )
+            # Neither a clean nor a crashed archived run can vouch for
+            # writes made later without a provider. Reattach with fresh
+            # generations; the eventual single-disk restore must see both.
+            for phase in ("clean", "dirty"):
+                if phase == "dirty":
+                    with server(binary, args, striped, env, directory, crash=True):
+                        pass
+                previous = get("CURRENT")
+                with server(binary, [], striped, env, directory) as client:
+                    assert command(client, "SET", f"detached-{phase}", phase) == b"OK"
+                assert get("CURRENT") == previous
+                with server(binary, args, striped, env, directory):
+                    pass
+                assert get("CURRENT") != previous
             # Recover without the three source devices. This exercises the
             # canonical epoch/root across multiple disks and a live append to
             # the previously restored generation.
@@ -470,6 +484,10 @@ def exercise(
                 assert (
                     command(client, "GET", "after-restore") == b"written on three disks"
                 )
+                assert command(client, "MGET", "detached-clean", "detached-dirty") == [
+                    b"clean",
+                    b"dirty",
+                ]
             print(
                 f"{provider}: cross-layout raw restore and in-place reweight passed",
                 flush=True,

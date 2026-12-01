@@ -18,7 +18,8 @@ enum class ArchivePhase : std::uint32_t {
   kDirty,
   kClean,
   kRestoring,
-  kUnknown  // Read result only: no intact copy of a recognized marker.
+  kDetached,  // Native writes without a provider leave no remote slot markers.
+  kUnknown    // Read result only: no intact copy of a recognized marker.
 };
 struct ArchiveStamp {
   std::uint64_t storage_set = 0;
@@ -63,7 +64,7 @@ inline absl::StatusOr<ArchiveState> ReadArchiveState(const std::string& path,
         stamp.device != label.device_id_)
       continue;
     if (stamp.phase < ArchivePhase::kDirty ||
-        stamp.phase > ArchivePhase::kRestoring)
+        stamp.phase > ArchivePhase::kDetached)
       return absl::DataLossError("invalid local archive state");
     if (seq > result.page.generation_)
       result = {stamp, {seq, static_cast<std::uint8_t>(slot)}};
