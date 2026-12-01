@@ -280,8 +280,8 @@ with `--load-rdb-replace` requires an archive namespace without a published
 
 On first activation the process scans its raw io_uring devices, uploads the
 committed blocks and fixed metadata, then publishes CURRENT. On subsequent
-starts the same labels and geometry are required. A clean shutdown on that set and generation skips the block scan.
-After an unclean shutdown the provisioner lists the generation’s write markers, checks the corresponding local block headers,
+starts the same labels and geometry are required. On each restart of a bound
+generation the provisioner lists its write markers, checks the corresponding local block headers,
 repairs missing uploads, and completes interrupted retirement. Startup reads
 marked local slots, their remote fragments, and the fixed metadata pages. Budget recovery time
 and object requests accordingly. If the same disks have been opened without
@@ -305,10 +305,11 @@ lavik --object-store=s3 --object-endpoint=https://s3.us-east-1.amazonaws.com \
   --object-device-weights=0=3,1=1,2=1
 ```
 
-On success, start the server with the same object service configuration and
+When the restore command exits with status 0, start the server with the same object service configuration and
 target devices. Omit `--object-restore` and the weights. Use the same procedure
 with Azure Blob by supplying the Azure provider, endpoint and credentials.
-For a retry after a crash, keep the source stopped and rerun the restore on the
+If it fails or the host restarts before success is reported, keep the source
+stopped and rerun the restore on the
 same target devices. Before publication, a retry rebuilds every block from the
 then-current source in a new generation. It reuses the previous target weights
 if its registration still exists; supply the weights again if that registration

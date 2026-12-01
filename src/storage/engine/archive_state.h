@@ -7,7 +7,7 @@
 
 namespace lavik::storage {
 
-// The archive stores one certificate on the lowest-ID device in the set.
+// The archive stores its generation binding on the lowest-ID device in the set.
 // Its A/B pages occupy existing alignment padding before the label-upgrade
 // shadow. Fixed metadata starts with an odd number of pages (1 modulo 4),
 // followed by four pages per bitmap index, so these two pages always fit.
@@ -15,9 +15,8 @@ static_assert(kScanBitmapMetadataOffset / kDirectIoAlignment % 4 == 1);
 static_assert(kStorageBlockBytes % (4 * kDirectIoAlignment) == 0);
 enum class ArchivePhase : std::uint32_t {
   kUntracked,
-  kDirty,
-  kClean,
-  kRestoring,
+  kBound,
+  kRestoring = 3,
   kDetached,  // Native writes without a provider leave no remote slot markers.
   kUnknown    // Read result only: no intact copy of a recognized marker.
 };
@@ -63,18 +62,18 @@ inline absl::StatusOr<ArchiveState> ReadArchiveState(const std::string& path,
     if (stamp.storage_set != label.storage_set_id_ ||
         stamp.device != label.device_id_)
       continue;
-    if (stamp.phase < ArchivePhase::kDirty ||
+    if (stamp.phase < ArchivePhase::kBound ||
         stamp.phase > ArchivePhase::kDetached)
       return absl::DataLossError("invalid local archive state");
+    // Both earlier normal-running and normal-shutdown encodings identify
+    // a bound generation. Neither affects WAL reconciliation.
+    if (stamp.phase < ArchivePhase::kRestoring)
+      stamp.phase = ArchivePhase::kBound;
     if (seq > result.page.generation_)
       result = {stamp, {seq, static_cast<std::uint8_t>(slot)}};
   }
   if (recognized && !result.page.generation_)
     result.stamp.phase = ArchivePhase::kUnknown;
-  // A torn alternate page can be a newer dirty transition. A surviving
-  // clean stamp alone is insufficient to take the fast path in that case.
-  if (recognized && result.stamp.phase == ArchivePhase::kClean)
-    result.stamp.phase = ArchivePhase::kDirty;
   return result;
 }
 
