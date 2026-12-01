@@ -130,7 +130,7 @@ struct StorageEngineOptions {
   // pinned. Completion precedes the referencing user record or system root.
   std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>
       dependency_block_flush_;
-  // Device-owner publications follow the local metadata sync and retain the
+  // Epoch and system-root publications follow the local sync and retain the
   // encoded A/B slot identity. Retirement finishes before any slot is reused.
   std::function<bycorf::Task<absl::Status>(std::uint64_t device_id,
                                            std::uint64_t offset,
