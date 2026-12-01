@@ -356,13 +356,13 @@ to record that absence. Catalog bodies and manifests use the ordinary
 foreground allocator; insufficient capacity rejects the state-changing
 operation without replacing the current durable or runtime catalog.
 
-On first initialization, device 0 records a one-member set until all other
-device labels are durable. An interrupted bootstrap can therefore resume as
-an expansion. Startup can add zero-label devices to
-a complete initialized set: it derives canonical epochs from existing members,
-initializes the added devices' fixed metadata, publishes all new labels, and
-only then advances existing labels' member counts. Interrupted expansion is
-recognizable and retryable when the same complete set is supplied again.
+Before labeling an uninitialized device, startup clears and persists its
+fixed metadata prefix. During expansion it also installs the epochs
+and common system-state root inherited from existing members before labeling
+the added device. On first initialization, device 0 records a one-member set
+until every device has a durable label. Restart with the complete set can
+therefore finish an interrupted bootstrap using the ordinary expansion path.
+Expansion advances existing members' counts after all new labels are durable.
 
 An explicit reset validates every target before writing and zeroes the fixed
 metadata prefix through the first data-block boundary. This is a logical reset,
