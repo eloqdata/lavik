@@ -305,6 +305,9 @@ int main(int argc, char** argv) {
                  "Per-connection request-buffer hard limit")
       ->capture_default_str();
   auto& objects = options.object_store_;
+  app.add_flag("--object-restore", objects.restore,
+               "Restore the published generation onto offline target raw "
+               "devices and exit");
   app.add_option_function<std::string>(
       "--object-store",
       [&objects](const std::string& value) {

@@ -3846,6 +3846,7 @@ class StorageEngine::Impl {
   friend class RedisExportBufferTestPeer;
   friend class StorageEngine::RemoteReadAwaitable;
 
+  friend class StorageEngine;
   struct DurableSystemState {
     std::uint64_t generation_ = 0;
     CatalogDurabilityToken catalog_token_{};

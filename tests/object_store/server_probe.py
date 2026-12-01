@@ -3,6 +3,7 @@
 """Exercise archive publication using the real server and disposable raw disks."""
 
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,14 +12,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from defrag_payload_e2e import Client, free_ports
-from tx_commit_retry_e2e import command, wait_for
+from tx_commit_retry_e2e import command, drain, wait_for
 
 
 @contextmanager
-def server(binary, arguments, devices, env, directory):
+def server(binary, arguments, devices, env, directory, *, crash=False, clean=None):
     port, metrics = free_ports()
     log_path = Path(directory) / "server.log"
     with log_path.open("ab") as log:
+        start = log.tell()
         proc = subprocess.Popen(
             [
                 binary,
@@ -30,7 +32,6 @@ def server(binary, arguments, devices, env, directory):
                 "--max-memory=2G",
                 "--logtostderr",
                 "--record-crc",
-                # The repair assertion addresses a particular physical slot.
                 "--defrag-paused",
                 *[f"--data-file={p}" for p in devices],
             ],
@@ -53,18 +54,28 @@ def server(binary, arguments, devices, env, directory):
                     return False
 
             wait_for(connected, "server did not start", timeout=90)
+            if clean is not None:
+                message = (
+                    b"verified clean object archive shutdown"
+                    if clean
+                    else b"reconciling local blocks with the object archive"
+                )
+                assert message in log_path.read_bytes()[start:]
             yield client
         finally:
             if client:
                 client.socket.close()
-            proc.terminate()
+            if crash:
+                proc.kill()
+            else:
+                proc.terminate()
             try:
                 proc.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
                 raise
-            if proc.returncode not in (0, -15):
+            if proc.returncode not in ((-9,) if crash else (0,)):
                 raise AssertionError(log_path.read_text()[-4000:])
 
 
@@ -80,6 +91,7 @@ def exercise(
     remove,
     get,
     put,
+    restore=False,
 ):
     args = [
         f"--object-store={provider}",
@@ -95,9 +107,12 @@ def exercise(
     long_key = b"K" * (9 * 1024 * 1024)
     library = b"#!lua name=archived\nredis.register_function('answer', function() return 42 end)"
 
+    large_value = bytes(range(256)) * (9 * 1024 * 1024 // 256)
+
     def verify(client):
         assert command(client, "MGET", "x", "y") == [b"one", b"two"]
         assert command(client, "GET", long_key) == b"external key"
+        assert command(client, "GET", "large") == large_value
         assert command(client, "FCALL", "answer", 0) == b"42"
         assert command(client, "SELECT", 1) == b"OK"
         assert command(client, "GET", "obsolete") is None
@@ -110,12 +125,28 @@ def exercise(
         rdb.write_bytes(b"REDIS0010\xff" + bytes(8))
         replace = [*args, f"--load-rdb={rdb}", "--load-rdb-replace"]
         with server(binary, replace, devices[:1], env, directory) as client:
+            # A single small record in a fresh store leaves its slot active.
+            # After the churn workload a flushed slot can already be sealed.
+            prefix = f"blocks/{get('CURRENT').decode()}/"
+            assert command(client, "SET", "marker-probe", "first-flush") == b"OK"
+
+            def first_flush_is_marked():
+                for mark in list_keys(prefix + "wal/"):
+                    device, slot = mark.rsplit("/", 2)[-2:]
+                    for fragment in list_keys(f"{prefix}{device}/{slot}_"):
+                        if b"first-flush" in get(fragment):
+                            assert get(mark) == b""
+                            return True
+                return False
+
+            wait_for(first_flush_is_marked, "active flush has no slot marker")
             assert command(client, "SELECT", 1) == b"OK"
             assert command(client, "SET", "obsolete", "value") == b"OK"
             assert command(client, "FLUSHDB") == b"OK"
             assert command(client, "SELECT", 0) == b"OK"
             assert command(client, "MSET", "x", "one", "y", "two") == b"OK"
             assert command(client, "SET", long_key, b"external key") == b"OK"
+            assert command(client, "SET", "large", large_value) == b"OK"
             assert command(client, "FUNCTION", "LOAD", library) == b"archived"
         current = get("CURRENT").decode()
         with devices[0].open("rb", buffering=0) as disk:
@@ -143,21 +174,127 @@ def exercise(
             assert disk.read(4096) == label
         assert get("CURRENT").decode() == current
         prefix = f"blocks/{current}/"
+        if restore:
+            # An ordinary start with an extra blank disk must fail before
+            # native device discovery can expand and relabel the source set.
+            def labels():
+                result = []
+                for path in devices[:2]:
+                    with open(path, "rb", buffering=0) as raw:
+                        result.append(raw.read(4096))
+                return result
+
+            original = labels()
+            redis_port, metrics_port = free_ports()
+            wrong = subprocess.run(
+                [
+                    binary,
+                    *args,
+                    "--threads=2",
+                    "--no-pin-workers",
+                    "--max-memory=2G",
+                    "--logtostderr",
+                    f"--port={redis_port}",
+                    f"--metrics-port={metrics_port}",
+                    *[f"--data-file={p}" for p in devices[:2]],
+                ],
+                cwd=directory,
+                env=env,
+                capture_output=True,
+                timeout=40,
+            )
+            assert (
+                wrong.returncode == 1
+                and b"incomplete or mismatched local storage set" in wrong.stderr
+            ), wrong.stderr[-4000:]
+            assert labels() == original
+            with server(
+                binary, args, devices[:1], env, directory, crash=True, clean=True
+            ) as client:
+                assert command(client, "DEFRAG", "PAUSE") == b"OK"
+                payload = b"archive-defrag-" * 18000
+                keys = [f"churn-{i}".encode() for i in range(128)]
+                for i in range(0, len(keys), 8):
+                    assert (
+                        client.batch([[b"SET", k, payload] for k in keys[i : i + 8]])
+                        == [b"OK"] * 8
+                    )
+                assert (
+                    command(client, "SET", "replaced", b"R" * (9 * 1024 * 1024))
+                    == b"OK"
+                )
+                drain(client)
+
+                def fragments():
+                    return {
+                        k.rsplit("_", 1)[0]
+                        for k in list_keys(prefix)
+                        if "/meta/" not in k and "/wal/" not in k
+                    }
+
+                allocated = fragments()
+                for i in range(0, len(keys), 16):
+                    assert (
+                        client.batch([[b"SET", k, b"new"] for k in keys[i : i + 16]])
+                        == [b"OK"] * 16
+                    )
+                assert command(client, "SET", "replaced", "new") == b"OK"
+                drain(client)
+                assert command(client, "DEFRAG", "RESUME") == b"OK"
+                wait_for(
+                    lambda: bool(allocated - fragments()),
+                    "no remote allocation was retired",
+                    timeout=60,
+                )
+
+            # Model a crash after deleting the first fragment but before the
+            # remaining fragments. Pick an unpublished ID on the source disk.
+            def inject_tail():
+                published = fragments()
+                block = next(
+                    f"{prefix}0/{i}"
+                    for i in range(1, 64)
+                    if f"{prefix}0/{i}" not in published
+                )
+                tail = block + "_16384"
+                put(
+                    prefix
+                    + "wal/00000000-0000-4000-8000-000000000002/"
+                    + block.removeprefix(prefix),
+                    b"",
+                )
+                put(tail, b"interrupted retirement")
+                return tail
+
+            leftover = inject_tail()
+            with server(
+                binary, args, devices[:1], env, directory, clean=False
+            ) as client:
+                assert not list_keys(leftover)
+                assert command(client, "GET", "replaced") == b"new"
+                assert command(client, "GET", "churn-0") == b"new"
+                # Keep enough live extents to reach the third target disk
+                # regardless of how much churn the compactor has reclaimed.
+                for i in range(5):
+                    assert command(client, "SET", f"extent-{i}", large_value) == b"OK"
         before = set(list_keys(prefix))
-        with server(binary, args, devices[:1], env, directory) as client:
+        with server(
+            binary, args, devices[:1], env, directory, crash=True, clean=True
+        ) as client:
             verify(client)
             assert command(client, "SET", "repair", "survives") == b"OK"
 
-            def repair_is_marked():
-                for mark in list_keys(prefix + "wal/"):
-                    device, slot = mark.rsplit("/", 2)[-2:]
-                    for fragment in list_keys(f"{prefix}{device}/{slot}_"):
-                        if b"survives" in get(fragment):
-                            assert get(mark) == b""
-                            return True
-                return False
+            # Wait for the uploaded record before killing the server. Its slot
+            # may be sealed as soon as the PUT completes.
+            def repair_is_uploaded():
+                return any(
+                    b"survives" in get(k)
+                    for k in set(list_keys(prefix)) - before
+                    if "/meta/" not in k and "/wal/" not in k
+                )
 
-            wait_for(repair_is_marked, "active flush has no slot marker")
+            wait_for(repair_is_uploaded, "repair fragment was not uploaded")
+            drain(client)
         # Recreate the observable state after local fdatasync and before PUT.
         new = [
             k
@@ -175,14 +312,150 @@ def exercise(
         unmarked = prefix + "unmarked-canary"
         put(unmarked, b"")
         remove(missing)
-        with server(binary, args, devices[:1], env, directory) as client:
+        missing_page = min(list_keys(prefix + "meta/0/"))
+        remove(missing_page)
+        with server(binary, args, devices[:1], env, directory, clean=False) as client:
             verify(client)
             assert command(client, "GET", "repair") == b"survives"
             assert missing in list_keys(prefix)
             assert not list_keys(marker)
             assert list_keys(unmarked) == [unmarked]
             remove(unmarked)
+            assert missing_page in list_keys(prefix)
         assert get("CURRENT").decode() == current
+        if restore:
+            # Restore must ignore a tail even when no source disk is available.
+            inject_tail()
+            # A nonempty scan bitmap exists locally after this workload. Only
+            # epoch and system-root pages should have reached object storage.
+            # The system-root A/B pair is the final archived pair; the local
+            # bitmap follows it on disk, even when one of its pages is blank.
+            pages = sorted(
+                list_keys(prefix + "meta/0/"),
+                key=lambda key: int(key.rsplit("/", 1)[1]),
+            )
+            kinds = [struct.unpack_from("<H", get(key), 12)[0] for key in pages]
+            assert set(kinds) <= {0, 1, 4} and 4 in kinds[-2:], kinds
+            striped = devices[1:4]
+
+            def convert(weights=None, crash=None, *, target=striped):
+                argv = [
+                    binary,
+                    *args,
+                    "--object-restore",
+                    "--threads=2",
+                    *[f"--data-file={p}" for p in target],
+                ]
+                if weights:
+                    argv.append(f"--object-device-weights={weights}")
+                result = subprocess.run(
+                    argv,
+                    env=env | ({"LAVIK_CRASH_POINT": crash} if crash else {}),
+                    cwd=directory,
+                    capture_output=True,
+                    timeout=180,
+                )
+                assert result.returncode == (86 if crash else 0), (
+                    result.stdout + result.stderr
+                )[-4000:]
+
+            # Disk 1 exhausts its nine physical data slots in the first weighted
+            # round. The remaining placement must reach disk 2.
+            weights = "0=1,1=127,2=1"
+            if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
+                convert(weights, "object-restore-block-installed")
+                assert get("CURRENT").decode() == current
+                # A failed image is disposable. Damage its staged bytes to
+                # ensure the next attempt rewrites them from CURRENT.
+                with open(striped[0], "r+b", buffering=0) as staged:
+                    staged.seek(8 * 1024 * 1024 + 8192)
+                    staged.write(b"interrupted conversion")
+                    os.fsync(staged.fileno())
+                first_candidates = set(list_keys("generation/"))
+                assert all(
+                    not key.endswith("/restore-from") for key in list_keys("blocks/")
+                )
+                blocked = subprocess.run(
+                    [
+                        binary,
+                        "--threads=2",
+                        "--no-pin-workers",
+                        "--max-memory=2G",
+                        "--logtostderr",
+                        *[f"--data-file={p}" for p in striped],
+                    ],
+                    cwd=directory,
+                    env=env,
+                    capture_output=True,
+                    timeout=40,
+                )
+                assert (
+                    blocked.returncode == 1
+                    and b"incomplete object restore" in blocked.stderr
+                ), blocked.stderr[-4000:]
+                convert(None, "object-restore-before-publish")
+                assert set(list_keys("generation/")) > first_candidates
+                assert get("CURRENT").decode() == current
+                # Another completed conversion can change CURRENT and collect
+                # the abandoned candidate between attempts.
+                with server(binary, args, devices[:1], env, directory) as client:
+                    assert (
+                        command(client, "SET", "between-attempts", "new source")
+                        == b"OK"
+                    )
+                convert("0=2", target=devices[:1])
+                replacement = get("CURRENT").decode()
+                assert replacement != current
+                convert(weights, "object-restore-after-publish")
+                published = get("CURRENT").decode()
+                assert published != replacement
+                convert()
+                assert get("CURRENT").decode() == published
+            else:
+                convert(weights)
+            converted = get("CURRENT").decode()
+            assert converted != current
+            block_prefix = f"blocks/{converted}/"
+            restored_slots = {
+                tuple(map(int, key.removeprefix(block_prefix).split("_")[0].split("/")))
+                for key in list_keys(block_prefix)
+                if "/meta/" not in key and "/wal/" not in key
+            }
+            assert {(0, 1), (1, 9), (2, 1)} <= restored_slots, restored_slots
+            assert all(slot < 10 for dev, slot in restored_slots if dev == 1)
+            assert list_keys("generation/") == [f"generation/{converted}"]
+            assert not list_keys(prefix)
+            with server(binary, args, striped, env, directory, clean=True) as client:
+                verify(client)
+                if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
+                    assert command(client, "GET", "between-attempts") == b"new source"
+                assert command(client, "GET", "replaced") == b"new"
+                assert command(client, "GET", "repair") == b"survives"
+            convert("0=3,1=1,2=1")
+            reweighted = get("CURRENT").decode()
+            assert reweighted != converted
+            assert list_keys("generation/") == [f"generation/{reweighted}"]
+            with server(binary, args, striped, env, directory) as client:
+                verify(client)
+                assert (
+                    command(client, "SET", "after-restore", "written on three disks")
+                    == b"OK"
+                )
+            # Recover without the three source devices. This exercises the
+            # canonical epoch/root across multiple disks and a live append to
+            # the previously restored generation.
+            single = devices[4:]
+            convert(target=single)
+            assert get("CURRENT").decode() != reweighted
+            with server(binary, args, single, env, directory) as client:
+                verify(client)
+                assert (
+                    command(client, "GET", "after-restore") == b"written on three disks"
+                )
+            print(
+                f"{provider}: cross-layout raw restore and in-place reweight passed",
+                flush=True,
+            )
     print(
         f"{provider}: server publication, restart and local flush reconciliation passed",
         flush=True,

@@ -76,3 +76,21 @@ new pair of raw devices.
 cmake --build build --target lavik_transaction_block_probe
 /tmp/lavik-object-store-venv/bin/python tests/object_store/roundtrip.py --tx-blocks build/lavik_transaction_block_probe
 ```
+
+## Database archive and layout conversion
+
+The server probe uses real Redis commands, RustFS, Azurite and disposable loop
+devices. It observes an empty marker on a live record stream, removes a marked
+flush, and checks that restart repairs the slot while skipping an unrelated
+unmarked key. The probe restores a one-device database onto three unequal disks, and verifies
+its transaction, indirect key, retired extent, DB epoch and Function catalog
+through the running server. It changes the weights of the restored set, appends a new value and recovers the three disks onto one fresh device.
+With a Debug or fault-enabled binary, enable conversion crash points to
+exercise a fresh restore after partial installation and before publication,
+and completion of the local state marker after publication. The probe also
+checks clean restart and block repair after a killed writer.
+
+```sh
+cmake --build build --target lavik
+LAVIK_TEST_FAULTS_AVAILABLE=1 /tmp/lavik-object-store-venv/bin/python tests/object_store/roundtrip.py --restore build/lavik
+```

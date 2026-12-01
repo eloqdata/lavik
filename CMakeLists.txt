@@ -509,8 +509,8 @@ add_library(lavik_module
   src/object_store/offline_network.cpp
   src/object_store/device_layout.cpp
   src/object_store/generation.cpp
-  src/object_store/record_block_objects.cpp
   src/object_store/record_block_install.cpp
+  src/object_store/restore.cpp
   src/object_store/raw_archive.cpp
   src/object_store/database_archive.cpp
   src/redis/server.cpp
@@ -520,9 +520,9 @@ add_library(lavik_module
 
 add_library(lavik::module ALIAS lavik_module)
 
-add_library(lavik_record_block_objects INTERFACE)
+add_library(lavik_record_block_objects STATIC src/object_store/record_block_objects.cpp)
 add_library(lavik::record_block_objects ALIAS lavik_record_block_objects)
-target_link_libraries(lavik_record_block_objects INTERFACE lavik::module
+target_link_libraries(lavik_record_block_objects PUBLIC lavik::module
   lavik::s3_client lavik::azure_blob_client)
 
 target_include_directories(lavik_module

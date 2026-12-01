@@ -8,6 +8,12 @@
 #include "lavik/storage/engine.h"
 
 namespace lavik::object_store {
+// Offline conversion to exclusively owned target raw devices. Publishes a new
+// generation after installation, then collects quiesced obsolete generations.
+absl::Status RestoreDatabase(const ArchiveOptions&,
+                             const std::vector<std::string>& paths,
+                             unsigned workers);
+
 // One writer storage set per bucket/container. Prepare on the provisioning
 // thread before worker startup. The server owns this object through shutdown.
 class DatabaseArchive {
@@ -30,6 +36,9 @@ class DatabaseArchive {
   absl::Status Prepare(storage::StorageEngine& storage, unsigned workers,
                        const std::vector<std::string>& paths,
                        const ArchiveOptions& options, bool reset_devices);
+
+  // Called after all workers stop following a successful storage drain.
+  absl::Status FinishCleanShutdown(const std::vector<std::string>& paths) const;
 
  private:
   bycorf::Task<absl::Status> Flush(storage::RecordBlockFlush flush) const;

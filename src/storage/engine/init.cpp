@@ -22,6 +22,7 @@
 #endif
 
 #include "absl/strings/str_cat.h"
+#include "archive_state.h"
 #include "device_affinity.h"
 #include "flush_policy.h"
 #include "impl.h"
@@ -459,6 +460,27 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
                           startup_read, recovered_upgrade);
       recovered_upgrades[i] = recovered_upgrade;
       if (!label.ok()) return label.status();
+      if (label->has_value() && path_info[i].is_block_device_ &&
+          !bycorf::IsSpdkStoragePath(options_.data_files_[i])) {
+        const auto& disk = **label;
+        auto state =
+            ReadArchiveState(options_.data_files_[i], disk, startup_read);
+        if (!state.ok()) return state.status();
+        if (state->stamp.phase == ArchivePhase::kRestoring ||
+            state->stamp.phase == ArchivePhase::kUnknown)
+          return absl::FailedPreconditionError(
+              "incomplete object restore; rerun --object-restore");
+        if (state->stamp.phase == ArchivePhase::kClean) {
+          // Even a start without object storage must consume the clean proof
+          // before it can change a disk independently of the archive.
+          auto status = WriteArchiveState(
+              options_.data_files_[i], disk, *state, ArchivePhase::kDirty,
+              std::string_view(state->stamp.generation.data(),
+                               state->stamp.generation.size()),
+              device_allocators_[i]->metadata_write_buffer_);
+          if (!status.ok()) return status;
+        }
+      }
       labels[i] = std::move(*label);
     }
   }

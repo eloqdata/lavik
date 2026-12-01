@@ -18,6 +18,7 @@ struct ArchiveOptions {
   std::string region = "us-east-1";
   std::string ca_file;
   std::string weights;
+  bool restore = false;
   bool azure_path_style = false;
 };
 

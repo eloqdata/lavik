@@ -2,6 +2,7 @@
  * Copyright (C) 2026 EloqData Inc.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "../storage/engine/archive_state.h"
 #include "absl/strings/str_cat.h"
 #include "raw_archive.h"
 
@@ -85,6 +86,10 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   if (!current.ok()) return current.status();
   auto key = absl::StrCat(current->BlockPrefix(), "meta/storage-set");
   auto identity = SetIdentity(*disks);
+  const auto& anchor = ArchiveAnchor(*disks);
+  auto state = ReadArchiveState(anchor.path, anchor.label);
+  if (!state.ok()) return state.status();
+  bool clean = false;
   if (fresh) {
     auto tag = net.Run(client_.PutIfAbsent(key, identity));
     if (!tag.ok()) return tag.status();
@@ -96,23 +101,39 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
           "different local storage set; use offline object restore");
     auto published = net.Run(catalog.LoadDeviceLayout(*current));
     if (!published.ok()) return published.status();
-    auto expected = published->devices(), actual = local->devices();
-    if (expected.size() != actual.size())
-      return absl::FailedPreconditionError("generation disk count changed");
-    for (std::size_t i = 0; i < actual.size(); ++i)
-      if (actual[i].device_id != expected[i].device_id ||
-          actual[i].capacity_blocks != expected[i].capacity_blocks ||
-          (!options.weights.empty() && actual[i].weight != expected[i].weight))
-        return absl::FailedPreconditionError(
-            "published layout differs; convert to a new generation");
+    if (!CompatibleLayout(*local, *published, !options.weights.empty()))
+      return absl::FailedPreconditionError(
+          "published layout differs; convert to a new generation");
     local = std::move(published);
+    const auto& uuid = state->stamp.generation;
+    const bool matches =
+        std::string_view(uuid.data(), uuid.size()) == current->str();
+    if (state->stamp.phase == ArchivePhase::kRestoring && !matches)
+      return absl::FailedPreconditionError(
+          "incomplete object restore; rerun --object-restore");
+    clean = matches && state->stamp.phase == ArchivePhase::kClean;
+  }
+  if (!fresh) {
+    // Consume the certificate before native recovery or any local writes.
+    status = WriteArchiveState(anchor.path, anchor.label, *state,
+                               ArchivePhase::kDirty, current->str());
+    if (!status.ok()) return status;
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
   }
-  status = Reconcile(net, client_, *current, *local, *disks, fresh);
-  if (!status.ok()) return status;
+  if (!clean) {
+    spdlog::info("reconciling local blocks with the object archive");
+    status = Reconcile(net, client_, *current, *local, *disks, fresh);
+    if (!status.ok()) return status;
+  } else {
+    spdlog::info("verified clean object archive shutdown");
+  }
   if (fresh) {
     status = net.Run(catalog.Publish(*current));
+    if (!status.ok()) return status;
+    // A torn first stamp can now be reconciled against a bound CURRENT.
+    status = WriteArchiveState(anchor.path, anchor.label, *state,
+                               ArchivePhase::kDirty, current->str());
     if (!status.ok()) return status;
   }
   auto run = GenerationId::Random();
@@ -120,5 +141,36 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   run_id_ = run->str();
   generation_.emplace(*std::move(current));
   return absl::OkStatus();
+}
+absl::Status DatabaseArchive::FinishCleanShutdown(
+    const std::vector<std::string>& paths) const {
+  auto disks = ReadRawSet(paths);
+  if (!disks.ok()) return disks.status();
+  OfflineNetwork net;
+  auto status = net.Start();
+  if (!status.ok()) return status;
+  GenerationCatalog<ArchiveClient> catalog(client_);
+  auto current = net.Run(catalog.Current());
+  if (!current.ok()) return current.status();
+  if (*current != *generation_)
+    return absl::FailedPreconditionError(
+        "published generation changed during server run");
+  // Native shutdown can update checkpoint fields in the epoch pages after
+  // the last data flush. Publish the final metadata before certifying the set.
+  status = PublishRawMetadata(net, client_, *current, *disks, false);
+  if (!status.ok()) return status;
+  // Workers are stopped and all local writes and uploads have drained.
+  status = net.Run(client_.Drain(absl::StrCat(current->BlockPrefix(), "wal/")));
+  if (!status.ok()) return status;
+  const auto& anchor = ArchiveAnchor(*disks);
+  auto state = ReadArchiveState(anchor.path, anchor.label);
+  if (!state.ok()) return state.status();
+  const auto& uuid = state->stamp.generation;
+  if (state->stamp.phase != ArchivePhase::kDirty ||
+      std::string_view(uuid.data(), uuid.size()) != current->str())
+    return absl::FailedPreconditionError(
+        "archive shutdown marker disagrees with running generation");
+  return WriteArchiveState(anchor.path, anchor.label, *state,
+                           ArchivePhase::kClean, current->str());
 }
 }  // namespace lavik::object_store

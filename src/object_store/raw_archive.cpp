@@ -68,6 +68,16 @@ absl::StatusOr<DeviceLayout> MakeLayout(const RawSet& disks,
     return absl::InvalidArgumentError("weight supplied for unknown disk");
   return DeviceLayout::Create(std::move(devices));
 }
+bool CompatibleLayout(const DeviceLayout& actual, const DeviceLayout& saved,
+                      bool compare_weights) {
+  return std::ranges::equal(
+      actual.devices(), saved.devices(),
+      [compare_weights](const LayoutDevice& lhs, const LayoutDevice& rhs) {
+        return lhs.device_id == rhs.device_id &&
+               lhs.capacity_blocks == rhs.capacity_blocks &&
+               (!compare_weights || lhs.weight == rhs.weight);
+      });
+}
 std::string SetIdentity(const RawSet& disks) {
   return absl::StrCat(disks.front().label.storage_set_id_);
 }
@@ -100,6 +110,39 @@ bycorf::Task<absl::Status> RetireBlock(const ArchiveClient& client,
   auto status = co_await client.Delete(absl::StrCat(prefix, kBlockHeaderBytes));
   if (!status.ok() && !absl::IsNotFound(status)) co_return status;
   co_return co_await client.Drain(std::move(prefix));
+}
+
+absl::StatusOr<std::map<std::uint64_t, bool>> RemoteBlocks(
+    OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
+    const DeviceLayout& layout) {
+  const auto prefix = gen.BlockPrefix();
+  auto devices = layout.devices();
+  generation_internal::ListCursor cursor;
+  std::map<std::uint64_t, bool> ids;
+  do {
+    auto keys = net.Run(cursor.Next(client, prefix, 1000));
+    if (!keys.ok()) return keys.status();
+    for (const auto& key : *keys) {
+      const auto name = std::string_view(key).substr(prefix.size());
+      if (name.starts_with("meta/") || name.starts_with("wal/")) continue;
+      auto split = name.find('_');
+      if (split == name.npos)
+        return absl::DataLossError("invalid block fragment");
+      auto id = ParseSlot(name.substr(0, split), devices);
+      if (!id.ok()) return id.status();
+      const auto suffix = name.substr(split + 1);
+      std::uint32_t offset;
+      if (!absl::SimpleAtoi(suffix, &offset) ||
+          absl::StrCat(offset) != suffix || offset < kBlockHeaderBytes ||
+          offset >= kStorageBlockBytes || offset % kDirectIoAlignment)
+        return absl::DataLossError("invalid flush object offset");
+      if (offset == kBlockHeaderBytes)
+        ids[*id] = true;
+      else
+        ids.try_emplace(*id, false);
+    }
+  } while (!cursor.done);
+  return ids;
 }
 
 namespace {

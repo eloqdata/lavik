@@ -2269,6 +2269,17 @@ int RunServer(ServerOptions options) {
     spdlog::error("CPU placement failed: {}", cpu_ids.status().message());
     return 1;
   }
+  if (options.object_store_.restore) {
+    if (options.storage_backend_ != "uring") {
+      spdlog::error("object restore requires raw io_uring devices");
+      return 1;
+    }
+    auto status = object_store::RestoreDatabase(
+        options.object_store_, options.data_files_, options.shard_count_);
+    if (!status.ok())
+      spdlog::error("object restore failed: {}", status.message());
+    return status.ok() ? 0 : 1;
+  }
   const auto backends = bycorf::ConfigureIoBackends(
       {.dpdk_network = options.network_backend_ == "dpdk",
        .spdk_storage = options.storage_backend_ == "spdk"});
@@ -2741,6 +2752,7 @@ int RunServer(ServerOptions options) {
   const WaitResult wait_result = WaitForSignalOrServerStop(server);
   int shutdown_exit_code = 0;
   bool fast_process_exit = false;
+  bool storage_flushed = false;
   if (wait_result == WaitResult::kSignal) {
     const int signal = static_cast<int>(g_last_shutdown_signal);
     spdlog::info("shutdown requested by signal {}",
@@ -2797,6 +2809,7 @@ int RunServer(ServerOptions options) {
                       flush_status.message());
         shutdown_exit_code = 1;
       } else {
+        storage_flushed = true;
         spdlog::info("all storage buffers durably flushed");
         fast_process_exit = storage.AbandonWorkerStateForProcessExit();
         if (fast_process_exit) {
@@ -2811,11 +2824,19 @@ int RunServer(ServerOptions options) {
   server.WaitUntilStopped();
   StopLatencyDiagnostics();
   InitClientLimit(nullptr);
-  const int exit_code = redis.startup_failed() ||
-                                redis.runtime_failure_cleanup_failed() ||
-                                shutdown_exit_code != 0
-                            ? 1
-                            : server.exit_code();
+  int exit_code = redis.startup_failed() ||
+                          redis.runtime_failure_cleanup_failed() ||
+                          shutdown_exit_code != 0
+                      ? 1
+                      : server.exit_code();
+  if (archive && storage_flushed && exit_code == 0 &&
+      !storage.RuntimeFailureLatched()) {
+    auto status = archive->FinishCleanShutdown(options.data_files_);
+    if (!status.ok()) {
+      spdlog::error("archive clean shutdown failed: {}", status.message());
+      exit_code = 1;
+    }
+  }
   cluster::InstallClusterRuntime(nullptr);
   CleanupShutdownSignalHandler();
   if (fast_process_exit) {
