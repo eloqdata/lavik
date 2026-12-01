@@ -178,25 +178,6 @@ Task<absl::Status> StorageEngine::Impl::PersistBitmapPages(
     co_return synced;
   }
   for (std::size_t i = 0; i < page_indexes.size(); ++i) {
-    if (options_.device_page_flush_) {
-      // The allocator lock protects the source bitmap until publication.
-      const auto index = page_indexes[i];
-      const auto first = index * kMetadataPagePayloadBytes;
-      auto payload =
-          std::span<const std::byte>(allocator.scan_bitmap_).subspan(first);
-      std::span<std::byte, kDirectIoAlignment> page(buffer.data_,
-                                                    kDirectIoAlignment);
-      EncodeMetadataPage(
-          MetadataPageKind::kScanBitmap, index, committed[i].generation_,
-          payload.first(std::min(payload.size(), kMetadataPagePayloadBytes)),
-          page);
-      auto status = co_await options_.device_page_flush_(
-          device.id_,
-          MetadataPageSlotOffset(kScanBitmapMetadataOffset, index,
-                                 committed[i].active_slot_),
-          page);
-      if (!status.ok()) co_return status;
-    }
     allocator.bitmap_pages_[page_indexes[i]] = committed[i];
   }
   co_return absl::OkStatus();
@@ -429,8 +410,8 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     co_return persisted;
   }
   if (options_.retire_remote_block_) {
-    // Once the remote scan bit is clear, restore ignores a partly deleted
-    // chain. Keep this slot out of the free pool until the last DELETE.
+    // Keep this slot out of the free pool until remote retirement has
+    // removed every fragment belonging to the previous allocation.
     for (auto id : block_ids) {
       auto removed = co_await options_.retire_remote_block_(id);
       if (!removed.ok()) {

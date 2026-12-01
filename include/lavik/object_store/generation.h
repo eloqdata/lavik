@@ -48,7 +48,9 @@ class GenerationCatalog {
   bycorf::Task<absl::StatusOr<DeviceLayout>> LoadDeviceLayout(
       GenerationId id) const {
     auto bytes = co_await Layout(id);
-    if (!bytes.ok()) co_return bytes.status();
+    if (!bytes.ok()) [[unlikely]] {
+      co_return bytes.status();
+    }
     co_return DeviceLayout::Decode(*bytes);
   }
   // Retrieves the registered layout bytes for planning offline restoration.
