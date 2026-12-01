@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <fstream>
+#include <map>
 
 #include "storage_probe.h"
 
@@ -51,7 +53,9 @@ absl::Status SeedInactiveSlot(const std::string& target, std::uint32_t slot) {
 template <typename Client>
 Task<absl::Status> CheckCollection(const Client& client,
                                    const GenerationCatalog<Client>& catalog,
-                                   const GenerationId& active) {
+                                   const GenerationId& active,
+                                   const DeviceLayout& expected,
+                                   std::uint64_t remote_id) {
   auto old = co_await catalog.Begin("old layout");
   if (!old.ok()) co_return old.status();
   auto abandoned = co_await catalog.Begin("unfinished layout");
@@ -59,7 +63,7 @@ Task<absl::Status> CheckCollection(const Client& client,
   for (const auto& id : {*old, *abandoned}) {
     for (auto offset : {8192, 12288, 16384}) {
       auto tag = co_await client.Put(
-          absl::StrCat(id.BlockPrefix(), "1001_", offset), "old");
+          absl::StrCat(id.BlockPrefix(), remote_id, "_", offset), "old");
       if (!tag.ok()) co_return tag.status();
     }
   }
@@ -90,9 +94,9 @@ Task<absl::Status> CheckCollection(const Client& client,
   if (!listed.ok()) co_return listed.status();
   if (listed->size() != 1 || listed->front() != active)
     co_return absl::DataLossError("wrong surviving generation");
-  auto layout = co_await catalog.Layout(active);
+  auto layout = co_await catalog.LoadDeviceLayout(active);
   if (!layout.ok()) co_return layout.status();
-  if (*layout != "active layout")
+  if (layout->Encode() != expected.Encode())
     co_return absl::DataLossError("wrong layout bytes");
   for (const auto& id : {*old, *abandoned}) {
     auto page = co_await client.List(id.BlockPrefix());
@@ -104,40 +108,111 @@ Task<absl::Status> CheckCollection(const Client& client,
   co_return absl::OkStatus();
 }
 
+// Runs on the offline provisioning thread. A reordered path list still
+// names the same disks because every entry comes from its formatted label.
+absl::StatusOr<DeviceLayout> PrepareLayout(
+    const StorageEngineOptions& options,
+    std::map<std::uint64_t, std::string>* paths = nullptr) {
+  StorageEngine fresh(options);
+  auto status = fresh.Prepare(1);
+  if (!status.ok()) return status;
+  std::vector<LayoutDevice> devices;
+  for (const auto& path : options.data_files_) {
+    std::array<std::byte, kDirectIoAlignment> page;
+    DeviceLabel label;
+    std::ifstream input(path, std::ios::binary);
+    if (!input.seekg(kDeviceLabelOffset)
+             .read(reinterpret_cast<char*>(page.data()), page.size()) ||
+        !DecodeDeviceLabel(page, &label))
+      return absl::DataLossError("cannot read prepared device label");
+    if (paths) paths->emplace(label.device_id_, path);
+    devices.push_back(
+        {label.device_id_, label.capacity_blocks_,
+         options.data_files_.size() > 1 && devices.empty() ? 3u : 1u});
+  }
+  return DeviceLayout::Create(std::move(devices));
+}
+
 template <typename Client>
 absl::Status Exercise(const Client& client, const std::string& source,
-                      const std::string& target) {
-  constexpr std::uint64_t remote_id = 1001;
+                      const std::vector<std::string>& targets) {
+  auto options = Options(source);
+  auto target_options = Options(targets.front());
+  target_options.data_files_ = targets;
+  std::map<std::uint64_t, std::string> target_paths;
+  auto source_layout = PrepareLayout(options);
+  if (!source_layout.ok()) return source_layout.status();
+  auto target_layout = PrepareLayout(target_options, &target_paths);
+  if (!target_layout.ok()) return target_layout.status();
   GenerationCatalog<Client> catalog(client, 1);
+  std::optional<GenerationId> generation, converted;
   std::optional<RecordBlockObjects<Client>> writer;
   std::vector<std::uint32_t> offsets;
-  std::uint64_t source_id = 0;
+  std::uint64_t remote_id = 0;
+  const std::uint64_t destination_id = 2;
+  std::string previous_etag;
   std::optional<RecordBlockImage> saved;
-  auto options = Options(source);
+  std::optional<std::uint64_t> destination;
   options.record_block_flush_ =
       [&](RecordBlockFlush flush) -> Task<absl::Status> {
+    if (!writer) {
+      auto id = source_layout->ToRemote(flush.source_block_id_);
+      if (!id || !generation)
+        co_return absl::DataLossError("unmapped source block");
+      remote_id = *id;
+      writer.emplace(client, *generation, remote_id);
+    }
     auto status = co_await writer->Upload(flush);
     if (!status.ok()) co_return status;
     offsets.push_back(flush.offset_);
-    source_id = flush.source_block_id_;
     co_return absl::OkStatus();
   };
   auto status = RunStorage(
       std::move(options),
       [&](StorageEngine& storage, Worker& worker) -> Task<absl::Status> {
-        auto generation = co_await catalog.Begin("active layout");
-        if (!generation.ok()) co_return generation.status();
-        writer.emplace(client, *generation, remote_id);
+        auto registered = co_await catalog.Begin(*source_layout);
+        if (!registered.ok()) co_return registered.status();
+        generation.emplace(*std::move(registered));
         auto status = co_await WriteAndFlush(storage, worker);
         if (!status.ok()) co_return status;
         if (offsets.size() != keys.size())
           co_return absl::DataLossError("expected three real flushes");
-        status = co_await CheckCollection(client, catalog, *generation);
+        status = co_await CheckCollection(client, catalog, *generation,
+                                          *source_layout, remote_id);
         if (!status.ok()) co_return status;
+        auto current = co_await catalog.Current(&previous_etag);
+        if (!current.ok()) co_return current.status();
+        if (*current != *generation)
+          co_return absl::DataLossError("wrong source generation");
         RecordBlockObjects<Client> reader(client, *generation, remote_id);
         auto image = co_await reader.Download();
         if (!image.ok()) co_return image.status();
-        saved.emplace(*std::move(image));
+
+        // Inline records contain no physical extent references. Their flush
+        // objects can be copied byte-for-byte to the newly assigned ID.
+        registered = co_await catalog.Begin(*target_layout);
+        if (!registered.ok()) co_return registered.status();
+        converted.emplace(*std::move(registered));
+        auto loaded = co_await catalog.LoadDeviceLayout(*converted);
+        if (!loaded.ok()) co_return loaded.status();
+        destination = loaded->ToLocal(destination_id);
+        if (!destination)
+          co_return absl::DataLossError("unmapped target block");
+        for (auto offset : offsets) {
+          auto body = co_await client.Get(
+              absl::StrCat(generation->BlockPrefix(), remote_id, "_", offset));
+          if (!body.ok()) co_return body.status();
+          auto copied =
+              co_await client.Put(absl::StrCat(converted->BlockPrefix(),
+                                               destination_id, "_", offset),
+                                  *body);
+          if (!copied.ok()) co_return copied.status();
+        }
+        RecordBlockObjects<Client> new_reader(client, *converted,
+                                              destination_id);
+        auto relocated = co_await new_reader.Download();
+        if (!relocated.ok()) co_return relocated.status();
+        saved.emplace(*std::move(relocated));
 
         const std::string middle =
             absl::StrCat(generation->BlockPrefix(), remote_id, "_", offsets[1]);
@@ -158,14 +233,8 @@ absl::Status Exercise(const Client& client, const std::string& source,
       });
   if (!status.ok()) return status;
 
-  // Prepare formats the fresh target's metadata. Only the downloaded objects
-  // supply block content and the installation must activate the destination.
-  {
-    StorageEngine fresh(Options(target));
-    status = fresh.Prepare(1);
-    if (!status.ok()) return status;
-  }
-  const std::uint32_t slot = LocalBlockId(source_id) == 3 ? 4 : 3;
+  const auto& target = target_paths.at(DeviceIdForBlock(*destination));
+  const auto slot = LocalBlockId(*destination);
   status = SeedInactiveSlot(target, slot);
   if (!status.ok()) return status;
   status = saved->Install(target, slot);
@@ -174,8 +243,16 @@ absl::Status Exercise(const Client& client, const std::string& source,
     return absl::InternalError("occupied slot accepted");
 
   return RunStorage(
-      Options(target),
-      [](StorageEngine& storage, Worker&) -> Task<absl::Status> {
+      target_options,
+      [&](StorageEngine& storage, Worker&) -> Task<absl::Status> {
+        auto published = co_await catalog.Publish(*converted, previous_etag);
+        if (!published.ok()) co_return published;
+        auto current = co_await catalog.Current();
+        if (!current.ok()) co_return current.status();
+        auto layout = co_await catalog.LoadDeviceLayout(*current);
+        if (!layout.ok()) co_return layout.status();
+        if (layout->ToRemote(*destination) != destination_id)
+          co_return absl::DataLossError("mapping changed after restart");
         for (std::size_t i = 0; i < keys.size(); ++i) {
           auto got = co_await storage.Get(0, keys[i]);
           if (!got.ok()) co_return got.status();
@@ -191,8 +268,9 @@ absl::Status Exercise(const Client& client, const std::string& source,
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5) return 2;
+  if (argc != 5 && argc != 7) return 2;
   return block_probe::ProbeMain(argv, 1, [&](const auto& client) {
-    return Exercise(client, argv[3], argv[4]);
+    return Exercise(client, argv[3],
+                    std::vector<std::string>(argv + 4, argv + argc));
   });
 }

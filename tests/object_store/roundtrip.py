@@ -56,16 +56,18 @@ def service(image, port, credentials, ready_path, ready_statuses, *command):
 
 
 @contextmanager
-def raw_test_devices(size_mib):
+def raw_test_devices(size_mib, extra_targets=()):
     # Use fresh loop devices for every run. A private node avoids changing the
     # permissions on a shared /dev/loopN, even while another test is running.
     with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         nodes = []
         privileged = [] if os.geteuid() == 0 else ["sudo", "-n"]
-        for name in ("source", "target"):
+        sizes = (size_mib, size_mib, *extra_targets)
+        for index, device_size in enumerate(sizes):
+            name = "source" if index == 0 else f"target{index}"
             image = Path(directory) / f"{name}.img"
             with image.open("xb") as f:
-                f.truncate(size_mib * 1024 * 1024)
+                f.truncate(device_size * 1024 * 1024)
             loop = subprocess.check_output(
                 [*privileged, "losetup", "--find", "--show", image], text=True
             ).strip()
@@ -100,7 +102,9 @@ def run_probe(binary, provider, port, container, account, secret, mode):
     for case in cases:
         with ExitStack() as cleanup:
             devices = (
-                cleanup.enter_context(raw_test_devices(256 if case else 128))
+                cleanup.enter_context(
+                    raw_test_devices(256) if case else raw_test_devices(192, (128, 128))
+                )
                 if mode
                 else []
             )
@@ -115,7 +119,7 @@ def run_probe(binary, provider, port, container, account, secret, mode):
             print(f"{provider}: {case} transaction cold recovery passed", flush=True)
     if mode == "raw":
         print(
-            f"{provider}: three flushes, gap and CRC checks, relocated raw-device cold recovery passed",
+            f"{provider}: generation layout reload, one-to-three-device restore, gap and CRC checks passed",
             flush=True,
         )
     elif not mode:
@@ -190,7 +194,7 @@ if __name__ == "__main__":
         dest="mode",
         action="store_const",
         const="raw",
-        help="run lavik_record_block_probe on two new loop devices",
+        help="run lavik_record_block_probe from one source to three new target disks",
     )
     probes.add_argument(
         "--tx-blocks",

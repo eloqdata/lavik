@@ -41,12 +41,14 @@ generates its own credentials and removes its containers on exit.
 The record-block probe runs three real flushes of the same allocation. It
 registers three generations and forces one-entry pages while listing metadata
 and collecting old and unfinished generations. It downloads the surviving
-block, checks rejection of a bad header and a missing middle
-fragment, installs the valid image at a different physical slot, and reads
-all three records after a cold storage startup.
+block, copies its verified inline flush objects into a new generation, and
+checks rejection of a corrupt source header and a missing middle fragment. It installs the new image on the disk and slot selected by a
+three-device layout with weights 3, 1 and 1, then cold-starts that set, reloads
+its published layout and reads all three records.
 
-The driver allocates two disposable Linux loop devices per provider. Run it
-on a host with Docker, loop device support, and root access for `losetup` and
+The raw-block driver allocates one source and three disposable target loop
+devices per provider. Run it on a host with Docker, loop device support, and
+root access for `losetup` and
 `mknod` (via noninteractive sudo when running as a regular user). The
 temporary directory must allow private device nodes.
 
