@@ -130,6 +130,44 @@ struct PagedStore {
   }
 };
 
+TEST(RecordBlockObjects, OnlyRecoveryAcceptsAnExistingBlockPrefix) {
+  MemoryStore writes;
+  RecordBlockObjects writer(writes, 1001);
+  PagedStore archive;
+  RecordBlockObjects reader(archive, 1001);
+  std::array<std::byte, kBlockHeaderSlotBytes> slot;
+  constexpr auto first_bytes = 2 * kDirectIoAlignment;
+  std::array<std::byte, first_bytes> prefix{};
+  BlockHeader header{.allocation_epoch_ = 1,
+                     .committed_bytes_ = kBlockHeaderBytes + first_bytes,
+                     .record_count_ = 2,
+                     .header_sequence_ = 2,
+                     .layout_worker_count_ = 1};
+  EncodeBlockHeader(header, slot);
+  RecordBlockFlush flush{91, kBlockHeaderBytes, slot, prefix};
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(writer.Upload(flush))));
+  EXPECT_TRUE(writes.puts.empty());
+
+  auto object = [&](std::size_t data_size) {
+    EncodeBlockHeader(header, slot);
+    std::string bytes(reinterpret_cast<const char*>(slot.data()), slot.size());
+    return bytes.append(data_size, 'x');
+  };
+  archive.objects["1001_8192"] = object(first_bytes);
+  auto& next = archive.objects[absl::StrCat("1001_", header.committed_bytes_)];
+  header.committed_bytes_ += kDirectIoAlignment;
+  ++header.record_count_;
+  ++header.header_sequence_;
+  next = object(kDirectIoAlignment);
+  auto image = RunImmediate(reader.Download());
+  ASSERT_TRUE(image.ok()) << image.status();
+  EXPECT_EQ(image->data().size(), first_bytes + kDirectIoAlignment);
+
+  ++header.header_sequence_;
+  next = object(kDirectIoAlignment);
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(reader.Download()).status()));
+}
+
 // The first page is empty but has a continuation, and the final page can
 // fail. No caller may observe a partial successful result in either case.
 struct PagedCatalogStore {

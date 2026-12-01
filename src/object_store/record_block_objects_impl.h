@@ -17,12 +17,12 @@ namespace lavik::object_store {
 namespace record_block_internal {
 using namespace storage;
 
-// A contiguous run starts with the first flush (sequence 1, offset 8192).
-// Later headers describe the entire prefix, including earlier fragments.
+// The first record fragment may contain the whole committed prefix of an
+// existing block. Each later fragment must advance the sequence by one.
 inline absl::StatusOr<BlockHeader> NextHeader(
     const BlockHeader& last, std::uint32_t offset,
     std::span<const std::byte, kBlockHeaderSlotBytes> encoded,
-    std::span<const std::byte> data, bool snapshot = false) {
+    std::span<const std::byte> data) {
   const auto data_size = data.size();
   BlockHeader header;
   if (!DecodeBlockHeader(encoded, &header))
@@ -40,7 +40,8 @@ inline absl::StatusOr<BlockHeader> NextHeader(
       data_size == 0 || data_size % kDirectIoAlignment ||
       header.committed_bytes_ <= offset ||
       header.committed_bytes_ - offset != data_size ||
-      (!snapshot && header.header_sequence_ != last.header_sequence_ + 1) ||
+      (last.header_sequence_ &&
+       header.header_sequence_ != last.header_sequence_ + 1) ||
       header.header_sequence_ == 0 ||
       header.record_count_ <= last.record_count_ ||
       header.max_lsn_ < last.max_lsn_)
@@ -77,6 +78,8 @@ bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
   auto header = record_block_internal::NextHeader(last_, flush.offset_,
                                                   flush.header_, flush.data_);
   if (!header.ok()) co_return header.status();
+  if (!last_.header_sequence_ && header->header_sequence_ != 1)
+    co_return absl::DataLossError("first flush must have sequence 1");
   const auto key = absl::StrCat(prefix_, flush.offset_);
   std::string object(reinterpret_cast<const char*>(flush.header_.data()),
                      flush.header_.size());
@@ -148,8 +151,7 @@ RecordBlockObjects<Client>::Download() const {
     std::string_view data(*object);
     data.remove_prefix(image.header_.size());
     auto header = record_block_internal::NextHeader(
-        last, offset, image.header_, std::as_bytes(std::span(data)),
-        offset == storage::kBlockHeaderBytes);
+        last, offset, image.header_, std::as_bytes(std::span(data)));
     if (!header.ok()) co_return header.status();
     // Offline seeding can atomically replace the first fragment with the
     // complete local prefix. Earlier fragments are covered by this snapshot.

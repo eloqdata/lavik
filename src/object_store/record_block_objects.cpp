@@ -11,9 +11,8 @@ namespace lavik::object_store {
 absl::StatusOr<RecordBlockImage> RecordBlockImage::FromBytes(
     std::span<const std::byte, storage::kBlockHeaderSlotBytes> bytes,
     std::string data) {
-  auto header =
-      record_block_internal::NextHeader({}, storage::kBlockHeaderBytes, bytes,
-                                        std::as_bytes(std::span(data)), true);
+  auto header = record_block_internal::NextHeader(
+      {}, storage::kBlockHeaderBytes, bytes, std::as_bytes(std::span(data)));
   if (!header.ok()) return header.status();
   RecordBlockImage image;
   std::ranges::copy(bytes, image.header_.begin());
