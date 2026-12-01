@@ -41,10 +41,18 @@ class DeviceLayout {
   std::uint64_t size() const { return size_; }
   std::size_t device_count() const { return devices_.size(); }
 
-  // Offline placement merges the valid IDs of each disk in ascending order.
-  // The ordinal counts usable slots on one disk in remote-ID order.
-  std::optional<std::uint64_t> NthRemoteId(std::size_t device_index,
-                                           std::uint32_t ordinal) const;
+  // Slots on one disk have increasing remote IDs. Restore merges those
+  // sequences to visit real slots without walking holes in the ID space.
+  std::optional<std::uint64_t> NthRemoteId(std::size_t i,
+                                           std::uint32_t local) const {
+    if (i >= devices_.size()) return {};
+    const auto& disk = devices_[i];
+    if (local >= disk.count) return {};
+    if (disk.share == 1)
+      return static_cast<std::uint64_t>(local) * full_width_ + disk.prefix;
+    const std::uint64_t round = local / disk.share;
+    return round * full_width_ + disk.prefix + local % disk.share;
+  }
 
   // Returns nullopt for an unknown disk, metadata slot, or out-of-range slot.
   std::optional<std::uint64_t> ToRemote(std::uint64_t block_id) const {
@@ -58,16 +66,13 @@ class DeviceLayout {
     }
     const auto& disk = devices_[i];
     const auto slot = storage::LocalBlockId(block_id);
-    if (slot < disk.first || slot >= disk.label.capacity_blocks) return {};
-    const auto local = slot - disk.first;
-    if (columns_ == 1)
-      return static_cast<std::uint64_t>(local) * full_width_ + i;
-    return RemoteInRound(i, local);
+    if (slot < disk.first) return {};
+    return NthRemoteId(i, slot - disk.first);
   }
 
   // Returns a physical block ID, including the device's metadata-slot offset.
   std::optional<std::uint64_t> ToLocal(std::uint64_t remote_id) const {
-    if (columns_ == 1) {
+    if (full_width_ == devices_.size()) {
       const auto& disk = devices_[remote_id % full_width_];
       const auto local = remote_id / full_width_;
       if (local >= disk.count) return {};
@@ -83,12 +88,10 @@ class DeviceLayout {
     std::uint64_t prefix;  // Full-round share of all preceding disks.
   };
   DeviceLayout() = default;
-  std::uint64_t RemoteInRound(std::size_t device, std::uint32_t local) const;
   std::optional<std::uint64_t> LocalInRound(std::uint64_t index) const;
 
   std::vector<Disk> devices_;
   std::uint64_t size_ = 0, full_width_ = 0;
-  std::uint32_t columns_ = 1;
 };
 
 }  // namespace lavik::object_store

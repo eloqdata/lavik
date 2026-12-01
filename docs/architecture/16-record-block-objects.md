@@ -89,12 +89,12 @@ order. Each line ends in a newline. Numbering skips each device's fixed metadata
 area, so data slot zero is the first usable slot on that disk. Weights are positive and default to one.
 
 Weights are normalized by their greatest common divisor. The sum of the
-normalized weights fixes the width of every round. Within a round the device
-runs fill rows in device order with as many columns as the largest weight.
-Reading down the columns interleaves those runs. For weights 3, 1 and 1,
-IDs 0 through 4 map to A0, B0, A1, C0, A2. IDs 5 through 9 map to A3,
-B1, A4, C1, A5. If B has only one data slot, ID 6 is unused and A4 still
-maps to 7. The allocation bitmap and remaining disk capacity never change
+normalized weights fixes the width of every round.
+Each device receives a contiguous range in persistent device ID order. Its
+range begins at the sum of the preceding devices' normalized weights. For
+weights 3, 1 and 1, IDs 0 through 4 map to A0, A1, A2, B0, C0, and IDs 5
+through 9 map to A3, A4, A5, B1, C1. If B has only one data slot, ID 8 is
+unused and C1 still maps to 9. The allocation bitmap and remaining disk capacity never change
 the numbering of other slots. Once published, a generation retains its geometry
 and numbering rule across restarts. A conversion can load the source and
 destination layouts independently and assign fresh IDs at the target.
