@@ -4,7 +4,12 @@
  */
 #include "raw_archive.h"
 
+#include <linux/loop.h>
+#include <linux/major.h>
+#include <sys/sysmacros.h>
+
 #include "../storage/engine/impl.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_split.h"
 #include "generation_impl.h"
@@ -12,12 +17,54 @@
 namespace lavik::object_store {
 using namespace storage;
 
-absl::Status CheckRawDevices(const std::vector<std::string>& paths) {
+absl::Status CheckArchivePaths(const std::vector<std::string>& paths) {
   if (paths.empty())
-    return absl::InvalidArgumentError("archive requires explicit raw devices");
+    return absl::InvalidArgumentError(
+        "archive requires at least one storage path");
+  std::set<dev_t> devices;
+  using FileId = std::pair<dev_t, ino_t>;
+  struct Range {
+    std::uint64_t start;
+    std::uint64_t end;
+  };
+  std::map<FileId, std::vector<Range>> file_ranges;
   for (const auto& path : paths) {
-    auto geometry = storage::ProbeBlockDevice(path);
-    if (!geometry.ok()) return geometry.status();
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+      return absl::ErrnoToStatus(errno, "cannot stat archive target: " + path);
+
+    FileId file{st.st_dev, st.st_ino};
+    Range range{0, UINT64_MAX};
+    if (S_ISBLK(st.st_mode)) {
+      if (!devices.insert(st.st_rdev).second)
+        return absl::InvalidArgumentError("duplicate archive target: " + path);
+      if (major(st.st_rdev) != LOOP_MAJOR) continue;
+
+      // The loop driver returns the backing inode even if its file was
+      // renamed or reached through another link. Compare only exposed bytes
+      // so independent slices of the same file remain usable together.
+      const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+        return absl::ErrnoToStatus(errno, "cannot open loop device: " + path);
+      absl::Cleanup close = [fd] { ::close(fd); };
+      loop_info64 info{};
+      std::uint64_t size;
+      if (::ioctl(fd, LOOP_GET_STATUS64, &info) < 0 ||
+          ::ioctl(fd, BLKGETSIZE64, &size) < 0)
+        return absl::ErrnoToStatus(errno,
+                                   "cannot identify loop range: " + path);
+      file = {info.lo_device, info.lo_inode};
+      range = {info.lo_offset, info.lo_offset + size};
+    } else if (!S_ISREG(st.st_mode)) {
+      return absl::InvalidArgumentError(
+          "archive target must be a regular file or block device: " + path);
+    }
+    auto& ranges = file_ranges[file];
+    if (std::ranges::any_of(ranges, [&](Range other) {
+          return range.start < other.end && other.start < range.end;
+        }))
+      return absl::InvalidArgumentError("duplicate archive target: " + path);
+    ranges.push_back(range);
   }
   return absl::OkStatus();
 }
@@ -25,7 +72,7 @@ absl::StatusOr<RawSet> ReadRawSet(const std::vector<std::string>& paths) {
   RawSet disks;
   std::set<std::uint64_t> ids;
   for (const auto& path : paths) {
-    auto geometry = ProbeBlockDevice(path);
+    auto geometry = ProbeStoragePath(path);
     if (!geometry.ok()) return geometry.status();
     Page page;
     auto status = ReadExactlyAt(path, page, kDeviceLabelOffset);

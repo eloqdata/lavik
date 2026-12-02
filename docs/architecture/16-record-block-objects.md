@@ -56,7 +56,7 @@ invalidates the image. Determining whether a whole trailing flush or another
 block is absent requires information outside that block's objects.
 
 An offline provisioning thread installs the validated image into a free
-data slot on an exclusively owned, freshly formatted raw device. It uses the
+data slot on an exclusively owned, freshly formatted file or block device. It uses the
 target label and scan bitmap, clears stale headers before slot activation,
 syncs the data, and publishes the last encoded header in the slot selected by
 its sequence. A cold start discovers the restored block through the ordinary
@@ -105,6 +105,8 @@ restart. Collection requires a valid, registered `CURRENT`; abandoned initial
 conversions can be collected after the first successful publication.
 
 Local restore and layout conversion are mutually exclusive offline operations.
+Each accepts regular files and Linux block devices in any combination. Target
+capacity is measured in Lavik blocks, independently of logical sector size.
 Each exits before the server starts accepting requests. Both read the published
 layout, epochs and highest common system-state root. Both discover blocks by their first
 fragment and build the target scan bitmaps from the installed blocks. Local restore adopts the archive's
@@ -134,7 +136,7 @@ if a crash interrupted the local completion write. On the original disks, changi
 publishes new placement weights, so physical slots and their references stay
 valid on either side of publication.
 
-Offline provisioning owns local raw-device access on its calling thread. A
+Offline provisioning owns local file and block-device access on its calling thread. A
 dedicated Bycorf worker runs the same S3 or Azure requests used by live flush
 callbacks. The provisioner awaits each response without blocking a data worker.
 Credentials, TLS trust and the dial address are prepared before network work.
@@ -146,7 +148,7 @@ A baseline can store a complete
 committed block prefix at its first offset with its original header sequence.
 Subsequent increments extend that boundary. The lowest-ID disk records the
 bound generation. Ordinary starts and stops preserve that binding. Opening
-tracked raw disks without a provider marks them detached before native writes,
+tracked storage paths without a provider marks them detached before native writes,
 including through SPDK. Reattachment publishes a complete baseline from the
 local allocation bitmaps into a new generation before switching CURRENT.
 An interrupted baseline can be retried from the local disks. On every restart

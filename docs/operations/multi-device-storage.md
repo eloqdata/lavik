@@ -18,7 +18,7 @@ limitations under the License.
 
 Lavik can use multiple local files or raw block devices for online data.
 Embedders can publish ordinary and transaction blocks through the
-[object mirror](../architecture/16-record-block-objects.md). A database restore installs the published generation on an offline set of raw devices.
+[object mirror](../architecture/16-record-block-objects.md). A database restore installs the published generation on offline data files or block devices.
 
 ## Configuration
 
@@ -274,7 +274,7 @@ Generation objects use physical device IDs and local slots. RDB replacement
 with `--load-rdb-replace` requires an archive namespace without a published
 `CURRENT`. Startup checks this before resetting local devices.
 
-On first activation the process scans its raw io_uring devices, uploads the
+On first activation the process scans its io_uring storage paths, uploads the
 committed blocks and fixed metadata, then publishes CURRENT. On subsequent
 starts the same labels and geometry are required. On each restart of a bound
 generation the provisioner lists its write markers, checks the corresponding local block headers,
@@ -288,7 +288,10 @@ normal starts load the published layout.
 
 ### Restore the published layout locally
 
-Both restore flags are one-shot commands and are mutually exclusive.
+Both restore flags are one-shot commands and are mutually exclusive. Each
+target may be a pre-sized regular file or a block device. The source and target
+can use different path types or different logical sector sizes (512 B or 4 KiB).
+Both store the same Lavik block and metadata layout.
 Stop all writers using the archive. Run `--object-restore-local` to overwrite
 the specified disks with the contents of CURRENT. This discards writes present
 only on the local disks. Supply the original disks or zero-label replacements with the
@@ -309,11 +312,11 @@ the restore option. After an interruption, rerun the same local restore.
 Keep the previous host stopped when bringing replacement disks online: both
 sets carry the same archived storage-set identity.
 
-### Convert to a different raw-device layout
+### Convert to a different storage layout
 
 Stop every server or other provisioner using this namespace. Supply the same
 provider, endpoint and dedicated container as the source. Run the following
-once on the target host with fresh raw data devices. Their combined usable
+once on the target host with fresh data files or block devices. Their combined usable
 data slots must cover every allocated source block with published data. The example
 uses three target disks and gives device 0 three shares per round.
 

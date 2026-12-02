@@ -2272,7 +2272,7 @@ int RunServer(ServerOptions options) {
   if (options.object_store_.restore_local ||
       options.object_store_.restore_and_publish) {
     if (options.storage_backend_ != "uring") {
-      spdlog::error("object restore requires raw io_uring devices");
+      spdlog::error("object restore requires the io_uring storage backend");
       return 1;
     }
     auto status = object_store::RestoreDatabase(
@@ -2512,7 +2512,8 @@ int RunServer(ServerOptions options) {
     auto client = object_store::ArchiveClient::Open(options.object_store_);
     if (!client.ok() || options.storage_backend_ != "uring") {
       spdlog::error(
-          "object archive requires raw io_uring devices and a valid endpoint: "
+          "object archive requires the io_uring storage backend and a valid "
+          "endpoint: "
           "{}",
           client.status().message());
       CleanupShutdownSignalHandler();

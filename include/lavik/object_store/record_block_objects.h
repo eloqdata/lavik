@@ -28,8 +28,8 @@ class RecordBlockImage {
       std::span<const std::byte, storage::kBlockHeaderSlotBytes> header,
       std::string data);
   // Writes a caller-selected empty slot on an exclusively owned, freshly
-  // formatted offline device. Call from a provisioning thread before cold
-  // startup. Holds one block in memory and publishes the header last.
+  // formatted data file or block device. Call from a provisioning thread before
+  // cold startup. Holds one block in memory and publishes the header last.
   absl::Status Install(const std::string& device,
                        std::uint32_t local_slot) const;
 

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 EloqData Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise archive publication using the real server and disposable raw disks."""
+"""Exercise archive publication using the real server and disposable storage paths."""
 
 import os
 import struct
@@ -9,6 +9,8 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+
+from loop_device import loop_device
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from defrag_payload_e2e import Client, free_ports
@@ -102,6 +104,7 @@ def exercise(
     large_value = bytes(range(256)) * (9 * 1024 * 1024 // 256)
 
     def verify(client):
+        assert command(client, "GET", "sector-sized") == bytes(range(256)) * 2
         assert command(client, "MGET", "x", "y") == [b"one", b"two"]
         assert command(client, "GET", long_key) == b"external key"
         assert command(client, "GET", "large") == large_value
@@ -136,6 +139,9 @@ def exercise(
             assert command(client, "SET", "obsolete", "value") == b"OK"
             assert command(client, "FLUSHDB") == b"OK"
             assert command(client, "SELECT", 0) == b"OK"
+            assert (
+                command(client, "SET", "sector-sized", bytes(range(256)) * 2) == b"OK"
+            )
             assert command(client, "MSET", "x", "one", "y", "two") == b"OK"
             assert command(client, "SET", long_key, b"external key") == b"OK"
             assert command(client, "SET", "large", large_value) == b"OK"
@@ -406,6 +412,55 @@ def exercise(
                 b"exactly one of --object-restore-local and --object-restore-and-publish"
                 in conflict.stderr
             ), conflict.stderr
+            # Both restore modes must reject aliases before formatting any
+            # target. Device 2 is a blank regular file on both providers.
+            alias = Path(directory) / "target-link"
+            alias.symlink_to(devices[2])
+            for local in (True, False):
+                restore_disks(
+                    target=[devices[2], alias],
+                    local=local,
+                    error=b"duplicate archive target",
+                )
+            # Map adjacent 32 MiB slices of the same file and a third view
+            # straddling their boundary. The adjacent pair passes preflight
+            # and reaches the one-device archive's layout check.
+            unit = 16 * 1024 * 1024
+
+            def slice_at(name, start):
+                return loop_device(
+                    devices[2],
+                    Path(directory) / name,
+                    "--offset",
+                    str(start),
+                    "--sizelimit",
+                    str(2 * unit),
+                )
+
+            with (
+                slice_at("first", 0) as first,
+                slice_at("second", 2 * unit) as second,
+                slice_at("middle", unit) as middle,
+            ):
+                for targets in (
+                    [devices[2], second],
+                    [second, alias],
+                    [first, middle],
+                    [second, middle],
+                ):
+                    for local in (True, False):
+                        restore_disks(
+                            target=targets,
+                            local=local,
+                            error=b"duplicate archive target",
+                        )
+                restore_disks(
+                    target=[second, first], local=True, error=b"published device count"
+                )
+            with devices[2].open("rb") as disk:
+                for offset in (0, unit, 2 * unit):
+                    disk.seek(offset)
+                    assert disk.read(4096) == bytes(4096)
             wrong = devices[2:3]
             with wrong[0].open("rb") as disk:
                 untouched = disk.read(4096)

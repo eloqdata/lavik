@@ -17,6 +17,7 @@ from pathlib import Path
 import boto3
 from azure.storage.blob import BlobServiceClient
 from botocore.config import Config
+from loop_device import loop_device
 
 
 @contextmanager
@@ -56,40 +57,25 @@ def service(image, port, credentials, ready_path, ready_statuses, *command):
 
 
 @contextmanager
-def raw_test_devices(size_mib, extra_targets=()):
-    # Use fresh loop devices for every run. A private node avoids changing the
-    # permissions on a shared /dev/loopN, even while another test is running.
+def test_storage_paths(size_mib, extra_targets=(), *, files=(), sectors_4k=()):
+    # Each path gets a fresh image. Loop devices use private nodes so tests
+    # never change permissions on a shared /dev/loopN.
     with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         nodes = []
-        privileged = [] if os.geteuid() == 0 else ["sudo", "-n"]
         sizes = (size_mib, size_mib, *extra_targets)
         for index, device_size in enumerate(sizes):
             name = "source" if index == 0 else f"target{index}"
             image = Path(directory) / f"{name}.img"
             with image.open("xb") as f:
                 f.truncate(device_size * 1024 * 1024)
-            loop = subprocess.check_output(
-                [*privileged, "losetup", "--find", "--show", image], text=True
-            ).strip()
-            cleanup.callback(
-                subprocess.run, [*privileged, "losetup", "-d", loop], check=True
-            )
-            device = os.stat(loop).st_rdev
+            if index in files:
+                nodes.append(image)
+                continue
+            sector = "4096" if index in sectors_4k else "512"
             node = Path(directory) / name
-            subprocess.run(
-                [
-                    *privileged,
-                    "mknod",
-                    "-m",
-                    "666",
-                    node,
-                    "b",
-                    str(os.major(device)),
-                    str(os.minor(device)),
-                ],
-                check=True,
+            nodes.append(
+                cleanup.enter_context(loop_device(image, node, "--sector-size", sector))
             )
-            nodes.append(node)
         yield nodes
 
 
@@ -103,7 +89,11 @@ def run_probe(binary, provider, port, container, account, secret, mode):
         with ExitStack() as cleanup:
             devices = (
                 cleanup.enter_context(
-                    raw_test_devices(256) if case else raw_test_devices(192, (128, 128))
+                    test_storage_paths(256)
+                    if case
+                    else test_storage_paths(
+                        192, (128, 128), files=(1, 2, 3) if provider == "s3" else ()
+                    )
                 )
                 if mode
                 else []
@@ -167,8 +157,11 @@ def rustfs(binary, mode):
                     item["Key"] for page in pages for item in page.get("Contents", [])
                 ]
 
-            with raw_test_devices(
-                512, (80, 256, 512, 512) if mode == "restore" else ()
+            with test_storage_paths(
+                512,
+                (80, 256, 512, 512) if mode == "restore" else (),
+                files=(0, 1, 2, 4),
+                sectors_4k=(5,),
             ) as devices:
                 exercise(
                     binary,
@@ -211,8 +204,11 @@ def azurite(binary, mode):
         if mode in ("live", "restore"):
             from server_probe import exercise
 
-            with raw_test_devices(
-                512, (80, 256, 512, 512) if mode == "restore" else ()
+            with test_storage_paths(
+                512,
+                (80, 256, 512, 512) if mode == "restore" else (),
+                files=(2, 3, 5),
+                sectors_4k=(1, 4),
             ) as devices:
                 exercise(
                     binary,

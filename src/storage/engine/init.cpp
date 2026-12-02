@@ -463,7 +463,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
                           startup_read, recovered_upgrade);
       recovered_upgrades[i] = recovered_upgrade;
       if (!label.ok()) return label.status();
-      if (label->has_value() && path_info[i].is_block_device_) {
+      if (label->has_value()) {
         const auto& disk = **label;
         auto state =
             ReadArchiveState(options_.data_files_[i], disk, startup_read);
