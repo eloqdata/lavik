@@ -656,7 +656,8 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   if (state->stamp.phase == ArchivePhase::kLocalRestore)
     return absl::FailedPreconditionError(
         "incomplete local restore; rerun --object-restore-local");
-  const bool interrupted = state->stamp.phase == ArchivePhase::kRestoring;
+  const bool interrupted =
+      state->stamp.phase == ArchivePhase::kRestoreAndPublish;
   std::string saved_id(state->stamp.generation.begin(),
                        state->stamp.generation.end());
   if (identity == *source_identity) {
@@ -732,7 +733,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
       absl::StrCat(target->BlockPrefix(), "meta/storage-set"), identity));
   if (!bound.ok()) return bound.status();
   status = WriteArchiveState(anchor.path, anchor.label, *state,
-                             ArchivePhase::kRestoring, target->str());
+                             ArchivePhase::kRestoreAndPublish, target->str());
   if (!status.ok()) return status;
   auto bitmaps = EmptyBitmaps(*targets);
   for (const auto& [old, where] : *plan) {

@@ -474,7 +474,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         if (state->stamp.phase == ArchivePhase::kUnknown)
           return absl::FailedPreconditionError(
               "unreadable archive state; rerun the intended offline restore");
-        if (state->stamp.phase == ArchivePhase::kRestoring)
+        if (state->stamp.phase == ArchivePhase::kRestoreAndPublish)
           return absl::FailedPreconditionError(
               "incomplete object restore; rerun --object-restore-and-publish");
         if (!options_.archive_ && state->stamp.phase == ArchivePhase::kBound) {
