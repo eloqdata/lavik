@@ -223,13 +223,42 @@ state rather than combining fields from different commits.
 
 ### Data block layout
 
-Every data block is 8 MiB:
+Each 8 MiB block starts with two 4 KiB header slots. Slot A starts at
+block byte 0, slot B at 4096, and the payload at 8192. The following offsets
+are relative to the start of **one slot**. Each row gives an inclusive byte
+range in the current v2 encoding. [BlockHeader definition](../../include/lavik/storage/format.h)
 
-```text
-4 KiB block-header slot A
-4 KiB block-header slot B
-records or extent payload
-```
+| Slot bytes | Field | Meaning |
+| --- | --- | --- |
+| 0–7 | `magic_` | Block signature (`LVBLK001`) |
+| 8–15 | `allocation_epoch_` | Identifies the current allocation of this physical slot |
+| 16–19 | `version_` | Block header format version (2 for new writes) |
+| 20–23 | `header_bytes_` | Size of the two header slots together (8192) |
+| 24–27 | `block_bytes_` | Physical block size (8 MiB) |
+| 28–31 | `writer_id_` | Writer ID within the recorded worker layout |
+| 32–35 | `committed_bytes_` | Exclusive end of committed data measured from block byte 0 |
+| 36–39 | `record_count_` | Number of records or entries, frame count for export backlog, zero for a payload extent |
+| 40–47 | `max_lsn_` | Maximum physical log sequence number recorded for the block |
+| 48–51 | `header_sequence_` | Orders header updates within the same allocation |
+| 52–55 | `checksum_` | CRC32C over the entire 4096-byte slot, computed with this field zeroed |
+| 56–59 | `layout_worker_count_` | Worker count when the block was written |
+| 60 | `kind_` | 1 records, 2 payload extent, 3 indirect keys, 4 transaction, 5 checkpoint index, 6 Redis export backlog |
+| 61 | `extent_no_crc_` | 1 disables the payload CRC for a payload extent |
+| 62–63 | `reserved_` | Two reserved zero bytes |
+| 64–67 | `extent_index_` | Extent ordinal, or the writer shard ID for a checkpoint chunk |
+| 68–71 | `extent_payload_bytes_` | Logical payload length of an extent or checkpoint chunk |
+| 72–75 | `extent_payload_checksum_` | CRC32C of that payload, zero for an extent with CRC disabled |
+| 76–79 | Alignment padding | Aligns the next field to 8 bytes |
+| 80–103 | `reserved_runtime_` | Three reserved zero words (64 bits each) |
+| 104–111 | `checkpoint_generation_` | Checkpoint generation for index chunks, zero for other kinds |
+| 112–4095 | Unused slot tail | Zero-filled by the encoder and covered by the slot CRC |
+
+Record flushes write odd header sequences to A and even sequences to B.
+Recovery validates both slots and chooses the highest allocation epoch, then
+the highest sequence within that epoch. A single valid slot suffices. Extents
+and checkpoint chunks carry their payload length and checksum in the header.
+Redis export backlog blocks hold frames for an active full-sync session;
+startup reclaims them. [Block header codec](../../src/storage/format.cpp)
 
 Device label version 2 admits both block header formats. Startup upgrades
 version 1 labels before new block writes so older binaries reject the storage
@@ -239,20 +268,8 @@ primary tears, then clears it after the replacement primary is durable.
 Legacy blocks need no rewrite. Each slot carries its own format version.
 Recovery derives the physical block ID from the device and slot address for
 both versions. The historical ID field in v1 participates only in the CRC.
-Both layouts place the version at byte 16. The v2 prefix occupies 112 bytes and
-stores the allocation epoch at byte 8. The CRC checks the contents of the 4 KiB
-slot. A byte-for-byte copy at another address also passes this check.
-
-The alternating header slots record writer topology,
-allocation epoch, committed boundary, record count, maximum physical LSN,
-header sequence, kind, and kind-specific metadata. Slot selection prefers the
-higher allocation epoch and then the higher header sequence. Current block
-kinds are ordinary records, payload extents, indirect-key records (kind 3),
-transaction records, checkpoint index chunks, and temporary Redis export
-backlog blocks. Export blocks use on-disk kind 6 and contain replication frames,
-not indexed records.
-They belong to the active Redis full-sync session only; recovery returns every
-such allocated block to free space without replaying its contents.
+Both layouts place the version at byte 16. A byte-for-byte copy at another
+physical address also passes the slot CRC.
 
 Records are 8-byte aligned and carry their database and value type, key
 representation, logical and physical sizes, transaction ID, database and
