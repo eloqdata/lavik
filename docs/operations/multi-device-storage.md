@@ -133,13 +133,9 @@ While Lavik is stopped, empty devices may be appended to the complete
 existing set by adding more `--data-file` arguments. Existing data and device
 IDs are preserved; new device IDs are appended independently of argument order.
 
-The label is followed by capacity-derived fixed A/B metadata pages for database
-epochs, partition epochs, the recovery scan bitmap, and a process-global
-system-state root. The root is mirrored on every configured device and points
-to the Function catalog, full-sync eligibility, and promotion base manifest.
-Data begins at the next 8 MiB boundary; it is not hard-coded to local block
-one. See the current
-[storage and recovery architecture](../architecture/04-storage-and-recovery.md).
+For the on-disk offsets of the epoch pages, system-state root, both bitmaps,
+archive state and temporary label backup, see the
+[device metadata layout](../architecture/04-storage-and-recovery.md#device-metadata-layout).
 
 Opening a supported version 1 storage set upgrades its device labels to
 version 2 after read-only preflight. Restart with the same member set if the

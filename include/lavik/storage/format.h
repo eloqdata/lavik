@@ -116,6 +116,15 @@ static_assert(kEpochMetadataPageCount ==
                    kMetadataPagePayloadBytes - 1) /
                       kMetadataPagePayloadBytes,
               "checkpoint root must fit existing fixed-metadata pages");
+// Device prefix in 4 KiB pages, with P = ScanBitmapPageCount(capacity):
+//   0           device label
+//   1..66       epoch A/B pairs
+//   67..68      system-state root A/B
+//   69          first scan-bitmap A/B pair
+//   69 + 2*P    first checkpoint-bitmap A/B pair
+//   69 + 4*P    archive-state A/B on the lowest-ID device (in padding)
+// The last page before the first 8 MiB data block is the label-upgrade
+// backup. FixedMetadataBytes ends just before the archive slots.
 inline constexpr std::uint64_t kEpochMetadataOffset = kDirectIoAlignment;
 // Keep the process-global recovery root at a capacity-independent address.
 // Capacity-sized bitmap ranges may grow in future formats without relocating
@@ -286,7 +295,22 @@ enum class ValueType : std::uint8_t {
   kStream = 6,
 };
 
-// Current on-disk layout. Each reader already has the physical block address.
+// Physical layout of an 8 MiB block: header A at 0, header B at 4096,
+// payload at 8192. Each v2 slot starts with this 112-byte prefix. Slot byte
+// offsets (field names below omit their trailing underscore):
+//    0 magic                 8 allocation_epoch
+//   16 version              20 header_bytes
+//   24 block_bytes          28 writer_id
+//   32 committed_bytes      36 record_count
+//   40 max_lsn              48 header_sequence
+//   52 checksum             56 layout_worker_count
+//   60 kind                 61 extent_no_crc
+//   62 reserved             64 extent_index
+//   68 extent_payload_bytes 72 extent_payload_checksum
+//   76 alignment padding    80 reserved_runtime
+//  104 checkpoint_generation
+// Bytes 112..4095 are zero-filled on encode. CRC32C covers all 4096 bytes
+// with checksum zeroed. The physical address supplies the block ID.
 struct BlockHeader {
   std::uint64_t magic_ = kBlockMagic;
   std::uint64_t allocation_epoch_ = 0;
@@ -297,9 +321,9 @@ struct BlockHeader {
   std::uint32_t committed_bytes_ = kBlockHeaderBytes;
   std::uint32_t record_count_ = 0;
   std::uint64_t max_lsn_ = 0;
-  // Incremented on every header write for this allocation, and the slot that
-  // write lands in is its parity. Slot resolution compares this rather than
-  // committed_bytes, which can tie. A flush advances committed_bytes by at
+  // Record flushes increment this sequence and alternate A (odd) and B
+  // (even). Recovery compares allocation epoch first, then sequence, since
+  // committed_bytes can tie. A flush advances committed_bytes by at
   // least one page, so this cannot exceed kStorageBlockBytes / 4096.
   std::uint32_t header_sequence_ = 0;
   std::uint32_t checksum_ = 0;

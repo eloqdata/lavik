@@ -147,29 +147,55 @@ connection worker. Namespaces on that controller share each worker's qpair.
 SPDK also requires DMA buffer registration and fails initialization when that
 registration or controller-qpair coverage is insufficient.
 
-Every device has a persistent identity and a capacity-derived metadata prefix:
+### Device metadata layout
 
-```text
-offset 0
-  4 KiB device label
-  epoch page 0 slot A, epoch page 0 slot B
-  ...
-  system-state root slot A, system-state root slot B
-  allocation-bitmap page 0 slot A, page 0 slot B
-  ...
-  checkpoint-bitmap page 0 slot A, page 0 slot B
-  ...
-  round up to the next 8 MiB boundary
-  data block at local ID DataBlockBegin(capacity)
-  next data block
-  ...
-```
+Page numbers below are zero-based from the start of each device. Each page is
+4 KiB. Let `C` be the capacity in 8 MiB blocks persisted in the device label.
+Each bitmap has one bit per physical block, so it needs `ceil(C / 8)` bytes.
+A metadata page has a 40-byte header and up to 4056 payload bytes. Each
+bitmap therefore occupies `P = ceil(ceil(C / 8) / 4056)` A/B page pairs,
+ordered A0, B0, A1, B1. For example, a 192 MiB device has 24 blocks and
+three bytes per bitmap, so `P = 1`.
 
-Object-archive raw sets keep their archive generation and restore state in two
-checksummed pages following the fixed metadata on the lowest-ID device.
-These pages fit before the label-upgrade shadow. Native raw-device startup
-rejects incomplete restores and marks bound disks detached before allowing
-writes without an archive provider.
+| Contents | First 4 KiB page | Pages on a 192 MiB device |
+| --- | --- | --- |
+| Device label | 0 | 0 |
+| Epochs (33 A/B pairs) | 1 | 1–66 |
+| System-state root (one A/B pair) | 67 | 67–68 |
+| Allocation scan bitmap | 69 | 69–70 |
+| Checkpoint discovery bitmap | `69 + 2P` | 71–72 |
+| Archive state (one A/B pair on the lowest-ID device) | `69 + 4P` | 73–74 |
+| Alignment padding between the archive slots and label backup | `71 + 4P`, if space remains | 75–2046 |
+| Temporary device-label backup for upgrade or expansion | One page before the data region | 2047 |
+| Data region | `2048 × DataBlockBegin(C)` | 2048 onward |
+
+`FixedMetadataBytes(C)` ends immediately after the checkpoint bitmap.
+`DataBlockBegin(C)` rounds that byte offset up to an 8 MiB block boundary and
+returns its block number. Since the fixed prefix uses `69 + 4P` pages and
+each block has 2048 pages, at least three pages remain before the data
+region. The two archive slots and the separate label backup fit at every
+supported capacity. Their use preserves the data offsets on v0.3.2
+devices. [Layout constants and offset functions](../../include/lavik/storage/format.h)
+
+The 40-byte metadata page header contains magic (bytes 0–7), format version 1
+(8–11), page kind (12–13), header size (14–15), page index (16–19), payload
+size (20–23), A/B sequence (24–31), CRC32C (32–35) and a reserved word
+(36–39). On a page of kind
+`kArchiveState`, the 56-byte `ArchiveStamp` follows the header:
+
+| Bytes from start of archive page (inclusive) | Field |
+| --- | --- |
+| 40–47 | Storage-set ID (uint64) |
+| 48–55 | Device ID (uint64) |
+| 56–59 | Archive phase (uint32) |
+| 60–95 | Object generation UUID (36 text bytes) |
+
+The archive reader ignores slots unless both the metadata magic and the
+archive-state kind match. If neither slot matches, the device opens as
+untracked even when its alignment padding contains nonzero bytes.
+Native raw-device startup rejects
+incomplete restores and marks bound disks detached before allowing writes
+without an archive provider. [Archive state encoding](../../src/storage/engine/archive_state.h)
 
 The checksummed device label contains the storage-set ID, immutable device ID,
 persisted capacity, member count, format version, and block size. Block IDs
@@ -180,12 +206,10 @@ when a regular file has grown, and rejects a backing object that has shrunk.
 
 Epoch metadata contains 16 database epochs, 16,384 partition replication
 epochs, and the published and consumed checkpoint generations plus the
-expected checkpoint block and entry counts. The allocation bitmap and the
-independent checkpoint-discovery bitmap each have one bit per physical block.
-Each logical metadata page has independent 4 KiB A/B slots with a generation
-and CRC32C checksum. Readers select the valid higher generation. An all-zero
-pair is uninitialized logical zero; a nonzero pair with no valid slot is
-corruption.
+expected checkpoint block and entry counts. For epochs and both bitmaps,
+the page-pair reader selects the valid slot with the highest sequence,
+treats an all-zero pair as logical zero, and reports corruption when a
+nonzero pair has no valid slot.
 
 The system-state root is a separate, process-global A/B pointer at a fixed,
 capacity-independent offset before the bitmap ranges and mirrored on every
@@ -197,13 +221,44 @@ the same valid root exists on every device; recovery chooses the highest such
 generation, so a torn multi-device update falls back to the previous common
 state rather than combining fields from different commits.
 
-Every data block is 8 MiB:
+### Data block layout
 
-```text
-4 KiB block-header slot A
-4 KiB block-header slot B
-records or extent payload
-```
+Each 8 MiB block starts with two 4 KiB header slots. Slot A starts at
+block byte 0, slot B at 4096, and the payload at 8192. The following offsets
+are relative to the start of **one slot**. Each row gives an inclusive byte
+range in the current v2 encoding. [BlockHeader definition](../../include/lavik/storage/format.h)
+
+| Slot bytes | Field | Meaning |
+| --- | --- | --- |
+| 0–7 | `magic_` | Block signature (`LVBLK001`) |
+| 8–15 | `allocation_epoch_` | Identifies the current allocation of this physical slot |
+| 16–19 | `version_` | Block header format version (2 for new writes) |
+| 20–23 | `header_bytes_` | Size of the two header slots together (8192) |
+| 24–27 | `block_bytes_` | Physical block size (8 MiB) |
+| 28–31 | `writer_id_` | Writer ID within the recorded worker layout |
+| 32–35 | `committed_bytes_` | Exclusive end of committed data measured from block byte 0 |
+| 36–39 | `record_count_` | Number of records or entries, frame count for export backlog, zero for a payload extent |
+| 40–47 | `max_lsn_` | Maximum physical log sequence number recorded for the block |
+| 48–51 | `header_sequence_` | Orders header updates within the same allocation |
+| 52–55 | `checksum_` | CRC32C over the entire 4096-byte slot, computed with this field zeroed |
+| 56–59 | `layout_worker_count_` | Worker count when the block was written |
+| 60 | `kind_` | 1 records, 2 payload extent, 3 indirect keys, 4 transaction, 5 checkpoint index, 6 Redis export backlog |
+| 61 | `extent_no_crc_` | 1 disables the payload CRC for a payload extent |
+| 62–63 | `reserved_` | Two reserved zero bytes |
+| 64–67 | `extent_index_` | Extent ordinal, or the writer shard ID for a checkpoint chunk |
+| 68–71 | `extent_payload_bytes_` | Logical payload length of an extent or checkpoint chunk |
+| 72–75 | `extent_payload_checksum_` | CRC32C of that payload, zero for an extent with CRC disabled |
+| 76–79 | Alignment padding | Aligns the next field to 8 bytes |
+| 80–103 | `reserved_runtime_` | Three reserved zero words (64 bits each) |
+| 104–111 | `checkpoint_generation_` | Checkpoint generation for index chunks, zero for other kinds |
+| 112–4095 | Unused slot tail | Zero-filled by the encoder and covered by the slot CRC |
+
+Record flushes write odd header sequences to A and even sequences to B.
+Recovery validates both slots and chooses the highest allocation epoch, then
+the highest sequence within that epoch. A single valid slot suffices. Extents
+and checkpoint chunks carry their payload length and checksum in the header.
+Redis export backlog blocks hold frames for an active full-sync session;
+startup reclaims them. [Block header codec](../../src/storage/format.cpp)
 
 Device label version 2 admits both block header formats. Startup upgrades
 version 1 labels before new block writes so older binaries reject the storage
@@ -213,20 +268,8 @@ primary tears, then clears it after the replacement primary is durable.
 Legacy blocks need no rewrite. Each slot carries its own format version.
 Recovery derives the physical block ID from the device and slot address for
 both versions. The historical ID field in v1 participates only in the CRC.
-Both layouts place the version at byte 16. The v2 prefix occupies 112 bytes and
-stores the allocation epoch at byte 8. The CRC checks the contents of the 4 KiB
-slot. A byte-for-byte copy at another address also passes this check.
-
-The alternating header slots record writer topology,
-allocation epoch, committed boundary, record count, maximum physical LSN,
-header sequence, kind, and kind-specific metadata. Slot selection prefers the
-higher allocation epoch and then the higher header sequence. Current block
-kinds are ordinary records, payload extents, indirect-key records (kind 3),
-transaction records, checkpoint index chunks, and temporary Redis export
-backlog blocks. Export blocks use on-disk kind 6 and contain replication frames,
-not indexed records.
-They belong to the active Redis full-sync session only; recovery returns every
-such allocated block to free space without replaying its contents.
+Both layouts place the version at byte 16. A byte-for-byte copy at another
+physical address also passes the slot CRC.
 
 Records are 8-byte aligned and carry their database and value type, key
 representation, logical and physical sizes, transaction ID, database and
