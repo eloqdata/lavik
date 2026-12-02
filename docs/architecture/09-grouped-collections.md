@@ -430,6 +430,13 @@ Whole-key writers validate root identity, while concurrent Hash/Set and Sorted S
 writers validate their locked groups. The writer refreshes GC coordinates
 under store state.
 
+Standalone equal-length replacements in a non-expiring grouped List take key
+IX and an exclusive ordered-page hold. Rank-changing writes take key X, so
+the selected slot stays stable while disjoint pages are prepared. A final
+per-incarnation publication hold orders List root updates across append waits;
+the writer refreshes the changed page against the current root before commit.
+Possible demotion and length-changing replacements fall back to key X.
+
 Existing standalone Hash/Set and Sorted Set updates that preserve page topology and fit
 all changed inline groups plus their root in one append range use a prepared
 batch. Page preparation and append capacity, index-reader and retirement-pin
@@ -446,7 +453,7 @@ carry the sequence and cardinality of that final publication.
 
 Structural changes, demotion, external/oversized batches, replay and EXEC/Lua
 retain the multi-append path, with X ordering revisions across its resource
-and extent waits. IX point writers require bounded prepared publication;
+and extent waits. Hash/Set and Sorted Set IX point writers require bounded prepared publication;
 ineligible plans fall back before staging any records. Sorted Set writers bound
 the minimum remaining primary payload using locked page contents and the
 headers of untouched pages, whose retirement requires key X. Hash/Set batches

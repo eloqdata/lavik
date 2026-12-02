@@ -73,7 +73,8 @@ bool GroupedLockTable::Awaiter::await_ready() {
           mode_ == GroupedLockMode::kExclusive) &&
          "invalid group lock mode");
   assert((id_.index_ == GroupedLockIndex::kMember ||
-          id_.index_ == GroupedLockIndex::kOrdered) &&
+          id_.index_ == GroupedLockIndex::kOrdered ||
+          id_.index_ == GroupedLockIndex::kPublication) &&
          "invalid group lock index");
   if (!set_.held_.empty() && id_ <= set_.held_.back().entry_->id_) {
 #ifndef NDEBUG

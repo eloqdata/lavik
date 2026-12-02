@@ -2528,6 +2528,11 @@ class StorageEngine::Impl {
       ReplicationCommandAppend* replication,
       const MutationPrecondition* mutation_precondition);
 
+  Task<absl::StatusOr<std::optional<ListResult>>> TryConcurrentListSet(
+      std::uint8_t db_id, std::string_view key, const Digest& digest,
+      const ListOperation& operation, ReplicationCommandAppend* replication,
+      const MutationPrecondition* mutation_precondition);
+
   Task<absl::StatusOr<ListResult>> ExecuteListLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const ListOperation& operation, TxShardWrites* tx = nullptr,

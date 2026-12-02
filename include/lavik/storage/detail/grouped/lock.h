@@ -36,7 +36,7 @@ namespace lavik::storage {
 // Member routing is resolved before score-ordered routing. Allocation order of
 // GroupedRecordId is irrelevant: its existing total order breaks ties within
 // each graph. A page's score/hash boundary is not part of its lock identity.
-enum class GroupedLockIndex : std::uint8_t { kMember, kOrdered };
+enum class GroupedLockIndex : std::uint8_t { kMember, kOrdered, kPublication };
 enum class GroupedLockMode : std::uint8_t { kShared, kExclusive };
 
 struct GroupedLockId {
