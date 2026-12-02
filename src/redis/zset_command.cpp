@@ -478,32 +478,6 @@ Task<absl::Status> RunCompact(
       {.diagnostics_ = request.latency_trace_});
 }
 
-Task<absl::StatusOr<storage::SortedSetResult>> RunSortedSet(
-    const CommandRequest& request, const storage::Digest* digest,
-    storage::TxShardWrites* tx, const storage::SortedSetOperation& operation,
-    const storage::CompactReadResult* compact = nullptr) {
-  if (compact != nullptr)
-    co_return storage::ReadCompactSortedSet(*compact, operation);
-  const bool read_only =
-      operation.kind_ != storage::SortedSetOperationKind::kAdd &&
-      operation.kind_ != storage::SortedSetOperationKind::kRemove &&
-      operation.kind_ != storage::SortedSetOperationKind::kPop &&
-      operation.kind_ != storage::SortedSetOperationKind::kRemoveRange;
-  auto replication = tx == nullptr && !read_only
-                         ? PrepareReplicationCommand(request)
-                         : std::nullopt;
-  if (digest == nullptr) {
-    const storage::MutationPrecondition mutation_precondition =
-        ClusterMutationPrecondition(request);
-    co_return co_await g_storage->ExecuteSortedSet(
-        request.db_id_, request.args_[1], operation,
-        replication ? &*replication : nullptr, &mutation_precondition);
-  }
-  co_return co_await g_storage->ExecuteSortedSetLocked(
-      request.db_id_, request.args_[1], *digest, operation, tx,
-      replication ? &*replication : nullptr);
-}
-
 struct MultiPopShape {
   std::vector<std::size_t> key_args_;
   bool maximum_ = false;
@@ -1130,6 +1104,28 @@ Task<CommandReply> ExecuteImpl(
         builder.AppendError(CommandErrorReasonForStatus(syntax),
                             absl::StrCat("ERR ", syntax.message())));
 
+  // Storage borrows this state until its task finishes. Keep it in the
+  // command frame alongside the operation and its input spans so dispatch
+  // can return the storage task directly.
+  std::optional<storage::ReplicationCommandAppend> replication;
+  storage::MutationPrecondition mutation_precondition;
+  auto run_sorted_set = [&](const storage::SortedSetOperation& operation) {
+    const bool write =
+        operation.kind_ == storage::SortedSetOperationKind::kAdd ||
+        operation.kind_ == storage::SortedSetOperationKind::kRemove ||
+        operation.kind_ == storage::SortedSetOperationKind::kPop ||
+        operation.kind_ == storage::SortedSetOperationKind::kRemoveRange;
+    if (write && tx == nullptr)
+      replication = PrepareReplicationCommand(request);
+    auto* append = replication ? &*replication : nullptr;
+    if (digest != nullptr)
+      return g_storage->ExecuteSortedSetLocked(request.db_id_, a[1], *digest,
+                                               operation, tx, append);
+    mutation_precondition = ClusterMutationPrecondition(request);
+    return g_storage->ExecuteSortedSet(request.db_id_, a[1], operation, append,
+                                       &mutation_precondition);
+  };
+
   if (request.kind_ == CommandKind::kZAdd ||
       request.kind_ == CommandKind::kZIncrBy ||
       request.kind_ == CommandKind::kGeoAdd) {
@@ -1237,8 +1233,12 @@ Task<CommandReply> ExecuteImpl(
         .increment_ = incr,
         .prepare_unlocked_ = request.kind_ == CommandKind::kZAdd ||
                              request.kind_ == CommandKind::kZIncrBy};
-    auto result =
-        co_await RunSortedSet(request, digest, tx, operation, compact);
+    absl::StatusOr<storage::SortedSetResult> result;
+    if (compact) {
+      result = storage::ReadCompactSortedSet(*compact, operation);
+    } else {
+      result = co_await run_sorted_set(operation);
+    }
     if (!result.ok()) co_return Built(StorageError(builder, result.status()));
     if (result->changed_ != 0) NotifyZSetBlockingKey(request, a[1]);
     if (incr) {
@@ -1517,8 +1517,12 @@ Task<CommandReply> ExecuteImpl(
         .entries_ = {},
         .members_ = members,
         .prepare_unlocked_ = request.kind_ == CommandKind::kZRem};
-    auto result =
-        co_await RunSortedSet(request, digest, tx, operation, compact);
+    absl::StatusOr<storage::SortedSetResult> result;
+    if (compact) {
+      result = storage::ReadCompactSortedSet(*compact, operation);
+    } else {
+      result = co_await run_sorted_set(operation);
+    }
     if (!result.ok()) co_return Built(StorageError(builder, result.status()));
     if (request.kind_ == CommandKind::kZCard)
       co_return Built(builder.AppendInteger(result->length_));
@@ -1610,8 +1614,12 @@ Task<CommandReply> ExecuteImpl(
       operation.pop_count_ = count;
       operation.prepare_unlocked_ = true;
     }
-    auto result =
-        co_await RunSortedSet(request, digest, tx, operation, compact);
+    absl::StatusOr<storage::SortedSetResult> result;
+    if (compact) {
+      result = storage::ReadCompactSortedSet(*compact, operation);
+    } else {
+      result = co_await run_sorted_set(operation);
+    }
     if (!result.ok()) co_return Built(StorageError(builder, result.status()));
     const bool scan = operation.kind_ == storage::SortedSetOperationKind::kScan;
     if (!scan && result->changed_ != 0 && result->length_ != 0)
@@ -1678,8 +1686,12 @@ Task<CommandReply> ExecuteImpl(
                                   high->exclusive_};
       }
     }
-    auto result =
-        co_await RunSortedSet(request, digest, tx, operation, compact);
+    absl::StatusOr<storage::SortedSetResult> result;
+    if (compact) {
+      result = storage::ReadCompactSortedSet(*compact, operation);
+    } else {
+      result = co_await run_sorted_set(operation);
+    }
     if (!result.ok()) co_return Built(StorageError(builder, result.status()));
     if (range_remove) co_return Built(builder.AppendInteger(result->changed_));
     if (operation.kind_ == storage::SortedSetOperationKind::kCount)
@@ -1703,13 +1715,16 @@ Task<CommandReply> ExecuteImpl(
   if (request.kind_ == CommandKind::kZRandMember) {
     std::int64_t count = 1;
     if (a.size() >= 3) ParseInt(a[2], &count);  // Validated above.
-    auto result = co_await RunSortedSet(
-        request, digest, tx,
-        storage::SortedSetOperation{
-            .diagnostics_ = request.latency_trace_,
-            .kind_ = storage::SortedSetOperationKind::kRandom,
-            .count_ = count},
-        compact);
+    storage::SortedSetOperation operation{
+        .diagnostics_ = request.latency_trace_,
+        .kind_ = storage::SortedSetOperationKind::kRandom,
+        .count_ = count};
+    absl::StatusOr<storage::SortedSetResult> result;
+    if (compact) {
+      result = storage::ReadCompactSortedSet(*compact, operation);
+    } else {
+      result = co_await run_sorted_set(operation);
+    }
     if (!result.ok()) co_return Built(StorageError(builder, result.status()));
     if (a.size() == 2)
       co_return Built(
@@ -2591,10 +2606,9 @@ Task<CommandReply> ExecuteZSetMultiKey(const CommandRequest& request,
     const unsigned owner = g_storage->OwnerForKey(args[1]);
     if (owner == bycorf::ThisWorker().id_)
       co_return co_await ExecuteZSetCommand(request, builder);
-    co_return co_await bycorf::SubmitTaskTo(
-        owner, [&request, &builder]() -> Task<CommandReply> {
-          co_return co_await ExecuteZSetCommand(request, builder);
-        });
+    co_return co_await bycorf::SubmitTaskTo(owner, [&request, &builder] {
+      return ExecuteZSetCommand(request, builder);
+    });
   }
   if (request.kind_ == CommandKind::kZRangeStore) {
     ZSet ignored;
