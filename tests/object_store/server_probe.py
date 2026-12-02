@@ -10,6 +10,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from loop_device import loop_device
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from defrag_payload_e2e import Client, free_ports
 from tx_commit_retry_e2e import command, drain, wait_for
@@ -420,8 +422,45 @@ def exercise(
                     local=local,
                     error=b"duplicate archive target",
                 )
+            # Map adjacent 32 MiB slices of the same file and a third view
+            # straddling their boundary. The adjacent pair passes preflight
+            # and reaches the one-device archive's layout check.
+            unit = 16 * 1024 * 1024
+
+            def slice_at(name, start):
+                return loop_device(
+                    devices[2],
+                    Path(directory) / name,
+                    "--offset",
+                    str(start),
+                    "--sizelimit",
+                    str(2 * unit),
+                )
+
+            with (
+                slice_at("first", 0) as first,
+                slice_at("second", 2 * unit) as second,
+                slice_at("middle", unit) as middle,
+            ):
+                for targets in (
+                    [devices[2], second],
+                    [second, alias],
+                    [first, middle],
+                    [second, middle],
+                ):
+                    for local in (True, False):
+                        restore_disks(
+                            target=targets,
+                            local=local,
+                            error=b"duplicate archive target",
+                        )
+                restore_disks(
+                    target=[second, first], local=True, error=b"published device count"
+                )
             with devices[2].open("rb") as disk:
-                assert disk.read(4096) == bytes(4096)
+                for offset in (0, unit, 2 * unit):
+                    disk.seek(offset)
+                    assert disk.read(4096) == bytes(4096)
             wrong = devices[2:3]
             with wrong[0].open("rb") as disk:
                 untouched = disk.read(4096)

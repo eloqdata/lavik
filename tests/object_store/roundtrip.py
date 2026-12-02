@@ -17,6 +17,7 @@ from pathlib import Path
 import boto3
 from azure.storage.blob import BlobServiceClient
 from botocore.config import Config
+from loop_device import loop_device
 
 
 @contextmanager
@@ -61,7 +62,6 @@ def test_storage_paths(size_mib, extra_targets=(), *, files=(), sectors_4k=()):
     # never change permissions on a shared /dev/loopN.
     with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         nodes = []
-        privileged = [] if os.geteuid() == 0 else ["sudo", "-n"]
         sizes = (size_mib, size_mib, *extra_targets)
         for index, device_size in enumerate(sizes):
             name = "source" if index == 0 else f"target{index}"
@@ -72,37 +72,10 @@ def test_storage_paths(size_mib, extra_targets=(), *, files=(), sectors_4k=()):
                 nodes.append(image)
                 continue
             sector = "4096" if index in sectors_4k else "512"
-            loop = subprocess.check_output(
-                [
-                    *privileged,
-                    "losetup",
-                    "--sector-size",
-                    sector,
-                    "--find",
-                    "--show",
-                    image,
-                ],
-                text=True,
-            ).strip()
-            cleanup.callback(
-                subprocess.run, [*privileged, "losetup", "-d", loop], check=True
-            )
-            device = os.stat(loop).st_rdev
             node = Path(directory) / name
-            subprocess.run(
-                [
-                    *privileged,
-                    "mknod",
-                    "-m",
-                    "666",
-                    node,
-                    "b",
-                    str(os.major(device)),
-                    str(os.minor(device)),
-                ],
-                check=True,
+            nodes.append(
+                cleanup.enter_context(loop_device(image, node, "--sector-size", sector))
             )
-            nodes.append(node)
         yield nodes
 
 

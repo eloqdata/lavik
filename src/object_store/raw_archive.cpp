@@ -4,7 +4,12 @@
  */
 #include "raw_archive.h"
 
+#include <linux/loop.h>
+#include <linux/major.h>
+#include <sys/sysmacros.h>
+
 #include "../storage/engine/impl.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_split.h"
 #include "generation_impl.h"
@@ -16,22 +21,50 @@ absl::Status CheckArchivePaths(const std::vector<std::string>& paths) {
   if (paths.empty())
     return absl::InvalidArgumentError(
         "archive requires at least one storage path");
-  // Resolve aliases before formatting any target. Distinct nodes can name
-  // one block device, and hard links to one regular file share an inode.
   std::set<dev_t> devices;
-  std::set<std::pair<dev_t, ino_t>> files;
+  using FileId = std::pair<dev_t, ino_t>;
+  struct Range {
+    std::uint64_t start;
+    std::uint64_t end;
+  };
+  std::map<FileId, std::vector<Range>> file_ranges;
   for (const auto& path : paths) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0)
       return absl::ErrnoToStatus(errno, "cannot stat archive target: " + path);
-    if (!S_ISBLK(st.st_mode) && !S_ISREG(st.st_mode))
+
+    FileId file{st.st_dev, st.st_ino};
+    Range range{0, UINT64_MAX};
+    if (S_ISBLK(st.st_mode)) {
+      if (!devices.insert(st.st_rdev).second)
+        return absl::InvalidArgumentError("duplicate archive target: " + path);
+      if (major(st.st_rdev) != LOOP_MAJOR) continue;
+
+      // The loop driver returns the backing inode even if its file was
+      // renamed or reached through another link. Compare only exposed bytes
+      // so independent slices of the same file remain usable together.
+      const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+        return absl::ErrnoToStatus(errno, "cannot open loop device: " + path);
+      absl::Cleanup close = [fd] { ::close(fd); };
+      loop_info64 info{};
+      std::uint64_t size;
+      if (::ioctl(fd, LOOP_GET_STATUS64, &info) < 0 ||
+          ::ioctl(fd, BLKGETSIZE64, &size) < 0)
+        return absl::ErrnoToStatus(errno,
+                                   "cannot identify loop range: " + path);
+      file = {info.lo_device, info.lo_inode};
+      range = {info.lo_offset, info.lo_offset + size};
+    } else if (!S_ISREG(st.st_mode)) {
       return absl::InvalidArgumentError(
           "archive target must be a regular file or block device: " + path);
-    const bool unique = S_ISBLK(st.st_mode)
-                            ? devices.insert(st.st_rdev).second
-                            : files.emplace(st.st_dev, st.st_ino).second;
-    if (!unique)
+    }
+    auto& ranges = file_ranges[file];
+    if (std::ranges::any_of(ranges, [&](Range other) {
+          return range.start < other.end && other.start < range.end;
+        }))
       return absl::InvalidArgumentError("duplicate archive target: " + path);
+    ranges.push_back(range);
   }
   return absl::OkStatus();
 }
