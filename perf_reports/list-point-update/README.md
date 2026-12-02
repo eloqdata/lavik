@@ -27,6 +27,12 @@ Azure Standard_L2aos_v5 server (2 vCPUs, local NVMe, XFS, io_uring) and Standard
 
 Each run starts a fresh process on a reflink copy of the same cleanly closed seed. Each process runs disjoint first, then hot. Build order is A/B/B/A/A/B. QPS is total completed requests divided by wall time. p99 is measured by the client. The table shows the median of three runs per build. The individual observations are in [runs.csv](runs.csv).
 
+## Lock timing and correctness
+
+A separate disjoint-rank run sampled one in eight commands with a 1 µs diagnostic threshold. Each build retained 4,113 timed LSET traces. Median time attributed to the parent key lock was 1,216 µs on the base and 0 µs at microsecond precision on the candidate. Page and publication holds are outside this measurement.
+
+A separate correctness run issued 16,384 disjoint-rank writes and checked the final value of every touched position. It also raced LSET with LPUSH or LPOP 100 times, accepting either valid serial order. All five million positions and the length matched the expected List both live and after graceful restart.
+
 ## Reproduction
 
 Build both revisions with Clang 18, Release, `-DLAVIK_ENABLE_OPT=OFF -DBUILD_TESTING=ON -DLAVIK_ENABLE_TEST_FAULTS=ON`. Start each server with `--bind=SERVER_IP --port=6416 --shutdown-checkpoint --tomb-raider-interval-ms=0 --data-file=/absolute/path/list.img`. Seed a fresh 8 GiB file once, shut down gracefully, then use a fresh copy for each run. Run these commands on the client.

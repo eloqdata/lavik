@@ -27,6 +27,12 @@ limitations under the License.
 
 每轮从同一份正常关闭的种子镜像创建 reflink 副本，启动独立进程，先测不同页，再测同位置。两个版本按 A/B/B/A/A/B 排列。QPS 按完成请求数除以总耗时计算，p99 由客户端记录。表中各项分别取每个版本三轮的中位数。[逐轮数据](runs.csv)
 
+## 锁等待与正确性
+
+另起一轮不同页负载，每八条命令采样一次，诊断阈值为 1 µs。两个版本各保留 4,113 条计时窗口内的 LSET 记录。基线的 key 锁阶段中位耗时为 1,216 µs，候选版本按微秒记录为 0 µs。这个指标只覆盖 key 锁，页锁和根目录提交锁的等待另计。
+
+独立校验轮执行了 16,384 次不同排名区间的写入，并检查每个被修改位置的最终值。另有 100 次 LSET 与 LPUSH 或 LPOP 的并发测试，逐次检查结果是否对应合法的串行顺序。运行中和正常停机重启后均核对了全部 500 万个位置及列表长度，两次均与预期一致。
+
 ## 复现
 
 两个版本均使用 Clang 18 和 Release 构建，配置为 `-DLAVIK_ENABLE_OPT=OFF -DBUILD_TESTING=ON -DLAVIK_ENABLE_TEST_FAULTS=ON`。服务端启动参数为 `--bind=SERVER_IP --port=6416 --shutdown-checkpoint --tomb-raider-interval-ms=0 --data-file=/absolute/path/list.img`。先在新的 8 GiB 文件中加载种子并正常停机，每次测试从该镜像的新副本启动。以下命令在客户端执行。
