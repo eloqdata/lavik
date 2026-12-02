@@ -68,6 +68,31 @@ bool ScanRead(const SortedSetOperation& operation) {
          operation.kind_ == SortedSetOperationKind::kCount;
 }
 
+// Resident sizes hint whether adding the member could fit across two pages.
+// The actual cut is checked under both X holds, including entry indivisibility.
+std::uint64_t SortedSetSpillNeighbor(const OrderedGroupDirectory& directory,
+                                     std::uint64_t source_id,
+                                     std::uint64_t destination_id,
+                                     std::size_t member_bytes) {
+  const auto* dest = directory.Find(destination_id);
+  const auto added = kOrderedEntryHeaderBytes + member_bytes;
+  if (added > kCollectionGroupTargetBytes ||
+      dest->encoded_bytes_ > kCollectionGroupTargetBytes ||
+      dest->encoded_bytes_ + added <= kCollectionGroupTargetBytes)
+    return 0;
+  const auto capacity =
+      2 * kCollectionGroupTargetBytes - dest->encoded_bytes_ - added;
+  const OrderedGroupEntry* best = nullptr;
+  for (const auto id : {dest->previous_, dest->next_}) {
+    if (!id || id == source_id) continue;
+    const auto* page = directory.Find(id);
+    if (page->encoded_bytes_ <= capacity &&
+        (!best || page->encoded_bytes_ < best->encoded_bytes_))
+      best = page;
+  }
+  return best ? best->id_ : 0;
+}
+
 // A published ordered page is already framing/identity checked by its
 // loader. Only the binary-search probes and exact match need decoding here.
 absl::StatusOr<std::optional<std::size_t>> FindRankSlot(
@@ -1879,6 +1904,20 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
     for (const auto neighbour : {page->previous_, page->next_})
       if (neighbour) selected.try_emplace(neighbour, GroupedLockMode::kShared);
   }
+  // A page receiving redistributed entries needs its routing neighbours held
+  // through publication too. Choose all modes before waiting to preserve order.
+  std::uint64_t spill_id = 0;
+  if (*source_id && *destination_id && *source_id != *destination_id) {
+    const auto& directory = object->ordered_directory();
+    spill_id = SortedSetSpillNeighbor(directory, *source_id, *destination_id,
+                                      member.size());
+    if (spill_id) {
+      selected[spill_id] = GroupedLockMode::kExclusive;
+      const auto* spill = directory.Find(spill_id);
+      for (const auto id : {spill->previous_, spill->next_})
+        if (id) selected.try_emplace(id, GroupedLockMode::kShared);
+    }
+  }
   // Merge both routes before locking: a destination can also be a source's
   // neighbour, and S-to-X upgrades would invalidate the global lock order.
   for (const auto& [id, mode] : selected) {
@@ -1913,7 +1952,7 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
   plan.root_.item_count_ = result.length_;
   GroupedScratchBudget pages_budget;
   for (const auto& [id, mode] : selected) {
-    if (mode != GroupedLockMode::kExclusive) continue;
+    if (mode != GroupedLockMode::kExclusive || id == spill_id) continue;
     physical = object->FindGroup({id, 0});
     if (!physical) co_return absl::DataLossError("missing ordered point page");
     status = pages_budget.AddGroup(*physical, object->ExtentsFor({id, 0}));
@@ -1937,8 +1976,10 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
           ? absl::StatusOr<MemoryReservation>(std::move(*prepaid_pages))
           : pages_budget.Reserve(4);
   if (!pages_admission.ok()) co_return pages_admission.status();
+  std::optional<MemoryReservation> spill_admission;
   std::uint64_t protected_bytes = 0;
   for (const auto& [id, mode] : selected) {
+    if (id == spill_id) continue;  // Counted only if redistribution uses it.
     if (mode == GroupedLockMode::kShared) {
       protected_bytes += object->ordered_directory().Find(id)->encoded_bytes_;
       continue;
@@ -1975,11 +2016,14 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
     // A writer may have changed another member in this page while its
     // S hold was released. Reload under X when the logical version changed;
     // physical relocation alone does not invalidate this owned snapshot.
-    absl::StatusOr<LoadedOrderedGroup> page =
-        reusable ? absl::StatusOr<LoadedOrderedGroup>(std::move(cached->page_))
-                 : co_await LoadEncodedSortedSetGroupSnapshot(
-                       store, partition, db_id, key, digest, object, id,
-                       nullptr, true, operation.diagnostics_);
+    absl::StatusOr<LoadedOrderedGroup> page;
+    if (reusable) {
+      page = std::move(cached->page_);
+    } else {
+      page = co_await LoadEncodedSortedSetGroupSnapshot(
+          store, partition, db_id, key, digest, object, id, nullptr, true,
+          operation.diagnostics_);
+    }
     if (!page.ok()) co_return page.status();
     auto edited = EditEncodedSortedSetGroup(
         page->snapshot_, member,
@@ -1987,6 +2031,52 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
         id == *destination_id ? state.after_ : std::nullopt,
         kCollectionGroupTargetBytes, SortedSetMemberAbsence::kVerified);
     if (!edited.ok()) co_return edited.status();
+    if (!*edited && id == *destination_id && spill_id &&
+        page->snapshot_.encoded_sorted_set_) {
+      // Actual sizes may differ from the lock planner's hint. Rebalance the
+      // two private afterimages under X and publish only a valid two-page cut.
+      GroupedScratchBudget spill_budget;
+      const auto* entry = object->FindGroup({spill_id, 0});
+      if (!entry)
+        co_return absl::DataLossError("missing Sorted Set spill page");
+      status = spill_budget.AddGroup(*entry, object->ExtentsFor({spill_id, 0}));
+      if (!status.ok()) co_return status;
+      if (spill_budget.bytes() > std::numeric_limits<std::size_t>::max() / 4)
+        co_return std::nullopt;
+      spill_admission = TryReserveMemory(spill_budget.bytes() * 4);
+      if (!spill_admission) co_return std::nullopt;
+      LAVIK_FAULT_INJECT({
+        const auto ordinal = object->ordered_directory().FindIndex(spill_id);
+        if (LAVIK_FAULT_MATCHES_NTH("LAVIK_FAIL_ZSET_PLAN_READ_KEY", key,
+                                    "LAVIK_FAIL_ZSET_PLAN_READ_PAGE",
+                                    *ordinal + 1))
+          co_return absl::UnavailableError(
+              "injected Sorted Set plan page read failure");
+      });
+      auto spill = co_await LoadOrderedGroupSnapshot(
+          store, partition, db_id, key, digest, object, spill_id, false,
+          nullptr, SortedSetMemberValidation::kVerifyUnique, true,
+          operation.diagnostics_);
+      if (!spill.ok()) co_return spill.status();
+      auto& dest = page->snapshot_;
+      auto& adjacent = spill->snapshot_;
+      MaterializeOrderedGroupEntries(dest);
+      OrderedCollectionEntry incoming{std::string(member), *state.after_};
+      const auto pos =
+          std::lower_bound(dest.entries_.begin(), dest.entries_.end(), incoming,
+                           OrderedEntryLess);
+      dest.entries_.insert(pos, std::move(incoming));
+      auto balanced = adjacent.next_ == id
+                          ? RebalanceSortedSetGroupPair(adjacent, dest)
+                          : RebalanceSortedSetGroupPair(dest, adjacent);
+      if (!balanced.ok()) co_return balanced.status();
+      if (!*balanced) co_return std::nullopt;
+      auto encoder = OrderedGroupEncoder::Create(adjacent);
+      if (!encoder.ok()) co_return encoder.status();
+      protected_bytes += encoder->encoded_bytes();
+      plan.writes_.push_back(std::move(adjacent));
+      edited->emplace(std::move(dest));
+    }
     if (!*edited) co_return std::nullopt;
     auto encoder = OrderedGroupEncoder::Create(**edited);
     if (!encoder.ok()) co_return encoder.status();
