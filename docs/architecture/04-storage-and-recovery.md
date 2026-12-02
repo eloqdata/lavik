@@ -147,29 +147,53 @@ connection worker. Namespaces on that controller share each worker's qpair.
 SPDK also requires DMA buffer registration and fails initialization when that
 registration or controller-qpair coverage is insufficient.
 
-Every device has a persistent identity and a capacity-derived metadata prefix:
+### Device metadata layout
 
-```text
-offset 0
-  4 KiB device label
-  epoch page 0 slot A, epoch page 0 slot B
-  ...
-  system-state root slot A, system-state root slot B
-  allocation-bitmap page 0 slot A, page 0 slot B
-  ...
-  checkpoint-bitmap page 0 slot A, page 0 slot B
-  ...
-  round up to the next 8 MiB boundary
-  data block at local ID DataBlockBegin(capacity)
-  next data block
-  ...
-```
+Page numbers below are zero-based from the start of each device. Each page is
+4 KiB. Let `C` be the capacity in 8 MiB blocks persisted in the device label.
+Each bitmap has one bit per physical block, so it needs `ceil(C / 8)` bytes.
+A metadata page has a 40-byte header and up to 4056 payload bytes. Each
+bitmap therefore occupies `P = ceil(ceil(C / 8) / 4056)` A/B page pairs,
+ordered A0, B0, A1, B1. For example, a 192 MiB device has 24 blocks and
+three bytes per bitmap, so `P = 1`.
 
-Object-archive raw sets keep their archive generation and restore state in two
-checksummed pages following the fixed metadata on the lowest-ID device.
-These pages fit before the label-upgrade shadow. Native raw-device startup
-rejects incomplete restores and marks bound disks detached before allowing
-writes without an archive provider.
+| Contents | First 4 KiB page | Pages on a 192 MiB device |
+| --- | --- | --- |
+| Device label | 0 | 0 |
+| Epochs (33 A/B pairs) | 1 | 1–66 |
+| System-state root (one A/B pair) | 67 | 67–68 |
+| Allocation scan bitmap | 69 | 69–70 |
+| Checkpoint discovery bitmap | `69 + 2P` | 71–72 |
+| Archive state (one A/B pair on the lowest-ID device) | `69 + 4P` | 73–74 |
+| Alignment padding between the archive slots and label backup | `71 + 4P`, if space remains | 75–2046 |
+| Temporary device-label backup for upgrade or expansion | One page before the data region | 2047 |
+| Data region | `2048 × DataBlockBegin(C)` | 2048 onward |
+
+`FixedMetadataBytes(C)` ends immediately after the checkpoint bitmap.
+`DataBlockBegin(C)` rounds that byte offset up to an 8 MiB block boundary and
+returns its block number. Since the fixed prefix uses `69 + 4P` pages and
+each block has 2048 pages, at least three pages remain before the data
+region. The two archive slots and the separate label backup fit at every
+supported capacity. Their use preserves the data offsets on v0.3.2
+devices. [Layout constants and offset functions](../../include/lavik/storage/format.h)
+
+The 40-byte metadata page header contains magic (bytes 0–7), format version 1
+(8–11), page kind (12–13), header size (14–15), page index (16–19), payload
+size (20–23), A/B sequence (24–31), CRC32C (32–35) and a reserved word
+(36–39). On a page of kind
+`kArchiveState`, the 56-byte `ArchiveStamp` follows the header:
+
+| Bytes from start of archive page (inclusive) | Field |
+| --- | --- |
+| 40–47 | Storage-set ID (uint64) |
+| 48–55 | Device ID (uint64) |
+| 56–59 | Archive phase (uint32) |
+| 60–95 | Object generation UUID (36 text bytes) |
+
+The archive reader recognizes these pages by magic and kind. A v0.3.2 disk
+without an archive stamp opens as untracked. Native raw-device startup rejects
+incomplete restores and marks bound disks detached before allowing writes
+without an archive provider. [Archive state encoding](../../src/storage/engine/archive_state.h)
 
 The checksummed device label contains the storage-set ID, immutable device ID,
 persisted capacity, member count, format version, and block size. Block IDs
@@ -180,8 +204,7 @@ when a regular file has grown, and rejects a backing object that has shrunk.
 
 Epoch metadata contains 16 database epochs, 16,384 partition replication
 epochs, and the published and consumed checkpoint generations plus the
-expected checkpoint block and entry counts. The allocation bitmap and the
-independent checkpoint-discovery bitmap each have one bit per physical block.
+expected checkpoint block and entry counts.
 Each logical metadata page has independent 4 KiB A/B slots with a generation
 and CRC32C checksum. Readers select the valid higher generation. An all-zero
 pair is uninitialized logical zero; a nonzero pair with no valid slot is
@@ -196,6 +219,8 @@ Worker zero is the only manifest writer. A generation is recoverable only when
 the same valid root exists on every device; recovery chooses the highest such
 generation, so a torn multi-device update falls back to the previous common
 state rather than combining fields from different commits.
+
+### Data block layout
 
 Every data block is 8 MiB:
 
