@@ -2764,6 +2764,9 @@ TEST(GroupedSortedSetWriteE2e, OverflowNeighborReadFailureKeepsBothIndexes) {
     Client client(server.port());
     // No overflow: page two must remain unread despite its spare capacity.
     ASSERT_EQ(client.Command({"ZINCRBY", key, "0.5", member(1)}).text_, "1.5");
+    auto move = client.Command({"ZADD", key, "CH", "-16", member(70)});
+    EXPECT_EQ(move.kind_, '-');
+    EXPECT_NE(move.text_.find("plan page read failure"), std::string::npos);
     auto failed = client.Command({"ZADD", key, "-16", member(90)});
     EXPECT_EQ(failed.kind_, '-');
     EXPECT_NE(failed.text_.find("plan page read failure"), std::string::npos);
@@ -2776,6 +2779,20 @@ TEST(GroupedSortedSetWriteE2e, OverflowNeighborReadFailureKeepsBothIndexes) {
     EXPECT_EQ(executed.items_[0].kind_, '-');
     EXPECT_EQ(executed.items_[1].text_, "OK");
     EXPECT_EQ(client.Command({"ZSCORE", key, member(90)}).text_, "-1");
+    verify(client, false);
+    client.Durable();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  EXPECT_EQ(ordered_ids(), ids);
+  {
+    // The same full head can borrow space from page two under group holds.
+    // Force the whole-key mutable planner to fail if the move falls back.
+    ScopedEnvironment fault("LAVIK_FAIL_ZSET_MUTABLE_PLAN_KEY", key.c_str());
+    Server server(disk, 3);
+    Client client(server.port());
+    ASSERT_EQ(client.Command({"ZADD", key, "CH", "-16", member(70)}).text_,
+              "1");
+    expected[member(70)] = -16;
     verify(client, false);
     client.Durable();
     ASSERT_EQ(server.Wait(true), 0) << server.Log();

@@ -281,7 +281,11 @@ without suspension to choose IX for an existing grouped Sorted Set, then
 recheck its representation after acquisition. The worker lazily owns one group
 lock table. Writers acquire all requested member leaves exclusively, resolve source and
 destination ordered pages, and acquire those pages exclusively and their
-immediate routing neighbours shared, in identity order. Routes are rechecked
+immediate routing neighbours shared, in identity order. When a score move may
+overflow its destination, the lock plan can include one adjacent page exclusively
+and its outer boundary shared. Redistribution under those holds preserves both
+page identities and links; a move without a feasible cut retries under key X.
+Routes are rechecked
 after waits. Cross-page point edits can prefetch the source and destination concurrently
 when both may require storage reads. Pages in the local staging buffer can
 be consumed under the final hold.
