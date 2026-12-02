@@ -102,7 +102,7 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
       return absl::FailedPreconditionError(
           "published layout differs; convert to a new generation");
     local = std::move(published);
-    if (state->stamp.phase == ArchivePhase::kRestoring) {
+    if (state->stamp.phase == ArchivePhase::kRestoreAndPublish) {
       // CURRENT can only name this candidate after all target data is durable.
       if (!matches)
         return absl::FailedPreconditionError(

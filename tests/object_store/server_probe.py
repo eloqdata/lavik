@@ -439,6 +439,7 @@ def exercise(
                     assert (
                         refused.returncode == 1 and b"incomplete" in refused.stderr
                     ), refused.stderr[-4000:]
+                restore_disks(target=devices[:1], error=b"incomplete local restore")
             restore_disks(target=devices[:1], local=True)
             assert get("CURRENT").decode() == current and set(list_keys("")) == archived
             with server(binary, args, devices[:1], env, directory) as client:
