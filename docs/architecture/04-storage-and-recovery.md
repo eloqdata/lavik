@@ -190,8 +190,10 @@ size (20–23), A/B sequence (24–31), CRC32C (32–35) and a reserved word
 | 56–59 | Archive phase (uint32) |
 | 60–95 | Object generation UUID (36 text bytes) |
 
-The archive reader recognizes these pages by magic and kind. A v0.3.2 disk
-without an archive stamp opens as untracked. Native raw-device startup rejects
+The archive reader ignores slots unless both the metadata magic and the
+archive-state kind match. If neither slot matches, the device opens as
+untracked even when its alignment padding contains nonzero bytes.
+Native raw-device startup rejects
 incomplete restores and marks bound disks detached before allowing writes
 without an archive provider. [Archive state encoding](../../src/storage/engine/archive_state.h)
 
@@ -204,11 +206,10 @@ when a regular file has grown, and rejects a backing object that has shrunk.
 
 Epoch metadata contains 16 database epochs, 16,384 partition replication
 epochs, and the published and consumed checkpoint generations plus the
-expected checkpoint block and entry counts.
-Each logical metadata page has independent 4 KiB A/B slots with a generation
-and CRC32C checksum. Readers select the valid higher generation. An all-zero
-pair is uninitialized logical zero; a nonzero pair with no valid slot is
-corruption.
+expected checkpoint block and entry counts. For epochs and both bitmaps,
+the page-pair reader selects the valid slot with the highest sequence,
+treats an all-zero pair as logical zero, and reports corruption when a
+nonzero pair has no valid slot.
 
 The system-state root is a separate, process-global A/B pointer at a fixed,
 capacity-independent offset before the bitmap ranges and mirrored on every
