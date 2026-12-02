@@ -68,11 +68,9 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   auto current = net.Run(catalog.Current(&etag));
   const bool fresh = absl::IsNotFound(current.status());
   if (!fresh && !current.ok()) return current.status();
+  status = CheckArchivePaths(paths);
+  if (!status.ok()) return status;
   if (fresh) {
-    // Provisioning may format blank targets. Check all paths before the
-    // native prepare can create files or change an existing device label.
-    status = CheckRawDevices(paths);
-    if (!status.ok()) return status;
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
   } else if (reset_devices) {

@@ -36,7 +36,7 @@ tests run offline.
 Pass `--provider s3` or `--provider azure` to run one service. Each run
 generates its own credentials and removes its containers on exit.
 
-## Restore a flushed block on raw devices
+## Restore a flushed block
 
 The record-block probe runs three real flushes of the same allocation. It
 registers three generations and forces one-entry pages while listing metadata
@@ -46,8 +46,8 @@ checks rejection of a corrupt source header and a missing middle fragment. It in
 three-device layout with weights 3, 1 and 1, then cold-starts that set, reloads
 its published layout and reads all three records.
 
-The raw-block driver allocates one source and three disposable target loop
-devices per provider. Run it on a host with Docker, loop device support, and
+The raw-block driver allocates a source loop device and three disposable
+targets per provider, using files for S3 and loop devices for Azure. Run it on a host with Docker, loop device support, and
 root access for `losetup` and
 `mknod` (via noninteractive sudo when running as a regular user). The
 temporary directory must allow private device nodes.
@@ -79,8 +79,9 @@ cmake --build build --target lavik_transaction_block_probe
 
 ## Database archive and layout conversion
 
-The server probe uses real Redis commands, RustFS, Azurite and disposable loop
-devices. It observes an empty marker on a live record stream, removes a marked
+The server probe uses real Redis commands, RustFS, Azurite and disposable storage paths.
+It exercises local restore and layout conversion between regular files and
+loop devices with 512-byte and 4 KiB logical sectors. It observes an empty marker on a live record stream, removes a marked
 flush, and checks that restart repairs the slot while skipping an unrelated
 unmarked key. The probe restores a one-device database onto three unequal disks, and verifies
 its transaction, indirect key, retired extent, DB epoch and Function catalog

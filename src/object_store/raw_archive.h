@@ -23,7 +23,7 @@ inline const RawDisk& ArchiveAnchor(const RawSet& disks) {
   return *std::ranges::min_element(
       disks, {}, [](const RawDisk& d) { return d.label.device_id_; });
 }
-absl::Status CheckRawDevices(const std::vector<std::string>& paths);
+absl::Status CheckArchivePaths(const std::vector<std::string>& paths);
 absl::StatusOr<RawSet> ReadRawSet(const std::vector<std::string>& paths);
 absl::StatusOr<DeviceLayout> MakeLayout(const RawSet& disks,
                                         std::string_view weights);

@@ -21,7 +21,10 @@ absl::Status RecordBlockImage::Install(const std::string& device,
       header.committed_bytes_ != kBlockHeaderBytes + records_.size())
     return absl::FailedPreconditionError("incomplete record block image");
 
-  auto geometry = ProbeBlockDevice(device);
+  if (bycorf::IsSpdkStoragePath(device))
+    return absl::InvalidArgumentError(
+        "install requires a regular file or block device");
+  auto geometry = ProbeStoragePath(device);
   if (!geometry.ok()) return geometry.status();
   std::array<std::byte, kDirectIoAlignment> page;
   auto status = ReadExactlyAt(device, page, kDeviceLabelOffset);

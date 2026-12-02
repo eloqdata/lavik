@@ -400,13 +400,9 @@ absl::Status Pristine(const RawDisk& disk) {
 absl::StatusOr<RawSet> PrepareTargets(const std::vector<std::string>& paths,
                                       unsigned workers,
                                       std::string_view source_identity) {
-  if (paths.empty())
-    return absl::InvalidArgumentError("missing target raw devices");
   bool format = false;
   RawSet labeled;
   for (const auto& path : paths) {
-    auto geometry = ProbeBlockDevice(path);
-    if (!geometry.ok()) return geometry.status();
     Page page;
     auto status = ReadExactlyAt(path, page, kDeviceLabelOffset);
     if (!status.ok()) return status;
@@ -467,22 +463,20 @@ absl::StatusOr<LocalTargets> MatchLocalTargets(
         .capacity_blocks_ = members[i].capacity_blocks,
         .device_count_ = static_cast<std::uint32_t>(members.size())};
   }
-  std::set<dev_t> seen;
   std::vector<std::pair<std::string, std::uint64_t>> blanks;
   for (const auto& path : paths) {
-    auto info = ProbeBlockDevice(path);
+    auto info = ProbeStoragePath(path);
     if (!info.ok()) return info.status();
-    struct stat st;
-    if (::stat(path.c_str(), &st) != 0)
-      return absl::InternalError("cannot stat restore disk: " + path);
-    if (!seen.insert(st.st_rdev).second)
-      return absl::InvalidArgumentError("duplicate local restore device: " +
-                                        path);
     const auto capacity = info->size_bytes_ / kStorageBlockBytes;
     Page page;
     auto status = ReadExactlyAt(path, page, kDeviceLabelOffset);
     if (!status.ok()) return status;
     if (IsZero(page)) {
+      if (!info->is_block_device_ &&
+          info->size_bytes_ % kStorageBlockBytes != 0)
+        return absl::InvalidArgumentError(
+            "new regular storage file size must be a multiple of 8 MiB: " +
+            path);
       blanks.emplace_back(path, capacity);
       continue;
     }
@@ -641,6 +635,8 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   auto source_identity = net.Run(
       client.Get(absl::StrCat(source->BlockPrefix(), "meta/storage-set")));
   if (!source_identity.ok()) return source_identity.status();
+  status = CheckArchivePaths(paths);
+  if (!status.ok()) return status;
   if (options.restore_local)
     return RestoreLocal(net, client, *source, *source_layout, paths,
                         *source_identity, options.weights);

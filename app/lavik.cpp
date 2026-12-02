@@ -305,8 +305,9 @@ int main(int argc, char** argv) {
                  "Per-connection request-buffer hard limit")
       ->capture_default_str();
   auto& objects = options.object_store_;
-  app.add_flag("--object-restore-local", objects.restore_local,
-               "Restore CURRENT to matching raw devices and exit");
+  app.add_flag(
+      "--object-restore-local", objects.restore_local,
+      "Restore CURRENT to matching data files or block devices and exit");
   app.add_flag("--object-restore-and-publish", objects.restore_and_publish,
                "Restore CURRENT to the target layout, publish the new "
                "generation and exit");

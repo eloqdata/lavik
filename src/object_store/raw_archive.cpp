@@ -12,12 +12,26 @@
 namespace lavik::object_store {
 using namespace storage;
 
-absl::Status CheckRawDevices(const std::vector<std::string>& paths) {
+absl::Status CheckArchivePaths(const std::vector<std::string>& paths) {
   if (paths.empty())
-    return absl::InvalidArgumentError("archive requires explicit raw devices");
+    return absl::InvalidArgumentError(
+        "archive requires at least one storage path");
+  // Resolve aliases before formatting any target. Distinct nodes can name
+  // one block device, and hard links to one regular file share an inode.
+  std::set<dev_t> devices;
+  std::set<std::pair<dev_t, ino_t>> files;
   for (const auto& path : paths) {
-    auto geometry = storage::ProbeBlockDevice(path);
-    if (!geometry.ok()) return geometry.status();
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0)
+      return absl::ErrnoToStatus(errno, "cannot stat archive target: " + path);
+    if (!S_ISBLK(st.st_mode) && !S_ISREG(st.st_mode))
+      return absl::InvalidArgumentError(
+          "archive target must be a regular file or block device: " + path);
+    const bool unique = S_ISBLK(st.st_mode)
+                            ? devices.insert(st.st_rdev).second
+                            : files.emplace(st.st_dev, st.st_ino).second;
+    if (!unique)
+      return absl::InvalidArgumentError("duplicate archive target: " + path);
   }
   return absl::OkStatus();
 }
@@ -25,7 +39,7 @@ absl::StatusOr<RawSet> ReadRawSet(const std::vector<std::string>& paths) {
   RawSet disks;
   std::set<std::uint64_t> ids;
   for (const auto& path : paths) {
-    auto geometry = ProbeBlockDevice(path);
+    auto geometry = ProbeStoragePath(path);
     if (!geometry.ok()) return geometry.status();
     Page page;
     auto status = ReadExactlyAt(path, page, kDeviceLabelOffset);

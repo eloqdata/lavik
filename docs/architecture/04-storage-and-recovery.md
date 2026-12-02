@@ -193,7 +193,7 @@ size (20–23), A/B sequence (24–31), CRC32C (32–35) and a reserved word
 The archive reader ignores slots unless both the metadata magic and the
 archive-state kind match. If neither slot matches, the device opens as
 untracked even when its alignment padding contains nonzero bytes.
-Native raw-device startup rejects
+Native storage startup rejects
 incomplete restores and marks bound disks detached before allowing writes
 without an archive provider. [Archive state encoding](../../src/storage/engine/archive_state.h)
 
