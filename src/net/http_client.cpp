@@ -29,6 +29,7 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "bycorf/base/local_shared_ptr.h"
 #include "bycorf/io/storage.h"
 #include "bycorf/net/tcp_stream.h"
 #include "bycorf/runtime/worker.h"
@@ -320,9 +321,9 @@ struct IdleSlot {
 // The worker task owns this slot. Thread-local storage must never keep a
 // Connection borrow alive past teardown of the worker. A single idle socket
 // serves the serial archive path; concurrent exchanges can still dial.
-thread_local std::weak_ptr<IdleSlot> idle_slot;
+thread_local bycorf::LocalWeakPtr<IdleSlot> idle_slot;
 
-bycorf::Task<absl::Status> ExpireIdle(std::shared_ptr<IdleSlot> slot) {
+bycorf::Task<absl::Status> ExpireIdle(bycorf::LocalSharedPtr<IdleSlot> slot) {
   while (slot->connection && !slot->endpoint.expired()) {
     const auto remaining = slot->expires - Clock::now();
     if (remaining <= remaining.zero()) break;
@@ -361,7 +362,7 @@ void Park(bycorf::Worker& worker,
   auto slot = idle_slot.lock();
   const bool start = !slot || slot->worker != &worker;
   if (start) {
-    slot = std::make_shared<IdleSlot>();
+    slot = bycorf::MakeLocalShared<IdleSlot>();
     slot->worker = &worker;
     idle_slot = slot;
   }
