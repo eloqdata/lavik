@@ -81,7 +81,8 @@ struct HttpRequestOptions {
   bool skip_error_body_ = false;
 };
 
-// One connection per HTTP/1.1 exchange. The immutable client may serve
+// Sequential HTTP/1.1 exchanges may reuse a connection on their calling
+// worker. Overlapping requests own independent streams. The client may serve
 // concurrent callers and must outlive their tasks. Each Send executes entirely
 // on the calling Bycorf worker. It returns HTTP statuses (including 4xx/5xx)
 // verbatim; transport, protocol, deadline and size failures return an error.
@@ -97,7 +98,7 @@ class HttpClient {
       HttpRequest request, HttpRequestOptions options = {}) const;
 
  private:
-  HttpEndpoint endpoint_;
+  std::shared_ptr<const HttpEndpoint> endpoint_;
 };
 
 }  // namespace lavik::net
