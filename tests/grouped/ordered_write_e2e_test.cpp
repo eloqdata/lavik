@@ -1403,6 +1403,45 @@ void ExpectList(Client& client, const std::string& key,
   EXPECT_EQ(client.Command({"LLEN", key}).text_, std::to_string(items.size()));
 }
 
+TEST(GroupedOrderedWriteE2e, ConcurrentListSetsSurviveRecovery) {
+  PrivateDisk disk;
+  auto items = Items(1024);
+  {
+    Server server(disk);
+    Client client(server.port());
+    ASSERT_EQ(client.Command(Push("list", items)).text_, "1024");
+    std::vector<std::future<void>> writers;
+    for (unsigned worker = 0; worker < 8; ++worker) {
+      writers.push_back(std::async(std::launch::async, [&, worker] {
+        Client writer(server.port());
+        for (unsigned i = 0; i < 32; ++i) {
+          // Adjacent ranks contend on one page; distant ranks share only
+          // the root publication. Each writer owns distinct expected slots.
+          const unsigned rank = i % 2 ? worker * 64 + 512 + i : 8 * i + worker;
+          const std::string value(128, 'A' + worker);
+          EXPECT_EQ(
+              writer.Command({"LSET", "list", std::to_string(rank), value})
+                  .text_,
+              "OK");
+        }
+      }));
+    }
+    for (auto& writer : writers) writer.get();
+    for (unsigned worker = 0; worker < 8; ++worker) {
+      for (unsigned i = 0; i < 32; ++i) {
+        const unsigned rank = i % 2 ? worker * 64 + 512 + i : 8 * i + worker;
+        items[rank].assign(128, 'A' + worker);
+      }
+    }
+    ExpectList(client, "list", items);
+    client.Durable();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  Server recovered(disk);
+  Client client(recovered.port());
+  ExpectList(client, "list", items);
+}
+
 TEST(GroupedOrderedWriteE2e, ListPointSetOnlyRewritesTargetAndNeighbours) {
   PrivateDisk disk;
   auto items = Items();

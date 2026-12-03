@@ -174,10 +174,11 @@ TEST(GroupedLockTest, OrderedAcquisitionsCanRevisitSufficientHolds) {
   AcquireNow(locks, later_member);
   AcquireNow(locks, last_member);
   AcquireNow(locks, Page(1));
+  AcquireNow(locks, {GroupedLockIndex::kPublication, {}});
   // Idempotent requests may revisit an earlier hold; X also satisfies S.
   AcquireNow(locks, member, kS);
   AcquireNow(locks, later_member, kS);
-  EXPECT_EQ(locks.size(), 4);
+  EXPECT_EQ(locks.size(), 5);
   locks.Reset();
   EXPECT_EQ(table.size(), 0);
   AcquireNow(locks, member, kX);
@@ -196,7 +197,10 @@ TEST(GroupedLockDeathTest, InvalidRequestsViolateAcquisitionContract) {
   EXPECT_DEATH(
       {
         auto acquire =
-            locks.Acquire({static_cast<GroupedLockIndex>(2), {1, 0}}, kX);
+            locks.Acquire({static_cast<GroupedLockIndex>(
+                               std::numeric_limits<std::uint8_t>::max()),
+                           {1, 0}},
+                          kX);
         acquire.await_ready();
       },
       "invalid group lock index");

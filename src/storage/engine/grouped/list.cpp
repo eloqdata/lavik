@@ -74,6 +74,107 @@ absl::Status AppendPosition(std::uint64_t position, ListResult* result) {
 
 }  // namespace
 
+Task<absl::StatusOr<std::optional<ListResult>>>
+StorageEngine::Impl::TryConcurrentListSet(
+    std::uint8_t db_id, std::string_view key, const Digest& digest,
+    const ListOperation& operation, ReplicationCommandAppend* replication,
+    const MutationPrecondition* mutation_precondition) {
+  auto& store = CurrentStore();
+  auto& partition = PartitionForKey(store, key);
+  auto* index = partition.indexes_.Get(db_id);
+  const auto* found = index ? index->Find(digest, key) : nullptr;
+  if (!CanPrepareGroupedWriteUnlocked(partition) || !found ||
+      !found->key_complete() || !found->value_.grouped() ||
+      found->value_.value_type() != ValueType::kList ||
+      found->value_.has_expiry())
+    co_return std::nullopt;
+  const auto population = CaptureCompactWriteSnapshot(store, partition, db_id);
+  auto lookup = partition.grouped_objects_[db_id].Lookup(
+      key, GroupedObjectVersion{
+               .root_ = MaterializeIndexLocation(*found),
+               .db_epoch_ = EffectiveRecordDbEpoch(partition, db_id),
+               .replication_epoch_ = partition.replication_epoch_,
+               .index_generation_ = partition.grouped_generations_[db_id]});
+  if (!lookup.ok()) co_return lookup.status();
+  auto object = std::move(*lookup);
+  const auto& directory = object->ordered_directory();
+  const auto count = directory.root().item_count_;
+  const auto rank = ListIndex(operation.first_, count);
+  if (!rank) co_return absl::OutOfRangeError("index out of range");
+  if (operation.value_.size() > kMaxStringBytes)
+    co_return absl::OutOfRangeError("List element exceeds storage limits");
+  const auto position = directory.FindRank(*rank);
+  if (!position) co_return absl::DataLossError("missing List rank");
+  const auto& route = directory.groups()[position->group_index_];
+  // A legacy page can change encoded size when rewritten as v2. Leave
+  // enough untouched bytes to rule out demotion under intent.
+  if (directory.total_group_bytes() - route.encoded_bytes_ <
+      kCollectionDemotionBytes)
+    co_return std::nullopt;
+  const GroupedRecordId id{route.id_, 0};
+  if (!store.group_locks_)
+    store.group_locks_ = std::make_unique<GroupedLockTable>(*store.worker_);
+  auto holds = store.group_locks_->MakeLockSet(
+      {db_id, tx::FingerprintOf(digest), object->incarnation()});
+  co_await holds.Acquire({GroupedLockIndex::kOrdered, id},
+                         GroupedLockMode::kExclusive);
+  // IX excludes rank-changing operations. Another LSET on this page may
+  // have won the queue, so read its current image after acquiring the hold.
+  auto current = partition.grouped_objects_[db_id].CurrentForMutation(key);
+  if (!current || current->incarnation() != object->incarnation())
+    co_return std::nullopt;
+  const auto* physical = current->FindGroup(id);
+  if (!physical) co_return absl::DataLossError("missing List target page");
+  GroupedScratchBudget budget;
+  auto status = budget.AddGroup(*physical, current->ExtentsFor(id));
+  if (!status.ok()) co_return status;
+  auto admission = budget.Reserve(4);
+  if (!admission.ok()) co_return admission.status();
+  auto page = co_await LoadOrderedGroupSnapshot(
+      store, partition, db_id, key, digest, current, id.prefix_, false, nullptr,
+      SortedSetMemberValidation::kVerifyUnique, true, operation.diagnostics_);
+  if (!page.ok()) co_return page.status();
+  if (position->offset_ >= page->snapshot_.entries_.size())
+    co_return absl::DataLossError("List replacement rank exceeds page");
+  auto& value = page->snapshot_.entries_[position->offset_].value_;
+  if (value.size() != operation.value_.size()) co_return std::nullopt;
+  value.assign(operation.value_);
+
+  // Disjoint pages prepare concurrently. The existing single-index commit
+  // requires an exact source root through resource waits. Order publications
+  // per incarnation and attach this unchanged-layout page to the latest root.
+  co_await holds.Acquire({GroupedLockIndex::kPublication, {}},
+                         GroupedLockMode::kExclusive);
+  co_await store.store_state_mutex_.Lock();
+  UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
+  auto refreshed = RefreshLockedGroup(partition, db_id, key, current, id);
+  if (!refreshed.ok()) co_return refreshed.status();
+  current = std::move(*refreshed);
+  const auto& latest = current->ordered_directory();
+  if (latest.total_group_bytes() - latest.Find(id.prefix_)->encoded_bytes_ <
+      kCollectionDemotionBytes)
+    co_return std::nullopt;
+  status = ValidateGroupedWriteSnapshot(store, partition, db_id, key, current,
+                                        population, mutation_precondition);
+  if (!status.ok()) co_return status;
+  OrderedCollectionMutationPlan plan{
+      .root_ = current->ordered_directory().root(),
+      .expected_sequence_ = current->revision(),
+      .changed_ = true,
+      .writes_ = {}};
+  plan.root_.revision_ = 0;
+  plan.writes_.push_back(std::move(page->snapshot_));
+  status = co_await CommitGroupedOrderedMutationLocked(
+      store, partition, db_id, key, digest, current, std::move(plan), 0,
+      nullptr, replication, mutation_precondition, nullptr, nullptr,
+      operation.diagnostics_);
+  if (!status.ok()) co_return status;
+  ListResult result;
+  result.changed_ = result.key_exists_ = true;
+  result.length_ = count;
+  co_return result;
+}
+
 Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteGroupedListLocked(
     WorkerStore& store, WorkerStore::PartitionStore& partition,
     std::uint8_t db_id, std::string_view key, const Digest& digest,

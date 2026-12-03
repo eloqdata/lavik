@@ -31,7 +31,8 @@ absl::StatusOr<GroupedObject::Handle> StorageEngine::Impl::RefreshLockedGroup(
   const auto current =
       partition.grouped_objects_[db_id].CurrentForMutation(key);
   if (!source || !current ||
-      (current->is_ordered() && !current->has_member_index()) ||
+      (current->is_ordered() && !current->has_member_index() &&
+       current->version().root_.value_type() != ValueType::kList) ||
       current->incarnation() != source->incarnation())
     return absl::AbortedError("locked group incarnation changed");
   const auto& old = source->version();
