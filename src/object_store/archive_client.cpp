@@ -4,7 +4,7 @@
  */
 #include "lavik/object_store/archive_client.h"
 
-#include <netdb.h>
+#include <arpa/inet.h>
 #include <openssl/x509.h>
 
 #include <charconv>
@@ -57,19 +57,13 @@ absl::StatusOr<net::HttpEndpoint> Endpoint(const ArchiveOptions& options) {
   }
   if (host.empty())
     return absl::InvalidArgumentError("empty object endpoint host");
-  addrinfo hints{}, *addresses = nullptr;
-  hints.ai_socktype = SOCK_STREAM;
-  const int error =
-      getaddrinfo(result.host_.c_str(), nullptr, &hints, &addresses);
-  if (error) return absl::UnavailableError(gai_strerror(error));
-  std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> owner(addresses,
-                                                           freeaddrinfo);
-  char numeric[NI_MAXHOST]{};
-  if (!addresses ||
-      getnameinfo(addresses->ai_addr, addresses->ai_addrlen, numeric,
-                  sizeof(numeric), nullptr, 0, NI_NUMERICHOST))
-    return absl::UnavailableError("unresolvable object endpoint");
-  result.address_ = numeric;
+  // A numeric endpoint is pinned. For a hostname, leave the dial address
+  // empty so each new transport observes the resolver's current answer.
+  in_addr v4{};
+  in6_addr v6{};
+  if (inet_pton(AF_INET, result.host_.c_str(), &v4) == 1 ||
+      inet_pton(AF_INET6, result.host_.c_str(), &v6) == 1)
+    result.address_ = result.host_;
   if (tls) {
     auto ca_file = options.ca_file.empty()
                        ? std::string(X509_get_default_cert_file())

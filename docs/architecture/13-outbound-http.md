@@ -17,7 +17,9 @@ limitations under the License.
 # Outbound HTTP client
 
 `lavik::http_client` provides HTTP/1.1 exchanges over Bycorf streams. The
-caller supplies a resolved numeric address and the HTTP host. For HTTPS the
+caller supplies the HTTP host and can pin a numeric dial address. With a
+hostname dial target, each new connection resolves it through the bounded
+asynchronous OS resolver under the request deadline. For HTTPS the
 caller prepares the client TLS context off-worker. The handshake verifies
 the certificate against the configured host, or the dial address if the host
 is omitted.

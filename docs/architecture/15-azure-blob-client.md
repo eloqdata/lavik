@@ -17,7 +17,7 @@ limitations under the License.
 # Azure Blob client
 
 `lavik::azure_blob_client` provides block blob PUT, GET, DELETE and flat
-prefix listing within one container. The caller supplies a resolved endpoint,
+prefix listing within one container. The caller supplies an endpoint,
 a storage account and its Shared Key. The client signs each request and sends
 it through the [outbound HTTP client](13-outbound-http.md) on the calling
 Bycorf worker. Host-style endpoints address the container at `/container`.

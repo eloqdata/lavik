@@ -1007,6 +1007,11 @@ if (BUILD_TESTING)
   if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(lavik_slow_dns_shim SHARED tests/slow_dns_shim.cpp)
     target_link_libraries(lavik_slow_dns_shim PRIVATE ${CMAKE_DL_LIBS})
+    add_dependencies(lavik_http_client_test lavik_slow_dns_shim)
+    add_test(NAME lavik_http_client_dns
+      COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:lavik_slow_dns_shim>"
+        $<TARGET_FILE:lavik_http_client_test> ${CMAKE_CURRENT_SOURCE_DIR}/tests/tls --dns)
+    set_tests_properties(lavik_http_client_dns PROPERTIES TIMEOUT 15)
     add_executable(lavik_async_dns_tests tests/async_dns_test.cpp)
     target_include_directories(lavik_async_dns_tests PRIVATE include src/replication)
     target_link_libraries(lavik_async_dns_tests PRIVATE lavik::module GTest::gtest_main)
