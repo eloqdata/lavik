@@ -30,7 +30,6 @@ Each report provides an English `README.md` and a Simplified Chinese
 | In-memory Redis / Valkey: 2 / 16 vCPUs, up to 1B keys | [English](lavik-vs-memory-databases/README.md) | [简体中文](lavik-vs-memory-databases/README.zh-CN.md) |
 | 1TB versus Dragonfly, Garnet, Kvrocks, Pika and Tendis | [English](lavik-storage-peers-1tb/README.md) | [简体中文](lavik-storage-peers-1tb/README.zh-CN.md) |
 | Aerospike YCSB A/B/C/D throughput and tail latency | [English](lavik-aerospike-ycsb/README.md) | [简体中文](lavik-aerospike-ycsb/README.zh-CN.md) |
-| Concurrent LSET on a five-million-element List | [English](list-point-update/README.md) | [简体中文](list-point-update/README.zh-CN.md) |
 | SPDK 48-hour online stability | [English](lavik-spdk-48h-stability/README.md) | [简体中文](lavik-spdk-48h-stability/README.zh-CN.md) |
 
 Evidence availability, reproduction commands and measurement limits are described
