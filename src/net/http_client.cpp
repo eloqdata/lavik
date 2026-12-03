@@ -298,14 +298,9 @@ absl::StatusOr<std::string> RequestHead(const HttpEndpoint& endpoint,
 struct HttpConnection {
   explicit HttpConnection(bycorf::TcpStream stream)
       : stream(std::move(stream)), borrow(this->stream.BorrowStorage()) {}
-  ~HttpConnection() {
-    stream.ClearPeerDisconnectCallback();
-    (void)stream.Close();
-  }
+  ~HttpConnection() { (void)stream.Close(); }
   bycorf::TcpStream stream;
   bycorf::ConnectionStorageBorrow borrow;
-  bool disconnected = false;
-  bool observing = false;
 };
 
 using Clock = std::chrono::steady_clock;
@@ -340,7 +335,7 @@ std::unique_ptr<HttpConnection> TakeIdle(
   if (!slot || slot->worker != &worker || slot->endpoint.lock() != endpoint)
     return nullptr;
   auto connection = std::move(slot->connection);
-  if (!connection || connection->disconnected || !connection->stream.IsOpen() ||
+  if (!connection || !connection->stream.IsIdleForReuse() ||
       Clock::now() >= slot->expires)
     return nullptr;
   return connection;
@@ -349,16 +344,6 @@ std::unique_ptr<HttpConnection> TakeIdle(
 void Park(bycorf::Worker& worker,
           const std::shared_ptr<const HttpEndpoint>& endpoint,
           std::unique_ptr<HttpConnection> connection) {
-  if (!connection->stream.IsOpen() || connection->disconnected) return;
-  if (!connection->observing) {
-    auto status = connection->stream.SetPeerDisconnectCallback(
-        [](void* p) noexcept {
-          static_cast<HttpConnection*>(p)->disconnected = true;
-        },
-        connection.get());
-    if (!status.ok()) return;
-    connection->observing = true;
-  }
   auto slot = idle_slot.lock();
   const bool start = !slot || slot->worker != &worker;
   if (start) {
@@ -542,6 +527,10 @@ bycorf::Task<absl::StatusOr<HttpResponse>> HttpClient::Send(
                                               endpoint_->port_, remaining);
     if (!stream.ok()) co_return stream.status();
     connection = std::make_unique<HttpConnection>(*std::move(stream));
+    // One-shot reads keep idle bytes visible at checkout instead of allowing
+    // an outstanding multishot receive to consume them between worker polls.
+    auto configured = connection->stream.SetReadAhead(false);
+    if (!configured.ok()) co_return configured;
   }
   auto state = std::make_shared<ExchangeDeadline>();
   state->stream = &connection->stream;

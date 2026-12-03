@@ -26,7 +26,8 @@ A worker keeps one idle HTTP/1.1 connection for reuse by the same client.
 Each exchange owns its stream exclusively. Concurrent requests open separate
 connections when the idle slot is empty. The worker retires idle connections
 after inactivity or on shutdown. Reuse requires a complete upload and a
-fully consumed response with a self-defined length. A peer close, an early
+fully consumed response with a self-defined length. Before checkout the worker
+checks the socket, transport receive queue and TLS buffers for pending input. A peer close, an early
 response during upload, or a framing or transport failure discards the stream.
 Each exchange has an independent timer. The caller keeps the client
 and any borrowed upload bytes alive until the exchange completes. After
