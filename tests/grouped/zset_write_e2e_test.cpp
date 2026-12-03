@@ -2128,6 +2128,9 @@ TEST(GroupedSortedSetWriteE2e, SourcePrefetchRebasesChangedDestination) {
     ScopedEnvironment selector("LAVIK_ZSET_PREFETCH_PAUSE_MEMBER", a.c_str());
     ScopedEnvironment file("LAVIK_ZSET_PREFETCH_PAUSE_FILE", gate.c_str());
     ScopedEnvironment trace("LAVIK_TRACE_ZSET_PREFETCH_MEMBER", a.c_str());
+    // Keep the recovered source page on disk. The Tx cleaner can promote it
+    // into a staging buffer before ZADD, bypassing the prefetch pause.
+    ScopedEnvironment pause_cleaner("LAVIK_TX_CLEANER_START_PAUSED", "1");
     Server server(disk, 1);
     // Recovery restores score bounds but not the optional Sorted Set max-key
     // cache. Publish an interior edit first so the boundary member can route
