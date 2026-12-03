@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "absl/cleanup/cleanup.h"
 #include "impl.h"
 #include "lavik/error_detail.h"
 #include "lavik/fault_pause.h"
@@ -384,20 +385,45 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateFromDevice(
       });
 }
 
+Task<absl::Status> StorageEngine::Impl::WaitForArchiveMarkerDelete(
+    std::uint64_t block_id) {
+  auto& closer = BlockStateAt(block_id).archive_marker_closer_;
+  const auto owner = closer.load(std::memory_order_acquire);
+  if (owner == kUnownedBlock) co_return absl::OkStatus();
+  auto wait = [this, block_id, owner]() -> Task<absl::Status> {
+    auto& store = *stores_[owner];
+    while (BlockStateAt(block_id).archive_marker_closer_.load(
+               std::memory_order_acquire) == owner) {
+      if (RuntimeFailureLatched())
+        co_return absl::FailedPreconditionError("archive cleanup failed");
+      co_await store.archive_marker_deleted_.Wait();
+    }
+    co_return absl::OkStatus();
+  };
+  if (owner == bycorf::ThisWorker().id_) co_return co_await wait();
+  co_return co_await bycorf::SubmitTaskTo(owner, std::move(wait));
+}
+
 Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     std::size_t device_index, std::vector<std::uint64_t> block_ids) {
   DeviceAllocator& allocator = *device_allocators_[device_index];
   assert(bycorf::ThisWorker().id_ == allocator.owner_);
-  co_await allocator.mutex_.Lock();
-  UnlockGuard unlock(&allocator.mutex_, stores_[allocator.owner_]->worker_);
-  if (allocator.failed_.has_value()) {
-    co_return *allocator.failed_;
-  }
-  // A crash after bitmap persistence must leave every remote retirement
-  // discoverable, including when a batch spans several bitmap pages.
+  if (allocator.failed_) co_return *allocator.failed_;
+  if (options_.archive_)
+    active_archive_retirements_.fetch_add(1, std::memory_order_acq_rel);
+  absl::Cleanup finished = [&] {
+    if (options_.archive_) {
+      space_reclaim_generation_.fetch_add(1, std::memory_order_release);
+      active_archive_retirements_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+  };
+  // The caller has exclusively retired these slots from the live set. They
+  // are unavailable to refill until we publish them to cold_free_ below.
+  // Open the crash-recovery markers before changing any allocation bits.
   if (options_.archive_) {
     for (auto id : block_ids) {
-      auto status = co_await options_.archive_->MarkBlock(id);
+      auto status = co_await WaitForArchiveMarkerDelete(id);
+      if (status.ok()) status = co_await options_.archive_->MarkBlock(id);
       if (!status.ok()) {
         allocator.failed_ = status;
         LatchRuntimeFailure();
@@ -405,6 +431,9 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
       }
     }
   }
+  co_await allocator.mutex_.Lock();
+  UnlockGuard unlock(&allocator.mutex_, stores_[allocator.owner_]->worker_);
+  if (allocator.failed_) co_return *allocator.failed_;
   std::vector<std::size_t> dirty_pages;
   dirty_pages.reserve(block_ids.size());
   for (const std::uint64_t block_id : block_ids) {
@@ -423,6 +452,7 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     co_return persisted;
   }
   if (options_.archive_) {
+    unlock.Unlock();
     // Keep these slots out of the live free pool until deletion completes.
     // A restart sees the cleared bits even if remote retirement never finished.
     for (auto id : block_ids) {
@@ -433,6 +463,9 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
         co_return removed;
       }
     }
+    co_await allocator.mutex_.Lock();
+    unlock.Adopt();
+    if (allocator.failed_) co_return *allocator.failed_;
   }
   allocator.cold_free_.insert(allocator.cold_free_.end(), block_ids.begin(),
                               block_ids.end());
@@ -930,7 +963,11 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
         active_defrags_.load(std::memory_order_acquire) != 0 ||
         (pending_defrags_.load(std::memory_order_acquire) != 0 &&
          !defrag_config_.paused_.load(std::memory_order_acquire));
+    // All eligible disks were tried. A batch in remote cleanup still owns
+    // capacity even after releasing the allocator lock.
     if (defrag_can_reclaim ||
+        (options_.archive_ &&
+         active_archive_retirements_.load(std::memory_order_acquire) != 0) ||
         active_flushes_.load(std::memory_order_acquire) != 0 ||
         active_extent_reclaims_.load(std::memory_order_acquire) != 0) {
       absl::Status waited = co_await bycorf::SleepFor(

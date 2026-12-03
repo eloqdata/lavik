@@ -2771,6 +2771,7 @@ Task<absl::Status> StorageEngine::Impl::FlushWorkerForShutdown(
       // itself what spawns them, and letting a worker tear down under one
       // frees the coroutine frame it is running on.
       done = !store->flush_running_ && store->flush_queue_.empty() &&
+             store->archive_marker_deletes_.empty() &&
              active_extent_reclaims_.load(std::memory_order_acquire) == 0 &&
              active_settlements_.load(std::memory_order_acquire) == 0;
       failed = store->write_failed_ || RuntimeFailureLatched();

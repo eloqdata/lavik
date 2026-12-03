@@ -4,6 +4,7 @@
  */
 #include "../storage/engine/archive_state.h"
 #include "absl/strings/str_cat.h"
+#include "lavik/fault_pause.h"
 #include "raw_archive.h"
 
 namespace lavik::object_store {
@@ -26,11 +27,21 @@ std::string DatabaseArchive::MarkerKey(std::uint64_t id) const {
 }
 bycorf::Task<absl::Status> DatabaseArchive::UnmarkBlock(
     std::uint64_t id) const {
+  LAVIK_FAULT_INJECT({
+    auto paused = co_await fault_injection::PauseWhileFileExists(
+        "LAVIK_HOLD_ARCHIVE_MARKER_DELETE");
+    if (!paused.ok()) co_return paused;
+  });
   auto status = co_await client_.Delete(MarkerKey(id));
   co_return absl::IsNotFound(status) ? absl::OkStatus() : status;
 }
 bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
     std::uint64_t block_id) const {
+  LAVIK_FAULT_INJECT({
+    auto paused = co_await fault_injection::PauseWhileFileExists(
+        "LAVIK_HOLD_ARCHIVE_RETIRE_DELETE");
+    if (!paused.ok()) co_return paused;
+  });
   auto status =
       co_await RetireBlock(client_, generation_->FragmentPrefix(block_id));
   if (!status.ok()) co_return status;

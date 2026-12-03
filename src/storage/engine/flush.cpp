@@ -286,24 +286,6 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
         state->flush_queued_ = false;
         if (!IsActiveBlock(*store, block_id) ||
             staging_state.yield_requested_) {
-          if (staging_state.archive_marked_) {
-            // This flusher exclusively owns the marker through its DELETE.
-            // Recheck the slot after yielding; staging_slots_ can reallocate.
-            state->flush_in_progress_ = true;
-            guard.Unlock();
-            auto status = co_await options_.archive_->UnmarkBlock(block_id);
-            co_await store->store_state_mutex_.Lock();
-            guard.Adopt();
-            state->flush_in_progress_ = false;
-            if (!status.ok()) {
-              LatchRuntimeFailure(*store);
-              store->flush_running_ = false;
-              co_return finish(status);
-            }
-            StagingFor(*store, *state)->archive_marked_ = false;
-            RequestFlush(*store, block_id);
-            continue;
-          }
           // Yielding can retire an already-durable active buffer while
           // readers still hold its staging memory. Match normal flush
           // completion: only the last pin can return that buffer.
@@ -669,11 +651,6 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       continue;
     }
 
-    if (StagingFor(*store, *state)->archive_marked_) {
-      // The clean-slot pass closes the marker before releasing this buffer.
-      RequestFlush(*store, pending->block_id_);
-      continue;
-    }
     state->in_memory_ = false;
     if (state->kind_ == BlockKind::kTransaction) {
       tx_cleaner_dirty_.store(true, std::memory_order_release);
@@ -682,9 +659,47 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
   }
 }
 
+void StorageEngine::Impl::QueueArchiveMarkerDelete(WorkerStore& store,
+                                                   std::uint64_t block_id) {
+  auto& closer = BlockStateAt(block_id).archive_marker_closer_;
+  assert(closer.load(std::memory_order_relaxed) == kUnownedBlock);
+  store.archive_marker_deletes_.push_back(block_id);
+  closer.store(store.worker_->id(), std::memory_order_release);
+  if (store.archive_marker_deletes_.size() == 1)
+    store.worker_->Spawn(DeleteArchiveMarkers(store));
+}
+
+Task<absl::Status> StorageEngine::Impl::DeleteArchiveMarkers(
+    WorkerStore& store) {
+  while (!store.archive_marker_deletes_.empty()) {
+    const auto id = store.archive_marker_deletes_.front();
+    auto status = co_await options_.archive_->UnmarkBlock(id);
+    if (!status.ok()) {
+      // A timed-out DELETE may still reach the service. Keep this slot closed
+      // until restart, when new WAL keys have a different run UUID.
+      spdlog::error("archive marker DELETE failed for block {}: {}", id,
+                    status.message());
+      LatchRuntimeFailure(store);
+      store.archive_marker_deleted_.NotifyAll(*store.worker_);
+      co_return status;
+    }
+    BlockStateAt(id).archive_marker_closer_.store(kUnownedBlock,
+                                                  std::memory_order_release);
+    store.archive_marker_deletes_.pop_front();
+    store.archive_marker_deleted_.NotifyAll(*store.worker_);
+  }
+  co_return absl::OkStatus();
+}
+
 void StorageEngine::Impl::ReleaseFlushedStagingBuffer(WorkerStore& store,
                                                       BlockState& state,
                                                       std::uint64_t block_id) {
+  if (auto* slot = StagingFor(store, state); slot && slot->archive_marked_) {
+    // All fragments are acknowledged. The DELETE only needs the block ID;
+    // returning the borrowed memory still follows the reader pin protocol.
+    QueueArchiveMarkerDelete(store, block_id);
+    slot->archive_marked_ = false;
+  }
   // Close before checking the count: a last remote unpin either precedes this
   // observation (release here) or sees the closed bit and notifies the owner.
   // Checking first can strand release_pending_ with zero pins and no wakeup.
