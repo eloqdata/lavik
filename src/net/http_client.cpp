@@ -29,6 +29,7 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "bycorf/base/local_shared_ptr.h"
 #include "bycorf/io/storage.h"
 #include "bycorf/net/tcp_stream.h"
 #include "bycorf/runtime/worker.h"
@@ -92,6 +93,8 @@ class Reader {
     }
   }
 
+  bool empty() const { return position_ == end_; }
+
   // A missing length denotes a close-delimited response.
   bycorf::Task<absl::Status> Append(std::string& out,
                                     std::optional<std::size_t> length) {
@@ -140,10 +143,12 @@ class Reader {
   std::size_t position_ = 0;
 };
 bycorf::Task<absl::StatusOr<HttpResponse>> ReadResponse(
-    bycorf::TcpStream& stream, HttpMethod method, HttpRequestOptions options) {
+    bycorf::TcpStream& stream, HttpMethod method, HttpRequestOptions options,
+    bool& reusable) {
   Reader reader(stream, options.max_response_body_bytes_);
   HttpResponse response;
   std::size_t header_bytes = 0;
+  bool persistent = true;
   do {
     auto line = co_await reader.Line();
     if (!line.ok()) co_return line.status();
@@ -153,6 +158,7 @@ bycorf::Task<absl::StatusOr<HttpResponse>> ReadResponse(
         !Number(line->substr(9, 3), 10, status) || status < 100 ||
         status > 599 || status == 101)
       co_return absl::DataLossError("invalid HTTP status");
+    persistent &= line->starts_with("HTTP/1.1 ");
     response.status_ = status;
     response.headers_.clear();
     header_bytes += line->size() + 2;
@@ -171,15 +177,29 @@ bycorf::Task<absl::StatusOr<HttpResponse>> ReadResponse(
       if (!IsToken(name) || !IsFieldValue(value))
         co_return absl::DataLossError("invalid HTTP header");
       value = absl::StripAsciiWhitespace(value);
+      if (absl::EqualsIgnoreCase(name, "Connection")) {
+        std::string_view tokens = value;
+        while (!tokens.empty()) {
+          const auto comma = tokens.find(',');
+          const auto token =
+              absl::StripAsciiWhitespace(tokens.substr(0, comma));
+          if (!IsToken(token) || absl::EqualsIgnoreCase(token, "close"))
+            persistent = false;
+          if (comma == tokens.npos) break;
+          tokens.remove_prefix(comma + 1);
+        }
+      }
       response.headers_.push_back({std::string(name), std::string(value)});
     }
   } while (response.status_ < 200);
 
   // Framing fields on HEAD and 304 can describe a hypothetical GET.
   if (method == HttpMethod::kHead || response.status_ == 204 ||
-      response.status_ == 304 ||
-      (options.skip_error_body_ && response.status_ >= 400))
+      response.status_ == 304) {
+    reusable = persistent && reader.empty();
     co_return response;
+  }
+  if (options.skip_error_body_ && response.status_ >= 400) co_return response;
 
   std::optional<std::size_t> length;
   bool chunked = false;
@@ -200,6 +220,7 @@ bycorf::Task<absl::StatusOr<HttpResponse>> ReadResponse(
   if (!chunked) {
     auto status = co_await reader.Append(response.body_, length);
     if (!status.ok()) co_return status;
+    reusable = persistent && length.has_value() && reader.empty();
     co_return response;
   }
   for (;;) {
@@ -228,7 +249,10 @@ bycorf::Task<absl::StatusOr<HttpResponse>> ReadResponse(
     header_bytes += line->size() + 2;
     if (header_bytes > kMaxHeaders)
       co_return absl::DataLossError("HTTP trailers too large");
-    if (line->empty()) co_return response;
+    if (line->empty()) {
+      reusable = persistent && reader.empty();
+      co_return response;
+    }
     const auto colon = line->find(':');
     if (colon == line->npos || !IsToken(line->substr(0, colon)) ||
         !IsFieldValue(line->substr(colon + 1)))
@@ -249,9 +273,9 @@ absl::StatusOr<std::string> RequestHead(const HttpEndpoint& endpoint,
       }))
     return absl::InvalidArgumentError(
         "invalid HTTP endpoint, method or request target");
-  std::string head = absl::StrCat(method, " ", request.target_,
-                                  " HTTP/1.1\r\nHost: ", endpoint.Authority(),
-                                  "\r\nConnection: close\r\n");
+  std::string head =
+      absl::StrCat(method, " ", request.target_,
+                   " HTTP/1.1\r\nHost: ", endpoint.Authority(), "\r\n");
   for (const auto& [name, value] : request.headers_) {
     if (!IsToken(name) || !IsFieldValue(value))
       return absl::InvalidArgumentError("invalid HTTP request field");
@@ -266,6 +290,71 @@ absl::StatusOr<std::string> RequestHead(const HttpEndpoint& endpoint,
     absl::StrAppend(&head, "Content-Length: ", request.body_.size(), "\r\n");
   head += "\r\n";
   return head;
+}
+
+// The borrow survives idle peer closure, which can retire the Bycorf
+// Connection independently of the next request. All access and destruction
+// stay on the worker that connected it.
+struct HttpConnection {
+  explicit HttpConnection(bycorf::TcpStream stream)
+      : stream(std::move(stream)), borrow(this->stream.BorrowStorage()) {}
+  ~HttpConnection() { (void)stream.Close(); }
+  bycorf::TcpStream stream;
+  bycorf::ConnectionStorageBorrow borrow;
+};
+
+using Clock = std::chrono::steady_clock;
+constexpr auto kIdleTimeout = std::chrono::seconds(5);
+
+struct IdleSlot {
+  bycorf::Worker* worker;
+  std::weak_ptr<const HttpEndpoint> endpoint;
+  std::unique_ptr<HttpConnection> connection;
+  Clock::time_point expires;
+};
+
+// The worker task owns this slot. Thread-local storage must never keep a
+// Connection borrow alive past teardown of the worker. A single idle socket
+// serves the serial archive path; concurrent exchanges can still dial.
+thread_local bycorf::LocalWeakPtr<IdleSlot> idle_slot;
+
+bycorf::Task<absl::Status> ExpireIdle(bycorf::LocalSharedPtr<IdleSlot> slot) {
+  while (slot->connection && !slot->endpoint.expired()) {
+    const auto remaining = slot->expires - Clock::now();
+    if (remaining <= remaining.zero()) break;
+    auto status = co_await bycorf::SleepFor(*slot->worker, remaining);
+    if (!status.ok()) break;
+  }
+  co_return absl::OkStatus();
+}
+
+std::unique_ptr<HttpConnection> TakeIdle(
+    bycorf::Worker& worker,
+    const std::shared_ptr<const HttpEndpoint>& endpoint) {
+  auto slot = idle_slot.lock();
+  if (!slot || slot->worker != &worker || slot->endpoint.lock() != endpoint)
+    return nullptr;
+  auto connection = std::move(slot->connection);
+  if (!connection || !connection->stream.IsIdleForReuse() ||
+      Clock::now() >= slot->expires)
+    return nullptr;
+  return connection;
+}
+
+void Park(bycorf::Worker& worker,
+          const std::shared_ptr<const HttpEndpoint>& endpoint,
+          std::unique_ptr<HttpConnection> connection) {
+  auto slot = idle_slot.lock();
+  const bool start = !slot || slot->worker != &worker;
+  if (start) {
+    slot = bycorf::MakeLocalShared<IdleSlot>();
+    slot->worker = &worker;
+    idle_slot = slot;
+  }
+  slot->endpoint = endpoint;
+  slot->connection = std::move(connection);
+  slot->expires = Clock::now() + kIdleTimeout;
+  if (start) worker.Spawn(ExpireIdle(slot));
 }
 
 // The timer and exchange run on the same worker. Clear the stream pointer
@@ -343,8 +432,8 @@ bycorf::Task<absl::StatusOr<HttpResponse>> Exchange(
     bycorf::TcpStream& stream, const HttpEndpoint& endpoint,
     const HttpRequest& request, const std::string& head,
     HttpRequestOptions options, std::chrono::steady_clock::time_point deadline,
-    ExchangeDeadline& timer) {
-  if (endpoint.tls_) {
+    ExchangeDeadline& timer, bool fresh, bool& reusable) {
+  if (fresh && endpoint.tls_) {
     auto status = co_await stream.StartTls(
         endpoint.tls_, false,
         endpoint.host_.empty() ? endpoint.address_ : endpoint.host_);
@@ -356,11 +445,12 @@ bycorf::Task<absl::StatusOr<HttpResponse>> Exchange(
   auto status = co_await stream.WriteAll(std::as_bytes(std::span(head)));
   if (!status.ok()) co_return status;
   if (request.body_.empty())
-    co_return co_await ReadResponse(stream, request.method_, options);
+    co_return co_await ReadResponse(stream, request.method_, options, reusable);
 
   PendingUpload upload(*bycorf::ThisWorker().self_,
                        WriteBody(stream, request.body_, deadline));
-  auto response = co_await ReadResponse(stream, request.method_, options);
+  auto response =
+      co_await ReadResponse(stream, request.method_, options, reusable);
   // Once a complete final response is in hand, retiring the send can take a
   // CQ turn. That bookkeeping must not turn an on-time response into a timeout.
   if (response.ok() && timer.failure.ok() &&
@@ -369,6 +459,7 @@ bycorf::Task<absl::StatusOr<HttpResponse>> Exchange(
   const bool finished_sending = upload.await_ready();
   if (!finished_sending) stream.Abort();
   auto sent = co_await upload;
+  reusable &= finished_sending && sent.ok();
   if (!response.ok() && finished_sending && !sent.ok()) co_return sent;
   co_return response;
 }
@@ -408,7 +499,7 @@ std::optional<std::string_view> HttpResponse::Header(
 }
 
 HttpClient::HttpClient(HttpEndpoint endpoint)
-    : endpoint_(std::move(endpoint)) {}
+    : endpoint_(std::make_shared<const HttpEndpoint>(std::move(endpoint))) {}
 
 bycorf::Task<absl::StatusOr<HttpResponse>> HttpClient::Send(
     HttpRequest request, HttpRequestOptions options) const {
@@ -423,33 +514,42 @@ bycorf::Task<absl::StatusOr<HttpResponse>> HttpClient::Send(
               std::chrono::steady_clock::time_point::max() - now))
     co_return absl::InvalidArgumentError("invalid HTTP request timeout");
   const auto deadline = now + options.timeout_;
-  auto head = RequestHead(endpoint_, request);
+  auto head = RequestHead(*endpoint_, request);
   if (!head.ok()) co_return head.status();
   const auto remaining = deadline - std::chrono::steady_clock::now();
   if (remaining <= remaining.zero())
     co_return absl::DeadlineExceededError(
         "HTTP request timed out before connecting");
-  auto stream = co_await bycorf::ConnectTcp(*worker, endpoint_.address_,
-                                            endpoint_.port_, remaining);
-  if (!stream.ok()) co_return stream.status();
-  auto borrow = stream->BorrowStorage();
+  auto connection = TakeIdle(*worker, endpoint_);
+  const bool fresh = !connection;
+  if (fresh) {
+    auto stream = co_await bycorf::ConnectTcp(*worker, endpoint_->address_,
+                                              endpoint_->port_, remaining);
+    if (!stream.ok()) co_return stream.status();
+    connection = std::make_unique<HttpConnection>(*std::move(stream));
+    // One-shot reads keep idle bytes visible at checkout instead of allowing
+    // an outstanding multishot receive to consume them between worker polls.
+    auto configured = connection->stream.SetReadAhead(false);
+    if (!configured.ok()) co_return configured;
+  }
   auto state = std::make_shared<ExchangeDeadline>();
-  state->stream = &*stream;
-  absl::Cleanup close = [&] {
-    state->Disarm();
-    (void)stream->Close();
-  };
+  state->stream = &connection->stream;
+  absl::Cleanup disarm = [&] { state->Disarm(); };
   // Connect may have succeeded while this worker was descheduled. The timer
   // runs on this worker too, so check before submitting TLS or HTTP bytes.
   if (std::chrono::steady_clock::now() >= deadline)
     co_return absl::DeadlineExceededError(
         "HTTP request timed out before sending headers");
   worker->Spawn(Expire(*worker, state, deadline));
-  auto result = co_await Exchange(*stream, endpoint_, request, *head, options,
-                                  deadline, *state);
+  bool reusable = false;
+  auto result =
+      co_await Exchange(connection->stream, *endpoint_, request, *head, options,
+                        deadline, *state, fresh, reusable);
   if (!state->failure.ok()) co_return state->failure;
   if (state->stream && std::chrono::steady_clock::now() >= deadline)
     co_return absl::DeadlineExceededError("HTTP request timed out");
+  state->Disarm();
+  if (result.ok() && reusable) Park(*worker, endpoint_, std::move(connection));
   co_return result;
 }
 

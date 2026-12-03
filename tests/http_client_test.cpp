@@ -17,6 +17,7 @@
 #include "lavik/net/http_client.h"
 
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 
 #include <array>
@@ -47,6 +48,37 @@ struct Peer {
   std::chrono::milliseconds before_reply{};
 };
 
+bycorf::Task<absl::Status> ReadRequest(bycorf::TcpStream& stream,
+                                       std::string_view expected_body = {}) {
+  std::array<char, 512> request;
+  std::size_t used = 0;
+  while (!std::string_view(request.data(), used).contains("\r\n\r\n")) {
+    if (used == request.size())
+      co_return absl::DataLossError("unexpected probe request");
+    auto count = co_await stream.ReadSome(
+        std::as_writable_bytes(std::span(request).subspan(used)));
+    if (!count.ok()) co_return count.status();
+    if (!*count) co_return absl::DataLossError("incomplete probe request");
+    used += *count;
+  }
+  if (!expected_body.empty()) {
+    const auto start =
+        std::string_view(request.data(), used).find("\r\n\r\n") + 4;
+    if (expected_body.size() > request.size() - start)
+      co_return absl::InternalError("probe payload exceeds buffer");
+    while (used - start < expected_body.size()) {
+      auto count = co_await stream.ReadSome(
+          std::as_writable_bytes(std::span(request).subspan(used)));
+      if (!count.ok()) co_return count.status();
+      if (!*count) co_return absl::DataLossError("incomplete probe body");
+      used += *count;
+    }
+    if (std::string_view(request.data() + start, used - start) != expected_body)
+      co_return absl::DataLossError("unexpected probe body");
+  }
+  co_return absl::OkStatus();
+}
+
 bycorf::Task<absl::Status> Reply(bycorf::Worker& worker,
                                  std::unique_ptr<bycorf::TcpListener> listener,
                                  Peer peer) {
@@ -60,17 +92,8 @@ bycorf::Task<absl::Status> Reply(bycorf::Worker& worker,
     auto tls = co_await stream.StartTls(peer.tls, true);
     if (!tls.ok()) co_return tls;
   }
-  std::array<char, 512> request;
-  std::size_t used = 0;
-  while (!std::string_view(request.data(), used).contains("\r\n\r\n")) {
-    if (used == request.size())
-      co_return absl::DataLossError("unexpected probe request");
-    auto count = co_await stream.ReadSome(
-        std::as_writable_bytes(std::span(request).subspan(used)));
-    if (!count.ok()) co_return count.status();
-    if (!*count) co_return absl::DataLossError("incomplete probe request");
-    used += *count;
-  }
+  auto received = co_await ReadRequest(stream);
+  if (!received.ok()) co_return received;
   if (peer.before_reply.count()) {
     auto wait = co_await bycorf::SleepFor(worker, peer.before_reply);
     if (!wait.ok()) co_return wait;
@@ -117,6 +140,106 @@ bycorf::Task<absl::StatusOr<HttpResponse>> SendToPeer(
                      .tls_ = tls});
   worker.Spawn(Reply(worker, std::move(listener), std::move(peer)));
   co_return co_await client.Send(std::move(request), options);
+}
+
+// Refuse to accept the next socket until the expected exchanges have arrived
+// on this one. Waiting for EOF after "close" and a skipped error body checks
+// that the client discards both connections even if the peer keeps them open.
+bycorf::Task<absl::Status> PersistentPeer(
+    std::unique_ptr<bycorf::TcpListener> listener,
+    std::shared_ptr<bycorf::TlsContext> tls, std::shared_ptr<int> idle_event) {
+  constexpr std::array<std::string_view, 7> replies{
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na",
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: "
+      "chunked\r\n\r\n1\r\nb\r\n0\r\nX-End: ok\r\n\r\n",
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: "
+      "keep-alive\r\nConnection: x, ClOsE\r\n\r\nc",
+      "HTTP/1.1 404 Missing\r\nContent-Length: 100\r\n\r\n",
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\ne",
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nf",
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\ng"};
+  size_t i = 0;
+  for (size_t end : {3, 4, 5, 6, 7}) {
+    auto accepted = co_await listener->Accept();
+    if (!accepted.ok()) co_return accepted.status();
+    bycorf::TcpStream stream(*accepted);
+    auto borrow = stream.BorrowStorage();
+    absl::Cleanup close = [&] { (void)stream.Close(); };
+    const int nodelay = 1;
+    if (setsockopt(stream.NativeFd(), IPPROTO_TCP, TCP_NODELAY, &nodelay,
+                   sizeof(nodelay)) != 0)
+      co_return absl::InternalError("cannot disable Nagle in loopback peer");
+    if (tls) {
+      auto status = co_await stream.StartTls(tls, true);
+      if (!status.ok()) co_return status;
+    }
+    while (i < end) {
+      auto request = co_await ReadRequest(stream, i == 0 ? "value" : "");
+      if (!request.ok()) co_return request;
+      auto sent =
+          co_await stream.WriteAll(std::as_bytes(std::span(replies[i++])));
+      if (!sent.ok()) co_return sent;
+    }
+    if (end == 5) {
+      (void)stream.Close();
+      *idle_event = 5;
+    }
+    if (end == 6) {
+      auto waited = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_, 5ms);
+      if (!waited.ok()) co_return waited;
+      constexpr std::string_view extra = "idle data";
+      auto sent = co_await stream.WriteAll(std::as_bytes(std::span(extra)));
+      if (!sent.ok()) co_return sent;
+      *idle_event = 6;
+    }
+    if (end == 3 || end == 4 || end == 6) {
+      std::array<std::byte, 1> buffer;
+      auto n = co_await stream.ReadSome(buffer);
+      if (n.ok() && *n != 0)
+        co_return absl::InternalError("reused a nonpersistent HTTP stream");
+    }
+  }
+  (void)listener->Close();
+  co_return absl::OkStatus();
+}
+
+bycorf::Task<absl::Status> CheckReuse(
+    bycorf::Worker& worker, std::shared_ptr<bycorf::TlsContext> server_tls,
+    std::shared_ptr<bycorf::TlsContext> client_tls) {
+  auto listener = std::make_unique<bycorf::TcpListener>();
+  auto port = BindLoopback(worker, *listener);
+  if (!port.ok()) co_return port.status();
+  HttpClient client({.address_ = "127.0.0.1",
+                     .port_ = *port,
+                     .host_ = "localhost",
+                     .tls_ = client_tls});
+  auto idle_event = std::make_shared<int>(0);
+  worker.Spawn(
+      PersistentPeer(std::move(listener), std::move(server_tls), idle_event));
+  for (auto expected : {"a", "b", "c", "", "e", "f", "g"}) {
+    if (*expected == 'f' || *expected == 'g') {
+      // Allow the peer's FIN or delayed data to arrive during the idle
+      // interval.
+      auto waited = co_await bycorf::SleepFor(worker, 30ms);
+      if (!waited.ok()) co_return waited;
+    }
+    HttpRequest request{.target_ = "/object"};
+    if (*expected == 'a') {
+      request.method_ = HttpMethod::kPut;
+      request.body_ = "value";
+    }
+    auto reply = co_await client.Send(
+        std::move(request), {.timeout_ = 2s, .skip_error_body_ = true});
+    if (!reply.ok())
+      co_return absl::Status(reply.status().code(),
+                             std::string(client_tls ? "HTTPS" : "HTTP") +
+                                 " response '" + expected +
+                                 "': " + reply.status().ToString());
+    if (reply->body_ != expected || reply->status_ != (*expected ? 200u : 404u))
+      co_return absl::DataLossError(
+          "unexpected response on persistent connection");
+  }
+  co_return absl::OkStatus();
 }
 
 // Simulate a descheduled worker. Send submits its connect and suspends before
@@ -167,6 +290,11 @@ bycorf::Task<absl::Status> CheckClient(
   auto expired = co_await CheckExpiredConnect(worker);
   if (!expired.ok()) co_return expired;
 
+  for (bool https : {false, true}) {
+    auto reused = co_await CheckReuse(worker, https ? server_tls : nullptr,
+                                      https ? client_tls : nullptr);
+    if (!reused.ok()) co_return reused;
+  }
   HttpRequest get{.target_ = "/object"};
   Peer chunked{.first =
                    "HTTP/1.1 103 Early Hints\r\nLink: hint\r\n\r\nHTTP/1.1 200 "
