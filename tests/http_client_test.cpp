@@ -108,10 +108,13 @@ bycorf::Task<absl::Status> Reply(bycorf::Worker& worker,
 }
 
 absl::StatusOr<std::uint16_t> BindLoopback(bycorf::Worker& worker,
-                                           bycorf::TcpListener& listener) {
+                                           bycorf::TcpListener& listener,
+                                           uint32_t ip = INADDR_LOOPBACK,
+                                           uint16_t port = 0) {
   sockaddr_in address{};
   address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_addr.s_addr = htonl(ip);
+  address.sin_port = htons(port);
   bycorf::ResolvedTcpAddress loopback{};
   std::memcpy(&loopback.address_, &address, sizeof(address));
   loopback.length_ = sizeof(address);
@@ -437,11 +440,45 @@ bycorf::Task<absl::Status> CheckBackgroundUpload(bycorf::Worker& worker,
   co_return absl::OkStatus();
 }
 
+bycorf::Task<absl::Status> CheckDns(bycorf::Worker& worker) {
+  HttpClient slow({.port_ = 80, .host_ = "slow.localhost"});
+  HttpRequest get{.target_ = "/object"};
+  auto start = std::chrono::steady_clock::now();
+  auto timeout = co_await slow.Send(get, {.timeout_ = 50ms});
+  if (!absl::IsDeadlineExceeded(timeout.status()) ||
+      std::chrono::steady_clock::now() - start >= 800ms)
+    co_return absl::InternalError("slow DNS held worker past deadline");
+
+  auto first = std::make_unique<bycorf::TcpListener>();
+  auto second = std::make_unique<bycorf::TcpListener>();
+  auto port = BindLoopback(worker, *first);
+  if (!port.ok()) co_return port.status();
+  auto next = BindLoopback(worker, *second, INADDR_LOOPBACK + 1, *port);
+  if (!next.ok()) co_return next.status();
+  const std::string head =
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n";
+  worker.Spawn(Reply(worker, std::move(first), {.first = head + "a"}));
+  worker.Spawn(Reply(worker, std::move(second), {.first = head + "b"}));
+  HttpClient client({.port_ = *port, .host_ = "rotating.lavik.invalid"});
+  for (const auto* expected : {"a", "b"}) {
+    auto response = co_await client.Send(get, {.timeout_ = 2s});
+    if (!response.ok()) co_return response.status();
+    if (response->body_ != expected)
+      co_return absl::InternalError("new connection used a stale DNS answer");
+  }
+  co_return absl::OkStatus();
+}
+
 bycorf::Task<absl::Status> Run(
     bycorf::Worker& worker,
     const std::shared_ptr<bycorf::TlsContext>& server_tls,
-    const std::shared_ptr<bycorf::TlsContext>& client_tls,
-    absl::Status& result) {
+    const std::shared_ptr<bycorf::TlsContext>& client_tls, absl::Status& result,
+    bool dns) {
+  if (dns) {
+    result = co_await CheckDns(worker);
+    worker.RequestStop();
+    co_return absl::OkStatus();
+  }
   result = co_await CheckClient(worker, server_tls, client_tls);
   if (result.ok())
     worker.SpawnBackground(CheckBackgroundUpload(worker, result));
@@ -452,7 +489,8 @@ bycorf::Task<absl::Status> Run(
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  const bool dns = argc == 3 && std::string_view(argv[2]) == "--dns";
+  if (argc != 2 && !dns) return 2;
   const std::string dir(argv[1]);
   auto server = bycorf::TlsContext::CreateServer(
       {.cert_file_ = dir + "/server.crt", .key_file_ = dir + "/server.key"});
@@ -468,7 +506,7 @@ int main(int argc, char** argv) {
         options.recv_buffer_count_ = 0;
         result = worker.Init(options);
         if (!result.ok()) return 1;
-        worker.Spawn(Run(worker, *server, *client, result));
+        worker.Spawn(Run(worker, *server, *client, result, dns));
         worker.Run();
         worker.Shutdown();
         worker.DestroyDetachedTasks();

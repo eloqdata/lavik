@@ -33,6 +33,7 @@
 #include "bycorf/io/storage.h"
 #include "bycorf/net/tcp_stream.h"
 #include "bycorf/runtime/worker.h"
+#include "lavik/async_dns.h"
 
 namespace lavik::net {
 namespace {
@@ -357,6 +358,51 @@ void Park(bycorf::Worker& worker,
   if (start) worker.Spawn(ExpireIdle(slot));
 }
 
+// DNS and all candidate connects share the request deadline. Only transport
+// setup may try another address; the HTTP request has not been sent yet.
+bycorf::Task<absl::StatusOr<bycorf::TcpStream>> DialEndpoint(
+    bycorf::Worker& worker, const HttpEndpoint& endpoint,
+    std::chrono::steady_clock::time_point deadline) {
+  using Clock = std::chrono::steady_clock;
+  const auto remaining = deadline - Clock::now();
+  if (remaining <= remaining.zero())
+    co_return absl::DeadlineExceededError(
+        "HTTP request timed out before connecting");
+  if (!endpoint.address_.empty())
+    co_return co_await bycorf::ConnectTcp(worker, endpoint.address_,
+                                          endpoint.port_, remaining);
+
+  std::shared_ptr<AsyncDnsQuery> query;
+  while (Clock::now() < deadline) {
+    if (!query) query = AsyncDnsQuery::Start(endpoint.host_, endpoint.port_);
+    if (query && query->done_.load(std::memory_order_acquire)) break;
+    auto waited =
+        co_await bycorf::SleepFor(worker, std::chrono::milliseconds(1));
+    if (!waited.ok()) co_return waited;
+  }
+  if (Clock::now() >= deadline)
+    co_return absl::DeadlineExceededError("HTTP endpoint DNS timed out");
+  if (query->result_ != 0)
+    co_return absl::UnavailableError(absl::StrCat(
+        "cannot resolve ", endpoint.host_, ": ", gai_strerror(query->result_)));
+  absl::Status last = absl::UnavailableError("no usable HTTP endpoint address");
+  for (auto* candidate = query->addresses_; candidate;
+       candidate = candidate->ai_next) {
+    char ip[NI_MAXHOST]{};
+    if (getnameinfo(candidate->ai_addr, candidate->ai_addrlen, ip, sizeof(ip),
+                    nullptr, 0, NI_NUMERICHOST) != 0)
+      continue;
+    auto budget = deadline - Clock::now();
+    if (budget <= budget.zero())
+      co_return absl::DeadlineExceededError("HTTP connect timed out");
+    auto stream =
+        co_await bycorf::ConnectTcp(worker, ip, endpoint.port_, budget);
+    if (stream.ok()) co_return *std::move(stream);
+    last = stream.status();
+  }
+  co_return last;
+}
+
 // The timer and exchange run on the same worker. Clear the stream pointer
 // before releasing its storage borrow, even during worker teardown.
 struct ExchangeDeadline {
@@ -516,15 +562,10 @@ bycorf::Task<absl::StatusOr<HttpResponse>> HttpClient::Send(
   const auto deadline = now + options.timeout_;
   auto head = RequestHead(*endpoint_, request);
   if (!head.ok()) co_return head.status();
-  const auto remaining = deadline - std::chrono::steady_clock::now();
-  if (remaining <= remaining.zero())
-    co_return absl::DeadlineExceededError(
-        "HTTP request timed out before connecting");
   auto connection = TakeIdle(*worker, endpoint_);
   const bool fresh = !connection;
   if (fresh) {
-    auto stream = co_await bycorf::ConnectTcp(*worker, endpoint_->address_,
-                                              endpoint_->port_, remaining);
+    auto stream = co_await DialEndpoint(*worker, *endpoint_, deadline);
     if (!stream.ok()) co_return stream.status();
     connection = std::make_unique<HttpConnection>(*std::move(stream));
     // One-shot reads keep idle bytes visible at checkout instead of allowing

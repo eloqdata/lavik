@@ -139,7 +139,8 @@ valid on either side of publication.
 Offline provisioning owns local file and block-device access on its calling thread. A
 dedicated Bycorf worker runs the same S3 or Azure requests used by live flush
 callbacks. The provisioner awaits each response without blocking a data worker.
-Credentials, TLS trust and the dial address are prepared before network work.
+Credentials and TLS trust are prepared before network work. New connections
+resolve the configured hostname while preserving it for signing and TLS verification.
 
 With a configured provider the server reads CURRENT before preparing local
 devices. An existing generation must match the storage-set identity and disk

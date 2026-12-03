@@ -32,7 +32,8 @@
 namespace lavik::net {
 
 struct HttpEndpoint {
-  // Resolve the numeric dial address before entering the worker. host_ is the
+  // Set a numeric address to pin the dial target, or leave it empty to
+  // resolve host_ asynchronously on each new connection. host_ supplies the
   // unbracketed HTTP host and TLS peer name, defaulting to address_ if empty.
   std::string address_;
   std::uint16_t port_ = 0;
