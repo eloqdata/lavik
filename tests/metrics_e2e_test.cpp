@@ -1614,13 +1614,25 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
   auto http = FindFreePort();
   while (http == redis) http = FindFreePort();
   const std::string value(65536, 'v');
+  // An idle observation is not a barrier: the periodic flusher can start
+  // between scrapes. Compare the actual idle samples from both interfaces.
+  std::string metrics, info;
+  auto sample_idle = [&](RespClient& client) {
+    return WaitUntil([&] {
+      metrics = HttpGet(http, "/metrics");
+      if (MetricValue(metrics, "lavik_storage_durability_pending") != 0)
+        return false;
+      info = client.Command({"INFO", "STATS"});
+      return info.find("\r\nstorage_durability_pending:0\r\n") != info.npos;
+    });
+  };
   {
     ServerProcess server(g_lavik_binary, redis, http, data, log);
     RespClient client(redis);
     ASSERT_EQ(client.Command({"CONFIG", "SET", "tx-cleaner-cooldown-ms", "0"}),
               "+OK");
-    CheckDiagnosticContract(HttpGet(http, "/metrics"),
-                            client.Command({"INFO", "STATS"}));
+    ASSERT_TRUE(sample_idle(client));
+    CheckDiagnosticContract(metrics, info);
     // Overwrite a bounded set of keys but roll several Tx blocks on both
     // workers.
     for (unsigned i = 0; i < 160; ++i) {
@@ -1628,12 +1640,9 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
                                 "diag:c", value, "diag:d", value}),
                 "+OK");
     }
-    ASSERT_TRUE(WaitUntil([&] {
-      return MetricValue(HttpGet(http, "/metrics"),
-                         "lavik_storage_durability_pending") == 0;
-    }));
-    const auto before = HttpGet(http, "/metrics");
-    CheckDiagnosticContract(before, client.Command({"INFO", "STATS"}));
+    ASSERT_TRUE(sample_idle(client));
+    const auto before = metrics;
+    CheckDiagnosticContract(before, info);
     EXPECT_GT(MetricValue(before, "lavik_storage_tx_backlog_bytes"), 0);
     EXPECT_GT(MetricValue(before, "lavik_storage_tx_commit_batches_total"), 0);
     EXPECT_EQ(
@@ -1648,7 +1657,8 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
         MetricValue(before, "lavik_storage_tx_commit_queue_high_watermark"),
         4096);
     ASSERT_EQ(client.Command({"CONFIG", "RESETSTAT"}), "+OK");
-    const auto after = HttpGet(http, "/metrics");
+    ASSERT_TRUE(sample_idle(client));
+    const auto& after = metrics;
     for (const auto& field : kDiagnostics) {
       const auto name = "lavik_storage_" + std::string(field.suffix);
       EXPECT_DOUBLE_EQ(MetricNumber(after, name), MetricNumber(before, name))
@@ -1693,8 +1703,8 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
 #endif
     ASSERT_EQ(client.Command({"CONFIG", "SET", "tx-cleaner-cooldown-ms", "0"}),
               "+OK");
-    CheckDiagnosticContract(HttpGet(http, "/metrics"),
-                            client.Command({"INFO", "STATS"}));
+    ASSERT_TRUE(sample_idle(client));
+    CheckDiagnosticContract(metrics, info);
     server.Stop();
   }
 }
