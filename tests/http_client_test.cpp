@@ -25,6 +25,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -245,6 +246,82 @@ bycorf::Task<absl::Status> CheckReuse(
   co_return absl::OkStatus();
 }
 
+struct PoolProbe {
+  explicit PoolProbe(std::uint16_t port)
+      : client({.address_ = "127.0.0.1", .port_ = port}) {}
+  HttpClient client;
+  int completed = 0;
+  absl::Status status;
+};
+
+bycorf::Task<absl::Status> RequestFromPool(std::shared_ptr<PoolProbe> probe) {
+  HttpRequest request{.target_ = "/object"};
+  auto reply =
+      co_await probe->client.Send(std::move(request), {.timeout_ = 2s});
+  if (!reply.ok())
+    probe->status = reply.status();
+  else if (reply->status_ != 200)
+    probe->status = absl::DataLossError("unexpected pool response");
+  ++probe->completed;
+  co_return absl::OkStatus();
+}
+
+bycorf::Task<absl::Status> CheckPool(bycorf::Worker& worker) {
+  bycorf::TcpListener listener;
+  auto port = BindLoopback(worker, listener);
+  if (!port.ok()) co_return port.status();
+  absl::Cleanup close_listener = [&] { (void)listener.Close(); };
+  auto probe = std::make_shared<PoolProbe>(*port);
+  std::array<bycorf::TcpStream, 3> streams;
+  std::array<std::optional<bycorf::ConnectionStorageBorrow>, 3> borrows;
+  absl::Cleanup close = [&] {
+    for (auto& stream : streams) (void)stream.Close();
+  };
+  for (size_t i = 0; i < streams.size(); ++i)
+    worker.Spawn(RequestFromPool(probe));
+  for (size_t i = 0; i < streams.size(); ++i) {
+    auto accepted = co_await listener.Accept();
+    if (!accepted.ok()) co_return accepted.status();
+    streams[i] = bycorf::TcpStream(*accepted);
+    borrows[i].emplace(streams[i].BorrowStorage());
+    auto status = co_await ReadRequest(streams[i]);
+    if (!status.ok()) co_return status;
+  }
+
+  // With three responses withheld, later requests must wait. Closing the
+  // listener makes any attempt to dial a fourth socket fail immediately.
+  (void)listener.Close();
+  for (size_t i = 0; i < streams.size(); ++i)
+    worker.Spawn(RequestFromPool(probe));
+  HttpRequest request{.target_ = "/expires-in-queue"};
+  auto expired =
+      co_await probe->client.Send(std::move(request), {.timeout_ = 20ms});
+  if (!absl::IsDeadlineExceeded(expired.status()))
+    co_return absl::InternalError(
+        "expected a deadline while the HTTP pool was full");
+
+  constexpr std::string_view ok =
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+  for (auto& stream : streams) {
+    auto status = co_await stream.WriteAll(std::as_bytes(std::span(ok)));
+    if (!status.ok()) co_return status;
+  }
+  // Each of the three queued callers must use a returned connection.
+  for (auto& stream : streams) {
+    auto status = co_await ReadRequest(stream);
+    if (!status.ok()) co_return status;
+  }
+  for (auto& stream : streams) {
+    auto status = co_await stream.WriteAll(std::as_bytes(std::span(ok)));
+    if (!status.ok()) co_return status;
+  }
+  while (probe->completed < 6) {
+    auto waited = co_await bycorf::SleepFor(worker, 1ms);
+    if (!waited.ok()) co_return waited;
+  }
+  co_return probe->status;
+}
+
 // Simulate a descheduled worker. Send submits its connect and suspends before
 // this queued task runs. The peer can accept a connection even though the
 // client can no longer start the PUT when it resumes.
@@ -292,6 +369,9 @@ bycorf::Task<absl::Status> CheckClient(
     const std::shared_ptr<bycorf::TlsContext>& client_tls) {
   auto expired = co_await CheckExpiredConnect(worker);
   if (!expired.ok()) co_return expired;
+
+  auto pooled = co_await CheckPool(worker);
+  if (!pooled.ok()) co_return pooled;
 
   for (bool https : {false, true}) {
     auto reused = co_await CheckReuse(worker, https ? server_tls : nullptr,

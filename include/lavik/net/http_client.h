@@ -82,8 +82,8 @@ struct HttpRequestOptions {
   bool skip_error_body_ = false;
 };
 
-// Sequential HTTP/1.1 exchanges may reuse a connection on their calling
-// worker. Overlapping requests own independent streams. The client may serve
+// Each worker shares three HTTP/1.1 connection slots across its clients.
+// Concurrent exchanges lease independent streams. The client may serve
 // concurrent callers and must outlive their tasks. Each Send executes entirely
 // on the calling Bycorf worker. It returns HTTP statuses (including 4xx/5xx)
 // verbatim; transport, protocol, deadline and size failures return an error.
@@ -91,10 +91,11 @@ class HttpClient {
  public:
   explicit HttpClient(HttpEndpoint endpoint);
 
-  // The deadline covers connect, TLS, send and response. The client manages
-  // Host, framing and connection headers and performs no automatic retries.
-  // A complete final response can end an upload early. Any outstanding write
-  // retires before Send returns and the caller may reuse the request body.
+  // The deadline covers pool admission, connect, TLS, send and response. The
+  // client manages Host, framing and connection headers and performs no
+  // automatic retries. A complete final response can end an upload early. Any
+  // outstanding write retires before Send returns and the caller may reuse the
+  // request body.
   [[nodiscard]] bycorf::Task<absl::StatusOr<HttpResponse>> Send(
       HttpRequest request, HttpRequestOptions options = {}) const;
 
