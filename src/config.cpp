@@ -195,6 +195,7 @@ constexpr ConfigOption kScalarOptions[] = {
     ScalarOption<&ServerOptions::background_budget_us_>("background-budget-us"),
     ScalarOption<&ServerOptions::spdk_max_completions_per_poll_>(
         "spdk-max-completions-per-poll", true),
+    ScalarOption<&ServerOptions::archive_flush_lanes_>("archive-flush-lanes"),
     ScalarOption<&ServerOptions::storage_write_buffer_count_>(
         "storage-write-buffers-per-worker"),
     ScalarOption<&ServerOptions::lua_time_limit_ms_>("lua-time-limit", true),
@@ -838,6 +839,8 @@ absl::Status ValidateServerOptions(const ServerOptions& options) {
     return absl::InvalidArgumentError(
         "dbfilename must be a plain filename without '/'");
   }
+  if (options.archive_flush_lanes_ < 1 || options.archive_flush_lanes_ > 2)
+    return absl::InvalidArgumentError("archive-flush-lanes must be 1 or 2");
   // Shutdown checkpoints reuse two drained write slots. Keep them available
   // even when checkpoints start disabled: CONFIG SET can enable one later.
   if (options.storage_write_buffer_count_ < 2) {

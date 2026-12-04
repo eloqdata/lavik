@@ -97,7 +97,9 @@ Storage separates three ownership domains:
   workers, all of which hold a qpair, so metadata and allocation I/O never
   route to a worker that cannot open the namespace.
 
-Every worker has one ordinary and one transaction append stream. Physical
+Every worker has one transaction append stream. Ordinary records use one
+append stream by default. With archiving and two flush lanes, partitions
+owned by the worker alternate between two ordinary append streams. Physical
 streams are per worker, not per logical partition, so active 8 MiB staging
 buffers scale with workers rather than with 16,384 slots. A worker also owns the
 `BlockState` objects assigned to it, including committed and live byte counts,

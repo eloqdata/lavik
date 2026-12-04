@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise archive publication using the real server and disposable storage paths."""
 
+import binascii
 import os
 import struct
 import subprocess
@@ -71,6 +72,63 @@ def server(binary, arguments, devices, env, directory, *, crash=False):
                 raise
             if proc.returncode not in ((-9,) if crash else (0,)):
                 raise AssertionError(log_path.read_text()[-4000:])
+
+
+def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
+    # Two partitions on worker 0 of 2, assigned to different ordinary lanes.
+    tags = [
+        next(
+            str(i).encode()
+            for i in range(100)
+            if binascii.crc_hqx(str(i).encode(), 0) % 4 == lane * 2
+        )
+        for lane in range(2)
+    ]
+    first, other = [b"{" + tag + b"}lane-test" for tag in tags]
+    hold = Path(directory) / "hold-first-lane"
+    log = Path(directory) / "server.log"
+    start = log.stat().st_size
+    prefix = f"blocks/{get('CURRENT').decode()}/0/"
+    before = set(list_keys(prefix))
+    hold.touch()
+    with server(
+        binary,
+        [*args, "--archive-flush-lanes=2"],
+        target,
+        env | {"LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE": str(hold)},
+        directory,
+    ) as client:
+        try:
+            assert command(client, "SET", first, "held-prefix") == b"OK"
+            wait_for(
+                lambda: b"fault pause reached: LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE"
+                in log.read_bytes()[start:],
+                "first lane did not enter its flush",
+            )
+            # Queue a successor on the held lane before requesting the other
+            # lane. It must remain behind the first block even after rollover.
+            writes = [[b"SET", first, b"x" * 4096]] * 256
+            for _ in range(9):
+                assert client.batch(writes) == [b"OK"] * len(writes)
+            assert command(client, "SET", first, "held-successor") == b"OK"
+            assert command(client, "SET", other, "independent-lane") == b"OK"
+
+            def independent_published():
+                fragments = [get(k) for k in set(list_keys(prefix)) - before]
+                assert all(b"held-successor" not in v for v in fragments)
+                assert all(b"held-prefix" not in v for v in fragments)
+                return any(b"independent-lane" in v for v in fragments)
+
+            wait_for(independent_published, "other lane did not publish")
+        finally:
+            hold.unlink(missing_ok=True)
+        drain(client)
+    # Lane ownership is transient. Read the data with the default lane count.
+    with server(binary, args, target, env, directory) as client:
+        assert command(client, "MGET", first, other) == [
+            b"held-successor",
+            b"independent-lane",
+        ]
 
 
 def check_delete_progress(binary, args, target, env, directory, list_keys, get):
@@ -189,7 +247,17 @@ def exercise(
         rdb = Path(directory) / "empty.rdb"
         rdb.write_bytes(b"REDIS0010\xff" + bytes(8))
         replace = [*args, f"--load-rdb={rdb}", "--load-rdb-replace"]
-        with server(binary, replace, devices[:1], env, directory) as client:
+        # Exercise cross-layout restore from an archive produced by two lanes.
+        source = (
+            [
+                *replace,
+                "--archive-flush-lanes=2",
+                "--storage-write-buffers-per-worker=2",
+            ]
+            if restore
+            else replace
+        )
+        with server(binary, source, devices[:1], env, directory) as client:
             # A single small record in a fresh store leaves its slot active.
             # After the churn workload a flushed slot can already be sealed.
             prefix = f"blocks/{get('CURRENT').decode()}/"
@@ -717,6 +785,15 @@ def exercise(
                 flush=True,
             )
         if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
+            check_parallel_flush(
+                binary,
+                args,
+                single if restore else devices[:1],
+                env,
+                directory,
+                list_keys,
+                get,
+            )
             check_delete_progress(
                 binary,
                 args,

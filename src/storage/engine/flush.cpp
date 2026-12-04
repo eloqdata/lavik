@@ -189,10 +189,16 @@ void StorageEngine::Impl::RequestFlush(WorkerStore& store,
   }
   state->flush_queued_ = true;
   store.flush_queue_.push_back(block_id);
-  if (store.flush_running_) {
+  StartPendingFlush(store);
+}
+
+void StorageEngine::Impl::StartPendingFlush(WorkerStore& store) {
+  if (store.flush_running_ >= store.flush_lanes_ ||
+      store.flush_queue_.empty() || store.busy_flush_lanes_ == 3 ||
+      store.write_failed_ || RuntimeFailureLatched()) {
     return;
   }
-  store.flush_running_ = true;
+  ++store.flush_running_;
   active_flushes_.fetch_add(1, std::memory_order_acq_rel);
   store.worker_->Spawn(FlushPendingBlocks(&store));
 }
@@ -210,7 +216,10 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
   // runtime teardown can destroy waiter frames before the flusher frame.
   // At that point no coroutine may be scheduled again. Ordinary completion,
   // failure and cancellation all wake while the worker is still executing.
-  const auto finish = [store](absl::Status status) {
+  std::uint8_t held_lanes = 0;
+  const auto finish = [store, &held_lanes](absl::Status status) {
+    store->busy_flush_lanes_ &= ~held_lanes;
+    --store->flush_running_;
     store->durability_progress_.NotifyAll(*store->worker_);
     return status;
   };
@@ -241,14 +250,33 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_await store->store_state_mutex_.Lock();
       UnlockGuard guard(&store->store_state_mutex_, store->worker_);
 
-      if (store->flush_queue_.empty()) {
-        store->flush_running_ = false;
+      store->busy_flush_lanes_ &= ~held_lanes;
+      held_lanes = 0;
+      if (store->flush_queue_.empty() || store->write_failed_ ||
+          RuntimeFailureLatched()) {
         co_return finish(absl::OkStatus());
       }
 
-      const std::uint64_t block_id = store->flush_queue_.front();
-      store->flush_queue_.pop_front();
-      BlockState* state = FindBlockState(*store, block_id);
+      auto next = store->flush_queue_.begin();
+      BlockState* state = FindBlockState(*store, *next);
+      if (store->flush_lanes_ == 2) {
+        // Keep FIFO within each lane. A transaction or indirect-key block
+        // reserves both lanes and cannot pass, or be passed by, another flush.
+        while (state && state->staging_slot_) {
+          const auto mask = StagingFor(*store, *state)->flush_mask_;
+          if (!(mask & store->busy_flush_lanes_)) {
+            held_lanes = mask;
+            store->busy_flush_lanes_ |= mask;
+            break;
+          }
+          if (mask == 3 || ++next == store->flush_queue_.end())
+            co_return finish(absl::OkStatus());
+          state = FindBlockState(*store, *next);
+        }
+      }
+      const auto block_id = *next;
+      store->flush_queue_.erase(next);
+      if (store->flush_lanes_ == 2) StartPendingFlush(*store);
       if (state == nullptr) {
         continue;
       }
@@ -276,7 +304,6 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
           staging_state.durable_bytes_ > state->committed_bytes_) {
         state->flush_queued_ = false;
         LatchRuntimeFailure(*store);
-        store->flush_running_ = false;
         co_return finish(
             absl::InternalError("invalid pending flush staging buffer"));
       }
@@ -306,6 +333,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       if (store->active_block_.has_value() &&
           store->active_block_->block_id_ == block_id) {
         store->active_block_->committed_bytes_ = padded;
+      } else if (store->second_record_block_ &&
+                 store->second_record_block_->block_id_ == block_id) {
+        store->second_record_block_->committed_bytes_ = padded;
       } else if (store->active_indirect_key_block_ &&
                  store->active_indirect_key_block_->block_id_ == block_id) {
         store->active_indirect_key_block_->committed_bytes_ = padded;
@@ -405,7 +435,6 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
         state->flush_queued_ = false;
       }
       LatchRuntimeFailure(*store);
-      store->flush_running_ = false;
       co_return finish(
           absl::InternalError("invalid pending flush staging buffer"));
     }
@@ -419,7 +448,6 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
         state->flush_queued_ = false;
       }
       LatchRuntimeFailure(*store);
-      store->flush_running_ = false;
       co_return finish(status);
     };
 
@@ -502,15 +530,13 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     UnlockGuard write_guard(&store->store_state_mutex_, store->worker_);
     BlockState* state = FindBlockState(*store, pending->block_id_);
     if (state == nullptr) {
-      store->flush_running_ = false;
-      co_return finish(absl::OkStatus());
+      continue;
     }
     if (!state->allocated_ || state->flush_in_progress_ == false ||
         state->allocation_epoch_ != pending->allocation_epoch_) {
       state->flush_in_progress_ = false;
       state->flush_queued_ = false;
-      store->flush_running_ = false;
-      co_return finish(absl::OkStatus());
+      continue;
     }
 
     // Every staged record in this snapshot is durable now (data pages and
@@ -723,6 +749,9 @@ bool StorageEngine::Impl::IsActiveBlock(const WorkerStore& store,
       store.active_block_->block_id_ == block_id) {
     return true;
   }
+  if (store.second_record_block_ &&
+      store.second_record_block_->block_id_ == block_id)
+    return true;
   if (store.active_indirect_key_block_ &&
       store.active_indirect_key_block_->block_id_ == block_id)
     return true;

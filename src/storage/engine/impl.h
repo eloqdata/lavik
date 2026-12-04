@@ -327,6 +327,8 @@ struct ActiveBlock {
 // write buffer. Only active or still-staged blocks need it; keeping it in a
 // side table avoids charging every allocated block for this state.
 struct StagingSlot {
+  // A sealed block keeps its append lane through its last dirty-tail flush.
+  std::uint8_t flush_mask_ = 1;
   std::uint16_t write_buffer_id_ = 0;
   // A rebound buffer contains only this tail, not the durable prefix on disk.
   std::uint32_t buffer_begin_ = kBlockHeaderBytes;
@@ -2093,6 +2095,7 @@ class StorageEngine::Impl {
       };
 
       std::uint16_t id_ = 0;
+      bool second_archive_lane_ = false;
       // Prepare binds the views once. Each DB array is created on demand and
       // keeps its address until worker teardown, including across FLUSHDB.
       PartitionIndexView<RecordIndex> indexes_;
@@ -2251,6 +2254,7 @@ class StorageEngine::Impl {
     ReplicationLogRuntime replication_log_;
     RedisExportDiskBacklog redis_export_disk_backlog_;
     std::optional<ActiveBlock> active_block_;
+    std::optional<ActiveBlock> second_record_block_;
     // Allocated lazily: workers serving only short keys never acquire a key
     // stream buffer or populate these maps.
     std::optional<ActiveBlock> active_indirect_key_block_;
@@ -2407,7 +2411,9 @@ class StorageEngine::Impl {
     std::deque<std::uint64_t> defrag_queue_;
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
-    bool flush_running_ = false;
+    std::uint8_t flush_running_ = 0;
+    std::uint8_t busy_flush_lanes_ = 0;
+    std::uint8_t flush_lanes_ = 1;
     bool write_failed_ = false;
     bool defrag_running_ = false;
     // Runtime record-block removal precedes the durable allocation bitmap.
@@ -5327,6 +5333,7 @@ class StorageEngine::Impl {
 
   void RequestFlush(WorkerStore& store, std::uint64_t block_id);
 
+  void StartPendingFlush(WorkerStore& store);
   Task<absl::Status> FlushPendingBlocks(WorkerStore* store);
   void QueueArchiveMarkerDelete(WorkerStore& store, std::uint64_t block_id);
   Task<absl::Status> DeleteArchiveMarkers(WorkerStore& store);

@@ -834,6 +834,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       total_data_blocks_, foreground_blocks,
       total_data_blocks_ - foreground_blocks);
   direct_io_alignment_ = direct_io_alignment;
+  if (options_.archive_flush_lanes_ < 1 || options_.archive_flush_lanes_ > 2)
+    return absl::InvalidArgumentError("archive flush lanes must be 1 or 2");
   if (options_.flush_size_bytes_ < direct_io_alignment_ ||
       options_.flush_size_bytes_ > kStorageBlockBytes ||
       (options_.flush_size_bytes_ & (options_.flush_size_bytes_ - 1)) != 0 ||
@@ -1062,6 +1064,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     store.indirect_keys_.SetEntryArena(store.record_index_entry_arena_);
     const std::size_t partition_count =
         (kLogicalStorageShards + worker_count - 1 - i) / worker_count;
+    store.flush_lanes_ = options_.archive_ ? options_.archive_flush_lanes_ : 1;
     store.partitions_.reserve(partition_count);
     for (std::uint32_t partition = i; partition < kLogicalStorageShards;
          partition += worker_count) {
@@ -1069,6 +1072,9 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       WorkerStore::PartitionStore& partition_store = store.partitions_.back();
       partition_store.id_ = static_cast<std::uint16_t>(partition);
       const std::size_t offset = store.partitions_.size() - 1;
+      // Every version and grouped page of a partition stays on one lane.
+      partition_store.second_archive_lane_ =
+          store.flush_lanes_ == 2 && (offset & 1);
       partition_store.indexes_ = {&store.index_bases_, offset};
       partition_store.grouped_objects_ = {&store.grouped_bases_, offset};
       partition_store.replication_epoch_ =
@@ -2776,7 +2782,7 @@ Task<absl::Status> StorageEngine::Impl::FlushWorkerForShutdown(
              active_settlements_.load(std::memory_order_acquire) == 0;
       failed = store->write_failed_ || RuntimeFailureLatched();
     }
-    if (failed) {
+    if (failed && !store->flush_running_) {
       co_return absl::Status(
           absl::StatusCode::kInternal,
           "storage write failed while draining shutdown buffers");

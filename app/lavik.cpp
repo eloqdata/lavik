@@ -263,6 +263,10 @@ int main(int argc, char** argv) {
                  "Registered storage buffer budget in MiB per worker")
       ->capture_default_str()
       ->check(CLI::PositiveNumber);
+  app.add_option("--archive-flush-lanes", options.archive_flush_lanes_,
+                 "Ordinary record flush streams per worker with object storage")
+      ->capture_default_str()
+      ->check(CLI::Range(1u, 2u));
   app.add_option("--storage-write-buffers-per-worker",
                  options.storage_write_buffer_count_,
                  "Registered storage write buffers per worker (at least 2)")
