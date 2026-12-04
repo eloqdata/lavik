@@ -391,7 +391,7 @@ class WriteBufferTestPeer {
 
     // The next record cannot fit. Hold its allocation gate so its frame
     // suspends with store state unlocked while the old stream remains active.
-    co_await store.active_block_allocation_mutex_.Lock();
+    co_await store.record_allocation_mutexes_[0].Lock();
     co_await store.store_state_mutex_.Lock();
     request.key_ = "suspended-at-stop";
     request.digest_ = ComputeDigest(request.key_);
@@ -1310,9 +1310,9 @@ class WriteBufferTestPeer {
       // Queue real flush I/O, but start relocation before the worker runs it.
       impl.SealActiveBlocks(store);
     }
-    co_await store.active_block_allocation_mutex_.Lock();
+    co_await store.record_allocation_mutexes_[0].Lock();
     absl::Cleanup release_gate = [&] {
-      store.active_block_allocation_mutex_.Unlock(worker);
+      store.record_allocation_mutexes_[0].Unlock(worker);
     };
     const auto retained = WorkerMemoryAccountingBytes(worker.id());
     auto relocation = impl.RelocateIfCurrent(0, key, value, record, source);

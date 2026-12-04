@@ -86,16 +86,22 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
     ]
     first, other, third = [b"{" + tag + b"}lane-test" for tag in tags]
     hold = Path(directory) / "hold-first-lane"
+    prefetch = Path(directory) / "hold-first-lane-standby"
     log = Path(directory) / "server.log"
     start = log.stat().st_size
     prefix = f"blocks/{get('CURRENT').decode()}/0/"
     before = set(list_keys(prefix))
     hold.touch()
+    prefetch.touch()
     with server(
         binary,
         [*args, "--archive-flush-lanes=3"],
         target,
-        env | {"LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE": str(hold)},
+        env
+        | {
+            "LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE": str(hold),
+            "LAVIK_STANDBY_PREFETCH_PAUSE_FILE": str(prefetch),
+        },
         directory,
     ) as client:
         try:
@@ -105,6 +111,20 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
                 in log.read_bytes()[start:],
                 "first lane did not enter its flush",
             )
+            # Lane zero's prefetch owns its allocation gate. Both peers must
+            # allocate their first block while that gate is still held.
+            wait_for(
+                lambda: b"fault pause reached: LAVIK_STANDBY_PREFETCH_PAUSE_FILE"
+                in log.read_bytes()[start:],
+                "standby prefetch did not take the first lane's allocation gate",
+            )
+            # Fail before the fault hook times out and releases the gate.
+            timeout = client.socket.gettimeout()
+            client.socket.settimeout(5)
+            for peer in (other, third):
+                assert command(client, "SET", peer, "allocated") == b"OK"
+            client.socket.settimeout(timeout)
+            prefetch.unlink()
             # Queue a successor on the held lane before requesting the other
             # lane. It must remain behind the first block even after rollover.
             writes = [[b"SET", first, b"x" * 4096]] * 256
@@ -126,6 +146,7 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
 
             wait_for(independent_published, "other lane did not publish")
         finally:
+            prefetch.unlink(missing_ok=True)
             hold.unlink(missing_ok=True)
         drain(client)
     # Lane ownership is transient. Read the data with the default lane count.

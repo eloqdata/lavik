@@ -1827,8 +1827,8 @@ Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
   // writer that reaches the end of the active block waits behind this task,
   // then observes either the published standby or a normal inline retry.
   // There is no edge-triggered notification that can fire before it waits.
-  co_await store->active_block_allocation_mutex_.Lock();
-  UnlockGuard allocation_unlock(&store->active_block_allocation_mutex_,
+  co_await store->record_allocation_mutexes_[0].Lock();
+  UnlockGuard allocation_unlock(&store->record_allocation_mutexes_[0],
                                 store->worker_);
 
   co_await store->store_state_mutex_.Lock();
@@ -1847,6 +1847,12 @@ Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
       absl::CancelledError("standby prefetch is no longer needed")};
   if (should_allocate) {
     absl::Status pause_status = absl::OkStatus();
+    LAVIK_FAULT_INJECT({
+      if (std::getenv("LAVIK_STANDBY_PREFETCH_PAUSE_FILE")) {
+        pause_status = co_await fault_injection::PauseWhileFileExists(
+            "LAVIK_STANDBY_PREFETCH_PAUSE_FILE");
+      }
+    });
     LAVIK_FAULT_INJECT(
         static std::atomic<bool> standby_pause_claimed = false;
         const char* standby_pause_text =
@@ -3118,7 +3124,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
           : kStorageBlockBytes;
   AsyncMutex* allocation_mutex = request.indirect_key_record_
                                      ? &store.indirect_key_allocation_mutex_
-                                     : &store.active_block_allocation_mutex_;
+                                     : &store.record_allocation_mutexes_[lane];
   if (transaction_append)
     allocation_mutex = &store.active_tx_block_allocation_mutex_;
   // Return paths normally run on the allocator owner. Never make unrelated

@@ -2253,7 +2253,8 @@ class StorageEngine::Impl {
     std::shared_ptr<lavik::ReplicationHistory> replication_history_;
     ReplicationLogRuntime replication_log_;
     RedisExportDiskBacklog redis_export_disk_backlog_;
-    std::array<std::optional<ActiveBlock>, 3> record_blocks_;
+    static constexpr unsigned kMaxRecordLanes = 3;
+    std::array<std::optional<ActiveBlock>, kMaxRecordLanes> record_blocks_;
     // Allocated lazily: workers serving only short keys never acquire a key
     // stream buffer or populate these maps.
     std::optional<ActiveBlock> active_indirect_key_block_;
@@ -2271,8 +2272,8 @@ class StorageEngine::Impl {
         indirect_key_records_;
     std::unique_ptr<std::deque<IndirectKeyId>> indirect_key_gc_queue_;
     bool indirect_key_cleaner_running_ = false;
-    // The ordinary stream prefetches only an ID; its 8 MiB staging buffer is
-    // still acquired at rollover. The pending bit covers the complete task,
+    // The first ordinary stream prefetches only an ID; its 8 MiB staging buffer
+    // is still acquired at rollover. The pending bit covers the complete task,
     // including returning a stale reservation, so shutdown can wait for the
     // detached coroutine before worker state is destroyed.
     std::optional<ReservedBlock> standby_block_;
@@ -2282,7 +2283,7 @@ class StorageEngine::Impl {
     // drop store_state_mutex_ before waiting here, then revalidate the stream
     // after taking both locks. This prevents one rollover from fanning out
     // into many physical allocations without serializing ordinary appends.
-    AsyncMutex active_block_allocation_mutex_;
+    std::array<AsyncMutex, kMaxRecordLanes> record_allocation_mutexes_;
     // One Tx append stream per worker. Transaction leases stay with the
     // receipts and block records, so sealing this stream never ends a writer.
     std::optional<ActiveBlock> active_tx_block_;

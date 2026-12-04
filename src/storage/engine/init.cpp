@@ -834,7 +834,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       total_data_blocks_, foreground_blocks,
       total_data_blocks_ - foreground_blocks);
   direct_io_alignment_ = direct_io_alignment;
-  if (options_.archive_flush_lanes_ < 1 || options_.archive_flush_lanes_ > 3)
+  if (options_.archive_flush_lanes_ < 1 ||
+      options_.archive_flush_lanes_ > WorkerStore::kMaxRecordLanes)
     return absl::InvalidArgumentError(
         "archive flush lanes must be between 1 and 3");
   if (options_.flush_size_bytes_ < direct_io_alignment_ ||
@@ -2744,12 +2745,16 @@ Task<absl::Status> StorageEngine::Impl::FlushWorkerForShutdown(
     if (!status.ok()) co_return status;
   }
 
-  co_await store->active_block_allocation_mutex_.Lock();
-  UnlockGuard allocation_guard(&store->active_block_allocation_mutex_,
-                               store->worker_);
-  // Both append streams can install a block after their allocator wait.
-  // Join both allocation gates before sealing so neither can publish a new
-  // stream outside the shutdown flush.
+  // Rollover can install a block after an allocator wait. Hold every active
+  // lane's gate and the Tx gate through sealing and the final flush. Writers
+  // take only their own gate, and the flushers need none of these gates.
+  std::array<std::optional<UnlockGuard>, WorkerStore::kMaxRecordLanes>
+      allocation_guards;
+  for (unsigned lane = 0; lane < store->flush_lanes_; ++lane) {
+    auto& gate = store->record_allocation_mutexes_[lane];
+    co_await gate.Lock();
+    allocation_guards[lane].emplace(&gate, store->worker_);
+  }
   co_await store->active_tx_block_allocation_mutex_.Lock();
   UnlockGuard tx_allocation_guard(&store->active_tx_block_allocation_mutex_,
                                   store->worker_);

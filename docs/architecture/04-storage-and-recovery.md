@@ -113,10 +113,10 @@ workers submit accounting and maintenance work to that owner.
 Append-stream creation and rollover are single-flight within each stream. A
 writer may release owner-local store state while physical allocation waits,
 but it revalidates the current stream before publication and returns any
-unused reservation to the device allocator. This prevents duplicate stream
-publication without serializing ordinary and transaction appends against each
-other. Staging buffers remain tied to active streams, and shutdown waits for
-outstanding allocation work before destroying its state.
+unused reservation to the device allocator. Each ordinary lane has its own
+allocation gate and shares the worker's write-buffer pool. Shutdown joins all
+configured ordinary lanes and the transaction stream before sealing their
+active blocks.
 
 Logical key locks come from the transaction subsystem. Storage's pre-locked
 interfaces require the caller to run on the key owner with the correct shared
