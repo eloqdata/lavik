@@ -24,11 +24,11 @@ namespace {
 
 TEST(S3Protocol, SignsWireTargetAndTemporaryCredentials) {
   // Reference signature from botocore S3SigV4Auth for these fixture bytes.
-  std::string bytes("new\0bytes", 9);
   net::HttpRequest request{.method_ = net::HttpMethod::kPut,
                            .target_ = "blocks//./x %+",
                            .headers_ = {{"if-match", "\"old\""}},
-                           .body_ = bytes};
+                           .body_ = "new",
+                           .body_tail_ = std::string_view("\0bytes", 6)};
   auto status =
       SignRequest(request, "", "example.test:9443", "us-east-1", "bucket",
                   {"example-id", "example-secret", "example-token"},

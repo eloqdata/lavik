@@ -21,9 +21,9 @@ constexpr auto kBlock = MakeBlockId(3, 1001);
 struct MemoryStore {
   mutable std::vector<std::pair<std::string, std::string>> puts;
   mutable int timeouts = 0;
-  bycorf::Task<absl::StatusOr<std::string>> Put(std::string key,
-                                                std::string_view bytes) const {
-    puts.emplace_back(std::move(key), bytes);
+  bycorf::Task<absl::StatusOr<std::string>> PutParts(
+      std::string key, std::string_view first, std::string_view second) const {
+    puts.emplace_back(std::move(key), absl::StrCat(first, second));
     if (timeouts > 0) {
       --timeouts;
       co_return absl::DeadlineExceededError("committed, acknowledgement lost");

@@ -41,10 +41,15 @@ using net::HttpResponse;
 
 using internal::Encode;
 
-absl::StatusOr<std::string> Sha256Hex(std::string_view bytes) {
+absl::StatusOr<std::string> Sha256Hex(std::string_view bytes,
+                                      std::string_view tail = {}) {
   unsigned char digest[32];
-  if (!EVP_Digest(bytes.data(), bytes.size(), digest, nullptr, EVP_sha256(),
-                  nullptr))
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
+                                                              EVP_MD_CTX_free);
+  if (!ctx || !EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) ||
+      !EVP_DigestUpdate(ctx.get(), bytes.data(), bytes.size()) ||
+      !EVP_DigestUpdate(ctx.get(), tail.data(), tail.size()) ||
+      !EVP_DigestFinal_ex(ctx.get(), digest, nullptr))
     return absl::InternalError("SHA-256 failed");
   return absl::BytesToHexString(
       std::string_view(reinterpret_cast<const char*>(digest), sizeof(digest)));
@@ -160,7 +165,7 @@ absl::Status internal::SignRequest(HttpRequest& request, std::string_view query,
   // an S3 key can contain repeated slashes or dot segments.
   std::string path = absl::StrCat("/", Encode(bucket));
   if (query.empty()) absl::StrAppend(&path, "/", Encode(request.target_, true));
-  auto hash = Sha256Hex(request.body_);
+  auto hash = Sha256Hex(request.body_, request.body_tail_);
   if (!hash.ok()) return hash.status();
   const auto timestamp =
       absl::FormatTime("%Y%m%dT%H%M%SZ", now, absl::UTCTimeZone());
@@ -214,19 +219,27 @@ bycorf::Task<absl::StatusOr<HttpResponse>> S3Client::Send(
 
 bycorf::Task<absl::StatusOr<std::string>> S3Client::Put(
     std::string key, std::string_view data, std::string if_match) const {
-  return PutConditional(std::move(key), data, "if-match", std::move(if_match));
+  return PutConditional(std::move(key), data, {}, "if-match",
+                        std::move(if_match));
+}
+
+bycorf::Task<absl::StatusOr<std::string>> S3Client::PutParts(
+    std::string key, std::string_view first, std::string_view second) const {
+  return PutConditional(std::move(key), first, second, {}, {});
 }
 
 bycorf::Task<absl::StatusOr<std::string>> S3Client::PutIfAbsent(
     std::string key, std::string_view data) const {
-  return PutConditional(std::move(key), data, "if-none-match", "*");
+  return PutConditional(std::move(key), data, {}, "if-none-match", "*");
 }
 
 bycorf::Task<absl::StatusOr<std::string>> S3Client::PutConditional(
-    std::string key, std::string_view data, std::string condition,
-    std::string value) const {
-  HttpRequest request{
-      .method_ = HttpMethod::kPut, .target_ = std::move(key), .body_ = data};
+    std::string key, std::string_view data, std::string_view tail,
+    std::string condition, std::string value) const {
+  HttpRequest request{.method_ = HttpMethod::kPut,
+                      .target_ = std::move(key),
+                      .body_ = data,
+                      .body_tail_ = tail};
   if (!value.empty())
     request.headers_.push_back({std::move(condition), std::move(value)});
   auto response = co_await Send(std::move(request));

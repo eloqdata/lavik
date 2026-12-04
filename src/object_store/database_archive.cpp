@@ -6,6 +6,7 @@
 #include "absl/strings/str_cat.h"
 #include "lavik/fault_pause.h"
 #include "raw_archive.h"
+#include "record_block_objects_impl.h"
 
 namespace lavik::object_store {
 using namespace storage;
@@ -58,14 +59,7 @@ bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
   auto key = absl::StrCat(generation_->FragmentPrefix(part.source_block_id_),
                           part.offset_);
-  std::string body(reinterpret_cast<const char*>(part.header_.data()),
-                   part.header_.size());
-  body.append(reinterpret_cast<const char*>(part.data_.data()),
-              part.data_.size());
-  auto put = co_await client_.Put(key, body);
-  if (absl::IsDeadlineExceeded(put.status()))
-    put = co_await client_.Put(key, body);
-  co_return put.status();
+  return record_block_internal::PutFlush(client_, std::move(key), part);
 }
 absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
                                       const std::vector<std::string>& paths,

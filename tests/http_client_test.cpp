@@ -65,6 +65,10 @@ bycorf::Task<absl::Status> ReadRequest(bycorf::TcpStream& stream,
   if (!expected_body.empty()) {
     const auto start =
         std::string_view(request.data(), used).find("\r\n\r\n") + 4;
+    const auto length =
+        "Content-Length: " + std::to_string(expected_body.size()) + "\r\n";
+    if (!std::string_view(request.data(), start).contains(length))
+      co_return absl::DataLossError("unexpected probe content length");
     if (expected_body.size() > request.size() - start)
       co_return absl::InternalError("probe payload exceeds buffer");
     while (used - start < expected_body.size()) {
@@ -230,7 +234,8 @@ bycorf::Task<absl::Status> CheckReuse(
     HttpRequest request{.target_ = "/object"};
     if (*expected == 'a') {
       request.method_ = HttpMethod::kPut;
-      request.body_ = "value";
+      request.body_ = "va";
+      request.body_tail_ = "lue";
     }
     auto reply = co_await client.Send(
         std::move(request), {.timeout_ = 2s, .skip_error_body_ = true});
@@ -504,8 +509,10 @@ bycorf::Task<absl::Status> CheckBackgroundUpload(bycorf::Worker& worker,
   // Keep the writer blocked until the response reader aborts it. The writer
   // then resumes the joining caller on its own scheduling class.
   std::string body(16 * 1024 * 1024, 'x');
-  HttpRequest put{
-      .method_ = HttpMethod::kPut, .target_ = "/object", .body_ = body};
+  HttpRequest put{.method_ = HttpMethod::kPut,
+                  .target_ = "/object",
+                  .body_ = "header",
+                  .body_tail_ = body};
   Peer reject{
       .first = "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
       .delay = 4s,

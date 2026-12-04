@@ -17,6 +17,21 @@ namespace lavik::object_store {
 namespace record_block_internal {
 using namespace storage;
 
+// The caller pins the flush bytes until the publisher returns, including a
+// retry after an ambiguous timeout. Each attempt uses the same key and views.
+template <typename Client>
+bycorf::Task<absl::Status> PutFlush(const Client& client, std::string key,
+                                    RecordBlockFlush flush) {
+  std::string_view header(reinterpret_cast<const char*>(flush.header_.data()),
+                          flush.header_.size());
+  std::string_view data(reinterpret_cast<const char*>(flush.data_.data()),
+                        flush.data_.size());
+  auto put = co_await client.PutParts(key, header, data);
+  if (absl::IsDeadlineExceeded(put.status()))
+    put = co_await client.PutParts(key, header, data);
+  co_return put.status();
+}
+
 // The first record fragment may contain the whole committed prefix of an
 // existing block. Each later fragment must advance the sequence by one.
 inline absl::StatusOr<BlockHeader> NextHeader(
@@ -76,16 +91,10 @@ bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
   if (!header.ok()) co_return header.status();
   if (!last_.header_sequence_ && header->header_sequence_ != 1)
     co_return absl::DataLossError("first flush must have sequence 1");
-  const auto key = absl::StrCat(prefix_, flush.offset_);
-  std::string object(reinterpret_cast<const char*>(flush.header_.data()),
-                     flush.header_.size());
-  object.append(reinterpret_cast<const char*>(flush.data_.data()),
-                flush.data_.size());
-  auto written = co_await client_.Put(key, object);
-  if (absl::IsDeadlineExceeded(written.status()))
-    written = co_await client_.Put(key, object);
-  if (!written.ok()) {
-    failure_ = written.status();
+  auto status = co_await record_block_internal::PutFlush(
+      client_, absl::StrCat(prefix_, flush.offset_), flush);
+  if (!status.ok()) {
+    failure_ = std::move(status);
     co_return failure_;
   }
   last_ = *header;

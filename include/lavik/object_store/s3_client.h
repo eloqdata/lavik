@@ -50,6 +50,11 @@ class S3Client {
   [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> Put(
       std::string key, std::string_view data, std::string if_match = {}) const;
 
+  // Uploads first followed by second as one object. Both byte ranges must
+  // remain valid and immutable until the task completes.
+  [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> PutParts(
+      std::string key, std::string_view first, std::string_view second) const;
+
   // Creates a missing object with If-None-Match: *. An existing object
   // returns FailedPrecondition. Keep the payload alive until completion.
   [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> PutIfAbsent(
@@ -71,8 +76,8 @@ class S3Client {
 
  private:
   bycorf::Task<absl::StatusOr<std::string>> PutConditional(
-      std::string key, std::string_view data, std::string condition,
-      std::string value) const;
+      std::string key, std::string_view data, std::string_view tail,
+      std::string condition, std::string value) const;
   bycorf::Task<absl::StatusOr<net::HttpResponse>> Send(
       net::HttpRequest request, std::string query = {}) const;
 

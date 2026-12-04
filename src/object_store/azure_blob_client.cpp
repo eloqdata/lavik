@@ -45,7 +45,7 @@ absl::Status internal::SignAzureRequest(
   // The Blob Shared Key scheme uses fixed slots even for omitted headers.
   // Content-Length zero signs as empty for service versions since 2015-02-21.
   const auto length =
-      request.body_.empty() ? "" : absl::StrCat(request.body_.size());
+      request.BodySize() == 0 ? "" : absl::StrCat(request.BodySize());
   std::string_view fields[12]{};
   fields[0] = net::MethodName(request.method_);
   fields[3] = length;
@@ -201,19 +201,27 @@ bycorf::Task<absl::StatusOr<HttpResponse>> AzureBlobClient::Send(
 
 bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::Put(
     std::string key, std::string_view data, std::string if_match) const {
-  return PutConditional(std::move(key), data, "if-match", std::move(if_match));
+  return PutConditional(std::move(key), data, {}, "if-match",
+                        std::move(if_match));
+}
+
+bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::PutParts(
+    std::string key, std::string_view first, std::string_view second) const {
+  return PutConditional(std::move(key), first, second, {}, {});
 }
 
 bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::PutIfAbsent(
     std::string key, std::string_view data) const {
-  return PutConditional(std::move(key), data, "if-none-match", "*");
+  return PutConditional(std::move(key), data, {}, "if-none-match", "*");
 }
 
 bycorf::Task<absl::StatusOr<std::string>> AzureBlobClient::PutConditional(
-    std::string key, std::string_view data, std::string condition,
-    std::string value) const {
-  HttpRequest request{
-      .method_ = HttpMethod::kPut, .target_ = std::move(key), .body_ = data};
+    std::string key, std::string_view data, std::string_view tail,
+    std::string condition, std::string value) const {
+  HttpRequest request{.method_ = HttpMethod::kPut,
+                      .target_ = std::move(key),
+                      .body_ = data,
+                      .body_tail_ = tail};
   if (!value.empty())
     request.headers_.push_back({std::move(condition), std::move(value)});
   auto response = co_await Send(std::move(request), 201);

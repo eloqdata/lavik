@@ -62,6 +62,11 @@ struct HttpRequest {
   std::vector<HttpHeader> headers_;
   // Borrowed binary payload must stay valid and immutable until completion.
   std::string_view body_;
+  // Optional continuation of the same payload, with the same lifetime.
+  std::string_view body_tail_{};
+  [[nodiscard]] std::size_t BodySize() const {
+    return body_.size() + body_tail_.size();
+  }
 };
 
 struct HttpResponse {

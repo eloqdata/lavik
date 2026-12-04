@@ -114,6 +114,15 @@ bycorf::Task<absl::StatusOr<std::string>> ArchiveClient::Put(
       },
       client_);
 }
+bycorf::Task<absl::StatusOr<std::string>> ArchiveClient::PutParts(
+    std::string key, std::string_view first, std::string_view second) const {
+  return std::visit(
+      [&](const auto& provider) {
+        return provider.PutParts(std::move(key), first, second);
+      },
+      client_);
+}
+
 bycorf::Task<absl::StatusOr<std::string>> ArchiveClient::PutIfAbsent(
     std::string key, std::string_view bytes) const {
   return std::visit(
