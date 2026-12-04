@@ -1982,7 +1982,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
     std::uint16_t write_buffer_id = 0;
     if (!store.buffers_.TryAcquireWriteBuffer(&write_buffer_id)) {
       // Flush and return active buffers without discarding their append tails.
-      YieldActiveWriteBuffers(store);
+      YieldOneWriteBuffer(store, store.buffers_.write_waiter_count() + 1);
       store.store_state_mutex_.Unlock(*store.worker_);
       auto acquired = co_await store.buffers_.AcquireWriteBuffer();
       co_await store.store_state_mutex_.Lock();
@@ -2914,7 +2914,8 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
       if (store_.worker_->stop_requested()) [[unlikely]]
         return;
       if (store_.buffers_.has_write_waiters())
-        engine_.YieldActiveWriteBuffers(store_);
+        engine_.YieldOneWriteBuffer(store_,
+                                    store_.buffers_.write_waiter_count());
     }
   } flush_for_waiters{*this, store};
   const std::size_t payload_bytes =
@@ -3224,7 +3225,7 @@ acquire_active_stream:
       }
       std::uint16_t write_buffer_id = 0;
       if (!store.buffers_.TryAcquireWriteBuffer(&write_buffer_id)) {
-        YieldActiveWriteBuffers(store);
+        YieldOneWriteBuffer(store, store.buffers_.write_waiter_count() + 1);
         store.store_state_mutex_.Unlock(*store.worker_);
         auto acquired = co_await store.buffers_.AcquireWriteBuffer();
         co_await store.store_state_mutex_.Lock();
@@ -3972,7 +3973,7 @@ acquire_active_stream:
   // remains attached until its full dirty tail and outstanding readers drain.
   if (updated.committed_bytes_ == kStorageBlockBytes) {
     state.in_memory_ = true;
-    RequestFlush(store, updated.block_id_);
+    RequestBufferReturn(store, state, updated.block_id_);
     // This append still owns its buffer. Publish the final byte count below
     // before charging the sealed Tx backlog; flush handles buffer retirement.
     active_stream().reset();
@@ -4366,22 +4367,49 @@ void StorageEngine::Impl::SealAppendStream(WorkerStore& store,
     ReleaseStagingBuffer(store, *state, block_id);
     MaybeQueueDefrag(store, block_id);
   } else {
-    RequestFlush(store, block_id);
+    RequestBufferReturn(store, *state, block_id);
   }
 }
 
-void StorageEngine::Impl::YieldActiveWriteBuffers(WorkerStore& store) {
-  auto yield = [&](std::optional<ActiveBlock>& active) {
-    if (!active || active->write_buffer_id_ == 0) return;
-    auto* state = FindBlockState(store, active->block_id_);
-    auto* slot = StagingFor(store, *state);
+void StorageEngine::Impl::RequestBufferReturn(WorkerStore& store,
+                                              BlockState& state,
+                                              std::uint64_t block_id) {
+  auto* slot = StagingFor(store, state);
+  if (!slot || !slot->write_buffer_id_ || state.release_pending_) return;
+  if (!slot->yield_requested_) {
     slot->yield_requested_ = true;
-    active->write_buffer_id_ = 0;
-    RequestFlush(store, active->block_id_);
+    ++store.returning_write_buffers_;
+  }
+  RequestFlush(store, block_id);
+}
+
+void StorageEngine::Impl::YieldOneWriteBuffer(WorkerStore& store,
+                                              std::size_t demand) {
+  if (store.returning_write_buffers_ >= demand) return;
+  ActiveBlock* donor = nullptr;
+  BlockState* donor_state = nullptr;
+  // An unpinned buffer needs only its dirty tail flushed before handoff.
+  // Keep the other streams appendable, including during a slow remote PUT.
+  std::pair<bool, std::uint32_t> best;
+  auto consider = [&](std::optional<ActiveBlock>& active) {
+    if (!active || !active->write_buffer_id_) return;
+    auto* state = FindBlockState(store, active->block_id_);
+    const auto* slot = StagingFor(store, *state);
+    const auto cost = std::pair{state->pin_count() != 0,
+                                slot->committed_bytes_ - slot->durable_bytes_};
+    if (!donor || cost < best) {
+      best = cost;
+      donor = &*active;
+      donor_state = state;
+    }
   };
-  yield(store.active_block_);
-  yield(store.active_tx_block_);
-  yield(store.active_indirect_key_block_);
+  consider(store.active_block_);
+  consider(store.active_tx_block_);
+  consider(store.active_indirect_key_block_);
+  if (donor) {
+    donor->write_buffer_id_ = 0;
+    RequestBufferReturn(store, *donor_state, donor->block_id_);
+  }
 }
 
 void StorageEngine::Impl::SealActiveBlocks(WorkerStore& store) {

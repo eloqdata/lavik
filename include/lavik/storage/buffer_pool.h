@@ -347,6 +347,10 @@ class RegisteredBufferPool {
   std::size_t available_write_buffers() const noexcept {
     return free_write_buffers_.size();
   }
+  /// Number of FIFO borrowers still waiting for a slot assignment.
+  std::size_t write_waiter_count() const noexcept {
+    return write_waiters_.size();
+  }
   bool has_write_waiters() const noexcept { return !write_waiters_.empty(); }
   bycorf::FixedBuffer write_buffer(std::uint16_t buffer_id = 0) const noexcept {
     if (buffer_id == 0) {
