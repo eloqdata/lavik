@@ -73,6 +73,76 @@ def server(binary, arguments, devices, env, directory, *, crash=False):
                 raise AssertionError(log_path.read_text()[-4000:])
 
 
+def check_delete_progress(binary, args, target, env, directory, list_keys, get):
+    marker = Path(directory) / "hold-marker-delete"
+    retire = Path(directory) / "hold-retire-delete"
+    holds = {
+        "LAVIK_HOLD_ARCHIVE_MARKER_DELETE": str(marker),
+        "LAVIK_HOLD_ARCHIVE_RETIRE_DELETE": str(retire),
+    }
+    prefix = f"blocks/{get('CURRENT').decode()}/"
+
+    def reached(variable):
+        wait_for(
+            lambda: f"fault pause reached: {variable}"
+            in (Path(directory) / "server.log").read_text(),
+            f"archive deletion did not reach {variable}",
+            timeout=15,
+        )
+
+    with server(binary, args, target, env | holds, directory) as client:
+        # This value spans two extents. Both must reach the archive
+        # before HSET returns. Keep its WAL DELETEs outstanding.
+        existing = set(list_keys(prefix + "0/"))
+        marker.touch()
+        retire.touch()
+        try:
+            value = b"pending-delete-probe" * (500 * 1024)
+            assert command(client, "HSET", "{delete}extent", "f", value) == b"1"
+            reached("LAVIK_HOLD_ARCHIVE_MARKER_DELETE")
+            old_extents = {
+                k
+                for k in set(list_keys(prefix + "0/")) - existing
+                if k.endswith("_8192") and b"pending-delete-probe" in get(k)
+            }
+            assert len(old_extents) == 2, old_extents
+            old_slots = {k.removeprefix(prefix).rsplit("_", 1)[0] for k in old_extents}
+
+            def marked_slots():
+                return {
+                    k.split("/wal/")[1].split("/", 1)[1]
+                    for k in list_keys(prefix + "wal/")
+                }
+
+            assert old_slots <= marked_slots()
+            # Fill and seal more ordinary blocks on this worker than
+            # it has write buffers while marker deletion is paused.
+            for i in range(6):
+                writes = [[b"SET", b"{delete}inline", bytes([i]) * 4096]] * 256
+                for _ in range(8):
+                    assert client.batch(writes) == [b"OK"] * len(writes)
+                drain(client)
+            assert command(client, "HSET", "{delete}extent", "f", "retired") == b"0"
+            drain(client)
+            marker.unlink()
+            reached("LAVIK_HOLD_ARCHIVE_RETIRE_DELETE")
+            # The retirement owns the old slots but has released the
+            # device lock. A fresh extent can allocate from this disk.
+            other = b"independent-allocation" * (450 * 1024)
+            assert command(client, "HSET", "{delete}other", "f", other) == b"1"
+            assert old_slots <= marked_slots()
+            assert all(b"pending-delete-probe" in get(k) for k in old_extents)
+            assert command(client, "HGET", "{delete}other", "f") == other
+        finally:
+            marker.unlink(missing_ok=True)
+            retire.unlink(missing_ok=True)
+        wait_for(
+            lambda: not old_extents.intersection(list_keys(prefix + "0/")),
+            "retired fragments did not drain",
+        )
+    assert not list_keys(prefix + "wal/")
+
+
 def exercise(
     binary,
     provider,
@@ -645,6 +715,16 @@ def exercise(
             print(
                 f"{provider}: same-layout local restore, cross-layout conversion and in-place reweight passed",
                 flush=True,
+            )
+        if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
+            check_delete_progress(
+                binary,
+                args,
+                single if restore else devices[:1],
+                env,
+                directory,
+                list_keys,
+                get,
             )
     print(
         f"{provider}: server publication, restart and local flush reconciliation passed",

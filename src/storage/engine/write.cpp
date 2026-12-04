@@ -2136,8 +2136,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
              payload});
       }
       if (write_status.ok() && options_.archive_)
-        write_status =
-            co_await options_.archive_->UnmarkBlock(reserved->block_id_);
+        QueueArchiveMarkerDelete(store, reserved->block_id_);
       co_return write_status;
     };
     store.store_state_mutex_.Unlock(*store.worker_);
@@ -3192,6 +3191,16 @@ acquire_active_stream:
       auto* slot = state == nullptr ? nullptr : StagingFor(store, *state);
       if (slot == nullptr)
         co_return absl::InternalError("active append metadata is missing");
+      if (options_.archive_ &&
+          state->archive_marker_closer_.load(std::memory_order_acquire) !=
+              kUnownedBlock) {
+        // A yielded stream can reopen the same WAL key in this run. Keep its
+        // writer here so the flusher stays available to unrelated blocks.
+        store.store_state_mutex_.Unlock(*store.worker_);
+        co_await store.archive_marker_deleted_.Wait();
+        co_await store.store_state_mutex_.Lock();
+        continue;
+      }
       if (slot->write_buffer_id_ != 0) {
         // Yielding closes appends before flushing. The old slot may still be
         // in I/O or pinned by a reader; never bind a replacement over it.
@@ -3232,7 +3241,10 @@ acquire_active_stream:
       }
       state = FindBlockState(store, block_id);
       slot = StagingFor(store, *state);
-      if (slot->write_buffer_id_ != 0) {
+      if (slot->write_buffer_id_ != 0 ||
+          (options_.archive_ &&
+           state->archive_marker_closer_.load(std::memory_order_acquire) !=
+               kUnownedBlock)) {
         store.buffers_.ReleaseWriteBuffer(write_buffer_id);
         continue;
       }

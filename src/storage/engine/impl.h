@@ -411,6 +411,9 @@ struct alignas(32) BlockState {
   bool flush_in_progress_ : 1 = false;
   bool release_pending_ : 1 = false;
   BlockKind kind_ = BlockKind::kRecords;
+  // Physical-slot state, independent of the allocation. A retirement can
+  // reach the device owner after Reset has discarded the writing owner.
+  std::atomic<std::uint16_t> archive_marker_closer_{kUnownedBlock};
 
   // The atomic owner makes this non-assignable. Initialization and clearing
   // publish the new owner last so an acquire load never observes a
@@ -2398,6 +2401,9 @@ class StorageEngine::Impl {
     // recheck their block/epoch/byte boundary under store_state_mutex_.
     AsyncNotification durability_progress_;
     std::deque<std::uint64_t> flush_queue_;
+    // The front includes the in-flight DELETE. A single task drains the queue.
+    std::deque<std::uint64_t> archive_marker_deletes_;
+    AsyncNotification archive_marker_deleted_;
     std::deque<std::uint64_t> defrag_queue_;
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
@@ -5322,6 +5328,9 @@ class StorageEngine::Impl {
   void RequestFlush(WorkerStore& store, std::uint64_t block_id);
 
   Task<absl::Status> FlushPendingBlocks(WorkerStore* store);
+  void QueueArchiveMarkerDelete(WorkerStore& store, std::uint64_t block_id);
+  Task<absl::Status> DeleteArchiveMarkers(WorkerStore& store);
+  Task<absl::Status> WaitForArchiveMarkerDelete(std::uint64_t block_id);
 
   bool IsActiveBlock(const WorkerStore& store,
                      std::uint64_t block_id) const noexcept;
@@ -5616,6 +5625,7 @@ class StorageEngine::Impl {
   // Extent reclaims in flight (from the moment they are spawned): the block
   // allocator must not report the device full while one may still free space.
   std::atomic<unsigned> active_extent_reclaims_{0};
+  std::atomic<unsigned> active_archive_retirements_{0};
   std::atomic<std::uint64_t> space_reclaim_generation_{0};
   std::atomic<std::uint32_t> tx_cleaner_cooldown_ms_{60'000};
   // Actual round results remain visible to grouped writes until a later

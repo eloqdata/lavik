@@ -66,15 +66,19 @@ When object storage is enabled, the storage engine writes synced epoch pages
 and committed system-root slots to the server's database archive. The archive
 maps the original device and offset to an object in the current generation
 and submits the PUT through its configured provider. The scan bitmap is local
-to each disk. During reclamation the allocator persists the cleared bit, awaits remote
-retirement if configured, then returns the slot to the free pool. A terminal
-retirement error stops allocation. Before a local record stream first writes a staging buffer, the owner creates
-an empty `blocks/<generation>/wal/<run_uuid>/<device_id>/<local_slot>` object.
-The marker covers every flush until the sealed or yielded buffer has finished
-uploading. Single-write extents close their markers after publication.
-Retirement opens a marker before clearing the local allocation bit and closes
-it after removing the remote fragments, before reuse. The run UUID isolates
-a restarted writer from delayed marker deletes by its predecessor.
+to each disk. Before a local record stream first writes a staging buffer, the
+owner creates an empty `blocks/<generation>/wal/<run_uuid>/<device_id>/<local_slot>`
+object. The marker covers every flush until the sealed or yielded buffer has
+finished uploading. The writer queues marker deletion on its worker and can
+release the buffer as soon as readers unpin it. Single-write extents queue the
+same cleanup after publication. Reopening or retiring that slot waits for its
+previous DELETE. Shutdown drains each worker's cleanup queue.
+
+Retirement opens a marker before persisting the cleared allocation bit. It
+deletes the remote fragments and then the marker outside the device allocator
+lock. Only after both succeed does the allocator return the slot to its free
+pool. A terminal retirement error stops allocation. The run UUID isolates a
+restarted writer from delayed marker deletes by its predecessor.
 
 ## Object storage generations
 
