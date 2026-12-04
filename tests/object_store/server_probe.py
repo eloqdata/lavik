@@ -130,6 +130,41 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
             b"independent-lane",
         ]
 
+    # Crash with the first snapshot still held before local I/O. A published
+    # independent key must recover even when the earlier write did not land.
+    before = set(list_keys(prefix))
+    start = log.stat().st_size
+    hold.touch()
+    try:
+        with server(
+            binary,
+            [*args, "--archive-flush-lanes=2"],
+            target,
+            env | {"LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE": str(hold)},
+            directory,
+            crash=True,
+        ) as client:
+            assert command(client, "SET", first, "not-on-disk") == b"OK"
+            wait_for(
+                lambda: b"fault pause reached: LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE"
+                in log.read_bytes()[start:],
+                "first lane did not pause before the crash",
+            )
+            assert command(client, "SET", other, "surviving-lane") == b"OK"
+            wait_for(
+                lambda: any(
+                    b"surviving-lane" in get(k) for k in set(list_keys(prefix)) - before
+                ),
+                "other lane did not publish before the crash",
+            )
+    finally:
+        hold.unlink(missing_ok=True)
+    with server(binary, args, target, env, directory) as client:
+        assert command(client, "MGET", first, other) == [
+            b"held-successor",
+            b"surviving-lane",
+        ]
+
 
 def check_delete_progress(binary, args, target, env, directory, list_keys, get):
     marker = Path(directory) / "hold-marker-delete"
