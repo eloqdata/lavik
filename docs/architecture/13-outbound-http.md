@@ -24,9 +24,11 @@ caller prepares the client TLS context off-worker. The handshake verifies
 the certificate against the configured host, or the dial address if the host
 is omitted.
 
-A worker keeps one idle HTTP/1.1 connection for reuse by the same client.
-Each exchange owns its stream exclusively. Concurrent requests open separate
-connections when the idle slot is empty. The worker retires idle connections
+Each worker shares three HTTP/1.1 connection slots across its clients. An
+exchange owns a slot from before dialing until it releases its stream. It can
+reuse an idle stream belonging to the same client. When all slots are in use,
+requests wait in FIFO order under their original deadlines, leaving the worker
+free to run other tasks. The worker retires idle connections
 after inactivity or on shutdown. Reuse requires a complete upload and a
 fully consumed response with a self-defined length. Before checkout the worker
 checks the socket, transport receive queue and TLS buffers for pending input. A peer close, an early

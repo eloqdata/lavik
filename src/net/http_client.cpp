@@ -22,6 +22,7 @@
 #include <array>
 #include <charconv>
 #include <cstring>
+#include <list>
 #include <optional>
 #include <utility>
 
@@ -314,10 +315,70 @@ struct IdleSlot {
   Clock::time_point expires;
 };
 
-// The worker task owns this slot. Thread-local storage must never keep a
-// Connection borrow alive past teardown of the worker. A single idle socket
-// serves the serial archive path; concurrent exchanges can still dial.
-thread_local bycorf::LocalWeakPtr<IdleSlot> idle_slot;
+// The expiry task owns the idle socket. Thread-local storage must never keep
+// a Connection borrow alive past teardown of its worker.
+struct PoolSlot {
+  bycorf::LocalWeakPtr<IdleSlot> idle;
+  bool leased = false;
+};
+
+class WorkerHttpPool {
+ public:
+  PoolSlot* TryAcquire(const std::shared_ptr<const HttpEndpoint>& endpoint) {
+    PoolSlot* available = nullptr;
+    for (auto& slot : slots_) {
+      if (slot.leased) continue;
+      auto idle = slot.idle.lock();
+      if (idle && idle->connection && idle->endpoint.lock() == endpoint) {
+        available = &slot;
+        break;
+      }
+      if (!available || !idle || !idle->connection) available = &slot;
+    }
+    if (available) available->leased = true;
+    return available;
+  }
+
+  bycorf::Task<absl::Status> Wait(bycorf::Worker& worker,
+                                  Clock::time_point deadline, PoolSlot*& slot) {
+    auto remaining = deadline - Clock::now();
+    if (remaining > remaining.zero()) {
+      auto timer = bycorf::CancellableSleepFor(worker, remaining);
+      auto entry = waiters_.emplace(waiters_.end(), slot, timer.CancelHandle());
+      absl::Cleanup unlink = [&] {
+        if (!slot) waiters_.erase(entry);
+      };
+      auto status = co_await timer;
+      if (slot && Clock::now() < deadline) co_return absl::OkStatus();
+      if (!status.ok() && !absl::IsCancelled(status)) co_return status;
+    }
+    co_return absl::DeadlineExceededError(
+        "HTTP connection pool wait timed out");
+  }
+
+  void Release(PoolSlot& slot) {
+    if (waiters_.empty()) {
+      slot.leased = false;
+      return;
+    }
+    // Assign before waking so a newly arriving request cannot jump the queue.
+    // The recipient releases the slot even if its deadline wins the race.
+    auto& next = waiters_.front();
+    next.slot = &slot;
+    next.wake.Cancel();
+    waiters_.pop_front();
+  }
+
+ private:
+  struct Waiter {
+    PoolSlot*& slot;
+    bycorf::TimerCancelHandle wake;
+  };
+  std::array<PoolSlot, 3> slots_;
+  std::list<Waiter> waiters_;
+};
+
+thread_local WorkerHttpPool http_pool;
 
 bycorf::Task<absl::Status> ExpireIdle(bycorf::LocalSharedPtr<IdleSlot> slot) {
   while (slot->connection && !slot->endpoint.expired()) {
@@ -330,13 +391,14 @@ bycorf::Task<absl::Status> ExpireIdle(bycorf::LocalSharedPtr<IdleSlot> slot) {
 }
 
 std::unique_ptr<HttpConnection> TakeIdle(
-    bycorf::Worker& worker,
-    const std::shared_ptr<const HttpEndpoint>& endpoint) {
-  auto slot = idle_slot.lock();
-  if (!slot || slot->worker != &worker || slot->endpoint.lock() != endpoint)
-    return nullptr;
+    bycorf::Worker& worker, const std::shared_ptr<const HttpEndpoint>& endpoint,
+    PoolSlot& lease) {
+  auto slot = lease.idle.lock();
+  if (!slot) return nullptr;
+  // Evict an incompatible idle connection before dialing its replacement.
   auto connection = std::move(slot->connection);
-  if (!connection || !connection->stream.IsIdleForReuse() ||
+  if (slot->worker != &worker || slot->endpoint.lock() != endpoint ||
+      !connection || !connection->stream.IsIdleForReuse() ||
       Clock::now() >= slot->expires)
     return nullptr;
   return connection;
@@ -344,13 +406,13 @@ std::unique_ptr<HttpConnection> TakeIdle(
 
 void Park(bycorf::Worker& worker,
           const std::shared_ptr<const HttpEndpoint>& endpoint,
-          std::unique_ptr<HttpConnection> connection) {
-  auto slot = idle_slot.lock();
+          std::unique_ptr<HttpConnection> connection, PoolSlot& lease) {
+  auto slot = lease.idle.lock();
   const bool start = !slot || slot->worker != &worker;
   if (start) {
     slot = bycorf::MakeLocalShared<IdleSlot>();
     slot->worker = &worker;
-    idle_slot = slot;
+    lease.idle = slot;
   }
   slot->endpoint = endpoint;
   slot->connection = std::move(connection);
@@ -562,7 +624,15 @@ bycorf::Task<absl::StatusOr<HttpResponse>> HttpClient::Send(
   const auto deadline = now + options.timeout_;
   auto head = RequestHead(*endpoint_, request);
   if (!head.ok()) co_return head.status();
-  auto connection = TakeIdle(*worker, endpoint_);
+  auto* slot = http_pool.TryAcquire(endpoint_);
+  absl::Cleanup release = [&] {
+    if (slot) http_pool.Release(*slot);
+  };
+  if (!slot) {
+    auto status = co_await http_pool.Wait(*worker, deadline, slot);
+    if (!status.ok()) co_return status;
+  }
+  auto connection = TakeIdle(*worker, endpoint_, *slot);
   const bool fresh = !connection;
   if (fresh) {
     auto stream = co_await DialEndpoint(*worker, *endpoint_, deadline);
@@ -590,7 +660,8 @@ bycorf::Task<absl::StatusOr<HttpResponse>> HttpClient::Send(
   if (state->stream && std::chrono::steady_clock::now() >= deadline)
     co_return absl::DeadlineExceededError("HTTP request timed out");
   state->Disarm();
-  if (result.ok() && reusable) Park(*worker, endpoint_, std::move(connection));
+  if (result.ok() && reusable)
+    Park(*worker, endpoint_, std::move(connection), *slot);
   co_return result;
 }
 
