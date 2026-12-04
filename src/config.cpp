@@ -839,8 +839,9 @@ absl::Status ValidateServerOptions(const ServerOptions& options) {
     return absl::InvalidArgumentError(
         "dbfilename must be a plain filename without '/'");
   }
-  if (options.archive_flush_lanes_ < 1 || options.archive_flush_lanes_ > 2)
-    return absl::InvalidArgumentError("archive-flush-lanes must be 1 or 2");
+  if (options.archive_flush_lanes_ < 1 || options.archive_flush_lanes_ > 3)
+    return absl::InvalidArgumentError(
+        "archive-flush-lanes must be between 1 and 3");
   // Shutdown checkpoints reuse two drained write slots. Keep them available
   // even when checkpoints start disabled: CONFIG SET can enable one later.
   if (options.storage_write_buffer_count_ < 2) {

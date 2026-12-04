@@ -75,16 +75,16 @@ def server(binary, arguments, devices, env, directory, *, crash=False):
 
 
 def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
-    # Two partitions on worker 0 of 2, assigned to different ordinary lanes.
+    # Three partitions on worker 0 of 2, one per ordinary lane.
     tags = [
         next(
             str(i).encode()
             for i in range(100)
-            if binascii.crc_hqx(str(i).encode(), 0) % 4 == lane * 2
+            if (binascii.crc_hqx(str(i).encode(), 0) % 16384) % 6 == lane * 2
         )
-        for lane in range(2)
+        for lane in range(3)
     ]
-    first, other = [b"{" + tag + b"}lane-test" for tag in tags]
+    first, other, third = [b"{" + tag + b"}lane-test" for tag in tags]
     hold = Path(directory) / "hold-first-lane"
     log = Path(directory) / "server.log"
     start = log.stat().st_size
@@ -93,7 +93,7 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
     hold.touch()
     with server(
         binary,
-        [*args, "--archive-flush-lanes=2"],
+        [*args, "--archive-flush-lanes=3"],
         target,
         env | {"LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE": str(hold)},
         directory,
@@ -113,11 +113,16 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
             assert command(client, "SET", first, "held-successor") == b"OK"
             assert command(client, "SET", other, "independent-lane") == b"OK"
 
+            assert command(client, "SET", third, "third-lane") == b"OK"
+
             def independent_published():
                 fragments = [get(k) for k in set(list_keys(prefix)) - before]
                 assert all(b"held-successor" not in v for v in fragments)
                 assert all(b"held-prefix" not in v for v in fragments)
-                return any(b"independent-lane" in v for v in fragments)
+                return all(
+                    any(marker in v for v in fragments)
+                    for marker in (b"independent-lane", b"third-lane")
+                )
 
             wait_for(independent_published, "other lane did not publish")
         finally:
@@ -125,9 +130,10 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
         drain(client)
     # Lane ownership is transient. Read the data with the default lane count.
     with server(binary, args, target, env, directory) as client:
-        assert command(client, "MGET", first, other) == [
+        assert command(client, "MGET", first, other, third) == [
             b"held-successor",
             b"independent-lane",
+            b"third-lane",
         ]
 
     # Crash with the first snapshot still held before local I/O. A published
@@ -138,7 +144,7 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
     try:
         with server(
             binary,
-            [*args, "--archive-flush-lanes=2"],
+            [*args, "--archive-flush-lanes=3"],
             target,
             env | {"LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE": str(hold)},
             directory,
@@ -160,9 +166,10 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
     finally:
         hold.unlink(missing_ok=True)
     with server(binary, args, target, env, directory) as client:
-        assert command(client, "MGET", first, other) == [
+        assert command(client, "MGET", first, other, third) == [
             b"held-successor",
             b"surviving-lane",
+            b"third-lane",
         ]
 
 
@@ -282,11 +289,11 @@ def exercise(
         rdb = Path(directory) / "empty.rdb"
         rdb.write_bytes(b"REDIS0010\xff" + bytes(8))
         replace = [*args, f"--load-rdb={rdb}", "--load-rdb-replace"]
-        # Exercise cross-layout restore from an archive produced by two lanes.
+        # Exercise cross-layout restore from an archive produced by three lanes.
         source = (
             [
                 *replace,
-                "--archive-flush-lanes=2",
+                "--archive-flush-lanes=3",
                 "--storage-write-buffers-per-worker=2",
             ]
             if restore

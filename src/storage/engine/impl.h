@@ -2095,7 +2095,7 @@ class StorageEngine::Impl {
       };
 
       std::uint16_t id_ = 0;
-      bool second_archive_lane_ = false;
+      std::uint8_t archive_lane_ = 0;
       // Prepare binds the views once. Each DB array is created on demand and
       // keeps its address until worker teardown, including across FLUSHDB.
       PartitionIndexView<RecordIndex> indexes_;
@@ -2253,8 +2253,7 @@ class StorageEngine::Impl {
     std::shared_ptr<lavik::ReplicationHistory> replication_history_;
     ReplicationLogRuntime replication_log_;
     RedisExportDiskBacklog redis_export_disk_backlog_;
-    std::optional<ActiveBlock> active_block_;
-    std::optional<ActiveBlock> second_record_block_;
+    std::array<std::optional<ActiveBlock>, 3> record_blocks_;
     // Allocated lazily: workers serving only short keys never acquire a key
     // stream buffer or populate these maps.
     std::optional<ActiveBlock> active_indirect_key_block_;
@@ -2414,6 +2413,9 @@ class StorageEngine::Impl {
     std::uint8_t flush_running_ = 0;
     std::uint8_t busy_flush_lanes_ = 0;
     std::uint8_t flush_lanes_ = 1;
+    std::uint8_t AllFlushLanes() const noexcept {
+      return (1u << flush_lanes_) - 1;
+    }
     bool write_failed_ = false;
     bool defrag_running_ = false;
     // Runtime record-block removal precedes the durable allocation bitmap.

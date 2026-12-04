@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <bit>
+
 #include "flush_policy.h"
 #include "impl.h"
 #include "lavik/object_store/database_archive.h"
@@ -194,8 +196,9 @@ void StorageEngine::Impl::RequestFlush(WorkerStore& store,
 
 void StorageEngine::Impl::StartPendingFlush(WorkerStore& store) {
   if (store.flush_running_ >= store.flush_lanes_ ||
-      store.flush_queue_.empty() || store.busy_flush_lanes_ == 3 ||
-      store.write_failed_ || RuntimeFailureLatched()) {
+      store.flush_queue_.empty() ||
+      store.busy_flush_lanes_ == store.AllFlushLanes() || store.write_failed_ ||
+      RuntimeFailureLatched()) {
     return;
   }
   ++store.flush_running_;
@@ -259,9 +262,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
 
       auto next = store->flush_queue_.begin();
       BlockState* state = FindBlockState(*store, *next);
-      if (store->flush_lanes_ == 2) {
+      if (store->flush_lanes_ > 1) {
         // Keep FIFO within each lane. A transaction or indirect-key block
-        // reserves both lanes and cannot pass, or be passed by, another flush.
+        // reserves all lanes and cannot pass, or be passed by, another flush.
         while (state && state->staging_slot_) {
           const auto mask = StagingFor(*store, *state)->flush_mask_;
           if (!(mask & store->busy_flush_lanes_)) {
@@ -269,14 +272,15 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
             store->busy_flush_lanes_ |= mask;
             break;
           }
-          if (mask == 3 || ++next == store->flush_queue_.end())
+          if (mask == store->AllFlushLanes() ||
+              ++next == store->flush_queue_.end())
             co_return finish(absl::OkStatus());
           state = FindBlockState(*store, *next);
         }
       }
       const auto block_id = *next;
       store->flush_queue_.erase(next);
-      if (store->flush_lanes_ == 2) StartPendingFlush(*store);
+      if (store->flush_lanes_ > 1) StartPendingFlush(*store);
       if (state == nullptr) {
         continue;
       }
@@ -330,20 +334,14 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
                   padded - state->committed_bytes_, std::byte{0});
       state->committed_bytes_ = padded;
       staging_state.committed_bytes_ = padded;
-      if (store->active_block_.has_value() &&
-          store->active_block_->block_id_ == block_id) {
-        store->active_block_->committed_bytes_ = padded;
-      } else if (store->second_record_block_ &&
-                 store->second_record_block_->block_id_ == block_id) {
-        store->second_record_block_->committed_bytes_ = padded;
-      } else if (store->active_indirect_key_block_ &&
-                 store->active_indirect_key_block_->block_id_ == block_id) {
-        store->active_indirect_key_block_->committed_bytes_ = padded;
-      } else {
-        if (store->active_tx_block_ &&
-            store->active_tx_block_->block_id_ == block_id)
-          store->active_tx_block_->committed_bytes_ = padded;
-      }
+      auto& active = state->kind_ == BlockKind::kTransaction
+                         ? store->active_tx_block_
+                     : state->kind_ == BlockKind::kIndirectKeys
+                         ? store->active_indirect_key_block_
+                         : store->record_blocks_[std::countr_zero(
+                               staging_state.flush_mask_)];
+      if (active && active->block_id_ == block_id)
+        active->committed_bytes_ = padded;
       ++staging_state.header_sequence_;
       const std::uint8_t slot = HeaderSlot(staging_state.header_sequence_);
 
@@ -745,13 +743,8 @@ void StorageEngine::Impl::ReleaseFlushedStagingBuffer(WorkerStore& store,
 
 bool StorageEngine::Impl::IsActiveBlock(const WorkerStore& store,
                                         std::uint64_t block_id) const noexcept {
-  if (store.active_block_.has_value() &&
-      store.active_block_->block_id_ == block_id) {
-    return true;
-  }
-  if (store.second_record_block_ &&
-      store.second_record_block_->block_id_ == block_id)
-    return true;
+  for (const auto& stream : store.record_blocks_)
+    if (stream && stream->block_id_ == block_id) return true;
   if (store.active_indirect_key_block_ &&
       store.active_indirect_key_block_->block_id_ == block_id)
     return true;

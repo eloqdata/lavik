@@ -373,9 +373,9 @@ class WriteBufferTestPeer {
     store.store_state_mutex_.Unlock(worker);
     if (!status.ok()) co_return status;
     while (store.standby_prefetch_pending_) co_await bycorf::Yield(worker);
-    if (!store.active_block_ || store.flush_running_)
+    if (!store.record_blocks_[0] || store.flush_running_)
       co_return absl::InternalError("fixture needs an unflushed active block");
-    const auto block_id = store.active_block_->block_id_;
+    const auto block_id = store.record_blocks_[0]->block_id_;
     std::uint16_t held = 0;
     if (!store.buffers_.TryAcquireWriteBuffer(&held))
       co_return absl::InternalError("fixture could not hold its spare slot");
@@ -405,7 +405,8 @@ class WriteBufferTestPeer {
     writer = {};
     // Teardown leaves queues and staging storage to their worker-lifetime
     // owners. Do not unlock the gate or return slots to destroyed waiters.
-    if (!store.active_block_ || store.active_block_->block_id_ != block_id ||
+    if (!store.record_blocks_[0] ||
+        store.record_blocks_[0]->block_id_ != block_id ||
         store.flush_running_ || !store.flush_queue_.empty() ||
         impl.active_flushes_.load(std::memory_order_acquire) != 0)
       co_return absl::InternalError("frame teardown scheduled a storage flush");
@@ -511,7 +512,7 @@ class WriteBufferTestPeer {
     const std::array<std::string, 3> keys{
         "ordinary-record", "transaction-record", "0123456789abcdef"};
     const auto active = [&](unsigned stream) -> std::optional<ActiveBlock>& {
-      if (stream == 0) return store.active_block_;
+      if (stream == 0) return store.record_blocks_[0];
       if (stream == 1) return store.active_tx_block_;
       return store.active_indirect_key_block_;
     };
@@ -660,7 +661,7 @@ class WriteBufferTestPeer {
           status = co_await impl.RunTombRaider();
           if (!status.ok()) co_return status;
           auto* staged =
-              impl.FindBlockState(store, store.active_block_->block_id_);
+              impl.FindBlockState(store, store.record_blocks_[0]->block_id_);
           if (impl.StagingFor(store, *staged)->durable_bytes_ !=
                   kBlockHeaderBytes ||
               staged->pin_count() != 0 || store.flush_running_)
@@ -684,9 +685,9 @@ class WriteBufferTestPeer {
     // ordinary tail stays dirty, and scanning it must hold its buffer pin.
     impl.SealAppendStream(store, store.active_indirect_key_block_);
     while (store.flush_running_) co_await bycorf::Yield(*store.worker_);
-    if (!store.active_block_)
+    if (!store.record_blocks_[0])
       co_return absl::InternalError("fixture lost its active record block");
-    const auto block_id = store.active_block_->block_id_;
+    const auto block_id = store.record_blocks_[0]->block_id_;
     auto* state = impl.FindBlockState(store, block_id);
     auto* slot = impl.StagingFor(store, *state);
     const auto disk_boundary = slot->durable_bytes_;
@@ -709,8 +710,9 @@ class WriteBufferTestPeer {
           co_await storage.Set(0, "after-sweep-boundary", "later-value");
       if (!wrote.ok()) co_return wrote.status();
       auto* current = impl.StagingFor(store, *state);
-      if (!store.active_block_ || store.active_block_->block_id_ != block_id ||
-          !current || current->buffer_begin_ < append_boundary)
+      if (!store.record_blocks_[0] ||
+          store.record_blocks_[0]->block_id_ != block_id || !current ||
+          current->buffer_begin_ < append_boundary)
         co_return absl::InternalError(
             "sweep fixture did not rebind its original block");
       co_return absl::OkStatus();
@@ -775,8 +777,8 @@ class WriteBufferTestPeer {
 #endif
     if (!status.ok()) co_return status;
     slot = impl.StagingFor(store, *state);
-    if (state->pin_count() != 0 || !slot || !store.active_block_ ||
-        store.active_block_->block_id_ != block_id ||
+    if (state->pin_count() != 0 || !slot || !store.record_blocks_[0] ||
+        store.record_blocks_[0]->block_id_ != block_id ||
         storage.TombRaiderStats().rounds_ != rounds + 1)
       co_return absl::InternalError(
           "sweep leaked a pin or sealed its source block");
