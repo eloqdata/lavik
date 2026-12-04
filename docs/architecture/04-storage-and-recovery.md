@@ -807,8 +807,10 @@ and commit-record append. Even an awaited `CommitTxWrites` only requests the
 commit-record flush; it is not a synchronous crash-durability fence.
 
 Record and extent writes use only the fixed write pool. Under buffer pressure,
-active streams stop appending, flush their dirty tails, and return buffers after
-the last reader pin drains. Their physical blocks remain active and protected
+the worker counts buffers already draining from sealed or yielded blocks toward
+FIFO demand. For an uncovered borrower it pauses one active stream and flushes
+its tail. If a completed flush must wait for a reader pin, the worker checks
+for another donor. Paused streams remain active and protected
 from reclamation. Block identity, append position, cumulative record counts,
 and header sequence survive independently of buffer ownership. A stream can
 borrow any returned buffer and resume beyond its durable prefix; old pages
@@ -817,7 +819,7 @@ the tail present in the currently attached buffer.
 
 Foreground and relocation writers release worker store state and join the same
 owner-local FIFO; a returned slot transfers directly to its oldest waiter.
-Writers yield their buffers when other borrowers remain queued. Capacity does
+Writers recheck outstanding buffer demand on exit. Capacity does
 not depend on completing transactions that themselves need a buffer to commit.
 Rollover, lifecycle freezes, and maintenance sealing end the physical stream;
 buffer pressure alone does not. A failed storage writer fails pending slot

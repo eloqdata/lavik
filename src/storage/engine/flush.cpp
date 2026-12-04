@@ -718,7 +718,13 @@ Task<absl::Status> StorageEngine::Impl::DeleteArchiveMarkers(
 void StorageEngine::Impl::ReleaseFlushedStagingBuffer(WorkerStore& store,
                                                       BlockState& state,
                                                       std::uint64_t block_id) {
-  if (auto* slot = StagingFor(store, state); slot && slot->archive_marked_) {
+  auto* slot = StagingFor(store, state);
+  if (slot && slot->yield_requested_) {
+    assert(store.returning_write_buffers_ > 0);
+    --store.returning_write_buffers_;
+    slot->yield_requested_ = false;
+  }
+  if (slot && slot->archive_marked_) {
     // All fragments are acknowledged. The DELETE only needs the block ID;
     // returning the borrowed memory still follows the reader pin protocol.
     QueueArchiveMarkerDelete(store, block_id);
@@ -735,6 +741,9 @@ void StorageEngine::Impl::ReleaseFlushedStagingBuffer(WorkerStore& store,
                          staging_release_count_test_hook_(););
   if (pins != 0) {
     state.release_pending_ = true;
+    // This return now depends on a reader. Give an outstanding borrower
+    // another donor if the remaining flushes no longer cover the FIFO.
+    YieldOneWriteBuffer(store, store.buffers_.write_waiter_count());
     return;
   }
   ReleaseStagingBuffer(store, state, block_id);

@@ -2412,6 +2412,9 @@ class StorageEngine::Impl {
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
     std::uint8_t flush_running_ = 0;
+    // Sealed or yielded buffers whose flush can still satisfy a FIFO waiter.
+    // A buffer deferred to a reader pin does not promise an immediate return.
+    std::size_t returning_write_buffers_ = 0;
     std::uint8_t busy_flush_lanes_ = 0;
     std::uint8_t flush_lanes_ = 1;
     std::uint8_t AllFlushLanes() const noexcept {
@@ -5160,8 +5163,11 @@ class StorageEngine::Impl {
       TxUndoLog* tx_undo = nullptr);
 
   void SealAppendStream(WorkerStore& store, std::optional<ActiveBlock>& active);
-  // Flush and yield buffers without ending their physical append streams.
-  void YieldActiveWriteBuffers(WorkerStore& store);
+  void RequestBufferReturn(WorkerStore& store, BlockState& state,
+                           std::uint64_t block_id);
+  // Pause at most one append stream if outstanding returns fall short of
+  // demand.
+  void YieldOneWriteBuffer(WorkerStore& store, std::size_t demand);
   void SealActiveBlocks(WorkerStore& store);
 
   // Make the active block's tail durable without retiring it. The block stays

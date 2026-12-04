@@ -497,6 +497,14 @@ class WriteBufferTestPeer {
     co_return absl::OkStatus();
   }
 
+  // Fixtures that poison every slot need a full drain independent of normal
+  // borrower demand. Issue one request per configured write slot.
+  static void YieldAllForTest(StorageEngine::Impl& impl,
+                              StorageEngine::Impl::WorkerStore& store) {
+    for (std::size_t n = 1; n <= store.buffers_.write_buffer_count(); ++n)
+      impl.YieldOneWriteBuffer(store, n);
+  }
+
   static Task<absl::Status> RunResumeActiveStreams(StorageEngine& storage) {
     auto& impl = *storage.impl_;
     auto& store = impl.CurrentStore();
@@ -560,19 +568,41 @@ class WriteBufferTestPeer {
                 "rebound stream read a stale buffer prefix");
         }
       }
-      // An active allocation must survive returning its buffer. Pin the last
-      // stream once to also exercise the deferred release path.
-      auto* pinned = impl.FindBlockState(store, last[2].block_id());
-      if (round == 0) pinned->PinLocal();
-      impl.YieldActiveWriteBuffers(store);
-      while (store.flush_running_) co_await bycorf::Yield(*store.worker_);
       if (round == 0) {
-        if (!pinned->release_pending_ || pool.available_write_buffers() != 1)
-          co_return absl::InternalError(
-              "yield did not retain the reader's slot");
-        impl.UnpinBlock(store, *pinned, last[2].block_id());
+        // The first request must keep the pinned peer appendable. Rechecking
+        // the same demand while its donor is draining cannot pause a peer.
+        auto* peer = impl.FindBlockState(store, last[2].block_id());
+        peer->PinLocal();
+        impl.YieldOneWriteBuffer(store, 1);
+        impl.YieldOneWriteBuffer(store, 1);
+        if (store.returning_write_buffers_ != 1 || !active(2)->write_buffer_id_)
+          co_return absl::InternalError("one waiter paused both streams");
+        impl.UnpinBlock(store, *peer, last[2].block_id());
+
+        // A reader can pin the selected donor before flush completion. The
+        // borrower must get the other slot without waiting for this pin.
+        auto donor =
+            std::find_if(last.begin(), last.end(), [&](const auto& loc) {
+              auto* state = impl.FindBlockState(store, loc.block_id());
+              return impl.StagingFor(store, *state)->yield_requested_;
+            });
+        if (donor == last.end())
+          co_return absl::InternalError("fixture did not select a donor");
+        auto* pinned = impl.FindBlockState(store, donor->block_id());
+        pinned->PinLocal();
+        auto replacement = co_await pool.AcquireWriteBuffer();
+        if (!replacement.ok()) co_return replacement.status();
+        if (!pinned->release_pending_ ||
+            *replacement == impl.StagingFor(store, *pinned)->write_buffer_id_)
+          co_return absl::InternalError("FIFO received the reader's slot");
+        pool.ReleaseWriteBuffer(*replacement);
+        impl.UnpinBlock(store, *pinned, donor->block_id());
+      } else {
+        YieldAllForTest(impl, store);
       }
-      if (pool.available_write_buffers() != 2)
+      while (store.flush_running_) co_await bycorf::Yield(*store.worker_);
+      if (pool.available_write_buffers() != 2 ||
+          store.returning_write_buffers_ != 0)
         co_return absl::InternalError(
             "yield did not return both fixed buffers");
       for (unsigned stream = 0; stream != 3; ++stream) {
@@ -675,7 +705,7 @@ class WriteBufferTestPeer {
             co_return absl::InternalError(
                 "staged-only sweep lost its tombstone");
         }
-        impl.YieldActiveWriteBuffers(store);
+        YieldAllForTest(impl, store);
         while (store.flush_running_) co_await bycorf::Yield(*store.worker_);
         status = poison_free_buffers();
         if (!status.ok()) co_return status;
@@ -736,7 +766,7 @@ class WriteBufferTestPeer {
                             point == Point::kAfterStagingPin;
       if (fallback || yielding) {
         injected = true;
-        impl.YieldActiveWriteBuffers(store);
+        YieldAllForTest(impl, store);
         while (store.flush_running_) co_await bycorf::Yield(*store.worker_);
         if (fallback) co_return co_await rebind();
         if (!state->release_pending_ || slot->write_buffer_id_ == 0 ||
@@ -872,7 +902,7 @@ class WriteBufferTestPeer {
           while (store.tx_commit_runner_)
             co_await bycorf::Yield(*store.worker_);
           co_await store.store_state_mutex_.Lock();
-          impl.YieldActiveWriteBuffers(store);
+          YieldAllForTest(impl, store);
           store.store_state_mutex_.Unlock(*store.worker_);
           while (store.flush_running_ || !store.flush_queue_.empty())
             co_await bycorf::Yield(*store.worker_);
@@ -1035,7 +1065,7 @@ class WriteBufferTestPeer {
       // Drain staging so each member/ordered payload requires physical IO.
       // Background cleaners are disabled by the fixture; the short parent
       // key and resident directory require no separate key/root reads.
-      impl.YieldActiveWriteBuffers(store);
+      YieldAllForTest(impl, store);
       while (store.flush_running_ || !store.flush_queue_.empty())
         co_await bycorf::Yield(*store.worker_);
       for (unsigned index : {0u, 900u, 1024u}) {
