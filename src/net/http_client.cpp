@@ -287,9 +287,9 @@ absl::StatusOr<std::string> RequestHead(const HttpEndpoint& endpoint,
         return absl::InvalidArgumentError("HTTP client owns request framing");
     absl::StrAppend(&head, name, ": ", value, "\r\n");
   }
-  if (!request.body_.empty() || method == "PUT" || method == "POST" ||
+  if (request.BodySize() != 0 || method == "PUT" || method == "POST" ||
       method == "PATCH")
-    absl::StrAppend(&head, "Content-Length: ", request.body_.size(), "\r\n");
+    absl::StrAppend(&head, "Content-Length: ", request.BodySize(), "\r\n");
   head += "\r\n";
   return head;
 }
@@ -528,12 +528,17 @@ class PendingUpload {
 };
 
 bycorf::Task<absl::Status> WriteBody(
-    bycorf::TcpStream& stream, std::string_view body,
+    bycorf::TcpStream& stream, const HttpRequest& request,
     std::chrono::steady_clock::time_point deadline) {
-  if (std::chrono::steady_clock::now() >= deadline)
-    co_return absl::DeadlineExceededError(
-        "HTTP request timed out before sending body");
-  co_return co_await stream.WriteAll(std::as_bytes(std::span(body)));
+  for (auto part : {request.body_, request.body_tail_}) {
+    if (part.empty()) continue;
+    if (std::chrono::steady_clock::now() >= deadline)
+      co_return absl::DeadlineExceededError(
+          "HTTP request timed out before sending body");
+    auto status = co_await stream.WriteAll(std::as_bytes(std::span(part)));
+    if (!status.ok()) co_return status;
+  }
+  co_return absl::OkStatus();
 }
 
 bycorf::Task<absl::StatusOr<HttpResponse>> Exchange(
@@ -552,11 +557,11 @@ bycorf::Task<absl::StatusOr<HttpResponse>> Exchange(
         "HTTP request timed out before sending headers");
   auto status = co_await stream.WriteAll(std::as_bytes(std::span(head)));
   if (!status.ok()) co_return status;
-  if (request.body_.empty())
+  if (request.BodySize() == 0)
     co_return co_await ReadResponse(stream, request.method_, options, reusable);
 
   PendingUpload upload(*bycorf::ThisWorker().self_,
-                       WriteBody(stream, request.body_, deadline));
+                       WriteBody(stream, request, deadline));
   auto response =
       co_await ReadResponse(stream, request.method_, options, reusable);
   // Once a complete final response is in hand, retiring the send can take a

@@ -51,7 +51,8 @@ class RecordBlockObjects {
   RecordBlockObjects(const RecordBlockObjects&) = delete;
   RecordBlockObjects& operator=(const RecordBlockObjects&) = delete;
 
-  // Publishes one flush. A timed-out PUT gets one retry with identical bytes.
+  // Borrows the immutable header and data until the upload completes.
+  // A timed-out PUT gets one retry with identical bytes.
   // The next boundary advances only after a successful service response. A
   // terminal service/transport failure stops this writer to preserve identity
   // when a remotely committed PUT may have lost its acknowledgement.

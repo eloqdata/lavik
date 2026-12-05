@@ -19,6 +19,11 @@ class ArchiveClient {
   bycorf::Task<absl::StatusOr<std::string>> Put(std::string key,
                                                 std::string_view bytes,
                                                 std::string etag = {}) const;
+  // Uploads first followed by second as one object. Both byte ranges must
+  // remain valid and immutable until the task completes.
+  [[nodiscard]] bycorf::Task<absl::StatusOr<std::string>> PutParts(
+      std::string key, std::string_view first, std::string_view second) const;
+
   bycorf::Task<absl::StatusOr<std::string>> PutIfAbsent(
       std::string key, std::string_view bytes) const;
   bycorf::Task<absl::StatusOr<std::string>> Get(

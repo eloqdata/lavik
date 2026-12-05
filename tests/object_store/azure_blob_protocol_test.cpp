@@ -30,11 +30,11 @@ absl::Time SigningTime() {
 }
 
 TEST(AzureBlobProtocol, SignsConditionalAndEmptyWrites) {
-  std::string bytes("new\0bytes", 9);
   net::HttpRequest request{.method_ = net::HttpMethod::kPut,
                            .target_ = "/container/name%20%25",
                            .headers_ = {{"if-match", "\"old\""}},
-                           .body_ = bytes};
+                           .body_ = "new",
+                           .body_tail_ = std::string_view("\0bytes", 6)};
   ASSERT_TRUE(
       SignAzureRequest(request, {}, "acct", "fixture-key", SigningTime()).ok());
   EXPECT_EQ(request.headers_.back().value_,
