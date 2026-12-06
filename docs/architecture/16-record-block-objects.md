@@ -23,7 +23,7 @@ the new aligned bytes. Staging remains pinned and the store lock is released.
 Flush completion waits for the publisher. A terminal error latches the
 writer's flush failure even though the local block is already durable.
 
-With `--archive-flush-lanes=2` or `3`, each worker can flush that many ordinary blocks
+With `--flush-pipeline=2` or `3`, each worker can flush that many ordinary blocks
 concurrently, one per disjoint set of logical partitions. Versions and grouped
 pages of the same key stay on one ordered lane through block rollover.
 Transaction and indirect-key blocks are barriers across all lanes. The lane

@@ -93,8 +93,8 @@ struct StorageEngineOptions {
   // Also bounds each awaited record-block read during defrag and transaction
   // cleaning. Startup validates power-of-two direct-I/O alignment.
   std::size_t flush_size_bytes_ = 128 * 1024;
-  // Independent ordinary-record flush streams per worker when archiving.
-  unsigned archive_flush_lanes_ = 1;
+  // Independent ordinary-record flush streams per worker.
+  unsigned flush_pipeline_count_ = 1;
   // Bounded, per-worker staging memory for commands waiting to enter the
   // shared in-memory replication backlog.
   std::size_t replication_publish_queue_bytes_ = 16ULL * 1024 * 1024;

@@ -687,6 +687,7 @@ TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
       "# lavik test\nport 6381\nio-threads 2\n"
       "registered-buffer-mb-per-worker 128\n"
       "storage-write-buffers-per-worker 3\n"
+      "flush-pipeline 2\n"
       "replication-publish-queue-mb-per-worker 12\n"
       "recv-buffers-per-worker 0\nreplicaof redis.local 6379\n");
   ServerOptions options;
@@ -697,6 +698,7 @@ TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
   EXPECT_EQ(options.shard_count_, 2u);
   EXPECT_EQ(options.registered_buffer_bytes_, 128ULL * 1024 * 1024);
   EXPECT_EQ(options.storage_write_buffer_count_, 3u);
+  EXPECT_EQ(options.flush_pipeline_count_, 2u);
   EXPECT_EQ(options.replication_publish_queue_bytes_, 12ULL * 1024 * 1024);
   EXPECT_EQ(options.recv_buffer_count_, 0u);
   ASSERT_TRUE(options.replicaof_.has_value());

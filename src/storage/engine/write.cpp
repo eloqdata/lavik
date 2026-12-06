@@ -3107,7 +3107,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
       });
   // Re-resolve the active stream after allocation waits; another writer may
   // have installed a successor while store_state_mutex_ was released.
-  const unsigned lane = partition_ptr ? partition_ptr->archive_lane_ : 0;
+  const unsigned lane = partition_ptr ? partition_ptr->flush_lane_ : 0;
   auto active_stream = [&]() -> std::optional<ActiveBlock>& {
     if (request.indirect_key_record_) return store.active_indirect_key_block_;
     if (transaction_append) return store.active_tx_block_;

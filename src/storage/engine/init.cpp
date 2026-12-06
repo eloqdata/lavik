@@ -834,10 +834,9 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       total_data_blocks_, foreground_blocks,
       total_data_blocks_ - foreground_blocks);
   direct_io_alignment_ = direct_io_alignment;
-  if (options_.archive_flush_lanes_ < 1 ||
-      options_.archive_flush_lanes_ > WorkerStore::kMaxRecordLanes)
-    return absl::InvalidArgumentError(
-        "archive flush lanes must be between 1 and 3");
+  if (options_.flush_pipeline_count_ < 1 ||
+      options_.flush_pipeline_count_ > WorkerStore::kMaxRecordLanes)
+    return absl::InvalidArgumentError("flush-pipeline must be between 1 and 3");
   if (options_.flush_size_bytes_ < direct_io_alignment_ ||
       options_.flush_size_bytes_ > kStorageBlockBytes ||
       (options_.flush_size_bytes_ & (options_.flush_size_bytes_ - 1)) != 0 ||
@@ -1066,7 +1065,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     store.indirect_keys_.SetEntryArena(store.record_index_entry_arena_);
     const std::size_t partition_count =
         (kLogicalStorageShards + worker_count - 1 - i) / worker_count;
-    store.flush_lanes_ = options_.archive_ ? options_.archive_flush_lanes_ : 1;
+    store.flush_lanes_ = options_.flush_pipeline_count_;
     store.partitions_.reserve(partition_count);
     for (std::uint32_t partition = i; partition < kLogicalStorageShards;
          partition += worker_count) {
@@ -1075,7 +1074,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       partition_store.id_ = static_cast<std::uint16_t>(partition);
       const std::size_t offset = store.partitions_.size() - 1;
       // Every version and grouped page of a partition stays on one lane.
-      partition_store.archive_lane_ = offset % store.flush_lanes_;
+      partition_store.flush_lane_ = offset % store.flush_lanes_;
       partition_store.indexes_ = {&store.index_bases_, offset};
       partition_store.grouped_objects_ = {&store.grouped_bases_, offset};
       partition_store.replication_epoch_ =

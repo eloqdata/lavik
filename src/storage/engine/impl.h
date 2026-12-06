@@ -2095,7 +2095,7 @@ class StorageEngine::Impl {
       };
 
       std::uint16_t id_ = 0;
-      std::uint8_t archive_lane_ = 0;
+      std::uint8_t flush_lane_ = 0;
       // Prepare binds the views once. Each DB array is created on demand and
       // keeps its address until worker teardown, including across FLUSHDB.
       PartitionIndexView<RecordIndex> indexes_;

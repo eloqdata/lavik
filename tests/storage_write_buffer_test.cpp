@@ -90,6 +90,7 @@ class WriteBufferTestPeer {
     kDeviceMetadata,
     kStartupCatalog,
     kResumeActiveStreams,
+    kLocalFlushPipelines,
     kRetirementSnapshots,
     kTombStagingSweep,
     kTombStagingRebind,
@@ -1258,6 +1259,19 @@ class WriteBufferTestPeer {
         scenario == Scenario::kGroupedReadPlanWait ||
         scenario == Scenario::kGroupedReadPlanChanged)
       co_return co_await RunGroupedRead(storage, scenario);
+    if (scenario == Scenario::kLocalFlushPipelines) {
+      auto& store = storage.impl_->CurrentStore();
+      // These Redis slots map to three different pipelines on one worker.
+      for (const auto* key : {"pipeline-0", "pipeline-1", "pipeline-2"}) {
+        auto stored = co_await storage.Set(0, key, "value");
+        if (!stored.ok()) co_return stored.status();
+      }
+      for (unsigned lane = 0; lane < 3; ++lane) {
+        if (!store.record_blocks_[lane])
+          co_return absl::InternalError("missing local append stream");
+      }
+      co_return absl::OkStatus();
+    }
     if (scenario == Scenario::kResumeActiveStreams)
       co_return co_await RunResumeActiveStreams(storage);
     if (scenario == Scenario::kRetirementSnapshots)
@@ -1540,6 +1554,8 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
   options.expiration_authority_ = false;
   options.tomb_raider_interval_ms_ = 0;
   options.tx_cleaner_cooldown_ms_ = 0;
+  if (scenario == WriteBufferTestPeer::Scenario::kLocalFlushPipelines)
+    options.flush_pipeline_count_ = 3;
   options.buffers_.storage_write_buffer_count_ = 2;
   if (scenario == WriteBufferTestPeer::Scenario::kShutdownProgress ||
       scenario == WriteBufferTestPeer::Scenario::kStoppedFrame ||
@@ -1631,6 +1647,10 @@ TEST(StorageGroupedReadTest, RangeLockWaitRetainsUnchangedPlan) {
 TEST(StorageGroupedReadTest, RangeLockWaitRevalidatesChangedCoverage) {
   RunWriteBufferScenario(
       WriteBufferTestPeer::Scenario::kGroupedReadPlanChanged);
+}
+
+TEST(StorageWriteBufferResumeTest, LocalStorageUsesConfiguredPipelines) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kLocalFlushPipelines);
 }
 
 TEST(StorageWriteBufferResumeTest, ThreeStreamsReuseTwoBuffersWithoutSealing) {

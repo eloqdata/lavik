@@ -95,7 +95,7 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
     prefetch.touch()
     with server(
         binary,
-        [*args, "--archive-flush-lanes=3"],
+        [*args, "--flush-pipeline=3"],
         target,
         env
         | {
@@ -165,7 +165,7 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
     try:
         with server(
             binary,
-            [*args, "--archive-flush-lanes=3"],
+            [*args, "--flush-pipeline=3"],
             target,
             env | {"LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE": str(hold)},
             directory,
@@ -314,7 +314,7 @@ def exercise(
         source = (
             [
                 *replace,
-                "--archive-flush-lanes=3",
+                "--flush-pipeline=3",
                 "--storage-write-buffers-per-worker=2",
             ]
             if restore
