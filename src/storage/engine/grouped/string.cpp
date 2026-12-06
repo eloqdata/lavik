@@ -224,15 +224,16 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
     RecordMemoryRejection();
     co_return MemoryLimitError("OOM String segment workspace");
   }
+  const auto bit_mask = bit ? 0x80U >> (operation.start_ % 8) : 0;
   auto apply = [&](std::string& bytes, std::uint64_t base) {
     if (bit) {
       const auto offset = start - base;
-      const auto mask = 1U << (7 - operation.start_ % 8);
-      result.bit_ = (static_cast<unsigned char>(bytes[offset]) & mask) != 0;
+      result.bit_ = (static_cast<unsigned char>(bytes[offset]) & bit_mask) != 0;
       if (!read_only)
         bytes[offset] = static_cast<char>(
-            operation.bit_ ? static_cast<unsigned char>(bytes[offset]) | mask
-                           : static_cast<unsigned char>(bytes[offset]) & ~mask);
+            operation.bit_
+                ? static_cast<unsigned char>(bytes[offset]) | bit_mask
+                : static_cast<unsigned char>(bytes[offset]) & ~bit_mask);
     } else {
       const auto begin = std::max(start, base);
       const auto end = std::min(start + count, base + bytes.size());
@@ -246,8 +247,30 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
   };
   if (!grouped) {
     const auto extents = exists ? ExtentsFor(store, found) : ExtentManifest{};
+    if (read_only) {
+      // The caller holds key intent. As in GetLocked, keep the copied location
+      // and extents across I/O while unrelated keys proceed on this worker.
+      unlock.Unlock();
+      auto detail = MakeReadTrace(operation.diagnostics_);
+      auto value = co_await LoadValue(store, partition, db_id, key, digest,
+                                      location, extents, nullptr,
+                                      /*coalesce=*/true, detail.get());
+      // LoadValue reports a missing key if the population changed during I/O.
+      if (absl::IsNotFound(value.status())) co_return StringSegmentResult{};
+      if (!value.ok()) co_return value.status();
+      TraceSpanScope process(operation.diagnostics_, TraceStage::kValueProcess);
+      const auto bytes = value->value().subspan(start, count);
+      if (bit) {
+        result.bit_ =
+            (std::to_integer<unsigned>(bytes.front()) & bit_mask) != 0;
+      } else {
+        result.value_.assign(reinterpret_cast<const char*>(bytes.data()),
+                             bytes.size());
+      }
+      co_return result;
+    }
     const bool prepare_unlocked =
-        !read_only && exists &&
+        exists &&
         CanPrepareCompactWriteUnlocked(store, partition, found, location, tx);
     const auto snapshot = CaptureCompactWriteSnapshot(store, partition, db_id);
     if (prepare_unlocked) {
@@ -270,10 +293,8 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
                                       /*coalesce=*/false, read_detail.get());
       if (!value.ok()) co_return value.status();
       loaded.emplace(std::move(*value));
-      if (!read_only) {
-        auto owned = loaded->MakeOwned(store.buffers_);
-        if (!owned.ok()) co_return owned;
-      }
+      auto owned = loaded->MakeOwned(store.buffers_);
+      if (!owned.ok()) co_return owned;
       const auto data = loaded->value();
       before = {reinterpret_cast<const char*>(data.data()), data.size()};
     }
@@ -281,7 +302,7 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
     std::string bytes;
     CompactPayload plan;
     std::optional<InlineRecordPayload> inline_payload;
-    if (!read_only && !bit && start <= before.size() &&
+    if (!bit && start <= before.size() &&
         new_size < kCollectionPromotionBytes) {
       plan.AppendBytes(before.substr(0, start));
       plan.AppendBytes(operation.value_);
@@ -290,7 +311,7 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
       inline_payload.emplace(plan);
     } else {
       bytes.assign(before);
-      if (!read_only) bytes.resize(new_size, '\0');
+      bytes.resize(new_size, '\0');
       apply(bytes, 0);
       loaded.reset();
     }
@@ -305,16 +326,14 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
     if (operation.kind_ == Kind::kSetBit && start < old_size &&
         result.bit_ == operation.bit_)
       co_return result;
-    if (!read_only) {
-      auto write_detail = MakeSetTrace(operation.diagnostics_);
-      const auto status = co_await AppendLocked(
-          store, partition, db_id, key, digest, bytes, RecordKind::kValue,
-          ValueType::kString, exists ? location.expire_at_ms_ : 0, tx, new_size,
-          nullptr, nullptr, replication, true, nullptr, mutation_precondition,
-          nullptr, inline_payload ? &*inline_payload : nullptr,
-          write_detail.get());
-      if (!status.ok()) co_return status;
-    }
+    auto write_detail = MakeSetTrace(operation.diagnostics_);
+    const auto status = co_await AppendLocked(
+        store, partition, db_id, key, digest, bytes, RecordKind::kValue,
+        ValueType::kString, exists ? location.expire_at_ms_ : 0, tx, new_size,
+        nullptr, nullptr, replication, true, nullptr, mutation_precondition,
+        nullptr, inline_payload ? &*inline_payload : nullptr,
+        write_detail.get());
+    if (!status.ok()) co_return status;
   } else {
     const bool prepare_unlocked =
         read_only || CanPrepareGroupedWriteUnlocked(partition);
