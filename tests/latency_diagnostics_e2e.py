@@ -411,6 +411,7 @@ def read_buffer_case(binary, workers=1):
                 stderr=log,
             )
             client = first = second = None
+            segment_reads = []
             try:
 
                 def ready():
@@ -426,6 +427,9 @@ def read_buffer_case(binary, workers=1):
                 external = b"e" * (9 * 1024**2)
                 assert client.command("SET", "private-buffer-key", payload) == "OK"
                 assert client.command("SET", "private-large-key", external) == "OK"
+                if workers == 1:
+                    for key in ("range-key", "bit-key"):
+                        assert client.command("SET", key, b"\x80abc" * 250) == "OK"
                 wait_for(
                     lambda: b"storage_durability_pending:0\r\n"
                     in client.command("INFO", "STATS")
@@ -481,10 +485,26 @@ def read_buffer_case(binary, workers=1):
                     )
 
                 wait_for(lambda: buffer_waiters() > 0)
+                if workers == 1:
+                    # Both compact reads must reach the occupied arena. A read
+                    # retaining worker store state would block the next lookup
+                    # or the independent write before we release the buffer.
+                    for command in (
+                        ("GETRANGE", "range-key", 1, 3),
+                        ("GETBIT", "bit-key", 0),
+                    ):
+                        waiting = buffer_waiters()
+                        peer = Client(port)
+                        segment_reads.append(peer)
+                        peer.sock.sendall(Client.encode(*command))
+                        wait_for(lambda: buffer_waiters() > waiting)
+                    assert client.command("SET", "unrelated", "ok") == "OK"
                 time.sleep(0.08)
                 pause.unlink()
                 assert first.read() == payload
                 assert second.read() == payload
+                if segment_reads:
+                    assert [peer.read() for peer in segment_reads] == [b"abc", "1"]
                 wait_for(lambda: 'lavik_waiters{resource="read_buffer"} 0' in metrics())
                 traces = [
                     json.loads(t) for t in client.command("LATENCY", "TRACE", "GET", 20)
@@ -535,7 +555,7 @@ def read_buffer_case(binary, workers=1):
                 raise
             finally:
                 pause.unlink(missing_ok=True)
-                for peer in [client, first, second]:
+                for peer in [client, first, second, *segment_reads]:
                     if peer:
                         peer.close()
                 server.terminate()
