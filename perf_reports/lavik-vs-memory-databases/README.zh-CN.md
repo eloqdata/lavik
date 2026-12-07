@@ -72,3 +72,25 @@ RSS 是各正式窗口结束后的进程常驻内存范围。客户端 CPU 是�
 | 16 | Valkey | 12,778–13,067 | 9.12 | 0.000 |
 
 所有 2 vCPU 组和 16 vCPU 的 10 亿键组都用了独立客户端随机种子。16 vCPU 的 1,000 万键组使用 memtier 默认种子策略，键数和访问序列都随这两组而变化。
+
+## 复现 16 vCPU 的 10 亿键 GET 测试
+
+在空库上装载数据，完成键数和抽样校验，再在独立的 32 vCPU 客户端运行。将 SERVER 设置为测试服务端地址。以下示例为 320 个连接。完整扫描的各条命令和各产品的启动参数见原始归档。
+
+```bash
+common=(--server="$SERVER" --threads=32 --key-minimum=1
+        --key-maximum=1000000000 --key-prefix= --data-size=1024)
+taskset -c 0-31 memtier_benchmark "${common[@]}" --clients=20 \
+  --requests=1562500 --ratio=1:0 --key-pattern=P:P --json-out-file=fill.json
+test "$(redis-cli -h "$SERVER" --raw DBSIZE)" = 1000000000
+for key in 1 2 500000000 999999999 1000000000; do
+  test "$(redis-cli -h "$SERVER" --raw STRLEN "$key")" = 1024
+done
+for rep in 1 2 3; do
+  taskset -c 0-31 memtier_benchmark "${common[@]}" --clients=10 \
+    --test-time=60 --command='GET __key__' --command-key-pattern=R \
+    --command-is-read --distinct-client-seed --hide-histogram \
+    --print-percentiles=50,99,99.9,99.99 --show-config \
+    --json-out-file="get-c320-r$rep.json"
+done
+```

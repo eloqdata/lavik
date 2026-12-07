@@ -72,3 +72,25 @@ RSS spans process resident memory at the end of each measured window. Client CPU
 | 16 | Valkey | 12,778–13,067 | 9.12 | 0.000 |
 
 All 2-vCPU sweeps and the 16-vCPU 1B-key sweep used distinct client seeds. The 16-vCPU 10M-key sweeps used the default memtier seed policy. The 10M-to-1B comparison therefore also changes the access sequence.
+
+## Reproduce the 16-vCPU GET measurement at 1B keys
+
+Load an empty database, verify the key count and sample lengths, then measure on the separate 32-vCPU client. Set SERVER to the benchmark server address. The example uses 320 connections. The raw archives retain the command for every window and the server startup arguments for all products.
+
+```bash
+common=(--server="$SERVER" --threads=32 --key-minimum=1
+        --key-maximum=1000000000 --key-prefix= --data-size=1024)
+taskset -c 0-31 memtier_benchmark "${common[@]}" --clients=20 \
+  --requests=1562500 --ratio=1:0 --key-pattern=P:P --json-out-file=fill.json
+test "$(redis-cli -h "$SERVER" --raw DBSIZE)" = 1000000000
+for key in 1 2 500000000 999999999 1000000000; do
+  test "$(redis-cli -h "$SERVER" --raw STRLEN "$key")" = 1024
+done
+for rep in 1 2 3; do
+  taskset -c 0-31 memtier_benchmark "${common[@]}" --clients=10 \
+    --test-time=60 --command='GET __key__' --command-key-pattern=R \
+    --command-is-read --distinct-client-seed --hide-histogram \
+    --print-percentiles=50,99,99.9,99.99 --show-config \
+    --json-out-file="get-c320-r$rep.json"
+done
+```
