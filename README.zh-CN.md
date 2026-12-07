@@ -40,8 +40,8 @@ Lavik 是面向 Linux、使用 C++23 编写的键值服务器，支持 RESP2 和
 
 - **突破内存容量限制。** 内存中仅保留紧凑的键索引，值存储在 NVMe 上；
   通过文件、裸设备或 SPDK 存储承载数亿个键。
-- **内存级吞吐量。** 在 1000 万个键的测试中，Lavik v0.3.0 达到
-  **117 万 GET QPS** 和 **96 万 SET QPS**，超过该测试中 Redis 和 Valkey 的峰值吞吐量。
+- **内存级吞吐量。** 在 1000 万个键的测试中，Lavik v0.4.0 达到
+  **122 万 GET QPS** 和 **104 万 SET QPS**，超过该测试中 Redis、Valkey 和 Dragonfly 的峰值吞吐量。
   参见[完整结果](#in-memory-redis-and-valkey)。
 - **继续使用 Redis 工具。** 支持 RESP2/RESP3、熟悉的数据结构、Lua、事务、
   Pub/Sub、身份认证、TLS 和 RDB 导入/导出。

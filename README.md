@@ -41,8 +41,8 @@ TCP with io_uring by default, with an optional
 
 - **Grow beyond RAM.** Keep a compact key index in memory and values on NVMe;
   serve hundreds of millions of keys from files, raw devices, or SPDK storage.
-- **In-memory-class throughput.** With 10M keys, Lavik v0.3.0 reached
-  **1.17M GET QPS** and **960K SET QPS**, exceeding Redis and Valkey's peak
+- **In-memory-class throughput.** With 10M keys, Lavik v0.4.0 reached
+  **1.22M GET QPS** and **1.04M SET QPS**, exceeding the three in-memory peers’ peak
   throughput in that test. See [full results](#in-memory-redis-and-valkey).
 - **Keep your Redis tools.** RESP2/RESP3, familiar data structures, Lua,
   transactions, Pub/Sub, authentication, TLS, and RDB import/export.
