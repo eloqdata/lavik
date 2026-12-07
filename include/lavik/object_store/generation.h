@@ -21,8 +21,8 @@ class GenerationId {
   static absl::StatusOr<GenerationId> Random();
   const std::string& str() const { return text_; }
   std::string BlockPrefix() const;
-  // Physical device and slot within this generation, followed by the flush
-  // offset. Placement weights apply only when choosing restore destinations.
+  // Returns the prefix ending in <device_id>/<local_slot>/ for listing a
+  // block or appending its decimal flush offset.
   std::string FragmentPrefix(std::uint64_t block_id) const;
   bool operator==(const GenerationId&) const = default;
 

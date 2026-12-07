@@ -172,7 +172,7 @@ absl::StatusOr<std::map<std::uint64_t, bool>> RemoteBlocks(
     for (const auto& key : *keys) {
       const auto name = std::string_view(key).substr(prefix.size());
       if (name.starts_with("meta/") || name.starts_with("wal/")) continue;
-      auto split = name.find('_');
+      auto split = name.rfind('/');
       if (split == name.npos)
         return absl::DataLossError("invalid block fragment");
       auto id = ParseSlot(name.substr(0, split), devices);

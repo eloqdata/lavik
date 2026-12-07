@@ -40,7 +40,7 @@ record prefixes. Foreground Redis acknowledgement continues to follow the
 command's existing commit-queue policy.
 
 Generation-scoped record fragments use
-`blocks/<generation>/<device_id>/<local_slot>_<offset>`. The durable device
+`blocks/<generation>/<device_id>/<local_slot>/<offset>`. The durable device
 label and physical slot identify the same object across ordinary restarts.
 The fragment body is the encoded header slot followed by the data from that offset to
 the header's committed boundary. The first data offset is 8192. Subsequent
@@ -92,7 +92,8 @@ reconciled by reading `CURRENT` again.
 
 The [device layout](../../include/lavik/object_store/device_layout.h) records
 capacity and placement weight for each persistent device ID in ascending order.
-The encoding starts with `lavik-layout-v1`, followed by a decimal CRC32C
+The format tag identifies the fragment key layout as well as the device table.
+The encoding starts with `lavik-layout-v2`, followed by a decimal CRC32C
 and newline-terminated `device_id capacity_blocks weight` rows. Restore uses
 the target weights to distribute blocks across available data slots, skipping
 metadata and exhausted disks. A block's object key always names its physical

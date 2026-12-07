@@ -57,7 +57,7 @@ TEST(RecordBlockObjects, RetriesSameObjectAndAdvancesAfterAcknowledgement) {
   ASSERT_EQ(store.puts.size(), 2u);
   EXPECT_EQ(store.puts[0], store.puts[1]);
   EXPECT_EQ(store.puts[0].first,
-            absl::StrCat(kGeneration.BlockPrefix(), "3/1001_8192"));
+            absl::StrCat(kGeneration.BlockPrefix(), "3/1001/8192"));
 
   flush.offset_ = header.committed_bytes_;
   header.committed_bytes_ += kDirectIoAlignment;
@@ -72,7 +72,7 @@ TEST(RecordBlockObjects, RetriesSameObjectAndAdvancesAfterAcknowledgement) {
   EncodeBlockHeader(header, encoded);
   ASSERT_TRUE(RunImmediate(writer.Upload(flush)).ok());
   EXPECT_EQ(store.puts.back().first,
-            absl::StrCat(kGeneration.BlockPrefix(), "3/1001_12288"));
+            absl::StrCat(kGeneration.BlockPrefix(), "3/1001/12288"));
 }
 
 TEST(RecordBlockObjects, ExtentChecksumsCoverOnlyItsLogicalPayload) {
@@ -159,7 +159,7 @@ TEST(RecordBlockObjects, OnlyRecoveryAcceptsAnExistingBlockPrefix) {
     std::string bytes(reinterpret_cast<const char*>(slot.data()), slot.size());
     return bytes.append(data_size, 'x');
   };
-  archive.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001_8192")] =
+  archive.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001/8192")] =
       object(first_bytes);
   auto& next = archive.objects[absl::StrCat(kGeneration.FragmentPrefix(kBlock),
                                             header.committed_bytes_)];
@@ -217,7 +217,7 @@ struct PagedCatalogStore {
 TEST(GenerationCatalog, ExactPrefixIsListableButNotAGenerationBlockName) {
   PagedCatalogStore store;
   const std::string prefix = absl::StrCat("blocks/", store.kOld, "/");
-  store.block_keys = {prefix, prefix + "0/1_8192"};
+  store.block_keys = {prefix, prefix + "0/1/8192"};
   generation_internal::ListCursor cursor;
   auto keys = RunImmediate(cursor.Next(store, prefix, 1000));
   ASSERT_TRUE(keys.ok()) << keys.status();
@@ -271,13 +271,13 @@ TEST_P(RecordBlockChain, ValidatesLengthKindAndAllocationAcrossListPages) {
     result.append(kDirectIoAlignment, 'x');
     return result;
   };
-  store.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001_8192")] =
+  store.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001/8192")] =
       object();
   ++header.header_sequence_;
   ++header.record_count_;
   header.committed_bytes_ += kDirectIoAlignment;
   auto& second =
-      store.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001_12288")];
+      store.objects[absl::StrCat(kGeneration.BlockPrefix(), "3/1001/12288")];
   second = object();
   auto complete = RunImmediate(reader.Download());
   ASSERT_TRUE(complete.ok()) << complete.status();

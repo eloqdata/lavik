@@ -141,9 +141,9 @@ TEST(DeviceLayout, RemoteIdsCanExceed32Bits) {
   }
 }
 
-TEST(DeviceLayout, V1MapsWeightedSlotsInBothDirections) {
+TEST(DeviceLayout, V2MapsWeightedSlotsInBothDirections) {
   const std::string encoded =
-      "lavik-layout-v1\n2369135409\n7 15 3\n8 8 1\n9 9 1\n";
+      "lavik-layout-v2\n2369135409\n7 15 3\n8 8 1\n9 9 1\n";
   auto layout = DeviceLayout::Decode(encoded);
   ASSERT_TRUE(layout.ok());
   EXPECT_EQ(layout->Encode(), encoded);
@@ -176,6 +176,9 @@ TEST(DeviceLayout, RejectsInvalidGeometryAndCorruptMetadata) {
   encoded.pop_back();
   EXPECT_FALSE(DeviceLayout::Decode(encoded).ok());
   EXPECT_FALSE(DeviceLayout::Decode("old opaque layout").ok());
+  EXPECT_FALSE(DeviceLayout::Decode(
+                   "lavik-layout-v1\n2369135409\n7 15 3\n8 8 1\n9 9 1\n")
+                   .ok());
 }
 }  // namespace
 }  // namespace lavik::object_store
