@@ -77,6 +77,9 @@ before publishing `CURRENT` and serving requests. In the bucket or container,
 keys, including deletion when a local block is retired. This archive tracks
 the database as it changes; it provides no point-in-time history.
 
+For concurrent ordinary-record flushes, configure `--flush-pipeline` and the
+shared write-buffer budget as described in [Worker write affinity](multi-device-storage.md#worker-write-affinity).
+
 ## Restart on the same disks
 
 Use the original start command. After a crash, Lavik uses its remote write

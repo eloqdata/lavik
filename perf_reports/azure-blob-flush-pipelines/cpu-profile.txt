@@ -1,0 +1,17 @@
+perf record -e cpu-clock -F 49 -p <lavik-pid> -- sleep 30
+Three pipelines per worker, separate 35-second SET run. Values are on-CPU sample shares.
+
+local3
+# Total Lost Samples: 0
+# Event count (approx.): 51448978923
+69.85% [kernel.kallsyms]
+29.31% lavik
+0.83% libc.so.6
+
+blob3
+# Total Lost Samples: 0
+# Event count (approx.): 40734693348
+69.14% [kernel.kallsyms]
+27.56% lavik
+3.31% libc.so.6
+1.70% [.] ossl_aes_gcm_encrypt_avx512 - -

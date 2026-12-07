@@ -70,6 +70,9 @@ lavik "${archive[@]}" --data-file=lavik.data
 `generation/<uuid>` 记录设备布局，`blocks/<uuid>/` 存放数据和元数据。
 本地回收块时，Lavik 也会删除对应的远端对象。归档跟随数据库更新，不保留可供选择的历史恢复点。
 
+要让普通记录并行 flush，可设置 `--flush-pipeline`。每个 worker 的多条 pipeline
+共享写缓冲区，配置示例见[多设备存储](multi-device-storage.md#worker-write-affinity)。
+
 ## 原盘重启
 
 直接用原来的启动命令。异常退出后，Lavik 根据远端写入标记检查对应的本地槽位，
