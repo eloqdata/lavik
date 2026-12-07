@@ -12,9 +12,7 @@
 
 namespace lavik::object_store {
 namespace {
-// Writers validate this tag before reconciling a generation by its WAL alone.
-// It must also distinguish incompatible fragment key layouts.
-constexpr std::string_view kFormat = "lavik-layout-v2\n";
+constexpr std::string_view kFormat = "lavik-layout-v1\n";
 
 template <typename T>
 bool Number(std::string_view text, T& value) {
