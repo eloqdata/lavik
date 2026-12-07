@@ -88,6 +88,43 @@ The three cases used separate reflink copies of one cleanly stopped, archive-bou
 
 Suspensions include storage maintenance and do not map one-to-one to requests. After each uninstrumented 125-second run, a separate 30-second uncapped run sampled 1 in 32 commands and retained server-side SET traces taking at least 10 ms. The append-capacity stage covers obtaining staging capacity, including related flush waits. The stage average covers retained samples in which this stage was observed. [Per-window throughput, latency, waits and host counters](write-buffer-windows.csv) · [Sampled stage totals](write-buffer-traces.csv)
 
+## Where append-capacity time goes
+
+A diagnostic build timestamped every ordinary append that entered the slow path. The probe recorded waits for the pipeline allocation lock, a physical block, and a worker write buffer. It also timed marker and durability waits, lock holders and flush operations. Worker-local event buffers were written at clean shutdown. The local comparisons below used release binaries without these probes.
+
+Under uncapped SET the client p99.9 on the production PR was 70.66 ms. The diagnostic binary reproduced it at 69.63–71.17 ms. Across three windows, 67,162 foreground append attempts spent at least 10 ms obtaining capacity. **98.27% of their accumulated elapsed time was spent waiting for the pipeline allocation lock**. During 95.66% of that lock wait a holder on the same pipeline was waiting for a write buffer. The 1,116 direct buffer waits took 63.0 seconds in total and all occurred on worker 0 in this two-worker, single-device run. For 98.3–98.6% of direct wait time per window, the actual slot later handed to that writer was in the fragment publisher. This is elapsed time around publication, including the awaited remote response.
+
+| Window | SET/s | Client p99.9 ms | Slow appends | Lane gate % | Direct buffer % | Block acquisition % | Gate time with owner waiting for buffer % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Paced | 69,004 | 1.77 | 105 | 95.5 | 0.0 | 4.5 | 0.0 |
+| Uncapped 1 | 77,175 | 71.17 | 21,005 | 98.2 | 1.8 | 0.0 | 97.3 |
+| Uncapped 2 | 78,555 | 70.14 | 22,793 | 98.3 | 1.6 | 0.1 | 94.6 |
+| Uncapped 3 | 79,010 | 69.63 | 23,364 | 98.3 | 1.6 | 0.1 | 95.1 |
+
+![A writer waits for its buffer while peers queue on its pipeline lock](append-wait-timeline.svg)
+
+In the second uncapped window, take the median-duration direct buffer wait among waits lasting at least 10 ms. The elected writer waited 66.62 ms, with fragment publication on its eventual slot overlapping 66.10 ms. Up to 63 other foreground appends queued on the same pipeline lock. The dashed lines mark the direct buffer wait.
+
+The first three percentage columns divide the summed elapsed time of foreground append attempts taking at least 10 ms. The last column uses only time waiting for the pipeline lock and matches the lock holder by worker, pipeline and overlapping monotonic interval. Concurrent waiters each accrue their own time. Intervals shorter than 5 µs were omitted. The server used three pipelines and sixteen write buffers per worker. The three uncapped windows lasted 45 seconds each. [Per-window attribution](append-capacity.csv) · [Stage durations and counts](append-stages.csv) · [Diagnostic-only patch against b5467769c](append-capacity.patch)
+
+To reproduce the instrumentation, apply the patch to b5467769c with `git apply --unidiff-zero <patch-path>`. On shutdown, the diagnostic process writes its event files under `/opt/lv100/`.
+
+## Local NVMe overhead
+
+The comparison ran on an independently provisioned pair of two-vCPU hosts of the same SKU. Both binaries used the same Release settings and source dependencies. `main` is e28c57cd2 and the PR implementation is b5467769c. The pair in the first column is ordinary pipelines / write buffers per worker. The archive was disabled in every cell. The separate memtier client used two threads and 32 connections per thread in both local and Blob modes, giving 64 connections with one outstanding request each.
+
+| Binary / per worker | SET/s | SET p99.9 ms | CPU µs/SET | 90% GET QPS | Mixed p99.9 ms | GET/s | GET p99.9 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| main · 1 / 4 | 129,361 | 10.02 | 13.92 | 148,360 | 1.19 | 147,893 | 1.35 |
+| PR · 1 / 4 | 130,213 | 10.27 | 13.73 | 147,344 | 1.28 | 148,366 | 1.39 |
+| main · 1 / 8 | 135,270 | 10.30 | 13.70 | 145,706 | 1.34 | 153,176 | 1.41 |
+| PR · 1 / 8 | 130,322 | 10.46 | 13.38 | 153,810 | 1.27 | 147,800 | 1.38 |
+| PR · 3 / 8 | 127,871 | 15.20 | 14.03 | 149,643 | 1.33 | 147,665 | 1.40 |
+
+At the default settings the three paired SET throughput changes were +0.7%, −3.6% and −1.9%. The median client p99.9 rose by 0.26 ms. The GET and 90% GET throughput medians changed by +0.3% and −0.7% respectively. With one pipeline and eight buffers in both binaries, median SET throughput was 3.7% lower on the PR, with paired differences ranging from −9.5% to +2.9%. With eight buffers, enabling three pipelines lowered median SET throughput by 1.9%. SET p99 improved from 2.48 to 1.48 ms, while p99.9 rose in every paired pass. Its median increased from 10.46 to 15.20 ms.
+
+Every process started from a fresh reflink copy of the same 100 GiB cold-start image. Each configuration ran in three separate passes with rotated execution order. After warming with 1,048,576 SETs, each pass executed 2,097,152 requests per window in the order SET, GET, 90% GET / 10% SET, SET. Each SET entry is the median of the three within-pass medians; GET and mixed entries are the medians of three windows. CPU includes worker polling. Startup assigns each partition its pipeline index. An ordinary write loads that index and uses the corresponding worker-local active block. Additional pipelines schedule flush coroutines on the same worker. The x86-64 release type layouts measured 10,496 B per `WorkerStore` on main and 10,816 B on the PR. `BlockState` (32 B), the staging slot (40 B) and partition state (952 B) had identical sizes. These are in-object sizes. [All client windows, CPU and storage counters](pipeline-control-windows.csv)
+
 ## Where the extra work goes
 
 An ordinary flush writes and synchronizes the local data and header. With
