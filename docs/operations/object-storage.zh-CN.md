@@ -1,0 +1,117 @@
+<!--
+Copyright (C) 2026 EloqData Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# 对象存储
+
+[English](object-storage.md)
+
+从 v0.4.0 起，Lavik 支持对象存储归档与恢复。
+
+Lavik 从本地盘提供读服务。开启对象存储后，每次存储 flush 也会等待归档上传成功。
+如果本地盘丢失，可以从归档重建。Redis 写命令沿用原有的应答策略，客户端收到
+`OK` 时，这次写入可能还没 flush 到对象存储。
+
+## 开启归档
+
+先创建一个空的 S3 bucket 或 Azure Blob container。每套本地存储独占一个
+bucket 或 container，同一时间只运行一个写入实例。给 Lavik 列举、读取、写入和删除
+对象的权限。归档里的块即使几个月没更新也可能仍在使用，因此不要给这些对象设置按
+时间过期的生命周期规则。
+
+归档使用 io_uring 存储后端。用 `--data-file` 指定已有的 Lavik 文件、预分配的新文件
+或裸块设备。以下命令为示例创建一个新的 1 GiB 文件；已有数据库直接使用原来的路径。
+
+```sh
+fallocate -l 1G lavik.data
+```
+
+选择下面一种服务。示例用 Bash 数组保存归档选项，方便恢复时复用。
+
+**S3 或 RustFS。** 在 Lavik 进程环境里设置 `AWS_ACCESS_KEY_ID` 和
+`AWS_SECRET_ACCESS_KEY`；临时凭证还要设置 `AWS_SESSION_TOKEN`。Lavik 直接读取这些
+变量，仅配置实例角色或 AWS CLI profile 不会自动加载凭证。签名区域填写 bucket
+所在区域。如果用 RustFS，把 endpoint 改成它的 S3 API 地址，例如
+`http://127.0.0.1:9900`，并填写 RustFS 配置的区域。
+
+```bash
+archive=(--object-store=s3 --object-endpoint=https://s3.us-east-1.amazonaws.com
+         --object-region=us-east-1 --object-container=my-lavik-bucket)
+lavik "${archive[@]}" --data-file=lavik.data
+```
+
+**Azure Blob。** 在 Lavik 进程环境里设置 `AZURE_STORAGE_ACCOUNT` 和
+`AZURE_STORAGE_KEY`，后者是存储账户的 Shared Key。如果用 Azurite，改用模拟器的
+Blob endpoint 并加上 `--object-azure-path-style`。两种服务的 HTTPS 都使用系统 CA，
+私有 CA 可通过 `--object-ca-file=/path/to/ca.pem` 指定。endpoint 只填服务地址，
+bucket 或 container 名称单独填写。
+
+```bash
+archive=(--object-store=azure
+         --object-endpoint="https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net"
+         --object-container=my-lavik-container)
+lavik "${archive[@]}" --data-file=lavik.data
+```
+
+首次启用时，Lavik 会先上传本地已提交的块和元数据，发布 `CURRENT` 后才提供服务。
+打开 bucket 或 container 可以看到：`CURRENT` 保存当前 generation 的 UUID，
+`generation/<uuid>` 记录设备布局，`blocks/<uuid>/` 存放数据和元数据。
+本地回收块时，Lavik 也会删除对应的远端对象。归档跟随数据库更新，不保留可供选择的历史恢复点。
+
+## 原盘重启
+
+直接用原来的启动命令。异常退出后，Lavik 根据远端写入标记检查对应的本地槽位，
+完成对账后再提供服务。如果中途关闭归档并启动过这些盘，重新开启归档时会先做一次
+全量上传。如果 bucket 已绑定其他存储集，普通启动会失败；要采用其中的数据，需要显式执行恢复。
+通过 `--load-rdb-replace` 替换本地数据时，需要使用尚未发布 `CURRENT` 的新归档。
+
+## 从归档恢复
+
+先停止原服务器及其他使用该归档的进程。两个恢复选项互斥，都会从 `CURRENT` 读取并
+覆盖目标盘，然后退出。在新主机上先设置好同一服务的凭证，并重新定义上面的 Bash 数组。
+
+| 目标盘 | 选项 | 对归档的影响 |
+|---|---|---|
+| 设备数相同，各设备按 8 MiB 块计算的容量也相同 | `--object-restore-local` | 仅读取归档，保留原来的 `CURRENT` |
+| 设备数量、容量或分配权重有变化 | `--object-restore-and-publish` | 重建本地盘并上传新 generation，完成后切换 `CURRENT` |
+
+例如，将前面的单个 1 GiB 文件恢复到同容量的新文件。使用多盘时，已有标签的盘按
+持久化设备 ID 识别，调换路径顺序也能识别。空盘先匹配容量，容量相同的剩余设备
+按参数顺序分配。
+
+```bash
+fallocate -l 1G recovered.data
+lavik "${archive[@]}" --object-restore-local --data-file=recovered.data &&
+  lavik "${archive[@]}" --data-file=recovered.data
+```
+
+换布局时，预先准备好目标盘，确保合计可用槽位能容纳全部有效数据块。文件和裸设备可以
+相互恢复，逻辑扇区也可以从 512 B 换成 4 KiB。下面使用三块已准备好的盘，按 3:1:1
+分配；省略权重时默认均分，后续正常启动会读取已发布的权重。
+
+```bash
+disks=(--data-file=/dev/nvme1n1 --data-file=/dev/nvme2n1 --data-file=/dev/nvme3n1)
+lavik "${archive[@]}" "${disks[@]}" --object-restore-and-publish \
+  --object-device-weights=0=3,1=1,2=1 &&
+  lavik "${archive[@]}" "${disks[@]}"
+```
+
+只有恢复命令返回 0 才启动服务。如果中途退出，保持原服务器停机，在同一组目标盘上
+重新执行相同的恢复命令。转换成功后会清理过期的 generation。如果只想修改原盘的
+权重，也可以在原盘上执行转换并传入新权重，本地块的位置会保留。在已发布的设备上
+用当前权重再次执行转换，可以完成中断的 generation 清理。
+
+本地设备容量要求见[多设备存储](multi-device-storage.md)。归档格式和恢复机制见
+[块和事务的归档格式](../architecture/16-record-block-objects.md)。

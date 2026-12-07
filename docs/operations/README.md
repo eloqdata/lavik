@@ -34,6 +34,7 @@ or safety boundaries.
 | [SPDK storage](spdk-storage.md) | Run release packages on dedicated NVMe with kernel TCP, VFIO, and hugepages |
 | [TLS and password authentication](tls-and-auth.md) | Configure Redis listeners, external replication credentials, and the Data-side TLS identity |
 | [Multi-device storage](multi-device-storage.md) | Provisioning storage paths, expanding a storage set, or diagnosing membership and capacity constraints |
+| [Object storage](object-storage.md) | Archive to S3 or Azure Blob, restart on the original disks, or restore to a replacement layout |
 | [Tomb Raider scheduling](tomb-raider.md) | Configuring or operating tombstone cleanup schedules |
 | [Active expiration tuning](active-expiration.md) | Inspecting or changing TTL scan and index-maintenance pacing |
 | [Meta monitoring](meta-monitoring.md) | Interpreting Meta/Raft failures and rehearsing exporter diagnostics |

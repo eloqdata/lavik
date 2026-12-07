@@ -310,6 +310,8 @@ redis-cli HGETALL user:42
 
 Stop the server with `Ctrl-C`. See [Multi-Device Storage](docs/operations/multi-device-storage.md)
 for persistent files, raw devices, and storage expansion.
+Starting with v0.4.0, Lavik can archive a storage set to S3 or Azure Blob
+and restore it on replacement disks. See [Object storage](docs/operations/object-storage.md).
 
 CRC generation for new data records and value/key extents is disabled by
 default. Enable it with `--record-crc` or `record-crc yes` in a Redis-style
