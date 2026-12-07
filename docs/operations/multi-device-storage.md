@@ -270,12 +270,7 @@ region. For Azure supply `AZURE_STORAGE_ACCOUNT` and `AZURE_STORAGE_KEY`.
 Azurite uses `--object-azure-path-style`. HTTPS uses the default CA bundle
 or the bundle at `--object-ca-file`. These settings also have Redis-style
 configuration directives with the same names.
-Generation objects use physical device IDs and local slots. To upgrade a
-development archive that uses `<local_slot>_<offset>` keys, shut down the old
-server cleanly, then start the new binary on the same disks with a fresh
-bucket or container. Startup seeds the new archive from those disks.
-
-RDB replacement
+Generation objects use physical device IDs and local slots. RDB replacement
 with `--load-rdb-replace` requires an archive namespace without a published
 `CURRENT`. Startup checks this before resetting local devices.
 
