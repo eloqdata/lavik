@@ -94,7 +94,7 @@ Dragonfly、Garnet、Apache Kvrocks、Pika 和 Tendis。
 <img src="perf_reports/lavik-storage-peers-1tb/ranked-320.svg" alt="320 个连接：各数据库的 QPS 和 p99.9 延迟水平条形图，分别在 GET 和 SET 内按 QPS 排序" width="900">
 
 另见[与 Aerospike 的 1 亿条记录 YCSB 对比](perf_reports/lavik-aerospike-ycsb/README.md)，
-涵盖 Lavik v0.3.0 使用 io_uring 时在 A/B/C/D 工作负载下的表现及尾延迟。
+涵盖与 Lavik v0.4.0 同提交的构建使用 io_uring 时在 A/B/C/D 工作负载下的表现及尾延迟。
 
 ## 安装
 
