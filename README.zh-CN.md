@@ -56,21 +56,17 @@ Lavik 是面向 Linux、使用 C++23 编写的键值服务器，支持 RESP2 和
 
 <a id="in-memory-redis-and-valkey"></a>
 
-### 与内存型 Redis 和 Valkey 对比
+### 与内存型 Redis、Valkey 和 Dragonfly 对比
 
 <a id="performance-at-a-glance"></a>
 
 #### 2 vCPU
 
-**同一台 2 vCPU 机器，数据量增加 100 倍，峰值吞吐量依然相当。**
-Lavik v0.3.0 在一台 **2 vCPU / 16 GiB** 的 Azure VM 上，使用 NVMe 承载
-**1 亿个键（值共 95.37 GiB）**，达到 **21.6 万 GET ops/s 和 23.1 万 SET ops/s**。
-Redis 8.10.2 和 Valkey 9.1.2 在同一台 VM 上将 **100 万个键**保存在内存中；
-所有值的大小均为 **1 KiB**。下图展示不同连接数下的吞吐量和 p99.9 延迟。
+Lavik v0.4.0 在 2 vCPU 机器上从 NVMe 提供 1 亿个 1 KiB 值，GET 和 SET 的峰值分别为 **218,648 和 221,514 ops/s**。同机还测试了 100 万键的 Lavik、Redis 8.12.1、Valkey 9.2.1 和纯内存 Dragonfly 2.1。每点取三轮 60 秒测量的算术平均。
 
-<img src="perf_reports/lavik-vs-memory-databases/2vcpu-combined.svg" alt="2 vCPU：Lavik 在 100 万和 1 亿个键下，以及 Redis 和 Valkey 在 100 万个键下的 GET、SET 吞吐量和 p99.9 延迟" width="800">
+<img src="perf_reports/lavik-vs-memory-databases/2vcpu-combined.svg" alt="2 vCPU：Lavik 在 100 万和 1 亿个键下，以及 Redis、Valkey 和 Dragonfly 在 100 万个键下的 GET、SET 吞吐量和 p99.9 延迟" width="800">
 
-[2 vCPU 测试详情与方法](perf_reports/lavik-vs-memory-databases/README.md)
+[2 vCPU 测试详情与方法](perf_reports/lavik-vs-memory-databases/README.zh-CN.md)
 · [16 vCPU 结果](#16-vcpus)
 · [磁盘型 KV 系统对比](#disk-backed-kv-systems)
 
@@ -78,23 +74,11 @@ Redis 8.10.2 和 Valkey 9.1.2 在同一台 VM 上将 **100 万个键**保存在�
 
 #### 16 vCPU
 
-[Redis/Valkey 对比测试](perf_reports/lavik-vs-memory-databases/README.md)
-在 Azure Standard_L16aos_v4 VM 上，以 **1000 万个键、每个值 1 KiB** 测试了
-[Lavik v0.3.0](https://github.com/eloqdata/lavik/releases/tag/v0.3.0)、
-Redis 8.10.2 和 Valkey 9.1.2，并额外测试了 Lavik 在 **10 亿个键**下的表现。
-1000 万键测试使用 **16 个客户端线程、30 秒测试窗口**；10 亿键测试使用
-**32 个客户端线程、60 秒测试窗口**。两组均使用 160/320/640/1280 个连接。
+16 vCPU 对比使用独立的 32 vCPU、32 线程客户端。四个数据库都测了 1,000 万键，Lavik 另测了 10 亿键。连接数为 160、320、640 和 1,280。
 
-<img src="perf_reports/lavik-vs-memory-databases/16vcpu-combined.svg" alt="16 vCPU：Lavik 在 1000 万和 10 亿个键下，以及 Redis 和 Valkey 在 1000 万个键下的 GET、SET 吞吐量和 p99.9 延迟" width="800">
+<img src="perf_reports/lavik-vs-memory-databases/16vcpu-combined.svg" alt="16 vCPU：Lavik 在 1000 万和 10 亿个键下，以及 Redis、Valkey 和 Dragonfly 在 1000 万个键下的 GET、SET 吞吐量和 p99.9 延迟" width="800">
 
-在同样的 **1000 万个键**下，Lavik 的 GET 和 SET 峰值吞吐量均超过 Redis 和 Valkey，
-达到 **1,168,681 GET QPS** 和 **959,837 SET QPS**。
-GET 峰值吞吐量分别比 **Redis 高 20.3%、比 Valkey 高 27.1%**；
-SET 则分别高 **9.7% 和 19.8%**。
-
-在 **10 亿个键（1TB）**下，Lavik 达到 **1,143,839 GET QPS** 和
-**929,346 SET QPS**，以 **100 倍的数据量**，实现了与 Redis 和 Valkey
-在内存中保存 1000 万个键时相当的吞吐量。
+1,280 个连接下，Lavik 在 1,000 万键时达到 **1,221,399 GET 和 1,042,194 SET ops/s**，在 10 亿键时达到 **1,141,903 GET 和 941,271 SET ops/s**。
 
 <a id="disk-backed-kv-systems"></a>
 
