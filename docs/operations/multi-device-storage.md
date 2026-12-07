@@ -169,9 +169,18 @@ then set and persist the allocation bit before publishing the ID as ready.
 
 ## Worker write affinity
 
-Each worker has one ordinary and one transaction active append block. The
-ordinary stream retains at most one prefetched standby ID; the transaction
-stream allocates on demand and does not reserve standby capacity.
+Each worker has one ordinary append stream by default. Set
+`--flush-pipeline=2` or `3` to let ordinary records from different partitions
+flush concurrently, with or without object storage. A partition stays on one
+stream so its writes keep their order. Transaction and indirect-key flushes
+still run in queue order across the worker's streams.
+
+All streams share the worker's write-buffer pool. To try three pipelines
+with eight buffers per worker, set `--flush-pipeline=3`,
+`--storage-write-buffers-per-worker=8`, and
+`--registered-buffer-mb-per-worker=96` to leave room for reads. The first
+ordinary stream can prefetch one standby block ID. Other ordinary streams
+and the transaction stream allocate on demand.
 
 - Every device protects its last eight allocatable blocks for defrag. Device
   weight is its remaining foreground data-block count after that reserve.
@@ -194,8 +203,8 @@ namespaces on one controller share a worker's qpair. Startup logs show
 `home-workers` and `qpair-workers` separately. If a controller has fewer qpairs
 than workers, connection-worker GET falls back when its worker lacks access.
 
-The standby request starts immediately after an ordinary active block is
-installed, and starts again after rollover consumes that standby. Appends do
+The standby request starts immediately after the first ordinary stream installs
+an active block, and starts again after rollover consumes that standby. Appends do
 not calculate an occupancy threshold. The request uses the same stateful
 allocation gate as rollover: if rollover catches the prefetch, it waits for the
 task and then consumes the published ID, without relying on an edge-triggered
