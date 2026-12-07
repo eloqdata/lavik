@@ -60,6 +60,34 @@ databases still serve reads from local storage.
 | 90% GET / 10% SET | 3 | 138,933 | 134,730 | -3.0% | 3.06 | 1.47 |
 | 100% GET | 3 | 147,780 | 147,463 | -0.2% | 1.38 | 1.52 |
 
+## Write-buffer count under pure SET
+
+Each cell gives **achieved SET/s / client p99.9 in ms**. A separate Azure run used the same binary, VM SKU, dataset size, and 64 single-outstanding-request connections as above. Each worker used three ordinary flush pipelines. Its 8, 16 or 32 write buffers had 96, 160 or 288 MiB of registered memory respectively, preserving 32 MiB outside the write slots. Across two workers the change from 8 to 32 adds 384 MiB of registered memory.
+
+At the 70k cap, all three configurations delivered about 69k SET/s with p99.9 between 1.75 and 2.08 ms. Over 6,291,456 SETs per configuration there were 31 write-buffer suspensions with eight buffers and zero with sixteen or thirty-two. Under uncapped load, moving from eight to thirty-two buffers did not bring p99.9 below 10 ms.
+
+| Offered SET/s | 8 buffers | 16 buffers | 32 buffers |
+|---|---:|---:|---:|
+| 49,984 | 49,169 / 1.55 | 49,170 / 1.42 | 49,167 / 1.42 |
+| 60,032 | 59,562 / 1.47 | 59,566 / 1.63 | 59,579 / 1.69 |
+| 70,016 | 68,909 / 2.08 | 68,809 / 2.06 | 68,960 / 1.75 |
+| Uncapped, fixed count | 68,568 / 104.96 | 69,001 / 95.23 | 66,711 / 106.50 |
+| Uncapped, 125 s | 64,951 / 103.42 | 67,212 / 98.81 | 61,756 / 105.98 |
+
+![SET p99.9 across buffer counts, log scale](write-buffer-latency.svg)
+
+Whiskers span the three fixed-count windows for each point.
+
+The three cases used separate reflink copies of one cleanly stopped, archive-bound disk, and server-side copies of its Blob container. Every destination had the same object names, lengths and `CURRENT`. The order was 16, 8, then 32 buffers. Each case warmed up with 1,048,576 SETs, then ran three windows of 2,097,152 SETs at each rate, rotating rate order between repetitions. Numbers in the first four rows are medians; the 125-second row is a single window per configuration. For the fixed-count runs use `--ratio=1:0 --requests=32768` with the memtier client settings below. The per-connection `--rate-limiting` values were 781, 938 and 1,094. These are pacing ceilings, so compare **achieved** QPS, particularly near saturation.
+
+| Buffers per worker | 125 s: write-buffer waits / million SETs | 125 s: durability waits / million SETs | 30 s: sampled slow SETs | With append-capacity timing | Mean observed append-capacity time (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 140 | 0 | 461 | 461 | 67.21 |
+| 16 | 123 | 0 | 389 | 389 | 78.92 |
+| 32 | 134 | 0 | 535 | 535 | 55.78 |
+
+Suspensions include storage maintenance and do not map one-to-one to requests. After each uninstrumented 125-second run, a separate 30-second uncapped run sampled 1 in 32 commands and retained server-side SET traces taking at least 10 ms. The append-capacity stage covers obtaining staging capacity, including related flush waits. The stage average covers retained samples in which this stage was observed. [Per-window throughput, latency, waits and host counters](write-buffer-windows.csv) · [Sampled stage totals](write-buffer-traces.csv)
+
 ## Where the extra work goes
 
 An ordinary flush writes and synchronizes the local data and header. With
