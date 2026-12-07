@@ -53,3 +53,22 @@ The 2-vCPU server used a separate 16-thread client. The 16-vCPU server used a se
 Each sweep began with a full dataset load. The in-memory peers and smaller Lavik datasets then ran a 10-second GET warmup before the sweep. The 1B-key Lavik sweep proceeded directly from load and validation to measurement.
 
 [Raw windows, commands, validation and summary tables](https://github.com/eloqdata/lavik-agent/tree/2a7ab7fae6b3d1c6dca73fc7bda3d856b9f73300/perf_reports/lavik-v0.4.0-memory-2026-12-07)
+
+## Resource usage
+
+RSS spans process resident memory at the end of each measured window. Client CPU is the highest window-average memtier core count in the group.
+
+| Server vCPUs | System | RSS (MiB) | Client CPU (cores) | Max server steal (%) |
+| --- | --- | --- | --- | --- |
+| 2 | Dragonfly | 952–956 | 2.07 | 0.000 |
+| 2 | Lavik / 1000000 | 190–200 | 2.17 | 0.000 |
+| 2 | Lavik / 100000000 | 4,273–4,284 | 2.08 | 0.000 |
+| 2 | Redis | 1,285–1,668 | 1.76 | 0.000 |
+| 2 | Valkey | 1,288–1,949 | 1.76 | 0.000 |
+| 16 | Dragonfly | 9,217–9,222 | 10.73 | 0.000 |
+| 16 | Lavik / 10000000 | 953–977 | 12.17 | 0.000 |
+| 16 | Lavik / 1000000000 | 39,867–39,887 | 11.60 | 0.000 |
+| 16 | Redis | 12,814–12,946 | 11.02 | 0.000 |
+| 16 | Valkey | 12,778–13,067 | 9.12 | 0.000 |
+
+All 2-vCPU sweeps and the 16-vCPU 1B-key sweep used distinct client seeds. The 16-vCPU 10M-key sweeps used the default memtier seed policy. The 10M-to-1B comparison therefore also changes the access sequence.
