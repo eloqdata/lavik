@@ -299,7 +299,7 @@ redis-cli HGETALL user:42
 
 按 `Ctrl-C` 停止服务器。持久化文件、裸设备和存储扩容的说明见
 [多设备存储](docs/operations/multi-device-storage.md)。
-将本地数据归档到 S3 或 Azure Blob，以及在新盘上恢复的步骤见[对象存储指南](docs/operations/object-storage.zh-CN.md)。
+从 v0.4.0 起，Lavik 支持将本地数据归档到 S3 或 Azure Blob，并在新盘上恢复。具体步骤见[对象存储指南](docs/operations/object-storage.zh-CN.md)。
 
 默认不为新数据记录及值/键 extent 生成 CRC。可通过 `--record-crc` 或 Redis 风格配置文件中的
 `record-crc yes` 启用；`--no-record-crc` 或 `record-crc no` 会在下次启动时禁用生成。

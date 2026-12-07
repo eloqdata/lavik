@@ -18,6 +18,8 @@ limitations under the License.
 
 [English](object-storage.md)
 
+从 v0.4.0 起，Lavik 支持对象存储归档与恢复。
+
 Lavik 从本地盘提供读服务。开启对象存储后，每次存储 flush 也会等待归档上传成功。
 如果本地盘丢失，可以从归档重建。Redis 写命令沿用原有的应答策略，客户端收到
 `OK` 时，这次写入可能还没 flush 到对象存储。

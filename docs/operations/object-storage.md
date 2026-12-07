@@ -18,6 +18,8 @@ limitations under the License.
 
 [简体中文](object-storage.zh-CN.md)
 
+Object storage archiving and restore require Lavik v0.4.0 or later.
+
 Lavik serves reads from local storage. With object storage enabled, each
 storage flush also waits for its archive upload. Use an archive to recover
 the published data if the local disks are lost. Redis write replies still
