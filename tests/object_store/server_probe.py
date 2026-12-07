@@ -103,10 +103,10 @@ def check_delete_progress(binary, args, target, env, directory, list_keys, get):
             old_extents = {
                 k
                 for k in set(list_keys(prefix + "0/")) - existing
-                if k.endswith("_8192") and b"pending-delete-probe" in get(k)
+                if k.endswith("/8192") and b"pending-delete-probe" in get(k)
             }
             assert len(old_extents) == 2, old_extents
-            old_slots = {k.removeprefix(prefix).rsplit("_", 1)[0] for k in old_extents}
+            old_slots = {k.removeprefix(prefix).rsplit("/", 1)[0] for k in old_extents}
 
             def marked_slots():
                 return {
@@ -198,7 +198,7 @@ def exercise(
             def first_flush_is_marked():
                 for mark in list_keys(prefix + "wal/"):
                     device, slot = mark.rsplit("/", 2)[-2:]
-                    for fragment in list_keys(f"{prefix}{device}/{slot}_"):
+                    for fragment in list_keys(f"{prefix}{device}/{slot}/"):
                         if b"first-flush" in get(fragment):
                             assert get(mark) == b""
                             return True
@@ -317,7 +317,7 @@ def exercise(
 
                 def fragments():
                     return {
-                        k.rsplit("_", 1)[0]
+                        k.rsplit("/", 1)[0]
                         for k in list_keys(prefix)
                         if "/meta/" not in k and "/wal/" not in k
                     }
@@ -346,7 +346,7 @@ def exercise(
                     for i in range(1, 64)
                     if f"{prefix}0/{i}" not in published
                 )
-                tail = block + "_16384"
+                tail = block + "/16384"
                 put(
                     prefix
                     + "wal/00000000-0000-4000-8000-000000000002/"
@@ -387,9 +387,9 @@ def exercise(
             for k in set(list_keys(prefix)) - before
             if "/meta/" not in k and "/wal/" not in k
         ]
-        chain = next(k.rsplit("_", 1)[0] + "_" for k in new if b"survives" in get(k))
-        missing = max(list_keys(chain), key=lambda k: int(k.rsplit("_", 1)[1]))
-        slot = missing.removeprefix(prefix).split("_")[0]
+        chain = next(k.rsplit("/", 1)[0] + "/" for k in new if b"survives" in get(k))
+        missing = max(list_keys(chain), key=lambda k: int(k.rsplit("/", 1)[1]))
+        slot = missing.removeprefix(prefix).rsplit("/", 1)[0]
         assert len(slot.split("/")) == 2
         marker = prefix + "wal/00000000-0000-4000-8000-000000000001/" + slot
         put(marker, b"")
@@ -632,7 +632,7 @@ def exercise(
             assert converted != current
             block_prefix = f"blocks/{converted}/"
             restored_slots = {
-                tuple(map(int, key.removeprefix(block_prefix).split("_")[0].split("/")))
+                tuple(map(int, key.removeprefix(block_prefix).split("/")[:-1]))
                 for key in list_keys(block_prefix)
                 if "/meta/" not in key and "/wal/" not in key
             }

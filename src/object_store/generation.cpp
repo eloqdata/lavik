@@ -45,7 +45,7 @@ std::string GenerationId::BlockPrefix() const {
 
 std::string GenerationId::FragmentPrefix(std::uint64_t block_id) const {
   return absl::StrCat(BlockPrefix(), storage::DeviceIdForBlock(block_id), "/",
-                      storage::LocalBlockId(block_id), "_");
+                      storage::LocalBlockId(block_id), "/");
 }
 
 template class GenerationCatalog<S3Client>;

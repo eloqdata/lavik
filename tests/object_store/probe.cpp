@@ -44,8 +44,8 @@ bycorf::Task<absl::Status> RoundTrip(const Client& client,
                                      const Client& limited,
                                      const Client& invalid) {
   const std::string prefix = "blocks/空 格+%&/";
-  const std::string first = prefix + "1001_0";
-  const std::string second = prefix + "1001_8192";
+  const std::string first = prefix + "1001/0";
+  const std::string second = prefix + "1001/8192";
   const auto bytes = TestPayload();
   auto tag = co_await client.Put(first, bytes);
   if (!tag.ok()) co_return tag.status();

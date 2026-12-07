@@ -40,7 +40,7 @@ record prefixes. Foreground Redis acknowledgement continues to follow the
 command's existing commit-queue policy.
 
 Generation-scoped record fragments use
-`blocks/<generation>/<device_id>/<local_slot>_<offset>`. The durable device
+`blocks/<generation>/<device_id>/<local_slot>/<offset>`. The durable device
 label and physical slot identify the same object across ordinary restarts.
 The fragment body is the encoded header slot followed by the data from that offset to
 the header's committed boundary. The first data offset is 8192. Subsequent
