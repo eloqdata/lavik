@@ -8,6 +8,8 @@ Lavik v0.4.0 (commit `2e801173430688d4298748d502c193f413556569`) used local NVMe
 
 ## 2 vCPU
 
+At 1M keys, Dragonfly reached the highest GET throughput (230,876 ops/s at 160 connections). Lavik reached the highest SET throughput (229,327 ops/s at 320 connections).
+
 ![GET / SET, ops/s and p99.9 (ms)](2vcpu-combined.svg)
 
 | Operation | Connections | Lavik 0.4.0 / 1M | Lavik 0.4.0 / 100M | Redis 8.12.1 / 1M | Valkey 9.2.1 / 1M | Dragonfly 2.1 / 1M |
@@ -28,6 +30,8 @@ Lavik v0.4.0 (commit `2e801173430688d4298748d502c193f413556569`) used local NVMe
 | SET | 1280 | 224,856 / 13.268 | 214,426 / 14.612 | 171,178 / 23.338 | 178,280 / 16.831 | 198,850 / 24.575 |
 
 ## 16 vCPU
+
+At 1,280 connections and 10M keys, Lavik reached 1,221,399 GET and 1,042,194 SET ops/s. At 1B keys and the same concurrency, throughput fell by 6.5% and 9.7%, respectively, and SET p99.9 rose from 6.890 to 7.786 ms.
 
 ![GET / SET, ops/s and p99.9 (ms)](16vcpu-combined.svg)
 
