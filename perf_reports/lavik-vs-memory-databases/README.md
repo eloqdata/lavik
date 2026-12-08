@@ -12,6 +12,8 @@ At 1M keys, Dragonfly reached the highest GET throughput (230,876 ops/s at 160 c
 
 ![GET / SET, ops/s and p99.9 (ms)](2vcpu-combined.svg)
 
+The chart shows 16, 32, 80, 160 and 320 connections. The table also includes 640 and 1,280.
+
 | Operation | Connections | Lavik 0.4.0 / 1M | Lavik 0.4.0 / 100M | Redis 8.12.1 / 1M | Valkey 9.2.1 / 1M | Dragonfly 2.1 / 1M |
 | --- | --- | --- | --- | --- | --- | --- |
 | GET | 16 | 104,179 / 0.324 | 113,307 / 0.242 | 143,651 / 0.215 | 145,296 / 0.228 | 148,640 / 0.220 |
