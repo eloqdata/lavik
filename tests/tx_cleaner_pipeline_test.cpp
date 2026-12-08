@@ -53,6 +53,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
       auto store = std::make_unique<StorageEngine::Impl::WorkerStore>();
       store->engine_ = &engine;
       store->worker_ = &workers_[owner];
+      store->record_lanes_.emplace_back();
       store->remote_reads_ready_.store(true);
       engine.stores_.push_back(std::move(store));
     }

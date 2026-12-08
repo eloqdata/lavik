@@ -123,8 +123,10 @@ struct StorageEngineOptions {
   bool defrag_paused_ = false;
   RegisteredBufferPoolOptions buffers_{};
   // Optional ordinary-block mirror, invoked after both local syncs and before
-  // flush completion. Calls are serialized per worker, with no store lock
-  // held. Owners select the source allocation and provide worker-local state.
+  // flush completion, with the store lock released. Calls are ordered within
+  // each lane. With multiple lanes, callbacks for different blocks on the same
+  // worker can overlap. Owners select the source allocation and must keep
+  // their worker-local callback state safe across those overlapping calls.
   // A terminal error latches the writer's existing flush failure.
   std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>
       record_block_flush_;
