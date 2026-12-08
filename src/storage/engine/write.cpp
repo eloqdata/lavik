@@ -1805,15 +1805,18 @@ Task<absl::Status> StorageEngine::Impl::ReturnReservedBlock(
 }
 
 void StorageEngine::Impl::EnsureStandbyBlock(WorkerStore& store) {
-  if (!store.record_blocks_[0].has_value() ||
+  if (!store.record_lanes_[0].block_.has_value() ||
       store.standby_block_.has_value() || store.standby_prefetch_pending_ ||
-      store.standby_prefetch_for_block_ == store.record_blocks_[0]->block_id_ ||
+      store.standby_prefetch_for_block_ ==
+          store.record_lanes_[0].block_->block_id_ ||
       store.write_failed_ || RuntimeFailureLatched() ||
       shutdown_flush_requested_.load(std::memory_order_acquire)) {
     return;
   }
-  const std::uint64_t source_block_id = store.record_blocks_[0]->block_id_;
-  const std::uint64_t source_epoch = store.record_blocks_[0]->allocation_epoch_;
+  const std::uint64_t source_block_id =
+      store.record_lanes_[0].block_->block_id_;
+  const std::uint64_t source_epoch =
+      store.record_lanes_[0].block_->allocation_epoch_;
   store.standby_prefetch_for_block_ = source_block_id;
   store.standby_prefetch_pending_ = true;
   store.worker_->Spawn(
@@ -1827,8 +1830,8 @@ Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
   // writer that reaches the end of the active block waits behind this task,
   // then observes either the published standby or a normal inline retry.
   // There is no edge-triggered notification that can fire before it waits.
-  co_await store->record_allocation_mutexes_[0].Lock();
-  UnlockGuard allocation_unlock(&store->record_allocation_mutexes_[0],
+  co_await store->record_lanes_[0].allocation_mutex_.Lock();
+  UnlockGuard allocation_unlock(&store->record_lanes_[0].allocation_mutex_,
                                 store->worker_);
 
   co_await store->store_state_mutex_.Lock();
@@ -1836,9 +1839,9 @@ Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
       store->standby_prefetch_pending_ &&
       store->standby_prefetch_for_block_ == source_block_id &&
       !store->standby_block_.has_value() &&
-      store->record_blocks_[0].has_value() &&
-      store->record_blocks_[0]->block_id_ == source_block_id &&
-      store->record_blocks_[0]->allocation_epoch_ == source_epoch &&
+      store->record_lanes_[0].block_.has_value() &&
+      store->record_lanes_[0].block_->block_id_ == source_block_id &&
+      store->record_lanes_[0].block_->allocation_epoch_ == source_epoch &&
       !store->write_failed_ && !RuntimeFailureLatched() &&
       !shutdown_flush_requested_.load(std::memory_order_acquire);
   store->store_state_mutex_.Unlock(*store->worker_);
@@ -1886,9 +1889,9 @@ Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
       allocated.ok() && store->standby_prefetch_pending_ &&
       store->standby_prefetch_for_block_ == source_block_id &&
       !store->standby_block_.has_value() &&
-      store->record_blocks_[0].has_value() &&
-      store->record_blocks_[0]->block_id_ == source_block_id &&
-      store->record_blocks_[0]->allocation_epoch_ == source_epoch &&
+      store->record_lanes_[0].block_.has_value() &&
+      store->record_lanes_[0].block_->block_id_ == source_block_id &&
+      store->record_lanes_[0].block_->allocation_epoch_ == source_epoch &&
       !store->write_failed_ && !RuntimeFailureLatched() &&
       !shutdown_flush_requested_.load(std::memory_order_acquire);
   if (publish) {
@@ -3107,11 +3110,11 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
       });
   // Re-resolve the active stream after allocation waits; another writer may
   // have installed a successor while store_state_mutex_ was released.
-  const unsigned lane = partition_ptr ? partition_ptr->flush_lane_ : 0;
+  const std::uint16_t lane = partition_ptr ? partition_ptr->flush_lane_ : 0;
   auto active_stream = [&]() -> std::optional<ActiveBlock>& {
     if (request.indirect_key_record_) return store.active_indirect_key_block_;
     if (transaction_append) return store.active_tx_block_;
-    return store.record_blocks_[lane];
+    return store.record_lanes_[lane].block_;
   };
   // A grouped String may commit a nested batch before its outer transaction.
   // Their durability waits each finish a direct-I/O page, so keep two pages
@@ -3123,9 +3126,10 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
           ? std::max<std::uint64_t>(kStorageBlockBytes - 2 * kDirectIoAlignment,
                                     kBlockHeaderBytes + total_disk_bytes)
           : kStorageBlockBytes;
-  AsyncMutex* allocation_mutex = request.indirect_key_record_
-                                     ? &store.indirect_key_allocation_mutex_
-                                     : &store.record_allocation_mutexes_[lane];
+  AsyncMutex* allocation_mutex =
+      request.indirect_key_record_
+          ? &store.indirect_key_allocation_mutex_
+          : &store.record_lanes_[lane].allocation_mutex_;
   if (transaction_append)
     allocation_mutex = &store.active_tx_block_allocation_mutex_;
   // Return paths normally run on the allocator owner. Never make unrelated
@@ -3351,9 +3355,9 @@ acquire_active_stream:
       StagingSlot& staging_state = store.staging_slots_[state.staging_slot_];
       staging_state.write_buffer_id_ = 0;
       // Transaction and indirect-key streams reserve every ordinary lane.
-      staging_state.flush_mask_ = append_block_kind == BlockKind::kRecords
-                                      ? 1u << lane
-                                      : store.AllFlushLanes();
+      staging_state.flush_lane_ = append_block_kind == BlockKind::kRecords
+                                      ? lane
+                                      : StagingSlot::kAllLanes;
       staging_state.committed_bytes_ = kBlockHeaderBytes;
       store.staged_records_.erase(block_id);
 
@@ -4401,7 +4405,7 @@ void StorageEngine::Impl::YieldOneWriteBuffer(WorkerStore& store,
       donor_state = state;
     }
   };
-  for (auto& stream : store.record_blocks_) consider(stream);
+  for (auto& lane : store.record_lanes_) consider(lane.block_);
   consider(store.active_tx_block_);
   consider(store.active_indirect_key_block_);
   if (donor) {
@@ -4413,7 +4417,7 @@ void StorageEngine::Impl::YieldOneWriteBuffer(WorkerStore& store,
 void StorageEngine::Impl::SealActiveBlocks(WorkerStore& store) {
   // Freeze boundaries detach even an empty stream installed by a writer that
   // subsequently failed revalidation. No stale writer may resume it later.
-  for (auto& stream : store.record_blocks_) SealAppendStream(store, stream);
+  for (auto& lane : store.record_lanes_) SealAppendStream(store, lane.block_);
   SealAppendStream(store, store.active_indirect_key_block_);
   SealAppendStream(store, store.active_tx_block_);
 }
@@ -4424,13 +4428,14 @@ void StorageEngine::Impl::FlushActiveBlock(WorkerStore& store) {
       RequestFlush(store, active->block_id_);
     }
   };
-  for (auto& stream : store.record_blocks_) flush(stream);
+  for (auto& lane : store.record_lanes_) flush(lane.block_);
   flush(store.active_indirect_key_block_);
   flush(store.active_tx_block_);
 }
 
 void StorageEngine::Impl::SealDeadActiveBlock(WorkerStore& store) {
-  for (auto& stream : store.record_blocks_) {
+  for (auto& lane : store.record_lanes_) {
+    auto& stream = lane.block_;
     if (!stream) continue;
     auto* state = FindBlockState(store, stream->block_id_);
     if (state && state->live_bytes_ == 0) SealAppendStream(store, stream);

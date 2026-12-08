@@ -170,8 +170,9 @@ then set and persist the allocation bit before publishing the ID as ready.
 ## Worker write affinity
 
 Each worker has one ordinary append stream by default. Set
-`--flush-pipeline=2` or `3` to let ordinary records from different partitions
-flush concurrently, with or without object storage. A partition stays on one
+`--flush-pipeline` to a positive count to let ordinary records from different
+partitions flush concurrently, with or without object storage. Each worker
+creates at most one pipeline per partition it owns. A partition stays on one
 stream so its writes keep their order. Transaction and indirect-key flushes
 still run in queue order across the worker's streams.
 

@@ -53,6 +53,7 @@
 #include "../ring_buffer.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "bycorf/io/spdk_storage.h"
 #include "bycorf/io/storage.h"
 #include "bycorf/runtime/concurrentqueue.h"
@@ -328,7 +329,10 @@ struct ActiveBlock {
 // side table avoids charging every allocated block for this state.
 struct StagingSlot {
   // A sealed block keeps its append lane through its last dirty-tail flush.
-  std::uint8_t flush_mask_ = 1;
+  static constexpr std::uint16_t kAllLanes =
+      std::numeric_limits<std::uint16_t>::max();
+  static_assert(kLogicalStorageShards <= kAllLanes);
+  std::uint16_t flush_lane_ = 0;
   std::uint16_t write_buffer_id_ = 0;
   // A rebound buffer contains only this tail, not the durable prefix on disk.
   std::uint32_t buffer_begin_ = kBlockHeaderBytes;
@@ -2095,7 +2099,7 @@ class StorageEngine::Impl {
       };
 
       std::uint16_t id_ = 0;
-      std::uint8_t flush_lane_ = 0;
+      std::uint16_t flush_lane_ = 0;
       // Prepare binds the views once. Each DB array is created on demand and
       // keeps its address until worker teardown, including across FLUSHDB.
       PartitionIndexView<RecordIndex> indexes_;
@@ -2253,8 +2257,16 @@ class StorageEngine::Impl {
     std::shared_ptr<lavik::ReplicationHistory> replication_history_;
     ReplicationLogRuntime replication_log_;
     RedisExportDiskBacklog redis_export_disk_backlog_;
-    static constexpr unsigned kMaxRecordLanes = 3;
-    std::array<std::optional<ActiveBlock>, kMaxRecordLanes> record_blocks_;
+    struct RecordLane {
+      std::optional<ActiveBlock> block_;
+      // Rollover releases the store lock during allocation. Only one writer
+      // can install the successor for this lane.
+      AsyncMutex allocation_mutex_;
+      bool flush_busy_ = false;
+    };
+    // Sized once during Prepare: mutex addresses stay stable while writers
+    // wait.
+    absl::InlinedVector<RecordLane, 1> record_lanes_;
     // Allocated lazily: workers serving only short keys never acquire a key
     // stream buffer or populate these maps.
     std::optional<ActiveBlock> active_indirect_key_block_;
@@ -2279,11 +2291,6 @@ class StorageEngine::Impl {
     std::optional<ReservedBlock> standby_block_;
     std::optional<std::uint64_t> standby_prefetch_for_block_;
     bool standby_prefetch_pending_ = false;
-    // A missing ordinary append stream has exactly one allocator. Followers
-    // drop store_state_mutex_ before waiting here, then revalidate the stream
-    // after taking both locks. This prevents one rollover from fanning out
-    // into many physical allocations without serializing ordinary appends.
-    std::array<AsyncMutex, kMaxRecordLanes> record_allocation_mutexes_;
     // One Tx append stream per worker. Transaction leases stay with the
     // receipts and block records, so sealing this stream never ends a writer.
     std::optional<ActiveBlock> active_tx_block_;
@@ -2411,15 +2418,13 @@ class StorageEngine::Impl {
     std::deque<std::uint64_t> defrag_queue_;
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
-    std::uint8_t flush_running_ = 0;
+    unsigned flush_running_ = 0;
     // Sealed or yielded buffers whose flush can still satisfy a FIFO waiter.
     // A buffer deferred to a reader pin does not promise an immediate return.
     std::size_t returning_write_buffers_ = 0;
-    std::uint8_t busy_flush_lanes_ = 0;
-    std::uint8_t flush_lanes_ = 1;
-    std::uint8_t AllFlushLanes() const noexcept {
-      return (1u << flush_lanes_) - 1;
-    }
+    // An ordinary flush reserves one lane; a Tx or indirect-key flush reserves
+    // them all. Both admission checks are constant-time.
+    unsigned reserved_flush_lanes_ = 0;
     bool write_failed_ = false;
     bool defrag_running_ = false;
     // Runtime record-block removal precedes the durable allocation bitmap.

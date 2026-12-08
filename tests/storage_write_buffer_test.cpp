@@ -69,6 +69,8 @@ TEST(RetiredRecordSpareTest, SkipsOversizedOrUnadmittedStorage) {
 
 class WriteBufferTestPeer {
  public:
+  static constexpr unsigned kTestFlushPipelines = 257;
+
   enum class Scenario {
     kGroupedPublication,
     kGroupedReadUnmetered,
@@ -374,9 +376,9 @@ class WriteBufferTestPeer {
     store.store_state_mutex_.Unlock(worker);
     if (!status.ok()) co_return status;
     while (store.standby_prefetch_pending_) co_await bycorf::Yield(worker);
-    if (!store.record_blocks_[0] || store.flush_running_)
+    if (!store.record_lanes_[0].block_ || store.flush_running_)
       co_return absl::InternalError("fixture needs an unflushed active block");
-    const auto block_id = store.record_blocks_[0]->block_id_;
+    const auto block_id = store.record_lanes_[0].block_->block_id_;
     std::uint16_t held = 0;
     if (!store.buffers_.TryAcquireWriteBuffer(&held))
       co_return absl::InternalError("fixture could not hold its spare slot");
@@ -392,7 +394,7 @@ class WriteBufferTestPeer {
 
     // The next record cannot fit. Hold its allocation gate so its frame
     // suspends with store state unlocked while the old stream remains active.
-    co_await store.record_allocation_mutexes_[0].Lock();
+    co_await store.record_lanes_[0].allocation_mutex_.Lock();
     co_await store.store_state_mutex_.Lock();
     request.key_ = "suspended-at-stop";
     request.digest_ = ComputeDigest(request.key_);
@@ -406,8 +408,8 @@ class WriteBufferTestPeer {
     writer = {};
     // Teardown leaves queues and staging storage to their worker-lifetime
     // owners. Do not unlock the gate or return slots to destroyed waiters.
-    if (!store.record_blocks_[0] ||
-        store.record_blocks_[0]->block_id_ != block_id ||
+    if (!store.record_lanes_[0].block_ ||
+        store.record_lanes_[0].block_->block_id_ != block_id ||
         store.flush_running_ || !store.flush_queue_.empty() ||
         impl.active_flushes_.load(std::memory_order_acquire) != 0)
       co_return absl::InternalError("frame teardown scheduled a storage flush");
@@ -521,7 +523,7 @@ class WriteBufferTestPeer {
     const std::array<std::string, 3> keys{
         "ordinary-record", "transaction-record", "0123456789abcdef"};
     const auto active = [&](unsigned stream) -> std::optional<ActiveBlock>& {
-      if (stream == 0) return store.record_blocks_[0];
+      if (stream == 0) return store.record_lanes_[0].block_;
       if (stream == 1) return store.active_tx_block_;
       return store.active_indirect_key_block_;
     };
@@ -691,8 +693,8 @@ class WriteBufferTestPeer {
           // An entirely staged block has no disk prefix to scan or flush.
           status = co_await impl.RunTombRaider();
           if (!status.ok()) co_return status;
-          auto* staged =
-              impl.FindBlockState(store, store.record_blocks_[0]->block_id_);
+          auto* staged = impl.FindBlockState(
+              store, store.record_lanes_[0].block_->block_id_);
           if (impl.StagingFor(store, *staged)->durable_bytes_ !=
                   kBlockHeaderBytes ||
               staged->pin_count() != 0 || store.flush_running_)
@@ -716,9 +718,9 @@ class WriteBufferTestPeer {
     // ordinary tail stays dirty, and scanning it must hold its buffer pin.
     impl.SealAppendStream(store, store.active_indirect_key_block_);
     while (store.flush_running_) co_await bycorf::Yield(*store.worker_);
-    if (!store.record_blocks_[0])
+    if (!store.record_lanes_[0].block_)
       co_return absl::InternalError("fixture lost its active record block");
-    const auto block_id = store.record_blocks_[0]->block_id_;
+    const auto block_id = store.record_lanes_[0].block_->block_id_;
     auto* state = impl.FindBlockState(store, block_id);
     auto* slot = impl.StagingFor(store, *state);
     const auto disk_boundary = slot->durable_bytes_;
@@ -741,8 +743,8 @@ class WriteBufferTestPeer {
           co_await storage.Set(0, "after-sweep-boundary", "later-value");
       if (!wrote.ok()) co_return wrote.status();
       auto* current = impl.StagingFor(store, *state);
-      if (!store.record_blocks_[0] ||
-          store.record_blocks_[0]->block_id_ != block_id || !current ||
+      if (!store.record_lanes_[0].block_ ||
+          store.record_lanes_[0].block_->block_id_ != block_id || !current ||
           current->buffer_begin_ < append_boundary)
         co_return absl::InternalError(
             "sweep fixture did not rebind its original block");
@@ -808,8 +810,8 @@ class WriteBufferTestPeer {
 #endif
     if (!status.ok()) co_return status;
     slot = impl.StagingFor(store, *state);
-    if (state->pin_count() != 0 || !slot || !store.record_blocks_[0] ||
-        store.record_blocks_[0]->block_id_ != block_id ||
+    if (state->pin_count() != 0 || !slot || !store.record_lanes_[0].block_ ||
+        store.record_lanes_[0].block_->block_id_ != block_id ||
         storage.TombRaiderStats().rounds_ != rounds + 1)
       co_return absl::InternalError(
           "sweep leaked a pin or sealed its source block");
@@ -1261,13 +1263,15 @@ class WriteBufferTestPeer {
       co_return co_await RunGroupedRead(storage, scenario);
     if (scenario == Scenario::kLocalFlushPipelines) {
       auto& store = storage.impl_->CurrentStore();
-      // These Redis slots map to three different pipelines on one worker.
-      for (const auto* key : {"pipeline-0", "pipeline-1", "pipeline-2"}) {
+      EXPECT_EQ(store.record_lanes_.size(), kTestFlushPipelines);
+      // The three slots exercise lanes 0, 8 and 256 with two write buffers.
+      for (const auto* key : {"pipeline-172", "pipeline-39", "pipeline-77"}) {
         auto stored = co_await storage.Set(0, key, "value");
         if (!stored.ok()) co_return stored.status();
       }
-      for (unsigned lane = 0; lane < 3; ++lane) {
-        if (!store.record_blocks_[lane])
+      for (unsigned lane : {0u, 8u, 256u}) {
+        if (lane >= store.record_lanes_.size() ||
+            !store.record_lanes_[lane].block_)
           co_return absl::InternalError("missing local append stream");
       }
       co_return absl::OkStatus();
@@ -1354,9 +1358,9 @@ class WriteBufferTestPeer {
       // Queue real flush I/O, but start relocation before the worker runs it.
       impl.SealActiveBlocks(store);
     }
-    co_await store.record_allocation_mutexes_[0].Lock();
+    co_await store.record_lanes_[0].allocation_mutex_.Lock();
     absl::Cleanup release_gate = [&] {
-      store.record_allocation_mutexes_[0].Unlock(worker);
+      store.record_lanes_[0].allocation_mutex_.Unlock(worker);
     };
     const auto retained = WorkerMemoryAccountingBytes(worker.id());
     auto relocation = impl.RelocateIfCurrent(0, key, value, record, source);
@@ -1555,7 +1559,7 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
   options.tomb_raider_interval_ms_ = 0;
   options.tx_cleaner_cooldown_ms_ = 0;
   if (scenario == WriteBufferTestPeer::Scenario::kLocalFlushPipelines)
-    options.flush_pipeline_count_ = 3;
+    options.flush_pipeline_count_ = WriteBufferTestPeer::kTestFlushPipelines;
   options.buffers_.storage_write_buffer_count_ = 2;
   if (scenario == WriteBufferTestPeer::Scenario::kShutdownProgress ||
       scenario == WriteBufferTestPeer::Scenario::kStoppedFrame ||

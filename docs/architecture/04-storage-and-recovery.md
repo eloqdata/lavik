@@ -100,9 +100,9 @@ Storage separates three ownership domains:
 Every worker has one transaction append stream. Ordinary records use one
 append stream by default. With multiple flush pipelines, a worker assigns its
 partitions round-robin to its ordinary append streams. The same
-`--flush-pipeline` setting applies to local and archived storage. Physical
-streams are per worker, not per logical partition, so active 8 MiB staging
-buffers scale with workers rather than with 16,384 slots. A worker also owns the
+`--flush-pipeline` setting applies to local and archived storage. Each worker
+creates the smaller of the configured pipeline count and its partition count.
+Its streams share a fixed pool of 8 MiB staging buffers. A worker also owns the
 `BlockState` objects assigned to it, including committed and live byte counts,
 staging identity, flush state, and defrag state. Runtime owner and allocation
 epoch form immutable identity after publication. A shared atomic pin word

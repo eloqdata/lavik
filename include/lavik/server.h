@@ -95,7 +95,8 @@ struct ServerOptions {
   std::uint64_t lua_time_limit_ms_ = 5000;
   std::size_t registered_buffer_bytes_ = 64ULL * 1024 * 1024;
   unsigned storage_write_buffer_count_ = 4;
-  // Independent ordinary-record flush streams per worker.
+  // Maximum ordinary-record flush streams per worker, one per owned partition
+  // at most. All streams share the worker's write buffers.
   unsigned flush_pipeline_count_ = 1;
   // Total read slot size, including headroom and tailroom.
   std::size_t storage_read_buffer_bytes_ = 32ULL * 1024;

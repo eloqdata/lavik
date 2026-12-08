@@ -184,8 +184,8 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     auto& store = Store(owner);
     // Match a real rollover: retain the stream gate, but allow maintenance
     // to take store state while AcquireWriteBlock waits for capacity.
-    co_await store.record_allocation_mutexes_[0].Lock();
-    UnlockGuard gate(&store.record_allocation_mutexes_[0], store.worker_);
+    co_await store.record_lanes_[0].allocation_mutex_.Lock();
+    UnlockGuard gate(&store.record_lanes_[0].allocation_mutex_, store.worker_);
     co_await store.store_state_mutex_.Lock();
     UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
     auto result =

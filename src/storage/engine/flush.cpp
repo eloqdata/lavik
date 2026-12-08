@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-#include <bit>
-
 #include "flush_policy.h"
 #include "impl.h"
 #include "lavik/object_store/database_archive.h"
@@ -195,10 +193,10 @@ void StorageEngine::Impl::RequestFlush(WorkerStore& store,
 }
 
 void StorageEngine::Impl::StartPendingFlush(WorkerStore& store) {
-  if (store.flush_running_ >= store.flush_lanes_ ||
+  if (store.flush_running_ >= store.record_lanes_.size() ||
       store.flush_queue_.empty() ||
-      store.busy_flush_lanes_ == store.AllFlushLanes() || store.write_failed_ ||
-      RuntimeFailureLatched()) {
+      store.reserved_flush_lanes_ == store.record_lanes_.size() ||
+      store.write_failed_ || RuntimeFailureLatched()) {
     return;
   }
   ++store.flush_running_;
@@ -219,9 +217,19 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
   // runtime teardown can destroy waiter frames before the flusher frame.
   // At that point no coroutine may be scheduled again. Ordinary completion,
   // failure and cancellation all wake while the worker is still executing.
-  std::uint8_t held_lanes = 0;
-  const auto finish = [store, &held_lanes](absl::Status status) {
-    store->busy_flush_lanes_ &= ~held_lanes;
+  std::optional<std::uint16_t> held_lane;
+  const auto release_lane = [&] {
+    if (!held_lane) return;
+    if (*held_lane == StagingSlot::kAllLanes) {
+      store->reserved_flush_lanes_ = 0;
+    } else {
+      store->record_lanes_[*held_lane].flush_busy_ = false;
+      --store->reserved_flush_lanes_;
+    }
+    held_lane.reset();
+  };
+  const auto finish = [store, &release_lane](absl::Status status) {
+    release_lane();
     --store->flush_running_;
     store->durability_progress_.NotifyAll(*store->worker_);
     return status;
@@ -253,8 +261,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_await store->store_state_mutex_.Lock();
       UnlockGuard guard(&store->store_state_mutex_, store->worker_);
 
-      store->busy_flush_lanes_ &= ~held_lanes;
-      held_lanes = 0;
+      release_lane();
       if (store->flush_queue_.empty() || store->write_failed_ ||
           RuntimeFailureLatched()) {
         co_return finish(absl::OkStatus());
@@ -262,25 +269,34 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
 
       auto next = store->flush_queue_.begin();
       BlockState* state = FindBlockState(*store, *next);
-      if (store->flush_lanes_ > 1) {
+      if (store->record_lanes_.size() > 1) {
         // Keep FIFO within each lane. A transaction or indirect-key block
         // reserves all lanes and cannot pass, or be passed by, another flush.
+        if (store->reserved_flush_lanes_ == store->record_lanes_.size())
+          co_return finish(absl::OkStatus());
         while (state && state->staging_slot_) {
-          const auto mask = StagingFor(*store, *state)->flush_mask_;
-          if (!(mask & store->busy_flush_lanes_)) {
-            held_lanes = mask;
-            store->busy_flush_lanes_ |= mask;
+          const auto lane = StagingFor(*store, *state)->flush_lane_;
+          if (lane == StagingSlot::kAllLanes) {
+            if (store->reserved_flush_lanes_ != 0)
+              co_return finish(absl::OkStatus());
+            store->reserved_flush_lanes_ = store->record_lanes_.size();
+            held_lane = lane;
             break;
           }
-          if (mask == store->AllFlushLanes() ||
-              ++next == store->flush_queue_.end())
+          if (!store->record_lanes_[lane].flush_busy_) {
+            store->record_lanes_[lane].flush_busy_ = true;
+            ++store->reserved_flush_lanes_;
+            held_lane = lane;
+            break;
+          }
+          if (++next == store->flush_queue_.end())
             co_return finish(absl::OkStatus());
           state = FindBlockState(*store, *next);
         }
       }
       const auto block_id = *next;
       store->flush_queue_.erase(next);
-      if (store->flush_lanes_ > 1) StartPendingFlush(*store);
+      if (store->record_lanes_.size() > 1) StartPendingFlush(*store);
       if (state == nullptr) {
         continue;
       }
@@ -334,12 +350,11 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
                   padded - state->committed_bytes_, std::byte{0});
       state->committed_bytes_ = padded;
       staging_state.committed_bytes_ = padded;
-      auto& active = state->kind_ == BlockKind::kTransaction
-                         ? store->active_tx_block_
-                     : state->kind_ == BlockKind::kIndirectKeys
-                         ? store->active_indirect_key_block_
-                         : store->record_blocks_[std::countr_zero(
-                               staging_state.flush_mask_)];
+      auto& active =
+          state->kind_ == BlockKind::kTransaction ? store->active_tx_block_
+          : state->kind_ == BlockKind::kIndirectKeys
+              ? store->active_indirect_key_block_
+              : store->record_lanes_[staging_state.flush_lane_].block_;
       if (active && active->block_id_ == block_id)
         active->committed_bytes_ = padded;
       ++staging_state.header_sequence_;
@@ -752,8 +767,8 @@ void StorageEngine::Impl::ReleaseFlushedStagingBuffer(WorkerStore& store,
 
 bool StorageEngine::Impl::IsActiveBlock(const WorkerStore& store,
                                         std::uint64_t block_id) const noexcept {
-  for (const auto& stream : store.record_blocks_)
-    if (stream && stream->block_id_ == block_id) return true;
+  for (const auto& lane : store.record_lanes_)
+    if (lane.block_ && lane.block_->block_id_ == block_id) return true;
   if (store.active_indirect_key_block_ &&
       store.active_indirect_key_block_->block_id_ == block_id)
     return true;

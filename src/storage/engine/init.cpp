@@ -21,6 +21,7 @@
 #include <spdk/env_dpdk.h>
 #endif
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "archive_state.h"
 #include "device_affinity.h"
@@ -834,9 +835,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       total_data_blocks_, foreground_blocks,
       total_data_blocks_ - foreground_blocks);
   direct_io_alignment_ = direct_io_alignment;
-  if (options_.flush_pipeline_count_ < 1 ||
-      options_.flush_pipeline_count_ > WorkerStore::kMaxRecordLanes)
-    return absl::InvalidArgumentError("flush-pipeline must be between 1 and 3");
+  if (options_.flush_pipeline_count_ == 0)
+    return absl::InvalidArgumentError("flush-pipeline must be positive");
   if (options_.flush_size_bytes_ < direct_io_alignment_ ||
       options_.flush_size_bytes_ > kStorageBlockBytes ||
       (options_.flush_size_bytes_ & (options_.flush_size_bytes_ - 1)) != 0 ||
@@ -1065,7 +1065,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     store.indirect_keys_.SetEntryArena(store.record_index_entry_arena_);
     const std::size_t partition_count =
         (kLogicalStorageShards + worker_count - 1 - i) / worker_count;
-    store.flush_lanes_ = options_.flush_pipeline_count_;
+    store.record_lanes_.resize(
+        std::min<std::size_t>(partition_count, options_.flush_pipeline_count_));
     store.partitions_.reserve(partition_count);
     for (std::uint32_t partition = i; partition < kLogicalStorageShards;
          partition += worker_count) {
@@ -1074,7 +1075,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       partition_store.id_ = static_cast<std::uint16_t>(partition);
       const std::size_t offset = store.partitions_.size() - 1;
       // Every version and grouped page of a partition stays on one lane.
-      partition_store.flush_lane_ = offset % store.flush_lanes_;
+      partition_store.flush_lane_ = offset % store.record_lanes_.size();
       partition_store.indexes_ = {&store.index_bases_, offset};
       partition_store.grouped_objects_ = {&store.grouped_bases_, offset};
       partition_store.replication_epoch_ =
@@ -2747,12 +2748,15 @@ Task<absl::Status> StorageEngine::Impl::FlushWorkerForShutdown(
   // Rollover can install a block after an allocator wait. Hold every active
   // lane's gate and the Tx gate through sealing and the final flush. Writers
   // take only their own gate, and the flushers need none of these gates.
-  std::array<std::optional<UnlockGuard>, WorkerStore::kMaxRecordLanes>
-      allocation_guards;
-  for (unsigned lane = 0; lane < store->flush_lanes_; ++lane) {
-    auto& gate = store->record_allocation_mutexes_[lane];
-    co_await gate.Lock();
-    allocation_guards[lane].emplace(&gate, store->worker_);
+  std::size_t locked_lanes = 0;
+  absl::Cleanup unlock_lanes = [&] {
+    while (locked_lanes != 0)
+      store->record_lanes_[--locked_lanes].allocation_mutex_.Unlock(
+          *store->worker_);
+  };
+  for (auto& lane : store->record_lanes_) {
+    co_await lane.allocation_mutex_.Lock();
+    ++locked_lanes;
   }
   co_await store->active_tx_block_allocation_mutex_.Lock();
   UnlockGuard tx_allocation_guard(&store->active_tx_block_allocation_mutex_,

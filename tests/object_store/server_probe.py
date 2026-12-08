@@ -75,14 +75,16 @@ def server(binary, arguments, devices, env, directory, *, crash=False):
 
 
 def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
-    # Three partitions on worker 0 of 2, one per ordinary lane.
+    # Exercise a lane beyond an eight-bit mask while lane zero is paused.
+    pipelines = 9
     tags = [
         next(
             str(i).encode()
             for i in range(100)
-            if (binascii.crc_hqx(str(i).encode(), 0) % 16384) % 6 == lane * 2
+            if (binascii.crc_hqx(str(i).encode(), 0) % 16384) % (2 * pipelines)
+            == lane * 2
         )
-        for lane in range(3)
+        for lane in (0, 1, pipelines - 1)
     ]
     first, other, third = [b"{" + tag + b"}lane-test" for tag in tags]
     hold = Path(directory) / "hold-first-lane"
@@ -95,7 +97,7 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
     prefetch.touch()
     with server(
         binary,
-        [*args, "--flush-pipeline=3"],
+        [*args, f"--flush-pipeline={pipelines}"],
         target,
         env
         | {
@@ -165,7 +167,7 @@ def check_parallel_flush(binary, args, target, env, directory, list_keys, get):
     try:
         with server(
             binary,
-            [*args, "--flush-pipeline=3"],
+            [*args, f"--flush-pipeline={pipelines}"],
             target,
             env | {"LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE": str(hold)},
             directory,
