@@ -41,8 +41,8 @@ TCP with io_uring by default, with an optional
 
 - **Grow beyond RAM.** Keep a compact key index in memory and values on NVMe;
   serve hundreds of millions of keys from files, raw devices, or SPDK storage.
-- **In-memory-class throughput.** With 10M keys, Lavik v0.3.0 reached
-  **1.17M GET QPS** and **960K SET QPS**, exceeding Redis and Valkey's peak
+- **In-memory-class throughput.** With 10M keys, Lavik v0.4.0 reached
+  **1.22M GET QPS** and **1.04M SET QPS**, exceeding the three in-memory peers’ peak
   throughput in that test. See [full results](#in-memory-redis-and-valkey).
 - **Keep your Redis tools.** RESP2/RESP3, familiar data structures, Lua,
   transactions, Pub/Sub, authentication, TLS, and RDB import/export.
@@ -59,20 +59,15 @@ test configurations, and methodology.
 
 <a id="in-memory-redis-and-valkey"></a>
 
-### Comparison with in-memory Redis and Valkey
+### Comparison with in-memory Redis, Valkey and Dragonfly
 
 <a id="performance-at-a-glance"></a>
 
 #### 2 vCPUs
 
-**100× the data, comparable peak throughput—on the same 2-vCPU machine.**
-Lavik v0.3.0 served **100M keys (95.37 GiB of values)** from NVMe on a
-**2-vCPU / 16-GiB** Azure VM, reaching **216K GET ops/s and 231K SET ops/s**.
-Redis 8.10.2 and Valkey 9.1.2 held **1M keys** in memory on the same VM;
-all values were **1 KiB**. The chart shows throughput and p99.9 latency
-across connection counts.
+On 2 vCPUs, Lavik v0.4.0 served 100M 1 KiB values from NVMe, peaking at **218,648 GET and 221,514 SET ops/s**. The same server also ran Lavik, Redis 8.12.1, Valkey 9.2.1 and in-memory Dragonfly 2.1 at 1M keys. Each point averages three 60-second windows.
 
-<img src="perf_reports/lavik-vs-memory-databases/2vcpu-combined.svg" alt="2 vCPUs: GET and SET throughput and p99.9 latency for Lavik with 1M and 100M keys and Redis and Valkey with 1M keys" width="800">
+<img src="perf_reports/lavik-vs-memory-databases/2vcpu-combined.svg" alt="2 vCPUs: GET and SET throughput and p99.9 latency for Lavik with 1M and 100M keys and Redis, Valkey and Dragonfly with 1M keys" width="800">
 
 [2-vCPU test details and methodology](perf_reports/lavik-vs-memory-databases/README.md)
 · [16-vCPU results](#16-vcpus)
@@ -80,23 +75,11 @@ across connection counts.
 
 #### 16 vCPUs
 
-The [Redis/Valkey comparison](perf_reports/lavik-vs-memory-databases/README.md)
-tested [Lavik v0.3.0](https://github.com/eloqdata/lavik/releases/tag/v0.3.0),
-Redis 8.10.2 and Valkey 9.1.2 with **10 million keys and 1 KiB values**
-on an Azure Standard_L16aos_v4 VM. Lavik was also tested with **1 billion keys**.
-The 10M tests use **16 client threads and 30-second windows**; the 1B test uses
-**32 client threads and 60-second windows**. Both use 160/320/640/1280 connections.
+On 16 vCPUs, a separate 32-vCPU client ran 32 threads at 160, 320, 640 and 1,280 connections. All four databases ran at 10M keys. Lavik also ran at 1B keys.
 
-<img src="perf_reports/lavik-vs-memory-databases/16vcpu-combined.svg" alt="16 vCPUs: GET and SET throughput and p99.9 latency for Lavik with 10M and 1B keys and Redis and Valkey with 10M keys" width="800">
+<img src="perf_reports/lavik-vs-memory-databases/16vcpu-combined.svg" alt="16 vCPUs: GET and SET throughput and p99.9 latency for Lavik with 10M and 1B keys and Redis, Valkey and Dragonfly with 10M keys" width="800">
 
-At the same **10 million keys**, Lavik surpassed both Redis and Valkey in
-peak GET and SET throughput, reaching **1,168,681 GET QPS** and **959,837 SET QPS**.
-GET peak throughput was **20.3% higher than Redis and 27.1% higher than Valkey**;
-SET was **9.7% and 19.8% higher**, respectively.
-
-With **1 billion keys (1TB)**, Lavik reached **1,143,839 GET QPS** and
-**929,346 SET QPS**—throughput comparable to Redis and Valkey holding
-10 million keys in memory, with **100 times as much data**.
+At 1,280 connections, Lavik reached **1,221,399 GET and 1,042,194 SET ops/s** at 10M keys, and **1,141,903 GET and 941,271 SET ops/s** at 1B keys.
 
 ### Disk-backed KV systems
 
@@ -111,7 +94,7 @@ p99.9 latency bars grow from right to left on the same row. The full
 <img src="perf_reports/lavik-storage-peers-1tb/ranked-320.svg" alt="320 connections: paired horizontal QPS and p99.9 latency bars for each database, sorted by QPS within GET and SET" width="900">
 
 See also the [100-million-record YCSB comparison with Aerospike](perf_reports/lavik-aerospike-ycsb/README.md),
-covering Lavik v0.3.0 with io_uring on workloads A/B/C/D and their tail latencies.
+covering the Lavik v0.4.0 source revision with io_uring on workloads A/B/C/D and their tail latencies.
 
 ## Installation
 
