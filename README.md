@@ -86,8 +86,8 @@ At 1,280 connections, Lavik reached **1,221,399 GET and 1,042,194 SET ops/s** at
 The [1TB storage comparison](perf_reports/lavik-storage-peers-1tb/README.md) tests
 Lavik, Dragonfly, Garnet, Apache Kvrocks, Pika and Tendis on an Azure
 Standard_L16aos_v4 VM with **1 billion keys and 1 KiB values**.
-Results below use **320 connections** and **32 client threads**, with a 60-second
-window per point, sorted by QPS for each command. QPS bars grow from left to right;
+Results below use **320 connections** and **32 client threads**, with three 60-second
+windows averaged per point, sorted by QPS for each command. QPS bars grow from left to right;
 p99.9 latency bars grow from right to left on the same row. The full
 **160/320/640/1280-connection** sweep is available in the linked report.
 
