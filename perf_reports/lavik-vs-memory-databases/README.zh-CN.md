@@ -80,7 +80,7 @@ RSS 是各正式窗口结束后的进程常驻内存范围。客户端 CPU 是�
 1. 在 Azure East US 的同一可用区部署 Ubuntu 24.04 服务端和独立客户端。2 vCPU 组使用 Standard_L2aos_v5 服务端和 Standard_L16aos_v5 客户端。16 vCPU 组使用 Standard_L16aos_v4 服务端和 Standard_L32aos_v5 客户端。客户端安装 memtier_benchmark 和 redis-cli，通过私网访问 6379 端口。
 2. 一次启动一个系统。使用 Lavik v0.4.0 标准 Linux x86_64 包、Redis 8.12.1、Valkey 9.2.1 或 Dragonfly 2.1。关闭服务端透明大页，设置 vm.overcommit_memory=1。Lavik 按 [SPDK 配置指南](../../docs/operations/spdk-storage.md) 准备专用空 NVMe 和 VFIO，2c 和 16c 分别预留 2 GiB 和 8 GiB 大页。绑定本机测试盘的 PCI 地址和命名空间。
 3. 下载上方固定提交中的 formal-small.tgz 或 formal-large.tgz，解压后进入对应数据集目录。从 server-command.json 读取实际启动参数，替换二进制路径、私网地址及输出目录。Lavik 同时使用 eal-environment.json 中的环境变量，并替换其中的 PCI 地址。Redis 和 Valkey 先按 load 目录的命令填充并 SAVE，再从同一 RDB 重启。Dragonfly 使用纯内存配置。
-4. 在独立客户端按归档中的 fill.command.json 填充，校验键数和抽样值长度。按上文方法预热，然后依次测 GET 和覆盖 SET，每个连接数运行三轮。每轮使用对应的 command.json 参数和独立输出目录。吞吐量和 P99.9 各自取三轮算术平均。
+4. 对 Lavik 和 Dragonfly，在独立客户端按归档中的 fill.command.json 填充空库。对 Redis 和 Valkey，直接使用第 3 步从 RDB 恢复的数据集。四个系统都在预热前校验键数和抽样值长度。按上文方法预热，然后依次测 GET 和覆盖 SET，每个连接数运行三轮。每轮使用对应的 command.json 参数和独立输出目录。吞吐量和 P99.9 各自取三轮算术平均。
 
 ## 复现 16 vCPU 的 10 亿键 GET 测试
 
