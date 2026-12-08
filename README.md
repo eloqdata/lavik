@@ -75,7 +75,7 @@ On 2 vCPUs, Lavik v0.4.0 served 100M 1 KiB values from NVMe, peaking at **218,64
 
 #### 16 vCPUs
 
-The On 16 vCPUs, a separate 32-vCPU client ran 32 threads at 160, 320, 640 and 1,280 connections. All four databases ran at 10M keys. Lavik also ran at 1B keys.
+On 16 vCPUs, a separate 32-vCPU client ran 32 threads at 160, 320, 640 and 1,280 connections. All four databases ran at 10M keys. Lavik also ran at 1B keys.
 
 <img src="perf_reports/lavik-vs-memory-databases/16vcpu-combined.svg" alt="16 vCPUs: GET and SET throughput and p99.9 latency for Lavik with 10M and 1B keys and Redis, Valkey and Dragonfly with 10M keys" width="800">
 

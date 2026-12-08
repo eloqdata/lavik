@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-Each record contains ten 128 B fields. Aerospike independently loaded and recovered 100M records in each repeat. Each point used a 1M-operation warmup and a 300-second measurement. Aerospike cells average three measurements. Lavik cells reuse one 300-second measurement from the nightly built at the v0.4.0 commit.
+Measurements ran on December 7, 2026 (UTC). Each record contains ten 128 B fields. Aerospike independently loaded and recovered 100M records in each repeat. Each point used a 1M-operation warmup and a 300-second measurement. Aerospike cells average three measurements. Lavik cells reuse one 300-second measurement from the nightly built at the v0.4.0 commit.
 
 Aerospike used 16 vCPUs and a raw partition on six-disk RAID0. Lavik used six independent NVMe devices, io_uring, 12 workers and four CPUs for system tasks and NIC interrupts. On a separate 32-vCPU client, 256 YCSB workers ran on CPUs 0–15. Workload D used uniform reads.
 

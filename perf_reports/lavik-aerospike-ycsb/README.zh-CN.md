@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-每条记录含 10 个 128 B 字段，共 1 亿条。Aerospike 每轮独立装载、重启校验，每点先预热 100 万次操作，再测 300 秒，报告取三轮算术平均。Lavik 复用 v0.4.0 同提交的 nightly 构建，每点一次 300 秒。
+测量日期为 2026 年 12 月 7 日（UTC）。每条记录含 10 个 128 B 字段，共 1 亿条。Aerospike 每轮独立装载、重启校验，每点先预热 100 万次操作，再测 300 秒，报告取三轮算术平均。Lavik 复用 v0.4.0 同提交的 nightly 构建，每点一次 300 秒。
 
 Aerospike 使用 16 vCPU 和六盘 RAID0 上的裸分区。Lavik 使用六个独立 NVMe、io_uring、12 个工作线程和 4 个系统及中断 CPU。独立的 32 vCPU 客户端将 256 个 YCSB 工作线程绑定到 CPU 0–15。D 使用均匀读。
 

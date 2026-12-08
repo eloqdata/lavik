@@ -75,11 +75,19 @@ RSS spans process resident memory at the end of each measured window. Client CPU
 
 All 2-vCPU sweeps and the 16-vCPU 1B-key sweep used distinct client seeds. The 16-vCPU 10M-key sweeps used the default memtier seed policy. The 10M-to-1B comparison therefore also changes the access sequence.
 
+## Prepare the server and client
+
+1. Provision separate Ubuntu 24.04 server and client VMs in the same Azure East US availability zone. For 2 vCPUs, use a Standard_L2aos_v5 server and Standard_L16aos_v5 client. For 16 vCPUs, use a Standard_L16aos_v4 server and Standard_L32aos_v5 client. Install memtier_benchmark and redis-cli on the client and connect to port 6379 over the private network.
+2. Run one product at a time using the standard Lavik v0.4.0 Linux x86_64 release, Redis 8.12.1, Valkey 9.2.1 or Dragonfly 2.1. Disable transparent hugepages on the server and set vm.overcommit_memory=1. For Lavik, follow the [SPDK setup guide](../../docs/operations/spdk-storage.md) with dedicated empty NVMe devices and VFIO. Reserve 2 GiB of hugepages on 2 vCPUs and 8 GiB on 16 vCPUs. Bind the benchmark devices using their local PCI addresses and namespace IDs.
+3. Download formal-small.tgz or formal-large.tgz from the pinned raw measurements above. Extract it and select the matching dataset directory. Use its server-command.json arguments, substituting local binary paths, private addresses and output directories. For Lavik, also apply eal-environment.json with the local PCI addresses. For Redis and Valkey, fill and SAVE with the load configuration, then restart from that RDB. Use the in-memory configuration for Dragonfly.
+4. On the separate client, fill using the archived fill.command.json and check the key count and sampled lengths. Apply the warmup described above, then sweep GET followed by overwrite SET with three runs at each connection count. Use the matching command.json arguments and a separate output path for each run. Average throughput and per-window p99.9 separately.
+
 ## Reproduce the 16-vCPU GET measurement at 1B keys
 
 Load an empty database, verify the key count and sample lengths, then measure on the separate 32-vCPU client. Set SERVER to the benchmark server address. The example uses 320 connections. The raw archives retain the command for every window and the server startup arguments for all products.
 
 ```bash
+set -euo pipefail
 common=(--server="$SERVER" --threads=32 --key-minimum=1
         --key-maximum=1000000000 --key-prefix= --data-size=1024)
 taskset -c 0-31 memtier_benchmark "${common[@]}" --clients=20 \

@@ -50,7 +50,7 @@ Lavik v0.4.0（提交 `2e801173430688d4298748d502c193f413556569`）使用本地 
 
 ## 方法与原始结果
 
-2 vCPU 服务端使用独立的 16 线程客户端，16 vCPU 服务端使用独立的 32 vCPU、32 线程客户端。Redis 和 Valkey 的 I/O 线程、Dragonfly 的 proactor 线程分别固定为 2 和 16。memtier 逐个测试 GET 和覆盖 SET，值长 1 KiB，pipeline 为 1。所有正式窗口的连接错误数均为零。
+2 vCPU 服务端使用独立的 16 线程客户端，16 vCPU 服务端使用独立的 32 vCPU、32 线程客户端。Redis、Valkey 的 I/O 线程和 Dragonfly 的 proactor 线程都按服务端规格设置：2 vCPU 使用 2 个线程，16 vCPU 使用 16 个线程。memtier 逐个测试 GET 和覆盖 SET，值长 1 KiB，pipeline 为 1。所有正式窗口的连接错误数均为零。
 
 每组先写满数据集。内存对照组和 Lavik 的较小数据集在扫描各并发点前做 10 秒 GET 预热；Lavik 的 10 亿键组直接从装载和校验进入正式测试。
 
@@ -75,11 +75,19 @@ RSS 是各正式窗口结束后的进程常驻内存范围。客户端 CPU 是�
 
 所有 2 vCPU 组和 16 vCPU 的 10 亿键组都用了独立客户端随机种子。16 vCPU 的 1,000 万键组使用 memtier 默认种子策略，键数和访问序列都随这两组而变化。
 
+## 准备服务端和客户端
+
+1. 在 Azure East US 的同一可用区部署 Ubuntu 24.04 服务端和独立客户端。2 vCPU 组使用 Standard_L2aos_v5 服务端和 Standard_L16aos_v5 客户端。16 vCPU 组使用 Standard_L16aos_v4 服务端和 Standard_L32aos_v5 客户端。客户端安装 memtier_benchmark 和 redis-cli，通过私网访问 6379 端口。
+2. 一次启动一个系统。使用 Lavik v0.4.0 标准 Linux x86_64 包、Redis 8.12.1、Valkey 9.2.1 或 Dragonfly 2.1。关闭服务端透明大页，设置 vm.overcommit_memory=1。Lavik 按 [SPDK 配置指南](../../docs/operations/spdk-storage.md) 准备专用空 NVMe 和 VFIO，2c 和 16c 分别预留 2 GiB 和 8 GiB 大页。绑定本机测试盘的 PCI 地址和命名空间。
+3. 下载上方固定提交中的 formal-small.tgz 或 formal-large.tgz，解压后进入对应数据集目录。从 server-command.json 读取实际启动参数，替换二进制路径、私网地址及输出目录。Lavik 同时使用 eal-environment.json 中的环境变量，并替换其中的 PCI 地址。Redis 和 Valkey 先按 load 目录的命令填充并 SAVE，再从同一 RDB 重启。Dragonfly 使用纯内存配置。
+4. 在独立客户端按归档中的 fill.command.json 填充，校验键数和抽样值长度。按上文方法预热，然后依次测 GET 和覆盖 SET，每个连接数运行三轮。每轮使用对应的 command.json 参数和独立输出目录。吞吐量和 P99.9 各自取三轮算术平均。
+
 ## 复现 16 vCPU 的 10 亿键 GET 测试
 
 在空库上装载数据，完成键数和抽样校验，再在独立的 32 vCPU 客户端运行。将 SERVER 设置为测试服务端地址。以下示例为 320 个连接。完整扫描的各条命令和各产品的启动参数见原始归档。
 
 ```bash
+set -euo pipefail
 common=(--server="$SERVER" --threads=32 --key-minimum=1
         --key-maximum=1000000000 --key-prefix= --data-size=1024)
 taskset -c 0-31 memtier_benchmark "${common[@]}" --clients=20 \
