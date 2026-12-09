@@ -800,7 +800,7 @@ Task<absl::Status> StorageEngine::Impl::MakeDurable(
   }
   if (DurabilityFailed())
     co_return absl::FailedPreconditionError("storage durability has failed");
-  while (active_tx_commits_.load(std::memory_order_acquire) != 0) {
+  while (ActiveTxCommits() != 0) {
     absl::Status slept = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!slept.ok()) co_return slept;
@@ -917,8 +917,7 @@ Task<absl::Status> StorageEngine::Impl::PublishCleanShutdownProof() {
   UnlockGuard unlock(&system_state_mutex_, bycorf::ThisWorker().self_);
   if (RuntimeFailureLatched() ||
       shutdown_flush_failed_.load(std::memory_order_acquire) ||
-      active_tx_commits_.load(std::memory_order_acquire) != 0 ||
-      system_state_.full_sync_session_id_ != 0 ||
+      ActiveTxCommits() != 0 || system_state_.full_sync_session_id_ != 0 ||
       system_state_.population_identity_.empty() ||
       !system_state_.catalog_ready_) {
     co_return absl::FailedPreconditionError(

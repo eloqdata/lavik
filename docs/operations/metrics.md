@@ -657,10 +657,9 @@ measures block count, allocated device bytes, or retained metadata heap.
 ### Transaction and durability diagnostics
 
 INFO and Prometheus share `StorageEngine::CollectDiagnostics()`. The following
-names have the prefix `lavik_storage_`; they are process-level series without
-additional exporter labels. A ready process emits all 22 series, including
-zero-valued statistics. Idle pending gauges return to zero; counters and queue
-peak retain their history. Before startup readiness, only `lavik_server_ready`
+names have the prefix `lavik_storage_`. A ready process exports 21 process-wide
+series and one queue peak per worker, including zero values. Idle pending gauges
+return to zero. Counters and queue peaks retain their history. Before startup readiness, only `lavik_server_ready`
 is emitted. After a latched runtime storage failure withdraws readiness,
 `durability_failed=1` remains exported without visiting failed workers.
 
@@ -679,8 +678,8 @@ is emitted. After a latched runtime storage failure withdraws readiness,
 | `tx_commit_merged_fences_total` | counter | `tx_commit_merged_fences`: fences after merging |
 | `tx_commit_backpressure_waits_total` | counter | `tx_commit_backpressure_waits`: enqueues encountering their worker's watermark, not wait duration |
 | `tx_commit_retries_total` | counter | `tx_commit_retries`: additional commit attempts after foreground capacity exhaustion |
-| `tx_commit_queue_depth` | gauge | `tx_commit_queue_depth`: global queued receipts, excluding dequeued in-flight batches |
-| `tx_commit_queue_peak` | gauge | `tx_commit_queue_peak`: historical global maximum since engine startup |
+| `tx_commit_queue_depth` | gauge | `tx_commit_queue_depth`: sum of sampled worker queue depths, excluding dequeued in-flight batches |
+| `tx_commit_queue_peak` | gauge | `tx_commit_queue_peak_worker_<id>`: largest depth on that worker since engine startup (Prometheus label `worker`) |
 | `tx_commit_queue_high_watermark` | gauge | `tx_commit_queue_high_watermark`: per-worker receipt threshold |
 | `dirty_staging_bytes` | gauge, bytes | `storage_dirty_staging_bytes`: committed staging bytes not yet durable |
 | `flushes_pending` | gauge | `storage_flushes_pending`: active per-worker flush runners, not queued blocks or I/Os |
@@ -697,9 +696,9 @@ publish a clean certificate. None of these metrics strengthens ordinary command
 replies into synchronous durability promises.
 
 Commit batch and fence counters advance before durability succeeds. Queue depth
-can fall while `tx_commits_pending` remains positive. Do not divide global depth
-or peak by the per-worker watermark to calculate queue utilization. Peak remains
-high after draining. Storage counters and peak restart with the engine;
+can fall while `tx_commits_pending` remains positive. Compare each worker's peak to
+the per-worker watermark to see whether that queue reached backpressure.
+Workers can peak at different times. Storage counters and peaks reset when the engine restarts.
 `CONFIG RESETSTAT` resets command statistics but preserves these storage values.
 
 Scrapes collect snapshots on demand. Existing atomic getters supply cleaner and

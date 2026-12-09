@@ -1431,7 +1431,8 @@ The engine exposes durability status, per-device capacity and available block
 metrics, filesystem free space for regular-file devices, and Defrag, Tomb
 Raider, transaction-cleaner, and transaction-commit coordinator totals. INFO
 STATS reports commit batch and transaction counts, input and merged fences,
-queue depth and peak, backpressure waits, and the 4096-receipt watermark.
+total queue depth, per-worker peak queue depths, backpressure waits, and the
+4096-receipt per-worker watermark.
 Prometheus also aggregates Bycorf's completed storage read, write, and
 `fdatasync` counters and publishes server readiness; recovery reports periodic
 progress in the log. Runtime configuration can pause or pace defrag and select

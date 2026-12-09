@@ -904,14 +904,13 @@ bool StorageEngine::Impl::EnqueueTxCommit(std::uint64_t txid,
   });
   // Pending counts track queue-owned receipts so shutdown drains exactly the
   // work whose ownership has transferred to the background coordinator.
-  NoteTxCommitStarted();
-  const std::uint64_t depth =
-      tx_commit_queue_depth_.fetch_add(1, std::memory_order_acq_rel) + 1;
-  std::uint64_t peak = tx_commit_queue_peak_.load(std::memory_order_relaxed);
-  while (depth > peak && !tx_commit_queue_peak_.compare_exchange_weak(
-                             peak, depth, std::memory_order_release,
-                             std::memory_order_relaxed)) {
-  }
+  auto& counters = tx_commit_counters_[store.worker_->id()];
+  counters.active_.store(counters.active_.load(std::memory_order_relaxed) + 1,
+                         std::memory_order_release);
+  const auto depth = store.tx_commit_queue_.size();
+  counters.depth_.store(depth, std::memory_order_relaxed);
+  if (depth > counters.peak_.load(std::memory_order_relaxed))
+    counters.peak_.store(depth, std::memory_order_relaxed);
   if (!store.tx_commit_runner_) {
     // Construct the runner before publishing its slot. Physical allocation
     // failure is fatal; queue backpressure is reported explicitly below.
@@ -939,6 +938,7 @@ Task<absl::Status> StorageEngine::Impl::WaitForTxCommitCapacity(
 }
 
 Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
+  auto& counters = tx_commit_counters_[store->worker_->id()];
   absl::Status outcome;
   const auto finish = [&](WorkerStore::PendingTxCommit& pending,
                           const absl::Status& status) {
@@ -955,7 +955,9 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
     // an unrelated later transaction keep these blocks' writer leases alive.
     for (TxShardWrites& shard : pending.writes_)
       shard.transaction_lease_.reset();
-    NoteTxCommitFinished();
+    const auto active = counters.active_.load(std::memory_order_relaxed);
+    assert(active != 0);
+    counters.active_.store(active - 1, std::memory_order_release);
     store->durability_progress_.NotifyAll(*store->worker_);
   };
   while (!store->tx_commit_queue_.empty()) {
@@ -974,7 +976,8 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
       batch.push_back(std::move(store->tx_commit_queue_.front()));
       store->tx_commit_queue_.pop_front();
     }
-    tx_commit_queue_depth_.fetch_sub(count, std::memory_order_acq_rel);
+    counters.depth_.store(store->tx_commit_queue_.size(),
+                          std::memory_order_relaxed);
     if (store->tx_commit_queue_.size() < kTxCommitQueueHighWatermark) {
       store->tx_commit_capacity_.NotifyAll(*store->worker_);
     }

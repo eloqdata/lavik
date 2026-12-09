@@ -423,7 +423,7 @@ struct DiagnosticMetric {
   double divisor = 1;
 };
 
-constexpr std::array<DiagnosticMetric, 22> kDiagnostics{{
+constexpr std::array<DiagnosticMetric, 21> kDiagnostics{{
     {"tx_backlog_bytes", "tx_backlog_bytes_total"},
     {"tx_backlog_max_bytes", "tx_backlog_bytes_max"},
     {"tx_cleaner_rounds_total", "tx_cleaner_rounds", true},
@@ -440,7 +440,6 @@ constexpr std::array<DiagnosticMetric, 22> kDiagnostics{{
      true},
     {"tx_commit_retries_total", "tx_commit_retries", true},
     {"tx_commit_queue_depth", "tx_commit_queue_depth"},
-    {"tx_commit_queue_peak", "tx_commit_queue_peak"},
     {"tx_commit_queue_high_watermark", "tx_commit_queue_high_watermark"},
     {"dirty_staging_bytes", "storage_dirty_staging_bytes"},
     {"flushes_pending", "storage_flushes_pending"},
@@ -449,6 +448,11 @@ constexpr std::array<DiagnosticMetric, 22> kDiagnostics{{
     {"durability_pending", "storage_durability_pending"},
     {"expiration_pause_count", "storage_expiration_pause_count"},
 }};
+
+std::string WorkerPeakMetric(unsigned worker) {
+  return "lavik_storage_tx_commit_queue_peak{worker=\"" +
+         std::to_string(worker) + "\"}";
+}
 
 void CheckDiagnosticContract(std::string_view metrics, std::string_view info) {
   for (const auto& field : kDiagnostics) {
@@ -466,6 +470,18 @@ void CheckDiagnosticContract(std::string_view metrics, std::string_view info) {
         MetricNumber(metrics, name),
         std::stod(std::string(info.substr(start + marker.size()))) /
             field.divisor);
+  }
+  EXPECT_NE(metrics.find("# TYPE lavik_storage_tx_commit_queue_peak gauge\n"),
+            metrics.npos);
+  EXPECT_EQ(metrics.find("\nlavik_storage_tx_commit_queue_peak "),
+            metrics.npos);
+  for (unsigned worker = 0; worker < 2; ++worker) {
+    const auto marker =
+        "\r\ntx_commit_queue_peak_worker_" + std::to_string(worker) + ":";
+    const auto start = info.find(marker);
+    ASSERT_NE(start, info.npos) << marker;
+    EXPECT_EQ(MetricValue(metrics, WorkerPeakMetric(worker)),
+              std::stoull(std::string(info.substr(start + marker.size()))));
   }
 }
 
@@ -1652,7 +1668,9 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
         MetricValue(before, "lavik_storage_tx_commit_input_fences_total"),
         MetricValue(before, "lavik_storage_tx_commit_merged_fences_total"));
     EXPECT_EQ(MetricValue(before, "lavik_storage_tx_commit_queue_depth"), 0);
-    EXPECT_GT(MetricValue(before, "lavik_storage_tx_commit_queue_peak"), 0);
+    EXPECT_GT(std::max(MetricValue(before, WorkerPeakMetric(0)),
+                       MetricValue(before, WorkerPeakMetric(1))),
+              0);
     EXPECT_EQ(
         MetricValue(before, "lavik_storage_tx_commit_queue_high_watermark"),
         4096);
@@ -1663,6 +1681,10 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
       const auto name = "lavik_storage_" + std::string(field.suffix);
       EXPECT_DOUBLE_EQ(MetricNumber(after, name), MetricNumber(before, name))
           << name;
+    }
+    for (unsigned worker = 0; worker < 2; ++worker) {
+      const auto name = WorkerPeakMetric(worker);
+      EXPECT_EQ(MetricValue(after, name), MetricValue(before, name));
     }
     server.Stop();
   }
@@ -1678,7 +1700,8 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
     const auto restarted = HttpGet(http, "/metrics");
     EXPECT_EQ(MetricValue(restarted, "lavik_storage_tx_commit_batches_total"),
               0);
-    EXPECT_EQ(MetricValue(restarted, "lavik_storage_tx_commit_queue_peak"), 0);
+    for (unsigned worker = 0; worker < 2; ++worker)
+      EXPECT_EQ(MetricValue(restarted, WorkerPeakMetric(worker)), 0);
     ASSERT_EQ(
         client.Command({"CONFIG", "SET", "tx-cleaner-cooldown-ms", "250"}),
         "+OK");

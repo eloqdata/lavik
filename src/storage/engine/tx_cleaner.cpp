@@ -899,7 +899,7 @@ Task<absl::Status> StorageEngine::Impl::RunTxCleaner(bool shutdown_drain) {
 }
 
 Task<absl::Status> StorageEngine::Impl::DrainTxCleanerForShutdown() {
-  if (active_tx_commits_.load(std::memory_order_acquire) != 0) {
+  if (ActiveTxCommits() != 0) {
     co_return absl::FailedPreconditionError(
         "transaction commits are still active at shutdown");
   }

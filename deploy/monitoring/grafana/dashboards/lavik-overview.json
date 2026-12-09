@@ -2508,7 +2508,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Depth is global queued receipts, excluding dequeued in-flight batches. Peak is the historical global maximum. Backpressure counts enqueues encountering a per-worker watermark, not wait duration. Do not divide global depth by the per-worker watermark.",
+      "description": "Depth is global queued receipts, excluding dequeued in-flight batches. Each worker peak is the largest queue depth observed on that worker since startup. Backpressure counts enqueues encountering a per-worker watermark, not wait duration. Do not divide global depth by the per-worker watermark.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2620,7 +2620,7 @@
           },
           "editorMode": "code",
           "expr": "lavik_storage_tx_commit_queue_peak{job=\"lavik\",instance=~\"$instance\"}",
-          "legendFormat": "{{instance}} historical peak",
+          "legendFormat": "{{instance}} worker {{worker}} peak",
           "range": true,
           "refId": "B"
         },

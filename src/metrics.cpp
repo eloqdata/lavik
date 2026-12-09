@@ -715,7 +715,7 @@ std::array<CommandText, kCommandKindCount> g_command_text;
 std::array<WaitText, 2> g_wait_text;
 std::vector<std::string> g_worker_text;
 std::vector<std::string> g_worker_labels;
-std::array<std::string, 35> g_storage_diagnostic_text;
+std::array<std::string, 34> g_storage_diagnostic_text;
 void AppendStorageDiagnostics(
     const storage::StorageDiagnosticsSnapshot& diagnostics, MetricText* output);
 
@@ -887,10 +887,6 @@ void AppendStorageDiagnostics(
          "Queued commit receipts across workers; excludes dequeued in-flight "
          "batches.",
          commits.queue_depth_);
-  append("tx_commit_queue_peak", "gauge",
-         "Historical process-wide commit queue depth maximum since engine "
-         "startup.",
-         commits.queue_peak_);
   append("tx_commit_queue_high_watermark", "gauge",
          "Per-worker commit queue watermark; not a denominator for global "
          "queue depth.",
@@ -921,6 +917,16 @@ void AppendStorageDiagnostics(
       "expiration_pause_count", "gauge",
       "Current nesting depth of explicit expiration pauses, not pause events.",
       diagnostics.expiration_pause_count_);
+  if (output == nullptr) return;
+  output->append(
+      "# HELP lavik_storage_tx_commit_queue_peak Maximum queued commit "
+      "receipts on this worker since startup.\n"
+      "# TYPE lavik_storage_tx_commit_queue_peak gauge\n");
+  const auto& peaks = commits.worker_queue_peaks_;
+  for (std::size_t i = 0; i < peaks.size(); ++i) {
+    AppendMetricText(output, "lavik_storage_tx_commit_queue_peak{",
+                     g_worker_labels[i], "} ", peaks[i], "\n");
+  }
 }
 
 void AppendCommandResults(const WorkerMetricsSnapshot& snapshot,

@@ -664,11 +664,14 @@ class ReplicationLogService final : public bycorf::Service {
               << " cleaner_retired_blocks=" << cleaner.retired_blocks_
               << " cleaner_cooldown_ms=" << cleaner.cooldown_ms_
               << " commit_queue_depth=" << commits.queue_depth_
-              << " commit_queue_peak=" << commits.queue_peak_
               << " committed_transactions=" << commits.transactions_
               << " defrag_active=" << defrag.active_
               << " defrag_pending=" << defrag.pending_
               << " defrag_paused=" << defrag.paused_ << '\n';
+    for (std::size_t i = 0; i < commits.worker_queue_peaks_.size(); ++i)
+      std::cerr << "replication failure worker=" << i
+                << " commit_queue_peak=" << commits.worker_queue_peaks_[i]
+                << '\n';
     const auto durability = co_await storage_->DurabilityStats();
     std::cerr << "replication failure durability dirty_staging_bytes="
               << durability.dirty_staging_bytes_
