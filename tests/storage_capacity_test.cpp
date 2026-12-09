@@ -890,6 +890,26 @@ TEST(StorageCapacityTest, ValidatesAndPreservesDeviceCapacities) {
   ASSERT_CHECK(!Prepare({missing}).ok(), "missing storage path was created");
 }
 
+TEST(StorageCapacityTest, ZeroFlushDepthRejectsResetBeforeTouchingMetadata) {
+  using namespace lavik::storage;
+  const auto path = lavik::test::TestDataPath(
+      "lavik-invalid-depth-" + std::to_string(::getpid()) + ".data");
+  Cleanup cleanup{{path}};
+  ASSERT_TRUE(CreateFile(path, 10 * kStorageBlockBytes));
+  ASSERT_TRUE(Prepare({path}).ok());
+  std::vector<std::byte> before(kStorageBlockBytes), after(kStorageBlockBytes);
+  ASSERT_TRUE(ReadExactlyAt(path, before, 0).ok());
+
+  StorageEngineOptions options;
+  options.data_files_ = {path};
+  options.reset_data_files_ = true;
+  options.flush_depth_ = 0;
+  StorageEngine engine(std::move(options));
+  EXPECT_TRUE(absl::IsInvalidArgument(engine.Prepare(1)));
+  ASSERT_TRUE(ReadExactlyAt(path, after, 0).ok());
+  EXPECT_EQ(after, before);
+}
+
 TEST(StorageCapacityTest, RetriesInterruptedDeviceLabelUpgrade) {
   using namespace lavik::storage;
   const std::string path = lavik::test::TestDataPath(

@@ -553,10 +553,11 @@ TEST(CompactPointWriteE2e, FailedInlineEncodingKeepsValueAndWatch) {
 
 TEST(CompactPointWriteE2e, SingleReadSlotUsesOwnedFallback) {
   PrivateDisk disk(kPrivateDiskBytes);
-  const std::array<std::string_view, 4> options{
-      "--registered-buffer-mb-per-worker", "33", "--storage-read-buffer-kb",
-      "1024"};
-  // Four default write slots leave exactly one read slot. Indirect-key
+  const std::array<std::string_view, 6> options{
+      "--storage-write-buffers-per-worker", "4",
+      "--registered-buffer-mb-per-worker",  "33",
+      "--storage-read-buffer-kb",           "1024"};
+  // Four write slots leave exactly one read slot. Indirect-key
   // publication needs to read its key while the old value is being replaced.
   Server server(disk, 1, {}, {}, false, 2, "1G", {}, {}, 0, 20, options);
   Client client(server.port());

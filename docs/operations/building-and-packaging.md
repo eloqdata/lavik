@@ -55,7 +55,7 @@ CPU instruction-set and glibc requirements remain separate constraints.
 ### io_uring storage buffers and memlock
 
 `--registered-buffer-mb-per-worker` sets each data worker's storage-buffer pool
-budget (64 MiB by default). `--storage-write-buffers-per-worker` reserves four
+budget (64 MiB by default). `--storage-write-buffers-per-worker` reserves five
 8 MiB write buffers by default and requires at least two; the remaining budget
 supplies a fixed read arena. Shutdown checkpoints reuse two drained write slots.
 `--storage-read-buffer-kb` selects the preferred chunk size, including framing
@@ -68,13 +68,27 @@ of 4 KiB and greater than 8 KiB. The arena must hold at least one payload page
 plus framing or startup fails. These startup options also work as Redis-style
 configuration directives without the leading `--`.
 
+When upgrading a configuration that used the previous four-buffer default
+with a 40 MiB budget, set `--storage-write-buffers-per-worker=4` to keep
+8 MiB for reads. To use five write buffers and keep the same read capacity,
+set `--registered-buffer-mb-per-worker=48`.
+
+`--flush-depth=P` controls how many record, transaction and indirect-key blocks a
+worker can flush concurrently, both locally and with object storage. The
+default is one. Budget `P + 1` write buffers for ordinary records so one
+block can accept appends while P flush. For mixed workloads start with
+`P + 4` buffers. This covers P snapshots in flight, an append buffer for each
+of the three streams, and one concurrent extent write. Startup warns when the
+shared pool is smaller than this recommendation. Increasing the count may
+also require increasing the registered-buffer budget to leave room for reads.
+
 Additional fixed DMA allocations are 24 MiB per data worker for three
 maintenance readers, 8 MiB per process for Redis export, 8 KiB per device
 for metadata writes, and 8 KiB per worker owning a device allocator for an
 immutable zero header. With defaults, fixed storage-buffer capacity is
 `88 MiB × data workers + 8 MiB + 8 KiB × (storage devices + device-owner workers)`.
 Read-arena metadata uses ordinary memory: one 16-byte descriptor per 4 KiB unit
-plus allocator control state (128 KiB of descriptors for the default 32 MiB read arena).
+plus allocator control state (96 KiB of descriptors for the default 24 MiB read arena).
 All count toward retained memory; allocation failure prevents startup.
 Startup metadata I/O, recovery, and shutdown checkpoints reuse these allocations.
 See [storage ownership](../architecture/04-storage-and-recovery.md) and

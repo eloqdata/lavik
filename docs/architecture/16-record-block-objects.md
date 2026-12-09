@@ -20,6 +20,9 @@ A storage engine embedding can attach separate asynchronous publishers to the
 ordinary record stream and the transaction stream. After both local syncs,
 the flusher lends the selected publisher the encoded 4 KiB header slot and
 the new aligned bytes. Staging remains pinned and the store lock is released.
+The ordinary publisher may receive concurrent calls for different blocks on
+the same worker. Each block's next fragment waits for its previous PUT, and
+its flush-window position stays occupied until the sealed tail is published.
 Flush completion waits for the publisher. A terminal error latches the
 writer's flush failure even though the local block is already durable.
 

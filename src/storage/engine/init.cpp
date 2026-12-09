@@ -357,6 +357,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     return absl::Status(absl::StatusCode::kInvalidArgument,
                         "storage worker count exceeds logical storage shards");
   }
+  if (options_.flush_depth_ == 0) [[unlikely]]
+    return absl::InvalidArgumentError("flush-depth must be positive");
   if (options_.defrag_max_active_per_device_ == 0 ||
       options_.defrag_max_active_per_device_ > kDefragReserveBlocksPerDevice) {
     return absl::Status(
@@ -834,6 +836,16 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       total_data_blocks_, foreground_blocks,
       total_data_blocks_ - foreground_blocks);
   direct_io_alignment_ = direct_io_alignment;
+  // P in flight, one append block, plus headroom for Tx, indirect keys and
+  // extents.
+  const auto suggested_buffers = std::uint64_t{options_.flush_depth_} + 4;
+  if (options_.buffers_.storage_write_buffer_count_ < suggested_buffers) {
+    spdlog::warn(
+        "storage-write-buffers-per-worker={} is below the suggested {} "
+        "for flush-depth={}; writers may wait for a write buffer",
+        options_.buffers_.storage_write_buffer_count_, suggested_buffers,
+        options_.flush_depth_);
+  }
   if (options_.flush_size_bytes_ < direct_io_alignment_ ||
       options_.flush_size_bytes_ > kStorageBlockBytes ||
       (options_.flush_size_bytes_ & (options_.flush_size_bytes_ - 1)) != 0 ||
@@ -2774,7 +2786,9 @@ Task<absl::Status> StorageEngine::Impl::FlushWorkerForShutdown(
              store->archive_marker_deletes_.empty() &&
              active_extent_reclaims_.load(std::memory_order_acquire) == 0 &&
              active_settlements_.load(std::memory_order_acquire) == 0;
-      failed = store->write_failed_ || RuntimeFailureLatched();
+      // A sibling flush can still own a staging buffer after one fails.
+      failed = !store->flush_running_ &&
+               (store->write_failed_ || RuntimeFailureLatched());
     }
     if (failed) {
       co_return absl::Status(

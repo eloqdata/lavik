@@ -93,6 +93,9 @@ struct StorageEngineOptions {
   // Also bounds each awaited record-block read during defrag and transaction
   // cleaning. Startup validates power-of-two direct-I/O alignment.
   std::size_t flush_size_bytes_ = 128 * 1024;
+  // Maximum concurrent record, transaction and indirect-key flushes per
+  // worker. One additional ordinary block can accept appends during rollover.
+  unsigned flush_depth_ = 1;
   // Bounded, per-worker staging memory for commands waiting to enter the
   // shared in-memory replication backlog.
   std::size_t replication_publish_queue_bytes_ = 16ULL * 1024 * 1024;
@@ -120,8 +123,9 @@ struct StorageEngineOptions {
   bool defrag_paused_ = false;
   RegisteredBufferPoolOptions buffers_{};
   // Optional ordinary-block mirror, invoked after both local syncs and before
-  // flush completion. Calls are serialized per worker, with no store lock
-  // held. Owners select the source allocation and provide worker-local state.
+  // flush completion, with the store lock released. Fragments of a block
+  // arrive in order. When flush_depth_ exceeds one, callbacks for
+  // different ordinary blocks can overlap on their owner worker.
   // A terminal error latches the writer's existing flush failure.
   std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>
       record_block_flush_;

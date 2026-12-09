@@ -2457,7 +2457,7 @@ int RunServer(ServerOptions options) {
       "background_warrant_percent={} "
       "spdk_max_completions_per_poll={} spdk_foreground_pre_poll_us={} "
       "registered_buffer_bytes={} per worker "
-      "storage_write_buffers={} "
+      "storage_write_buffers={} flush_depth={} "
       "storage_read_buffer_bytes={} "
       "record_crc={} "
       "replication_publish_queue_bytes={} per worker max_memory={} "
@@ -2476,9 +2476,9 @@ int RunServer(ServerOptions options) {
       options.background_warrant_percent_,
       options.spdk_max_completions_per_poll_,
       options.spdk_foreground_pre_poll_us_, options.registered_buffer_bytes_,
-      options.storage_write_buffer_count_, options.storage_read_buffer_bytes_,
-      options.record_crc_, options.replication_publish_queue_bytes_,
-      options.max_memory_bytes_,
+      options.storage_write_buffer_count_, options.flush_depth_,
+      options.storage_read_buffer_bytes_, options.record_crc_,
+      options.replication_publish_queue_bytes_, options.max_memory_bytes_,
       FormatClientBufferLimit(options.maxmemory_clients_),
       FormatClientBufferLimit(options.resp_buffer_cache_limit_),
       options.client_query_buffer_limit_bytes_, options.flush_max_ms_,
@@ -2559,6 +2559,7 @@ int RunServer(ServerOptions options) {
   storage_options.record_crc_ = options.record_crc_;
   storage_options.shutdown_checkpoint_ = options.shutdown_checkpoint_;
   storage_options.flush_max_ms_ = options.flush_max_ms_;
+  storage_options.flush_depth_ = options.flush_depth_;
   storage_options.flush_size_bytes_ = options.flush_size_bytes_;
   storage_options.replication_publish_queue_bytes_ =
       options.replication_publish_queue_bytes_;
