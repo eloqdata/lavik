@@ -3261,6 +3261,17 @@ acquire_active_stream:
       state->in_memory_ = true;
       continue;
     }
+    if (append_block_kind == BlockKind::kRecords &&
+        !RecordFlushWindowHasRoom(store)) {
+      // The current block was free to fill while its i-P predecessor flushed.
+      // Once full, retain its allocation gate while waiting for that sealed
+      // predecessor; the flusher needs only the store-state lock.
+      store.store_state_mutex_.Unlock(*store.worker_);
+      co_await LatencyWaitAwaiter(store.durability_progress_.Wait(),
+                                  LatencyResource::kDurability);
+      co_await store.store_state_mutex_.Lock();
+      continue;
+    }
     if (active_stream().has_value()) {
       RequestFlush(store, active_stream()->block_id_);
       // Keep a transaction tail appendable until a successor allocation
@@ -3284,8 +3295,8 @@ acquire_active_stream:
     }
     // Recheck after allocation released the store lock: a maintenance path
     // may have installed a successor, or another writer consumed the tail.
-    if (active_stream().has_value() &&
-        active_stream()->committed_bytes_ + append_bytes <= append_limit) {
+    if (fits() || (append_block_kind == BlockKind::kRecords &&
+                   !RecordFlushWindowHasRoom(store))) {
       absl::Status returned = co_await return_reserved(*allocated);
       if (!returned.ok()) co_return returned;
       continue;
@@ -3346,6 +3357,7 @@ acquire_active_stream:
       // into the slot it is about to write. Encoding it here, or on every
       // append, would race the flush that is reading the same page.
       if (!transaction_append && !request.indirect_key_record_) {
+        store.record_flush_window_.push_back(*allocated);
         // Replenish immediately after installation. All later records use the
         // active block without testing an occupancy threshold; rollover either
         // consumes this successor or waits behind its stateful allocation

@@ -2401,13 +2401,20 @@ class StorageEngine::Impl {
     // recheck their block/epoch/byte boundary under store_state_mutex_.
     AsyncNotification durability_progress_;
     std::deque<std::uint64_t> flush_queue_;
+    // Ordinary allocations in append order, including the current block.
+    // Durable sealed prefixes leave on rollover. Keeping allocation epochs
+    // here makes physical slot reuse harmless without growing BlockState.
+    RingBuffer<ReservedBlock> record_flush_window_;
     // The front includes the in-flight DELETE. A single task drains the queue.
     std::deque<std::uint64_t> archive_marker_deletes_;
     AsyncNotification archive_marker_deleted_;
     std::deque<std::uint64_t> defrag_queue_;
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
-    bool flush_running_ = false;
+    unsigned flush_running_ = 0;
+    // An ordinary snapshot occupies one position. A transaction or indirect
+    // key snapshot occupies the entire pipeline until publication completes.
+    unsigned occupied_flush_positions_ = 0;
     bool write_failed_ = false;
     bool defrag_running_ = false;
     // Runtime record-block removal precedes the durable allocation bitmap.
@@ -5327,6 +5334,8 @@ class StorageEngine::Impl {
 
   void RequestFlush(WorkerStore& store, std::uint64_t block_id);
 
+  bool RecordFlushWindowHasRoom(WorkerStore& store);
+  void StartPendingFlush(WorkerStore& store);
   Task<absl::Status> FlushPendingBlocks(WorkerStore* store);
   void QueueArchiveMarkerDelete(WorkerStore& store, std::uint64_t block_id);
   Task<absl::Status> DeleteArchiveMarkers(WorkerStore& store);

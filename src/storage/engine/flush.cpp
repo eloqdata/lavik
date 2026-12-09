@@ -177,6 +177,25 @@ Task<absl::Status> StorageEngine::Impl::PeriodicFlush(WorkerStore* store) {
   co_return absl::OkStatus();
 }
 
+bool StorageEngine::Impl::RecordFlushWindowHasRoom(WorkerStore& store) {
+  auto& window = store.record_flush_window_;
+  while (!window.empty()) {
+    const auto& oldest = window.front();
+    const auto* state = FindBlockState(store, oldest.block_id_);
+    if (state && state->allocation_epoch_ == oldest.allocation_epoch_) {
+      // An active block can become dirty again after a partial flush or
+      // after returning its write buffer. Only sealed blocks may leave.
+      if (store.active_block_ &&
+          store.active_block_->block_id_ == oldest.block_id_)
+        break;
+      const auto* slot = StagingFor(store, *state);
+      if (slot && slot->durable_bytes_ < state->committed_bytes_) break;
+    }
+    window.pop_front();
+  }
+  return window.size() <= options_.flush_pipeline_count_;
+}
+
 void StorageEngine::Impl::RequestFlush(WorkerStore& store,
                                        std::uint64_t block_id) {
   BlockState* state = FindBlockState(store, block_id);
@@ -189,10 +208,16 @@ void StorageEngine::Impl::RequestFlush(WorkerStore& store,
   }
   state->flush_queued_ = true;
   store.flush_queue_.push_back(block_id);
-  if (store.flush_running_) {
+  StartPendingFlush(store);
+}
+
+void StorageEngine::Impl::StartPendingFlush(WorkerStore& store) {
+  if (store.flush_running_ >= options_.flush_pipeline_count_ ||
+      store.occupied_flush_positions_ == options_.flush_pipeline_count_ ||
+      store.flush_queue_.empty() || store.write_failed_ ||
+      RuntimeFailureLatched())
     return;
-  }
-  store.flush_running_ = true;
+  ++store.flush_running_;
   active_flushes_.fetch_add(1, std::memory_order_acq_rel);
   store.worker_->Spawn(FlushPendingBlocks(&store));
 }
@@ -210,7 +235,14 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
   // runtime teardown can destroy waiter frames before the flusher frame.
   // At that point no coroutine may be scheduled again. Ordinary completion,
   // failure and cancellation all wake while the worker is still executing.
-  const auto finish = [store](absl::Status status) {
+  unsigned held_positions = 0;
+  const auto release_positions = [&] {
+    store->occupied_flush_positions_ -= held_positions;
+    held_positions = 0;
+  };
+  const auto finish = [&](absl::Status status) {
+    release_positions();
+    --store->flush_running_;
     store->durability_progress_.NotifyAll(*store->worker_);
     return status;
   };
@@ -241,14 +273,34 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_await store->store_state_mutex_.Lock();
       UnlockGuard guard(&store->store_state_mutex_, store->worker_);
 
-      if (store->flush_queue_.empty()) {
-        store->flush_running_ = false;
+      release_positions();
+      if (store->flush_queue_.empty() || store->write_failed_ ||
+          RuntimeFailureLatched()) {
         co_return finish(absl::OkStatus());
       }
 
       const std::uint64_t block_id = store->flush_queue_.front();
-      store->flush_queue_.pop_front();
       BlockState* state = FindBlockState(*store, block_id);
+      const unsigned positions = state && state->kind_ != BlockKind::kRecords
+                                     ? options_.flush_pipeline_count_
+                                     : 1;
+      if (positions >
+          options_.flush_pipeline_count_ - store->occupied_flush_positions_)
+        co_return finish(absl::OkStatus());
+      // At most P sealed blocks plus the append block have been admitted.
+      // Only the newest can be P positions ahead of an unfinished block.
+      // Its predecessor is already flushing or ahead of it in the queue;
+      // a partial predecessor snapshot requeues its sealed tail at the front.
+      const auto& window = store->record_flush_window_;
+      if (window.size() > options_.flush_pipeline_count_ &&
+          window[window.size() - 1].block_id_ == block_id &&
+          !RecordFlushWindowHasRoom(*store)) {
+        co_return finish(absl::OkStatus());
+      }
+      held_positions = positions;
+      store->occupied_flush_positions_ += positions;
+      store->flush_queue_.pop_front();
+      if (options_.flush_pipeline_count_ > 1) StartPendingFlush(*store);
       if (state == nullptr) {
         continue;
       }
@@ -276,7 +328,6 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
           staging_state.durable_bytes_ > state->committed_bytes_) {
         state->flush_queued_ = false;
         LatchRuntimeFailure(*store);
-        store->flush_running_ = false;
         co_return finish(
             absl::InternalError("invalid pending flush staging buffer"));
       }
@@ -396,32 +447,21 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
             ? kBlockHeaderSlotBytes * (1 - pending->slot_)
             : pending->durable_bytes_;
     const std::size_t write_bytes = pending->committed_bytes_;
-    if (staging.data_ == nullptr || staging.size_ < write_bytes) {
-      co_await store->store_state_mutex_.Lock();
-      UnlockGuard guard(&store->store_state_mutex_, store->worker_);
-      BlockState* state = FindBlockState(*store, pending->block_id_);
-      if (state != nullptr) {
-        state->flush_in_progress_ = false;
-        state->flush_queued_ = false;
-      }
-      LatchRuntimeFailure(*store);
-      store->flush_running_ = false;
-      co_return finish(
-          absl::InternalError("invalid pending flush staging buffer"));
-    }
-
     auto fail_flush = [&](absl::Status status) -> Task<absl::Status> {
       co_await store->store_state_mutex_.Lock();
       UnlockGuard guard(&store->store_state_mutex_, store->worker_);
       BlockState* state = FindBlockState(*store, pending->block_id_);
-      if (state != nullptr) {
+      if (state && state->allocation_epoch_ == pending->allocation_epoch_) {
         state->flush_in_progress_ = false;
         state->flush_queued_ = false;
       }
       LatchRuntimeFailure(*store);
-      store->flush_running_ = false;
       co_return finish(status);
     };
+
+    if (staging.data_ == nullptr || staging.size_ < write_bytes)
+      co_return co_await fail_flush(
+          absl::InternalError("invalid pending flush staging buffer"));
 
     if (pending->open_archive_marker_) {
       auto marked = co_await options_.archive_->MarkBlock(pending->block_id_);
@@ -501,16 +541,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     co_await store->store_state_mutex_.Lock();
     UnlockGuard write_guard(&store->store_state_mutex_, store->worker_);
     BlockState* state = FindBlockState(*store, pending->block_id_);
-    if (state == nullptr) {
-      store->flush_running_ = false;
-      co_return finish(absl::OkStatus());
-    }
-    if (!state->allocated_ || state->flush_in_progress_ == false ||
-        state->allocation_epoch_ != pending->allocation_epoch_) {
-      state->flush_in_progress_ = false;
-      state->flush_queued_ = false;
-      store->flush_running_ = false;
-      co_return finish(absl::OkStatus());
+    if (!state || state->allocation_epoch_ != pending->allocation_epoch_ ||
+        !state->flush_in_progress_) {
+      continue;
     }
 
     // Every staged record in this snapshot is durable now (data pages and
@@ -629,9 +662,8 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     if ((!IsActiveBlock(*store, pending->block_id_) || yielding) &&
         state->committed_bytes_ > pending->committed_bytes_) {
       // This tail contains records appended while the older snapshot was in
-      // flight. It necessarily precedes every block already queued by that
-      // append stream, so reinsert it at the front. Pushing it to the back can
-      // make a later root durable before the COW child records it references.
+      // flight. Finish a sealed predecessor before queued work that may be
+      // waiting for its position in the window or for an exclusive flush.
       state->flush_queued_ = true;
       store->flush_queue_.push_front(pending->block_id_);
       continue;
@@ -643,7 +675,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       // Appends during this snapshot could only coalesce their RequestFlush
       // calls. Recheck the remaining prefix now so a threshold-sized tail does
       // not wait for another append or the age timer. Active streams rejoin
-      // the queue at its tail; sealed COW tails retain the ordering above.
+      // the queue at its tail so unrelated work can make progress.
       if (state->committed_bytes_ - pending->committed_bytes_ >=
           options_.flush_size_bytes_) {
         RequestFlush(*store, pending->block_id_);

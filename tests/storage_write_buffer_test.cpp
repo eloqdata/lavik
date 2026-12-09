@@ -91,6 +91,7 @@ class WriteBufferTestPeer {
     kStartupCatalog,
     kResumeActiveStreams,
     kRetirementSnapshots,
+    kRecordFlushWindow,
     kTombStagingSweep,
     kTombStagingRebind,
     kTombStagingYield,
@@ -409,6 +410,82 @@ class WriteBufferTestPeer {
         store.flush_running_ || !store.flush_queue_.empty() ||
         impl.active_flushes_.load(std::memory_order_acquire) != 0)
       co_return absl::InternalError("frame teardown scheduled a storage flush");
+    co_return absl::OkStatus();
+  }
+
+  static Task<absl::Status> RunRecordFlushWindow(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    auto& worker = *store.worker_;
+    struct Probe {
+      std::optional<std::uint64_t> first;
+      AsyncNotification release;
+      std::vector<std::uint64_t> published;
+    };
+    auto probe = std::make_shared<Probe>();
+    impl.options_.record_block_flush_ =
+        [probe](RecordBlockFlush part) -> Task<absl::Status> {
+      if (!probe->first) {
+        probe->first = part.source_block_id_;
+        co_await probe->release.Wait();
+      }
+      probe->published.push_back(part.source_block_id_);
+      co_return absl::OkStatus();
+    };
+    const auto wait_until = [&](auto ready) -> Task<bool> {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!ready() && std::chrono::steady_clock::now() < deadline)
+        co_await bycorf::Yield(worker);
+      co_return ready();
+    };
+    auto first = co_await storage.Set(0, "A", "prefix");
+    if (!first.ok()) co_return first.status();
+    const auto a = store.active_block_->block_id_;
+    impl.RequestFlush(store, a);
+    if (!(co_await wait_until([&] { return probe->first.has_value(); })))
+      co_return absl::DeadlineExceededError("first publish did not start");
+    auto tail = co_await storage.Set(0, "A", "tail");
+    if (!tail.ok()) co_return tail.status();
+    impl.SealAppendStream(store, store.active_block_);
+    for (auto key : {"B", "C", "D"}) {
+      auto wrote = co_await storage.Set(0, key, "value");
+      if (!wrote.ok()) co_return wrote.status();
+      impl.SealAppendStream(store, store.active_block_);
+    }
+    // With A held, B and C can finish. D has accepted a write but shares
+    // A's ring position, even though the pool has spare physical buffers.
+    if (!(co_await wait_until([&] {
+          return probe->published.size() >= 2 && store.flush_running_ == 1;
+        })))
+      co_return absl::DeadlineExceededError(
+          "B and C did not finish independently");
+    EXPECT_EQ(probe->published.size(), 2u);
+    EXPECT_TRUE(store.buffers_.available_write_buffers() > 0);
+    EXPECT_EQ(store.flush_queue_.size(), 1u);
+    auto fifth = storage.Set(0, "E", "value");
+    auto handle = std::move(fifth).ReleaseHandle();
+    fifth = decltype(fifth)(handle);
+    handle.resume();
+    EXPECT_FALSE(fifth.done());
+    EXPECT_FALSE(store.active_block_.has_value());
+
+    probe->release.NotifyAll(worker);
+    if (!(co_await wait_until([&] { return fifth.done(); })))
+      co_return absl::DeadlineExceededError("E did not resume after A");
+    auto result = std::move(fifth).TakeResult();
+    if (!result.ok()) co_return result.status();
+    if (!(co_await wait_until([&] { return store.flush_running_ == 0; })))
+      co_return absl::DeadlineExceededError("sealed blocks did not drain");
+    // A's paused prefix and its sealed tail must both publish before D.
+    EXPECT_EQ(std::count(probe->published.begin(), probe->published.end(), a),
+              2);
+    EXPECT_EQ(probe->published.size(), 5u);
+    if (probe->published.size() == 5) {
+      EXPECT_EQ(probe->published[2], a);
+      EXPECT_EQ(probe->published[3], a);
+      EXPECT_NE(probe->published[4], a);
+    }
     co_return absl::OkStatus();
   }
 
@@ -1228,6 +1305,8 @@ class WriteBufferTestPeer {
       co_return co_await RunGroupedRead(storage, scenario);
     if (scenario == Scenario::kResumeActiveStreams)
       co_return co_await RunResumeActiveStreams(storage);
+    if (scenario == Scenario::kRecordFlushWindow)
+      co_return co_await RunRecordFlushWindow(storage);
     if (scenario == Scenario::kRetirementSnapshots)
       co_return co_await RunRetirementSnapshots(storage);
     if (scenario == Scenario::kTombStagingSweep ||
@@ -1509,7 +1588,13 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
   options.tomb_raider_interval_ms_ = 0;
   options.tx_cleaner_cooldown_ms_ = 0;
   options.buffers_.storage_write_buffer_count_ = 2;
-  if (scenario == WriteBufferTestPeer::Scenario::kShutdownProgress ||
+  if (scenario == WriteBufferTestPeer::Scenario::kRecordFlushWindow) {
+    options.flush_pipeline_count_ = 3;
+    options.buffers_.storage_write_buffer_count_ = 6;
+    options.defrag_paused_ = true;
+  }
+  if (scenario == WriteBufferTestPeer::Scenario::kRecordFlushWindow ||
+      scenario == WriteBufferTestPeer::Scenario::kShutdownProgress ||
       scenario == WriteBufferTestPeer::Scenario::kStoppedFrame ||
       scenario == WriteBufferTestPeer::Scenario::kResumeActiveStreams ||
       scenario == WriteBufferTestPeer::Scenario::kRetirementSnapshots ||
@@ -1603,6 +1688,10 @@ TEST(StorageGroupedReadTest, RangeLockWaitRevalidatesChangedCoverage) {
 
 TEST(StorageWriteBufferResumeTest, ThreeStreamsReuseTwoBuffersWithoutSealing) {
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kResumeActiveStreams);
+}
+
+TEST(StorageWriteBufferResumeTest, RolloverWaitsForTheExactPredecessorsTail) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecordFlushWindow);
 }
 
 TEST(StorageWriteBufferResumeTest, RetirementsFollowTheirOwnFlushSnapshot) {

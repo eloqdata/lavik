@@ -263,6 +263,10 @@ int main(int argc, char** argv) {
                  "Registered storage buffer budget in MiB per worker")
       ->capture_default_str()
       ->check(CLI::PositiveNumber);
+  app.add_option("--flush-pipeline", options.flush_pipeline_count_,
+                 "Maximum concurrent ordinary-block flushes per worker")
+      ->capture_default_str()
+      ->check(CLI::Range(1u, std::numeric_limits<unsigned>::max()));
   app.add_option("--storage-write-buffers-per-worker",
                  options.storage_write_buffer_count_,
                  "Registered storage write buffers per worker (at least 2)")

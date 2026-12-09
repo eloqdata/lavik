@@ -995,6 +995,14 @@ page is never modified again. Appends can accumulate beyond that immutable
 snapshot while its I/O is in flight. Submission sizes follow the available
 snapshot data within a bounded I/O size, independently of the trigger threshold.
 
+Each worker appends ordinary records to one block at a time. Its flush window
+tracks allocations in append order. At depth P, up to P ordinary blocks may
+flush concurrently while a successor accepts appends. Before block i can flush
+or roll over again, block i−P must be sealed and fully durable, including any
+tail appended during an earlier snapshot. Snapshots of one allocation publish
+in order. Transaction and indirect-key snapshots run exclusively in the
+worker's flush queue.
+
 The durable order is:
 
 ```text
@@ -1030,8 +1038,8 @@ The first flush durably clears the header slot not selected for the new
 allocation before committing the selected slot. Later header writes alternate
 slots. A dirty tail appended while a snapshot is in flight is requeued when it
 reaches the trigger threshold, without waiting for the periodic timer. A sealed
-or yielding stream's remaining tail is requeued at the front regardless of size,
-preserving append and copy-on-write child-before-root ordering.
+or yielding stream's remaining tail is requeued at the front regardless of size
+so an older allocation can release its position in the window.
 
 An ordinary successful command is therefore not necessarily crash-durable at
 reply time. `StorageDurabilityStats` reports dirty staging bytes, pending
