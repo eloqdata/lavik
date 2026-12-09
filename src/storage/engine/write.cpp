@@ -1770,18 +1770,20 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
       (shutdown_flush_requested_.load(std::memory_order_acquire) ||
        store.worker_->stop_requested()))
     co_return absl::UnavailableError("storage is shutting down");
-  if (!allocated.ok() && !for_defrag && store.standby_block_ &&
+  if (!allocated.ok() && !for_defrag &&
       allocated.status().GetPayload(kDiskSpaceExhaustionTypeUrl).has_value()) {
-    // The ordinary successor is still unwritten foreground capacity. Keeping
-    // it private to that stream can strand a full transaction tail after
-    // expiration, even though this worker already owns a usable block.
-    // Transfer it under store state; no new allocation or reserve is needed.
-    allocated = *store.standby_block_;
-    store.standby_block_.reset();
-    LAVIK_FAULT_INJECT(
-        if (LAVIK_FAULT_MATCHES("LAVIK_TRACE_STANDBY_BLOCKS", "1"))
-            spdlog::info("foreground fallback consumed standby block {}",
-                         allocated->block_id_););
+    // An unused successor is foreground capacity. Any foreground stream on
+    // this worker can take one under the store lock before reporting FULL.
+    for (auto& lane : store.record_lanes_) {
+      if (!lane.standby_block_) continue;
+      allocated = *lane.standby_block_;
+      lane.standby_block_.reset();
+      LAVIK_FAULT_INJECT(
+          if (LAVIK_FAULT_MATCHES("LAVIK_TRACE_STANDBY_BLOCKS", "1"))
+              spdlog::info("foreground fallback consumed standby block {}",
+                           allocated->block_id_););
+      break;
+    }
   }
   co_return allocated;
 }
@@ -1804,46 +1806,38 @@ Task<absl::Status> StorageEngine::Impl::ReturnReservedBlock(
       });
 }
 
-void StorageEngine::Impl::EnsureStandbyBlock(WorkerStore& store) {
-  if (!store.record_lanes_[0].block_.has_value() ||
-      store.standby_block_.has_value() || store.standby_prefetch_pending_ ||
-      store.standby_prefetch_for_block_ ==
-          store.record_lanes_[0].block_->block_id_ ||
-      store.write_failed_ || RuntimeFailureLatched() ||
+void StorageEngine::Impl::EnsureStandbyBlock(WorkerStore& store,
+                                             WorkerStore::RecordLane& lane) {
+  if (lane.standby_block_ || store.write_failed_ || RuntimeFailureLatched() ||
       shutdown_flush_requested_.load(std::memory_order_acquire)) {
     return;
   }
-  const std::uint64_t source_block_id =
-      store.record_lanes_[0].block_->block_id_;
-  const std::uint64_t source_epoch =
-      store.record_lanes_[0].block_->allocation_epoch_;
-  store.standby_prefetch_for_block_ = source_block_id;
-  store.standby_prefetch_pending_ = true;
-  store.worker_->Spawn(
-      PrefetchStandbyBlock(&store, source_block_id, source_epoch));
+  ++store.pending_standby_prefetches_;
+  store.worker_->Spawn(PrefetchStandbyBlock(
+      &store, lane, lane.block_->block_id_, lane.block_->allocation_epoch_));
 }
 
 Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
-    WorkerStore* store, std::uint64_t source_block_id,
-    std::uint64_t source_epoch) {
+    WorkerStore* store, WorkerStore::RecordLane& lane,
+    std::uint64_t source_block_id, std::uint64_t source_epoch) {
   // The same stateful gate used by rollover is the completion handshake: a
   // writer that reaches the end of the active block waits behind this task,
   // then observes either the published standby or a normal inline retry.
   // There is no edge-triggered notification that can fire before it waits.
-  co_await store->record_lanes_[0].allocation_mutex_.Lock();
-  UnlockGuard allocation_unlock(&store->record_lanes_[0].allocation_mutex_,
-                                store->worker_);
+  co_await lane.allocation_mutex_.Lock();
+  UnlockGuard allocation_unlock(&lane.allocation_mutex_, store->worker_);
 
+  // Maintenance can replace the active block without taking the lane gate.
+  // Recheck its incarnation under the store lock across allocator I/O.
+  const auto still_needed = [&] {
+    return lane.block_ && lane.block_->block_id_ == source_block_id &&
+           lane.block_->allocation_epoch_ == source_epoch &&
+           !lane.standby_block_ && !store->write_failed_ &&
+           !RuntimeFailureLatched() &&
+           !shutdown_flush_requested_.load(std::memory_order_acquire);
+  };
   co_await store->store_state_mutex_.Lock();
-  const bool should_allocate =
-      store->standby_prefetch_pending_ &&
-      store->standby_prefetch_for_block_ == source_block_id &&
-      !store->standby_block_.has_value() &&
-      store->record_lanes_[0].block_.has_value() &&
-      store->record_lanes_[0].block_->block_id_ == source_block_id &&
-      store->record_lanes_[0].block_->allocation_epoch_ == source_epoch &&
-      !store->write_failed_ && !RuntimeFailureLatched() &&
-      !shutdown_flush_requested_.load(std::memory_order_acquire);
+  const bool should_allocate = still_needed();
   store->store_state_mutex_.Unlock(*store->worker_);
 
   absl::StatusOr<ReservedBlock> allocated{
@@ -1851,7 +1845,9 @@ Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
   if (should_allocate) {
     absl::Status pause_status = absl::OkStatus();
     LAVIK_FAULT_INJECT({
-      if (std::getenv("LAVIK_STANDBY_PREFETCH_PAUSE_FILE")) {
+      // Hold only the first lane so tests can exercise peer rollovers.
+      if (&lane == &store->record_lanes_.front() &&
+          std::getenv("LAVIK_STANDBY_PREFETCH_PAUSE_FILE")) {
         pause_status = co_await fault_injection::PauseWhileFileExists(
             "LAVIK_STANDBY_PREFETCH_PAUSE_FILE");
       }
@@ -1885,18 +1881,9 @@ Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
   }
 
   co_await store->store_state_mutex_.Lock();
-  const bool publish =
-      allocated.ok() && store->standby_prefetch_pending_ &&
-      store->standby_prefetch_for_block_ == source_block_id &&
-      !store->standby_block_.has_value() &&
-      store->record_lanes_[0].block_.has_value() &&
-      store->record_lanes_[0].block_->block_id_ == source_block_id &&
-      store->record_lanes_[0].block_->allocation_epoch_ == source_epoch &&
-      !store->write_failed_ && !RuntimeFailureLatched() &&
-      !shutdown_flush_requested_.load(std::memory_order_acquire);
-  if (publish) {
-    store->standby_block_ = *allocated;
-    store->standby_prefetch_pending_ = false;
+  if (allocated.ok() && still_needed()) {
+    lane.standby_block_ = *allocated;
+    --store->pending_standby_prefetches_;
     LAVIK_FAULT_INJECT(
         if (LAVIK_FAULT_MATCHES("LAVIK_TRACE_STANDBY_BLOCKS", "1"))
             spdlog::info("standby prefetch published block {}",
@@ -1906,13 +1893,12 @@ Task<absl::Status> StorageEngine::Impl::PrefetchStandbyBlock(
   }
   store->store_state_mutex_.Unlock(*store->worker_);
 
-  // Keep pending true until a stale reservation is back in the device pool.
-  // Shutdown polls this bit before destroying WorkerStore and allocator state.
+  // Shutdown must wait until a stale reservation is back in the device pool.
   if (allocated.ok()) {
     (void)co_await ReturnReservedBlock(*allocated);
   }
   co_await store->store_state_mutex_.Lock();
-  store->standby_prefetch_pending_ = false;
+  --store->pending_standby_prefetches_;
   store->store_state_mutex_.Unlock(*store->worker_);
   co_return absl::OkStatus();
 }
@@ -3286,10 +3272,11 @@ acquire_active_stream:
     }
     absl::StatusOr<ReservedBlock> allocated{
         absl::UnavailableError("no standby block is available")};
-    if (lane == 0 && !transaction_append && !request.indirect_key_record_ &&
-        store.standby_block_.has_value()) {
-      allocated = *store.standby_block_;
-      store.standby_block_.reset();
+    auto& record_lane = store.record_lanes_[lane];
+    if (append_block_kind == BlockKind::kRecords &&
+        record_lane.standby_block_) {
+      allocated = *record_lane.standby_block_;
+      record_lane.standby_block_.reset();
     } else {
       allocated = co_await AcquireWriteBlock(
           store, request.for_defrag_, request.unlock_writer_while_waiting_);
@@ -3327,9 +3314,6 @@ acquire_active_stream:
           .write_buffer_id_ = 0,
           .kind_ = append_block_kind,
       };
-      if (lane == 0 && !transaction_append && !request.indirect_key_record_) {
-        store.standby_prefetch_for_block_.reset();
-      }
       BlockState& state =
           CreateBlockState(store, block_id, active_stream()->allocation_epoch_);
       state.writer_id_ = writer_id;
@@ -3364,12 +3348,12 @@ acquire_active_stream:
       // The header region stays zero in staging until a flush encodes it
       // into the slot it is about to write. Encoding it here, or on every
       // append, would race the flush that is reading the same page.
-      if (lane == 0 && !transaction_append && !request.indirect_key_record_) {
+      if (append_block_kind == BlockKind::kRecords) {
         // Replenish immediately after installation. All later records use the
         // active block without testing an occupancy threshold; rollover either
         // consumes this successor or waits behind its stateful allocation
         // gate.
-        EnsureStandbyBlock(store);
+        EnsureStandbyBlock(store, record_lane);
       }
     }
   }

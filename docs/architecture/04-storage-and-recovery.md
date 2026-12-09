@@ -102,8 +102,10 @@ append stream by default. With multiple flush pipelines, a worker assigns its
 partitions round-robin to its ordinary append streams. The same
 `--flush-pipeline` setting applies to local and archived storage. Each worker
 creates the smaller of the configured pipeline count and its partition count.
-Its streams share a fixed pool of 8 MiB staging buffers. A worker also owns the
-`BlockState` objects assigned to it, including committed and live byte counts,
+Each active ordinary stream can reserve one successor disk block. All streams
+share a fixed pool of 8 MiB staging buffers, acquired separately from disk
+reservations. A worker also owns the `BlockState` objects assigned to it,
+including committed and live byte counts,
 staging identity, flush state, and defrag state. Runtime owner and allocation
 epoch form immutable identity after publication. A shared atomic pin word
 protects physical lifetime and closes admission to connection-worker reads

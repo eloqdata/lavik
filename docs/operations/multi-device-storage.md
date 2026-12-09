@@ -179,9 +179,10 @@ still run in queue order across the worker's streams.
 All streams share the worker's write-buffer pool. To try three pipelines
 with eight buffers per worker, set `--flush-pipeline=3`,
 `--storage-write-buffers-per-worker=8`, and
-`--registered-buffer-mb-per-worker=96` to leave room for reads. The first
-ordinary stream can prefetch one standby block ID. Other ordinary streams
-and the transaction stream allocate on demand.
+`--registered-buffer-mb-per-worker=96` to leave room for reads. The default is four write
+buffers per worker and the minimum is two, shared across all streams. Each
+ordinary stream can reserve one standby disk block without consuming a write
+buffer. Transaction and indirect-key streams allocate on demand.
 
 - Every device protects its last eight allocatable blocks for defrag. Device
   weight is its remaining foreground data-block count after that reserve.
@@ -204,13 +205,11 @@ namespaces on one controller share a worker's qpair. Startup logs show
 `home-workers` and `qpair-workers` separately. If a controller has fewer qpairs
 than workers, connection-worker GET falls back when its worker lacks access.
 
-The standby request starts immediately after the first ordinary stream installs
-an active block, and starts again after rollover consumes that standby. Appends do
-not calculate an occupancy threshold. The request uses the same stateful
-allocation gate as rollover: if rollover catches the prefetch, it waits for the
-task and then consumes the published ID, without relying on an edge-triggered
-notification. An unused reservation is returned after failure or during
-shutdown. No 8 MiB staging buffer is attached until the ID becomes active.
+Each ordinary stream requests a standby disk block when it installs an active
+block. Rollover and prefetch use the same lane allocation gate. If rollover
+catches an in-flight prefetch, it waits and then uses the published successor.
+A foreground allocation that runs out of disk space can take an unused standby
+from another lane on the worker. Shutdown returns unused reservations.
 
 If no standby is available, rollover allocates inline from the chosen device's
 ready pool. When that pool falls within 32 blocks of the defrag reserve, the

@@ -1157,6 +1157,21 @@ TEST_F(TxCleanerPipelineTestPeer, StorageFailureStopsRetryAndRejectsWrite) {
   EXPECT_EQ(rounds_, completed_rounds);
 }
 
+TEST_F(TxCleanerPipelineTestPeer, FullWriterConsumesAnotherLanesStandby) {
+  PrepareFullDevice();
+  auto& peer = Store(0).record_lanes_.emplace_back();
+  peer.standby_block_ = ReservedBlock{.block_id_ = 9, .allocation_epoch_ = 17};
+
+  StartCapacity(0);
+
+  ASSERT_TRUE(CapacityDone(0));
+  const auto allocated = CapacityResult(0);
+  ASSERT_TRUE(allocated.ok()) << allocated.status();
+  EXPECT_EQ(allocated->block_id_, 9u);
+  EXPECT_EQ(allocated->allocation_epoch_, 17u);
+  EXPECT_FALSE(peer.standby_block_.has_value());
+}
+
 TEST_F(TxCleanerPipelineTestPeer, FullDoesNotWaitForMerelyScheduledCleaner) {
   PrepareFullDevice();
   AddLiveBacklog();

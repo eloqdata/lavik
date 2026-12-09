@@ -2259,6 +2259,9 @@ class StorageEngine::Impl {
     RedisExportDiskBacklog redis_export_disk_backlog_;
     struct RecordLane {
       std::optional<ActiveBlock> block_;
+      // Reserved on disk. The successor takes a shared write buffer at
+      // rollover.
+      std::optional<ReservedBlock> standby_block_;
       // Rollover releases the store lock during allocation. Only one writer
       // can install the successor for this lane.
       AsyncMutex allocation_mutex_;
@@ -2284,13 +2287,9 @@ class StorageEngine::Impl {
         indirect_key_records_;
     std::unique_ptr<std::deque<IndirectKeyId>> indirect_key_gc_queue_;
     bool indirect_key_cleaner_running_ = false;
-    // The first ordinary stream prefetches only an ID; its 8 MiB staging buffer
-    // is still acquired at rollover. The pending bit covers the complete task,
-    // including returning a stale reservation, so shutdown can wait for the
-    // detached coroutine before worker state is destroyed.
-    std::optional<ReservedBlock> standby_block_;
-    std::optional<std::uint64_t> standby_prefetch_for_block_;
-    bool standby_prefetch_pending_ = false;
+    // Shutdown joins detached prefetches, including stale reservations still
+    // being returned to their device owners.
+    std::size_t pending_standby_prefetches_ = 0;
     // One Tx append stream per worker. Transaction leases stay with the
     // receipts and block records, so sealing this stream never ends a writer.
     std::optional<ActiveBlock> active_tx_block_;
@@ -4871,9 +4870,10 @@ class StorageEngine::Impl {
 
   // Called once after publishing each ordinary active block. It maintains one
   // reserved successor without adding an occupancy check to every append.
-  void EnsureStandbyBlock(WorkerStore& store);
+  void EnsureStandbyBlock(WorkerStore& store, WorkerStore::RecordLane& lane);
 
   Task<absl::Status> PrefetchStandbyBlock(WorkerStore* store,
+                                          WorkerStore::RecordLane& lane,
                                           std::uint64_t source_block_id,
                                           std::uint64_t source_epoch);
 

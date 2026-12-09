@@ -2732,12 +2732,11 @@ Task<absl::Status> StorageEngine::Impl::FlushWorkerForShutdown(
   store->replication_log_.standby_block_.reset();
   store->replication_log_.mutex_.Unlock(*store->worker_);
 
-  // A prefetch task may be off-worker in the device allocator. Its pending bit
-  // remains set until any stale reservation has been returned, so WorkerStore
-  // and the allocator cannot be torn down under that detached coroutine.
+  // A lane can be off-worker reserving a block or returning a stale one.
+  // Join all detached prefetches before tearing down allocator state.
   while (true) {
     co_await store->store_state_mutex_.Lock();
-    const bool prefetch_pending = store->standby_prefetch_pending_;
+    const bool prefetch_pending = store->pending_standby_prefetches_ != 0;
     store->store_state_mutex_.Unlock(*store->worker_);
     if (!prefetch_pending) break;
     absl::Status status = co_await bycorf::SleepFor(
@@ -2761,17 +2760,21 @@ Task<absl::Status> StorageEngine::Impl::FlushWorkerForShutdown(
   co_await store->active_tx_block_allocation_mutex_.Lock();
   UnlockGuard tx_allocation_guard(&store->active_tx_block_allocation_mutex_,
                                   store->worker_);
-  std::optional<ReservedBlock> standby;
+  absl::InlinedVector<ReservedBlock, 1> standby_blocks;
   co_await store->store_state_mutex_.Lock();
   {
     UnlockGuard guard(&store->store_state_mutex_, store->worker_);
-    standby = std::exchange(store->standby_block_, std::nullopt);
+    for (auto& lane : store->record_lanes_) {
+      if (!lane.standby_block_) continue;
+      standby_blocks.push_back(*lane.standby_block_);
+      lane.standby_block_.reset();
+    }
     SealActiveBlocks(*store);
   }
-  if (standby.has_value()) {
-    absl::Status returned = co_await ReturnReservedBlock(*standby);
-    if (!returned.ok()) co_return returned;
-  }
+  absl::Status returned;
+  for (const auto& block : standby_blocks)
+    returned.Update(co_await ReturnReservedBlock(block));
+  if (!returned.ok()) co_return returned;
 
   while (true) {
     co_await store->store_state_mutex_.Lock();

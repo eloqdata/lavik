@@ -136,7 +136,7 @@ class WriteBufferTestPeer {
     auto status = co_await storage.ConfigureDefrag(
         {.action_ = DefragConfigAction::kPause});
     if (!status.ok()) co_return status;
-    while (store.standby_prefetch_pending_)
+    while (store.pending_standby_prefetches_)
       co_await bycorf::Yield(*store.worker_);
     std::vector<std::uint16_t> writes;
     std::uint16_t id = 0;
@@ -267,7 +267,7 @@ class WriteBufferTestPeer {
     auto wrote = co_await storage.Set(0, "recovery-source", "durable-value");
     if (!wrote.ok()) co_return wrote.status();
     impl.SealActiveBlocks(store);
-    while (store.flush_running_ || store.standby_prefetch_pending_)
+    while (store.flush_running_ || store.pending_standby_prefetches_)
       co_await bycorf::Yield(worker);
 
     std::vector<std::uint16_t> writes;
@@ -375,7 +375,7 @@ class WriteBufferTestPeer {
     status = co_await impl.WriteRecordLocked(store, request);
     store.store_state_mutex_.Unlock(worker);
     if (!status.ok()) co_return status;
-    while (store.standby_prefetch_pending_) co_await bycorf::Yield(worker);
+    while (store.pending_standby_prefetches_) co_await bycorf::Yield(worker);
     if (!store.record_lanes_[0].block_ || store.flush_running_)
       co_return absl::InternalError("fixture needs an unflushed active block");
     const auto block_id = store.record_lanes_[0].block_->block_id_;
@@ -1269,11 +1269,23 @@ class WriteBufferTestPeer {
         auto stored = co_await storage.Set(0, key, "value");
         if (!stored.ok()) co_return stored.status();
       }
+      while (store.pending_standby_prefetches_)
+        co_await bycorf::Yield(*store.worker_);
       for (unsigned lane : {0u, 8u, 256u}) {
         if (lane >= store.record_lanes_.size() ||
-            !store.record_lanes_[lane].block_)
-          co_return absl::InternalError("missing local append stream");
+            !store.record_lanes_[lane].block_ ||
+            !store.record_lanes_[lane].standby_block_)
+          co_return absl::InternalError(
+              "missing local stream or standby block");
       }
+      // Force rollover on a nonzero lane. Its own reservation must become
+      // active even though the three streams share only two staging buffers.
+      auto& lane = store.record_lanes_[256];
+      const auto successor = lane.standby_block_->block_id_;
+      storage.impl_->SealAppendStream(store, lane.block_);
+      auto stored = co_await storage.Set(0, "pipeline-77", "successor");
+      if (!stored.ok()) co_return stored.status();
+      EXPECT_EQ(lane.block_->block_id_, successor);
       co_return absl::OkStatus();
     }
     if (scenario == Scenario::kResumeActiveStreams)
@@ -1324,18 +1336,18 @@ class WriteBufferTestPeer {
             &record, &decoded_key))
       co_return absl::InternalError("invalid source record");
     impl.SealActiveBlocks(store);
-    while (store.flush_running_ || store.standby_prefetch_pending_)
+    while (store.flush_running_ || store.pending_standby_prefetches_)
       co_await bycorf::Yield(worker);
 
     // Keep a ready physical allocation, then hold the foreground allocation
     // gate throughout the relocation. A maintenance writer must never join
     // that gate: its owner can itself be waiting for defrag to reclaim space.
-    if (!store.standby_block_) {
+    if (!store.record_lanes_[0].standby_block_) {
       co_await store.store_state_mutex_.Lock();
       auto reserved = co_await impl.AcquireWriteBlock(store, true, true);
       store.store_state_mutex_.Unlock(worker);
       if (!reserved.ok()) co_return reserved.status();
-      store.standby_block_ = *reserved;
+      store.record_lanes_[0].standby_block_ = *reserved;
     }
 
     std::vector<std::uint16_t> held;
@@ -1352,8 +1364,8 @@ class WriteBufferTestPeer {
     if (scenario != Scenario::kNoStaging) {
       wrote = co_await storage.Set(0, "occupy-last-write-slot", "payload");
       if (!wrote.ok()) co_return wrote.status();
-      while (store.standby_prefetch_pending_) co_await bycorf::Yield(worker);
-      if (!store.standby_block_)
+      while (store.pending_standby_prefetches_) co_await bycorf::Yield(worker);
+      if (!store.record_lanes_[0].standby_block_)
         co_return absl::InternalError("fixture has no standby block");
       // Queue real flush I/O, but start relocation before the worker runs it.
       impl.SealActiveBlocks(store);
