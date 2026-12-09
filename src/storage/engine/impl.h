@@ -3288,30 +3288,8 @@ class StorageEngine::Impl {
 
   void PublishCommittedFullSyncEffects(TxShardWrites* shard);
 
-  void NoteTxCommitStarted() noexcept {
-    active_tx_commits_.fetch_add(1, std::memory_order_acq_rel);
-  }
-  void NoteTxCommitFinished() noexcept {
-    active_tx_commits_.fetch_sub(1, std::memory_order_acq_rel);
-  }
-
-  TxCommitBatchTotals TxCommitBatchStats() const noexcept {
-    return TxCommitBatchTotals{
-        .batches_ = tx_commit_batches_.load(std::memory_order_acquire),
-        .transactions_ =
-            tx_commit_batch_transactions_.load(std::memory_order_acquire),
-        .input_fences_ =
-            tx_commit_input_fences_.load(std::memory_order_acquire),
-        .merged_fences_ =
-            tx_commit_merged_fences_.load(std::memory_order_acquire),
-        .queue_depth_ = tx_commit_queue_depth_.load(std::memory_order_acquire),
-        .queue_peak_ = tx_commit_queue_peak_.load(std::memory_order_acquire),
-        .backpressure_waits_ =
-            tx_commit_backpressure_waits_.load(std::memory_order_acquire),
-        .retries_ = tx_commit_retries_.load(std::memory_order_acquire),
-        .queue_high_watermark_ = kTxCommitQueueHighWatermark,
-    };
-  }
+  std::uint64_t ActiveTxCommits() const noexcept;
+  TxCommitBatchTotals TxCommitBatchStats() const;
 
   Task<absl::Status> RollbackTxLocal(std::uint64_t txid,
                                      TxShardWrites* compensation = nullptr,
@@ -5577,16 +5555,19 @@ class StorageEngine::Impl {
   // Cold-path reduction over every scanned record/block. After the recovery
   // barrier it seeds each worker's non-atomic striped LSN sequence.
   std::atomic<std::uint64_t> recovery_max_lsn_{0};
-  // Commit chains spawned but not yet finished; graceful shutdown drains
-  // them before the final flush so acknowledged multi-key writes do not
-  // lose their commit records to the shutdown ordering.
-  std::atomic<std::uint64_t> active_tx_commits_{0};
+  // The queue owner is the sole writer. Keep these observations until engine
+  // destruction so shutdown and diagnostics can read them across worker
+  // teardown.
+  struct alignas(kCacheLineBytes) TxCommitCounters {
+    std::atomic<std::uint64_t> active_{0};
+    std::atomic<std::uint64_t> depth_{0};
+    std::atomic<std::uint64_t> peak_{0};
+  };
+  std::vector<TxCommitCounters> tx_commit_counters_;
   std::atomic<std::uint64_t> tx_commit_batches_{0};
   std::atomic<std::uint64_t> tx_commit_batch_transactions_{0};
   std::atomic<std::uint64_t> tx_commit_input_fences_{0};
   std::atomic<std::uint64_t> tx_commit_merged_fences_{0};
-  std::atomic<std::uint64_t> tx_commit_queue_depth_{0};
-  std::atomic<std::uint64_t> tx_commit_queue_peak_{0};
   std::atomic<std::uint64_t> tx_commit_backpressure_waits_{0};
   std::atomic<std::uint64_t> tx_commit_retries_{0};
   std::atomic<bool> tx_commit_failed_{false};

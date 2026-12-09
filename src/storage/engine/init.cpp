@@ -863,6 +863,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   if (!system_state.ok()) return system_state;
 
   worker_count_ = worker_count;
+  tx_commit_counters_ = std::vector<TxCommitCounters>(worker_count);
   epoch_values_ = InitialEpochValues();
   std::vector<CheckpointRoot> loaded_checkpoint_roots;
   loaded_checkpoint_roots.reserve(devices_.size());
@@ -2436,14 +2437,14 @@ absl::Status StorageEngine::Impl::FlushForShutdown() {
   // still lack durable decisions. A bounded wait fails closed on timeout.
   const auto commit_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (active_tx_commits_.load(std::memory_order_acquire) != 0 &&
+  while (ActiveTxCommits() != 0 &&
          std::chrono::steady_clock::now() < commit_deadline) {
     if (DurabilityFailed())
       return absl::FailedPreconditionError(
           "transaction durability failed during shutdown");
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  if (active_tx_commits_.load(std::memory_order_acquire) != 0) {
+  if (ActiveTxCommits() != 0) {
     return absl::DeadlineExceededError(
         "transaction commits did not drain for shutdown");
   }

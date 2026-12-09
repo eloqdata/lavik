@@ -5238,8 +5238,11 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
             std::to_string(tx_commit_batches.merged_fences_) + "\r\n";
     info += "tx_commit_queue_depth:" +
             std::to_string(tx_commit_batches.queue_depth_) + "\r\n";
-    info += "tx_commit_queue_peak:" +
-            std::to_string(tx_commit_batches.queue_peak_) + "\r\n";
+    for (std::size_t i = 0; i < tx_commit_batches.worker_queue_peaks_.size();
+         ++i) {
+      absl::StrAppend(&info, "tx_commit_queue_peak_worker_", i, ":",
+                      tx_commit_batches.worker_queue_peaks_[i], "\r\n");
+    }
     info += "tx_commit_backpressure_waits:" +
             std::to_string(tx_commit_batches.backpressure_waits_) + "\r\n";
     info += "tx_commit_retries:" + std::to_string(tx_commit_batches.retries_) +

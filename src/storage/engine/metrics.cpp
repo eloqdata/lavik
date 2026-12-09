@@ -61,6 +61,39 @@ Task<std::uint64_t> StorageEngine::Impl::CollectLocalDirtyStagingBytes() const {
   co_return dirty;
 }
 
+std::uint64_t StorageEngine::Impl::ActiveTxCommits() const noexcept {
+  // Shutdown and promotion drain admission first. Once no new receipt can
+  // enter, every owner count decreases monotonically and a zero sum is final.
+  // Online diagnostics may observe different owners at different instants.
+  std::uint64_t pending = 0;
+  for (const auto& counters : tx_commit_counters_)
+    pending += counters.active_.load(std::memory_order_acquire);
+  return pending;
+}
+
+TxCommitBatchTotals StorageEngine::Impl::TxCommitBatchStats() const {
+  TxCommitBatchTotals totals{
+      .batches_ = tx_commit_batches_.load(std::memory_order_acquire),
+      .transactions_ =
+          tx_commit_batch_transactions_.load(std::memory_order_acquire),
+      .input_fences_ = tx_commit_input_fences_.load(std::memory_order_acquire),
+      .merged_fences_ =
+          tx_commit_merged_fences_.load(std::memory_order_acquire),
+      .worker_queue_peaks_ = {},
+      .backpressure_waits_ =
+          tx_commit_backpressure_waits_.load(std::memory_order_acquire),
+      .retries_ = tx_commit_retries_.load(std::memory_order_acquire),
+      .queue_high_watermark_ = kTxCommitQueueHighWatermark,
+  };
+  totals.worker_queue_peaks_.reserve(tx_commit_counters_.size());
+  for (const auto& counters : tx_commit_counters_) {
+    totals.queue_depth_ += counters.depth_.load(std::memory_order_relaxed);
+    totals.worker_queue_peaks_.push_back(
+        counters.peak_.load(std::memory_order_relaxed));
+  }
+  return totals;
+}
+
 void StorageEngine::Impl::UpdateDurabilityPending(
     StorageDurabilityStats& stats) const {
   stats.failed_ |= DurabilityFailed();
@@ -70,8 +103,7 @@ void StorageEngine::Impl::UpdateDurabilityPending(
   stats.flushes_pending_ = std::max(
       stats.flushes_pending_, active_flushes_.load(std::memory_order_acquire));
   stats.tx_commits_pending_ =
-      std::max(stats.tx_commits_pending_,
-               active_tx_commits_.load(std::memory_order_acquire));
+      std::max(stats.tx_commits_pending_, ActiveTxCommits());
 }
 
 Task<StorageDurabilityStats> StorageEngine::Impl::DurabilityStats() const {

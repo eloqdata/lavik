@@ -312,8 +312,8 @@ struct TxCommitBatchTotals {
   std::uint64_t merged_fences_ = 0;
   // Process-wide queued receipts; dequeued, in-flight batches are excluded.
   std::uint64_t queue_depth_ = 0;
-  // Historical process-wide maximum, retained when the queue drains.
-  std::uint64_t queue_peak_ = 0;
+  // Historical depth per queue owner, indexed by worker ID, since startup.
+  std::vector<std::uint64_t> worker_queue_peaks_;
   // Enqueues that encountered the local watermark, not time spent waiting.
   std::uint64_t backpressure_waits_ = 0;
   // Additional commit attempts after a foreground capacity failure.
@@ -2216,7 +2216,9 @@ class StorageEngine {
   // Thread-safe, irreversible, and does not start the final storage flush.
   void BeginShutdown() noexcept;
 
-  TxCommitBatchTotals TxCommitBatchStats() const noexcept;
+  // Samples commit activity across workers and each worker's lifetime queue
+  // peak.
+  TxCommitBatchTotals TxCommitBatchStats() const;
 
   // Undo every journaled write of the transaction on the calling shard:
   // overwritten keys get their previous location back (and their partitions

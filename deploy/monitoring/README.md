@@ -173,7 +173,7 @@ Additional overview metrics remain available in their own collapsed row.
 
 The expanded **Storage / Transactions** row correlates sealed Tx record backlog
 with command p99 and shows cleaner rates, commit batches/fences, queue depth and
-historical peak, dirty staging, I/O progress, pending work and diagnostic settings.
+per-worker historical peaks, dirty staging, I/O progress, pending work and diagnostic settings.
 New storage warnings reuse the existing warning receiver, recovery window and
 TargetDown inhibition. Their thresholds are editable starting points, not SLOs;
 see [the runbook](../../docs/operations/alerts.md#tx-backlog).

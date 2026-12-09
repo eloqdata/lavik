@@ -77,7 +77,7 @@ tests:
         values: "0x200"
       - series: lavik_storage_tx_commit_queue_depth{job="lavik",cluster="test",instance="data:9100",lavik_mode="standalone"}
         values: "0x200"
-      - series: lavik_storage_tx_commit_queue_peak{job="lavik",cluster="test",instance="data:9100",lavik_mode="standalone"}
+      - series: lavik_storage_tx_commit_queue_peak{worker="0",job="lavik",cluster="test",instance="data:9100",lavik_mode="standalone"}
         values: "0x200"
       - series: lavik_storage_tx_commit_queue_high_watermark{job="lavik",cluster="test",instance="data:9100",lavik_mode="standalone"}
         values: "4096x200"

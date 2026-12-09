@@ -951,7 +951,7 @@ void StorageEngine::InitializeTxWrites(std::uint64_t txid,
 
 void StorageEngine::BeginShutdown() noexcept { impl_->BeginShutdown(); }
 
-TxCommitBatchTotals StorageEngine::TxCommitBatchStats() const noexcept {
+TxCommitBatchTotals StorageEngine::TxCommitBatchStats() const {
   return impl_->TxCommitBatchStats();
 }
 

@@ -41,6 +41,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     saved_context_ = std::move(bycorf::MutableThisWorker());
     auto& engine = *storage_.impl_;
     engine.worker_count_ = kWorkers;
+    engine.tx_commit_counters_ = decltype(engine.tx_commit_counters_)(kWorkers);
     for (unsigned owner = 0; owner < kWorkers; ++owner) {
       wake_fds_[owner] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
       ASSERT_GE(wake_fds_[owner], 0);
@@ -419,12 +420,14 @@ class TxCleanerPipelineTestPeer : public testing::Test {
 
   void SetPendingCounts(unsigned flushes, std::uint64_t commits) {
     storage_.impl_->active_flushes_.store(flushes);
-    storage_.impl_->active_tx_commits_.store(commits);
+    storage_.impl_->tx_commit_counters_[0].active_.store(commits / 2);
+    storage_.impl_->tx_commit_counters_[1].active_.store(commits - commits / 2);
   }
 
   bool EnqueueDiagnosticCommit(std::uint64_t txid,
-                               std::vector<TxShardWrites> writes = {}) {
-    On(0);
+                               std::vector<TxShardWrites> writes = {},
+                               unsigned worker = 0) {
+    On(worker);
     return storage_.impl_->EnqueueTxCommit(txid, std::move(writes));
   }
 
@@ -766,9 +769,12 @@ TEST_F(TxCleanerPipelineTestPeer, DiagnosticsRetainQueuePeakAfterBackpressure) {
   for (std::uint64_t txid = 1; txid <= watermark + 1; ++txid) {
     EXPECT_EQ(EnqueueDiagnosticCommit(txid), txid < watermark);
   }
+  ASSERT_TRUE(EnqueueDiagnosticCommit(watermark + 2, {}, 1));
+  On(0);
   const auto queued = storage_.TxCommitBatchStats();
-  EXPECT_EQ(queued.queue_depth_, watermark + 1);
-  EXPECT_EQ(queued.queue_peak_, watermark + 1);
+  EXPECT_EQ(queued.queue_depth_, watermark + 2);
+  EXPECT_EQ(queued.worker_queue_peaks_,
+            (std::vector<std::uint64_t>{watermark + 1, 1}));
   EXPECT_EQ(queued.backpressure_waits_, 2);
   const std::array<std::string, 1> args{"EXEC"};
   auto trace = SelectOnlineTrace(args);
@@ -790,10 +796,11 @@ TEST_F(TxCleanerPipelineTestPeer, DiagnosticsRetainQueuePeakAfterBackpressure) {
   EXPECT_NE(samples.front().find("\"name\":\"commit_queue_wait\""),
             std::string::npos);
   const auto drained = Diagnostics();
-  EXPECT_EQ(drained.tx_commit_batches_.transactions_, watermark + 1);
+  EXPECT_EQ(drained.tx_commit_batches_.transactions_, watermark + 2);
   EXPECT_GT(drained.tx_commit_batches_.batches_, 0);
   EXPECT_EQ(drained.tx_commit_batches_.queue_depth_, 0);
-  EXPECT_EQ(drained.tx_commit_batches_.queue_peak_, watermark + 1);
+  EXPECT_EQ(drained.tx_commit_batches_.worker_queue_peaks_,
+            queued.worker_queue_peaks_);
   EXPECT_EQ(drained.tx_commit_batches_.backpressure_waits_, 2);
   EXPECT_EQ(drained.durability_.tx_commits_pending_, 0);
 }
