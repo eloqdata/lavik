@@ -176,13 +176,20 @@ creates at most one pipeline per partition it owns. A partition stays on one
 stream so its writes keep their order. Transaction and indirect-key flushes
 still run in queue order across the worker's streams.
 
-All streams share the worker's write-buffer pool. To try three pipelines
-with eight buffers per worker, set `--flush-pipeline=3`,
-`--storage-write-buffers-per-worker=8`, and
-`--registered-buffer-mb-per-worker=96` to leave room for reads. The default is four write
-buffers per worker and the minimum is two, shared across all streams. Each
-ordinary stream can reserve one standby disk block without consuming a write
-buffer. Transaction and indirect-key streams allocate on demand.
+All streams share the worker's write-buffer pool. The default is five buffers
+per worker for any pipeline count, and the minimum is two. Each ordinary
+stream can reserve one standby disk block without taking a write buffer.
+
+For workloads that overlap ordinary rollover with transaction, indirect-key,
+and extent writes, a starting point is `2 × ordinary pipelines + 3` buffers.
+This allows an old block to flush while its successor accepts writes on every
+ordinary pipeline, plus one concurrent write from each of the other three
+paths. These counts describe simultaneous use of a shared pool. Actual demand
+depends on the workload and how long flushes hold buffers.
+
+For example, set `--flush-pipeline=3`, `--storage-write-buffers-per-worker=9`,
+and `--registered-buffer-mb-per-worker=96` for three ordinary pipelines. Nine
+8 MiB buffers use 72 MiB per worker and leave 24 MiB for reads.
 
 - Every device protects its last eight allocatable blocks for defrag. Device
   weight is its remaining foreground data-block count after that reserve.

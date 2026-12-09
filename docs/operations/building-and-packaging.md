@@ -55,9 +55,10 @@ CPU instruction-set and glibc requirements remain separate constraints.
 ### io_uring storage buffers and memlock
 
 `--registered-buffer-mb-per-worker` sets each data worker's storage-buffer pool
-budget (64 MiB by default). `--storage-write-buffers-per-worker` reserves four
-8 MiB write buffers by default and requires at least two; the remaining budget
-supplies a fixed read arena. Shutdown checkpoints reuse two drained write slots.
+budget (64 MiB by default). `--storage-write-buffers-per-worker` defaults to
+five 8 MiB write buffers and requires at least two. With the defaults, writes
+use 40 MiB and the fixed read arena uses the remaining 24 MiB. Shutdown
+checkpoints reuse two drained write slots.
 `--storage-read-buffer-kb` selects the preferred chunk size, including framing
 space, rather than a fixed slot size or maximum read length. The 32 KiB default
 contains 4 KiB of headroom, a 24 KiB disk-read area, and 4 KiB of tailroom.
@@ -74,7 +75,7 @@ for metadata writes, and 8 KiB per worker owning a device allocator for an
 immutable zero header. With defaults, fixed storage-buffer capacity is
 `88 MiB × data workers + 8 MiB + 8 KiB × (storage devices + device-owner workers)`.
 Read-arena metadata uses ordinary memory: one 16-byte descriptor per 4 KiB unit
-plus allocator control state (128 KiB of descriptors for the default 32 MiB read arena).
+plus allocator control state (96 KiB of descriptors for the default 24 MiB read arena).
 All count toward retained memory; allocation failure prevents startup.
 Startup metadata I/O, recovery, and shutdown checkpoints reuse these allocations.
 See [storage ownership](../architecture/04-storage-and-recovery.md) and

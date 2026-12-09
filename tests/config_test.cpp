@@ -932,7 +932,10 @@ TEST(RedisConfigTest, RequiresNodeIdAndMetaSeedWhenManaged) {
 
 TEST(RedisConfigTest, RequiresTwoWriteSlotsEvenWhenCheckpointStartsDisabled) {
   ServerOptions options;
-  EXPECT_EQ(options.storage_write_buffer_count_, 4);
+  EXPECT_EQ(options.storage_write_buffer_count_, 5u);
+  ASSERT_TRUE(
+      ApplyRedisConfigDirective({"flush-pipeline", "3"}, &options).ok());
+  EXPECT_EQ(options.storage_write_buffer_count_, 5u);
   EXPECT_FALSE(options.shutdown_checkpoint_);
   for (const unsigned count : {0, 1, 2, 4}) {
     options.storage_write_buffer_count_ = count;
