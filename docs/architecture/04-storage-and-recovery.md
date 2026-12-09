@@ -373,6 +373,13 @@ completes. Once only the registry holds the object, its KeyRecord becomes dead.
 The UUID registry tracks all remaining physical KeyRecord copies; shared key
 extents are reclaimed only after the last such copy's block is retired.
 
+Dedicated KeyRecord blocks keep this reclamation dependency one-way. A user
+block can qualify for defrag while its obsolete records still pin UUIDs for
+recovery. In a mixed block, one such pin could keep a large KeyRecord live
+and the block above the defrag threshold. The pin would then survive because
+the block that owns it never retires. Two mixed blocks could likewise keep
+each other's KeyRecords live.
+
 KeyRecord cleaning has a separate relocation routine and shares device permits,
 allocation reserves and durability fences with other storage maintenance. It
 updates one UUID-to-location entry after the new copy is durable. Ordinary
@@ -806,7 +813,8 @@ as SORT STORE and list-move operations still wait through tagged-record fences
 and commit-record append. Even an awaited `CommitTxWrites` only requests the
 commit-record flush; it is not a synchronous crash-durability fence.
 
-Record and extent writes use only the fixed write pool. Under buffer pressure,
+The ordinary, transaction, and indirect-key append streams borrow from the
+same fixed write pool as extent writes. Under buffer pressure,
 active streams stop appending, flush their dirty tails, and return buffers after
 the last reader pin drains. Their physical blocks remain active and protected
 from reclamation. Block identity, append position, cumulative record counts,

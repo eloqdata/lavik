@@ -243,8 +243,9 @@ enum class RecordKind : std::uint8_t {
 enum class BlockKind : std::uint8_t {
   kRecords = 1,
   kPayloadExtent = 2,
-  // Packed UUID -> original key records. A separate append/cleaning stream
-  // keeps their lifetime independent of user records and transaction GC.
+  // Packed UUID -> original key records. Even an obsolete user record pins
+  // its UUID until its block retires. In a mixed block that pin could keep
+  // a large KeyRecord live and the same block above the defrag threshold.
   kIndirectKeys = 3,
   // Short-lived transaction block: tagged keyed records and their
   // TxCommit decisions share this block class until the cleaner promotes the
