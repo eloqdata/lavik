@@ -1925,6 +1925,7 @@ if (BUILD_TESTING)
     tests/rdb_collection_test.cpp
     tests/record_location_test.cpp
     tests/load_value_awaitable_test.cpp
+    tests/indirect_key_refs_test.cpp
     tests/remote_get_awaitable_test.cpp
     tests/read_flight_test.cpp
     tests/request_gate_test.cpp

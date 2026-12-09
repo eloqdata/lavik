@@ -53,6 +53,7 @@
 #include "../ring_buffer.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "bycorf/base/local_shared_ptr.h"
 #include "bycorf/io/spdk_storage.h"
 #include "bycorf/io/storage.h"
 #include "bycorf/runtime/concurrentqueue.h"
@@ -193,6 +194,35 @@ struct IndirectKey {
   bool retired_ = false;
 };
 using IndirectKeyHandle = std::shared_ptr<IndirectKey>;
+
+// A physical record and a suspended request on one worker share one global
+// reference. The weak directory never pins an unused UUID or delays GC.
+// The address is stable while pinned, including across registry rehashes.
+struct LocalIndirectKey;
+using LocalIndirectKeyHandle = bycorf::LocalSharedPtr<LocalIndirectKey>;
+using LocalIndirectKeyIndex =
+    absl::flat_hash_map<const IndirectKey*,
+                        bycorf::LocalWeakPtr<LocalIndirectKey>>;
+
+struct LocalIndirectKey {
+  LocalIndirectKey(LocalIndirectKeyIndex& index, const IndirectKeyHandle& key)
+      : index_(index), key_(key) {}
+  ~LocalIndirectKey() { index_.erase(key_.get()); }
+  LocalIndirectKey(const LocalIndirectKey&) = delete;
+  LocalIndirectKey& operator=(const LocalIndirectKey&) = delete;
+
+  LocalIndirectKeyIndex& index_;
+  const IndirectKeyHandle key_;
+};
+
+inline LocalIndirectKeyHandle PinIndirectKey(LocalIndirectKeyIndex& index,
+                                             const IndirectKeyHandle& key) {
+  const auto found = index.find(key.get());
+  if (found != index.end()) return found->second.lock();
+  auto pin = bycorf::MakeLocalShared<LocalIndirectKey>(index, key);
+  index.emplace(key.get(), pin);
+  return pin;
+}
 
 #if LAVIK_FAULTS_ENABLED
 // Deterministic write-fault injection for rollback tests: a tagged write of
@@ -2260,8 +2290,11 @@ class StorageEngine::Impl {
     ScanHashMap<IndirectKeyHandle> indirect_keys_;
     absl::flat_hash_map<Digest, std::vector<IndirectKeyId>, DigestHash>
         indirect_key_candidates_;
-    absl::flat_hash_map<std::pair<std::uint64_t, std::uint64_t>,
-                        absl::flat_hash_map<std::uint32_t, IndirectKeyHandle>>
+    // Destroy record pins before the weak directory they unregister from.
+    LocalIndirectKeyIndex local_indirect_keys_;
+    absl::flat_hash_map<
+        std::pair<std::uint64_t, std::uint64_t>,
+        absl::flat_hash_map<std::uint32_t, LocalIndirectKeyHandle>>
         indirect_key_references_;
     absl::flat_hash_map<std::pair<std::uint64_t, std::uint64_t>,
                         std::vector<std::pair<IndirectKeyId, std::uint32_t>>>
@@ -5129,7 +5162,7 @@ class StorageEngine::Impl {
       DeferredCommitBatch* deferred_batch = nullptr,
       bool* persistent_predecessor = nullptr);
 
-  Task<absl::StatusOr<IndirectKeyHandle>> EnsureIndirectKey(
+  Task<absl::StatusOr<LocalIndirectKeyHandle>> EnsureIndirectKey(
       WorkerStore& store, std::string_view key, const Digest& digest,
       TxShardWrites* tx, bool for_defrag, bool unlock_writer_while_waiting);
   Task<absl::StatusOr<IndirectKeyHandle>> FindIndirectKey(IndirectKeyId id);
@@ -5137,7 +5170,7 @@ class StorageEngine::Impl {
   // do this before writing its KeyRecord; recovery uses the same memory gate.
   absl::Status InsertIndirectKey(WorkerStore& store,
                                  const IndirectKeyHandle& handle);
-  Task<absl::StatusOr<std::string>> LoadIndirectKey(IndirectKeyHandle handle);
+  Task<absl::StatusOr<std::string>> LoadIndirectKey(const IndirectKey& key);
   Task<absl::Status> WriteIndirectKey(WorkerStore& store,
                                       IndirectKeyHandle handle,
                                       std::string_view key, bool for_defrag,

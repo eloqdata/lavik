@@ -1572,7 +1572,9 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     }
     auto& refs =
         store.indirect_key_references_[{ref.block_id_, ref.allocation_epoch_}];
-    if (!refs.emplace(ref.record_offset_, *handle).second) {
+    if (!refs.emplace(ref.record_offset_,
+                      PinIndirectKey(store.local_indirect_keys_, *handle))
+             .second) {
       status = absl::DataLossError("duplicate checkpoint UUID dependency");
       Fail(status);
       co_return status;

@@ -3131,7 +3131,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
     }
     co_return returned;
   };
-  IndirectKeyHandle indirect_key;
+  LocalIndirectKeyHandle indirect_key;
   if (request.key_indirect_) {
     auto resolved = co_await EnsureIndirectKey(
         store, request.key_, request.digest_, request.tx_, request.for_defrag_,
@@ -3142,7 +3142,8 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
   // The UUID was bound to the original key's slot when created. Checking its
   // slot avoids rehashing a multi-megabyte key for every auxiliary segment.
   assert(request.known_partition_ == nullptr || !indirect_key ||
-         request.known_partition_->id_ == (indirect_key->id_[0] & 0x3fff));
+         request.known_partition_->id_ ==
+             (indirect_key->key_->id_[0] & 0x3fff));
   std::unique_ptr<GroupedRetirementPins> grouped_dependency_pins;
   const auto fits = [&] {
     return active_stream() &&
@@ -3830,7 +3831,7 @@ acquire_active_stream:
       .group_prefix_bits_ =
           auxiliary ? request.group_->id_.bits_ : std::uint8_t{0},
       .group_batch_txid_ = auxiliary ? request.group_->batch_txid_ : 0,
-      .key_id_ = indirect_key ? indirect_key->id_ : IndirectKeyId{},
+      .key_id_ = indirect_key ? indirect_key->key_->id_ : IndirectKeyId{},
       .key_bytes_ = static_cast<std::uint32_t>(request.key_.size()),
       .logical_size_ = static_cast<std::uint32_t>(logical_size),
       .payload_bytes_ = static_cast<std::uint32_t>(payload_bytes),

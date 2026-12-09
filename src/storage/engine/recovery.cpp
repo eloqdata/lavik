@@ -710,9 +710,10 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           auto retain = [this, block_owner, block_id,
                          epoch = block.allocation_epoch_, record_offset,
                          ref = *handle] {
-            stores_[block_owner]
-                ->indirect_key_references_[{block_id, epoch}]
-                .emplace(record_offset, ref);
+            auto& physical = *stores_[block_owner];
+            physical.indirect_key_references_[{block_id, epoch}].emplace(
+                record_offset,
+                PinIndirectKey(physical.local_indirect_keys_, ref));
             return true;
           };
           if (block_owner == store.worker_->id())
