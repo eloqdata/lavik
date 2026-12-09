@@ -58,40 +58,38 @@ absl::Status StorageEngine::Impl::InsertIndirectKey(
 }
 
 Task<absl::StatusOr<std::string>> StorageEngine::Impl::LoadIndirectKey(
-    IndirectKeyHandle handle) {
+    const IndirectKey& key) {
+  // The awaiting caller pins key until this operation and every awaited
+  // remote read return. Read mutable location/extent state only on its owner.
   const auto owner =
-      static_cast<unsigned>((handle->id_[0] & 0x3fff) % worker_count_);
+      static_cast<unsigned>((key.id_[0] & 0x3fff) % worker_count_);
   if (owner != bycorf::ThisWorker().id_) {
     co_return co_await bycorf::SubmitTaskTo(
-        owner,
-        [this,
-         handle = std::move(handle)]() -> Task<absl::StatusOr<std::string>> {
-          co_return co_await LoadIndirectKey(handle);
-        });
+        owner, [this, &key] { return LoadIndirectKey(key); });
   }
   WorkerStore& store = *stores_[owner];
   for (;;) {
-    const auto location = handle->location_;
-    const auto extents = handle->extents_;
+    const auto location = key.location_;
     absl::StatusOr<LoadedValue> loaded =
         absl::InternalError("unread key record");
     if (location.external()) {
-      loaded = co_await LoadExternalValueLocal(store, location, extents);
+      loaded = co_await LoadExternalValueLocal(store, location, key.extents_);
     } else if (location.block_owner() == owner) {
-      loaded = co_await LoadValueLocal(
-          store, 0, IndirectKeyIdBytes(handle->id_), location, 1, 1);
+      loaded = co_await LoadValueLocal(store, 0, IndirectKeyIdBytes(key.id_),
+                                       location, 1, 1);
     } else {
       loaded = co_await bycorf::SubmitTaskTo(
           location.block_owner(),
-          [this, handle, location]() -> Task<absl::StatusOr<LoadedValue>> {
-            co_return co_await LoadValueLocal(
-                *stores_[location.block_owner()], 0,
-                IndirectKeyIdBytes(handle->id_), location, 1, 1);
+          [this, id = key.id_,
+           location]() -> Task<absl::StatusOr<LoadedValue>> {
+            co_return co_await LoadValueLocal(*stores_[location.block_owner()],
+                                              0, IndirectKeyIdBytes(id),
+                                              location, 1, 1);
           });
     }
     if (!loaded.ok()) {
       if (loaded.status().code() == absl::StatusCode::kAborted &&
-          !location.SamePhysicalRecord(handle->location_))
+          !location.SamePhysicalRecord(key.location_))
         continue;
       co_return loaded.status();
     }
@@ -150,16 +148,19 @@ Task<absl::Status> StorageEngine::Impl::WriteIndirectKey(
   co_return absl::OkStatus();
 }
 
-Task<absl::StatusOr<IndirectKeyHandle>> StorageEngine::Impl::EnsureIndirectKey(
-    WorkerStore& store, std::string_view key, const Digest& digest,
-    TxShardWrites* tx, bool for_defrag, bool unlock_writer_while_waiting) {
+Task<absl::StatusOr<LocalIndirectKeyHandle>>
+StorageEngine::Impl::EnsureIndirectKey(WorkerStore& store, std::string_view key,
+                                       const Digest& digest, TxShardWrites* tx,
+                                       bool for_defrag,
+                                       bool unlock_writer_while_waiting) {
   if (tx != nullptr) {
     for (const auto& cached : tx->indirect_keys_) {
       if (cached.key_ != key) continue;
       const auto bytes = IndirectKeyIdBytes(cached.id_);
       const auto* found =
           store.indirect_keys_.Find(ComputeDigest(bytes), bytes);
-      if (found != nullptr && !found->value_->retired_) co_return found->value_;
+      if (found != nullptr && !found->value_->retired_)
+        co_return PinIndirectKey(store.local_indirect_keys_, found->value_);
     }
   }
   auto candidates = store.indirect_key_candidates_.find(digest);
@@ -174,8 +175,8 @@ Task<absl::StatusOr<IndirectKeyHandle>> StorageEngine::Impl::EnsureIndirectKey(
     if (found == nullptr || found->value_->retired_ ||
         found->value_->location_.logical_size_ != key.size())
       continue;
-    auto handle = found->value_;
-    auto actual = co_await LoadIndirectKey(handle);
+    auto handle = PinIndirectKey(store.local_indirect_keys_, found->value_);
+    auto actual = co_await LoadIndirectKey(*handle->key_);
     if (!actual.ok()) co_return actual.status();
     if (*actual != key) continue;
     if (tx != nullptr) tx->indirect_keys_.push_back({std::string(key), id});
@@ -226,7 +227,7 @@ Task<absl::StatusOr<IndirectKeyHandle>> StorageEngine::Impl::EnsureIndirectKey(
   store.indirect_key_candidates_[digest].push_back(handle->id_);
   if (tx != nullptr)
     tx->indirect_keys_.push_back({std::string(key), handle->id_});
-  co_return handle;
+  co_return PinIndirectKey(store.local_indirect_keys_, handle);
 }
 
 Task<absl::Status> StorageEngine::Impl::ReleaseIndirectKeyReferences(
@@ -358,7 +359,7 @@ Task<absl::Status> StorageEngine::Impl::RelocateIndirectKey(
     co_return absl::OkStatus();
   std::string key;
   if (handle->extents_ == nullptr) {
-    auto loaded = co_await LoadIndirectKey(handle);
+    auto loaded = co_await LoadIndirectKey(*handle);
     if (!loaded.ok()) co_return loaded.status();
     key = std::move(*loaded);
   }

@@ -1819,29 +1819,27 @@ Task<absl::StatusOr<std::string>> StorageEngine::Impl::LoadOutOfIndexKey(
   const unsigned owner = location.block_owner();
   if (owner >= worker_count_)
     co_return absl::InternalError("indirect key block has no owner");
-  auto find = [this, owner, location]() -> absl::StatusOr<IndirectKeyHandle> {
-    auto& physical = *stores_[owner];
-    auto* state = FindBlockState(physical, location.block_id());
-    if (state == nullptr || !state->allocated_ || state->freeing_ ||
-        state->allocation_epoch_ != location.allocation_epoch())
-      return absl::AbortedError("indirect key record moved");
-    auto block = physical.indirect_key_references_.find(
-        {location.block_id(), location.allocation_epoch()});
-    if (block == physical.indirect_key_references_.end())
-      return absl::DataLossError("indirect key block has no references");
-    auto entry = block->second.find(location.record_offset());
-    if (entry == block->second.end())
-      return absl::DataLossError("indirect key record has no UUID");
-    return entry->second;
-  };
-  absl::StatusOr<IndirectKeyHandle> found =
-      absl::InternalError("unresolved key");
-  if (owner == store.worker_->id())
-    found = find();
-  else
-    found = co_await bycorf::SubmitTo(owner, std::move(find));
-  if (!found.ok()) co_return found.status();
-  auto key = co_await LoadIndirectKey(std::move(*found));
+  if (owner != store.worker_->id()) {
+    co_return co_await bycorf::SubmitTaskTo(
+        owner, [this, owner, location, key_bytes] {
+          return LoadOutOfIndexKey(*stores_[owner], location, key_bytes);
+        });
+  }
+  auto* state = FindBlockState(store, location.block_id());
+  if (state == nullptr || !state->allocated_ || state->freeing_ ||
+      state->allocation_epoch_ != location.allocation_epoch())
+    co_return absl::AbortedError("indirect key record moved");
+  auto block = store.indirect_key_references_.find(
+      {location.block_id(), location.allocation_epoch()});
+  if (block == store.indirect_key_references_.end())
+    co_return absl::DataLossError("indirect key block has no references");
+  auto entry = block->second.find(location.record_offset());
+  if (entry == block->second.end())
+    co_return absl::DataLossError("indirect key record has no UUID");
+  // Block retirement can erase entry during I/O. Keep the local pin in this
+  // physical owner's frame until the logical owner finishes loading the key.
+  auto pin = entry->second;
+  auto key = co_await LoadIndirectKey(*pin->key_);
   if (key.ok() && key->size() != key_bytes)
     co_return absl::DataLossError("indirect key length mismatch");
   co_return key;
@@ -1875,7 +1873,6 @@ StorageEngine::Impl::FindVerifiedEntry(WorkerStore& store, RecordIndex& index,
                                        std::string_view key) {
   struct Candidate {
     std::uintptr_t entry_address_ = 0;
-    ExtentManifest extents_;
     RecordLocation location_{};
     std::uint32_t hash_ = 0;
   };
@@ -1888,7 +1885,6 @@ StorageEngine::Impl::FindVerifiedEntry(WorkerStore& store, RecordIndex& index,
     for (RecordIndex::Entry* entry : index.FindCandidates(digest, key)) {
       candidates.push_back(Candidate{
           .entry_address_ = reinterpret_cast<std::uintptr_t>(entry),
-          .extents_ = ExtentsFor(store, entry),
           .location_ = MaterializeIndexLocation(*entry),
           .hash_ = RecordIndex::AddressHash(entry->external_key_digest()),
       });

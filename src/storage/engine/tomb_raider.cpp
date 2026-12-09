@@ -701,7 +701,8 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
               refs->second.find(record_offset - record.total_disk_bytes_);
           if (ref == refs->second.end())
             co_return absl::DataLossError("indirect key record has no UUID");
-          auto original = co_await LoadIndirectKey(ref->second);
+          auto pin = ref->second;
+          auto original = co_await LoadIndirectKey(*pin->key_);
           if (!original.ok()) {
             if (absl::IsAborted(original.status())) {
               round.cancelled_.store(true, std::memory_order_release);

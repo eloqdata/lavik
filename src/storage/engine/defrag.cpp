@@ -1044,7 +1044,7 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
     if (record.key_indirect_) [[unlikely]] {
       auto handle = co_await FindIndirectKey(record.key_id_);
       if (!handle.ok()) co_return handle.status();
-      auto original = co_await LoadIndirectKey(std::move(*handle));
+      auto original = co_await LoadIndirectKey(**handle);
       if (!original.ok()) co_return original.status();
       loaded_key = std::move(*original);
       if (loaded_key.size() != record.key_bytes_)

@@ -1683,7 +1683,7 @@ Task<absl::Status> StorageEngine::Impl::BuildShutdownCheckpointShard(
   // Retain references from obsolete/aborted records too. Their original UUID
   // must remain resolvable if a later boot falls back to ordinary scanning.
   for (const auto& [block, refs] : store.indirect_key_references_) {
-    for (const auto& [offset, key] : refs) {
+    for (const auto& [offset, pin] : refs) {
       if (payload->size() + sizeof(CheckpointIndirectReference) >
           kExtentPayloadBytes) {
         auto status = co_await flush_references();
@@ -1692,7 +1692,7 @@ Task<absl::Status> StorageEngine::Impl::BuildShutdownCheckpointShard(
       payload->AppendPod(
           CheckpointIndirectReference{.block_id_ = block.first,
                                       .allocation_epoch_ = block.second,
-                                      .key_id_ = key->id_,
+                                      .key_id_ = pin->key_->id_,
                                       .record_offset_ = offset});
       ++references;
     }

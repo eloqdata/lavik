@@ -364,10 +364,12 @@ its index, length, and checksum, plus an independent no-CRC flag. User value man
 they never repeat the original long key.
 
 Every allocated user-record block retains its UUID references, including
-obsolete versions, expired values and aborted transaction prepares. Removing
-user visibility does not release those recovery dependencies: they leave only
-after the block's allocation bit is durably cleared. Once no physical user
-record or in-flight operation references a UUID, its KeyRecord becomes dead.
+obsolete versions, expired values and aborted transaction prepares. Its recovery
+dependencies survive until the allocation bit is durably cleared. On each
+worker, physical records and in-flight operations referencing the same UUID
+share one strong reference to its registry object. Local pins survive
+suspension and remain on their originating worker until any remote read
+completes. Once only the registry holds the object, its KeyRecord becomes dead.
 The UUID registry tracks all remaining physical KeyRecord copies; shared key
 extents are reclaimed only after the last such copy's block is retired.
 
