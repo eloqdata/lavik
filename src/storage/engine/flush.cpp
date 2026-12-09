@@ -458,7 +458,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_return finish(status);
     };
 
-    if (staging.data_ == nullptr || staging.size_ < write_bytes)
+    if (staging.data_ == nullptr || staging.size_ < write_bytes) [[unlikely]]
       co_return co_await fail_flush(
           absl::InternalError("invalid pending flush staging buffer"));
 
