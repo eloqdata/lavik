@@ -357,6 +357,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     return absl::Status(absl::StatusCode::kInvalidArgument,
                         "storage worker count exceeds logical storage shards");
   }
+  if (options_.flush_depth_ == 0) [[unlikely]]
+    return absl::InvalidArgumentError("flush-depth must be positive");
   if (options_.defrag_max_active_per_device_ == 0 ||
       options_.defrag_max_active_per_device_ > kDefragReserveBlocksPerDevice) {
     return absl::Status(
@@ -834,8 +836,6 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       total_data_blocks_, foreground_blocks,
       total_data_blocks_ - foreground_blocks);
   direct_io_alignment_ = direct_io_alignment;
-  if (options_.flush_depth_ == 0)
-    return absl::InvalidArgumentError("flush-depth must be positive");
   // P in flight, one append block, plus headroom for Tx, indirect keys and
   // extents.
   const auto suggested_buffers = std::uint64_t{options_.flush_depth_} + 4;

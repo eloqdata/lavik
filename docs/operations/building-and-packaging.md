@@ -68,6 +68,11 @@ of 4 KiB and greater than 8 KiB. The arena must hold at least one payload page
 plus framing or startup fails. These startup options also work as Redis-style
 configuration directives without the leading `--`.
 
+When upgrading a configuration that used the previous four-buffer default
+with a 40 MiB budget, set `--storage-write-buffers-per-worker=4` to keep
+8 MiB for reads. To use five write buffers and keep the same read capacity,
+set `--registered-buffer-mb-per-worker=48`.
+
 `--flush-depth=P` controls how many record, transaction and indirect-key blocks a
 worker can flush concurrently, both locally and with object storage. The
 default is one. Budget `P + 1` write buffers for ordinary records so one
