@@ -3262,7 +3262,7 @@ acquire_active_stream:
       continue;
     }
     if (append_block_kind == BlockKind::kRecords &&
-        !RecordFlushWindowHasRoom(store)) {
+        !RecordFlushWindowHasRoom(store)) [[unlikely]] {
       // The current block was free to fill while its i-P predecessor flushed.
       // Once full, retain its allocation gate while waiting for that sealed
       // predecessor; the flusher needs only the store-state lock.
