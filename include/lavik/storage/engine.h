@@ -95,7 +95,7 @@ struct StorageEngineOptions {
   std::size_t flush_size_bytes_ = 128 * 1024;
   // Maximum overlapping ordinary-block flushes on each worker's single
   // append stream. One additional block can accept writes during rollover.
-  unsigned flush_pipeline_count_ = 1;
+  unsigned flush_depth_ = 1;
   // Bounded, per-worker staging memory for commands waiting to enter the
   // shared in-memory replication backlog.
   std::size_t replication_publish_queue_bytes_ = 16ULL * 1024 * 1024;
@@ -124,7 +124,7 @@ struct StorageEngineOptions {
   RegisteredBufferPoolOptions buffers_{};
   // Optional ordinary-block mirror, invoked after both local syncs and before
   // flush completion, with the store lock released. Fragments of a block
-  // arrive in order. When flush_pipeline_count_ exceeds one, callbacks for
+  // arrive in order. When flush_depth_ exceeds one, callbacks for
   // different ordinary blocks can overlap on their owner worker.
   // A terminal error latches the writer's existing flush failure.
   std::function<bycorf::Task<absl::Status>(RecordBlockFlush)>

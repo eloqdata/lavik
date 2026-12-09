@@ -190,7 +190,7 @@ def exercise(
         rdb.write_bytes(b"REDIS0010\xff" + bytes(8))
         replace = [*args, f"--load-rdb={rdb}", "--load-rdb-replace"]
         # Recover fragments written with concurrent ordinary-block flushes.
-        source_args = [*replace, "--flush-pipeline=3"] if restore else replace
+        source_args = [*replace, "--flush-depth=3"] if restore else replace
         with server(binary, source_args, devices[:1], env, directory) as client:
             # A single small record in a fresh store leaves its slot active.
             # After the churn workload a flushed slot can already be sealed.

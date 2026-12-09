@@ -682,11 +682,11 @@ TEST(RedisConfigTest, RejectsInvalidRdbOutputNames) {
   EXPECT_FALSE(ValidateServerOptions(options).ok());
 }
 
-TEST(RedisConfigTest, AcceptsPositiveFlushPipelineCounts) {
+TEST(RedisConfigTest, AcceptsPositiveFlushDepths) {
   ServerOptions options;
-  options.flush_pipeline_count_ = std::numeric_limits<unsigned>::max();
+  options.flush_depth_ = std::numeric_limits<unsigned>::max();
   EXPECT_TRUE(ValidateServerOptions(options).ok());
-  options.flush_pipeline_count_ = 0;
+  options.flush_depth_ = 0;
   EXPECT_FALSE(ValidateServerOptions(options).ok());
 }
 
@@ -695,7 +695,7 @@ TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
       "# lavik test\nport 6381\nio-threads 2\n"
       "registered-buffer-mb-per-worker 128\n"
       "storage-write-buffers-per-worker 3\n"
-      "flush-pipeline 257\n"
+      "flush-depth 257\n"
       "replication-publish-queue-mb-per-worker 12\n"
       "recv-buffers-per-worker 0\nreplicaof redis.local 6379\n");
   ServerOptions options;
@@ -706,7 +706,7 @@ TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
   EXPECT_EQ(options.shard_count_, 2u);
   EXPECT_EQ(options.registered_buffer_bytes_, 128ULL * 1024 * 1024);
   EXPECT_EQ(options.storage_write_buffer_count_, 3u);
-  EXPECT_EQ(options.flush_pipeline_count_, 257u);
+  EXPECT_EQ(options.flush_depth_, 257u);
   EXPECT_EQ(options.replication_publish_queue_bytes_, 12ULL * 1024 * 1024);
   EXPECT_EQ(options.recv_buffer_count_, 0u);
   ASSERT_TRUE(options.replicaof_.has_value());
@@ -933,8 +933,7 @@ TEST(RedisConfigTest, RequiresNodeIdAndMetaSeedWhenManaged) {
 TEST(RedisConfigTest, RequiresTwoWriteSlotsEvenWhenCheckpointStartsDisabled) {
   ServerOptions options;
   EXPECT_EQ(options.storage_write_buffer_count_, 5u);
-  ASSERT_TRUE(
-      ApplyRedisConfigDirective({"flush-pipeline", "3"}, &options).ok());
+  ASSERT_TRUE(ApplyRedisConfigDirective({"flush-depth", "3"}, &options).ok());
   EXPECT_EQ(options.storage_write_buffer_count_, 5u);
   EXPECT_FALSE(options.shutdown_checkpoint_);
   for (const unsigned count : {0, 1, 2, 4}) {

@@ -834,18 +834,17 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       total_data_blocks_, foreground_blocks,
       total_data_blocks_ - foreground_blocks);
   direct_io_alignment_ = direct_io_alignment;
-  if (options_.flush_pipeline_count_ == 0)
-    return absl::InvalidArgumentError("flush-pipeline must be positive");
+  if (options_.flush_depth_ == 0)
+    return absl::InvalidArgumentError("flush-depth must be positive");
   // P in flight, one append block, plus headroom for Tx, indirect keys and
   // extents.
-  const auto suggested_buffers =
-      std::uint64_t{options_.flush_pipeline_count_} + 4;
+  const auto suggested_buffers = std::uint64_t{options_.flush_depth_} + 4;
   if (options_.buffers_.storage_write_buffer_count_ < suggested_buffers) {
     spdlog::warn(
         "storage-write-buffers-per-worker={} is below the suggested {} "
-        "for flush-pipeline={}; writers may wait for a write buffer",
+        "for flush-depth={}; writers may wait for a write buffer",
         options_.buffers_.storage_write_buffer_count_, suggested_buffers,
-        options_.flush_pipeline_count_);
+        options_.flush_depth_);
   }
   if (options_.flush_size_bytes_ < direct_io_alignment_ ||
       options_.flush_size_bytes_ > kStorageBlockBytes ||

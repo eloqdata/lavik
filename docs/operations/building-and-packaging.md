@@ -68,7 +68,7 @@ of 4 KiB and greater than 8 KiB. The arena must hold at least one payload page
 plus framing or startup fails. These startup options also work as Redis-style
 configuration directives without the leading `--`.
 
-`--flush-pipeline=P` controls the number of ordinary blocks a worker can
+`--flush-depth=P` controls the number of ordinary blocks a worker can
 flush concurrently, both locally and with object storage. The default is one.
 Budget `P + 1` write buffers for ordinary records so one block can accept
 appends while P flush. For mixed workloads start with `P + 4`, allowing one

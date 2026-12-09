@@ -1589,7 +1589,7 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
   options.tx_cleaner_cooldown_ms_ = 0;
   options.buffers_.storage_write_buffer_count_ = 2;
   if (scenario == WriteBufferTestPeer::Scenario::kRecordFlushWindow) {
-    options.flush_pipeline_count_ = 3;
+    options.flush_depth_ = 3;
     options.buffers_.storage_write_buffer_count_ = 6;
     options.defrag_paused_ = true;
   }

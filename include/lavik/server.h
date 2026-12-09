@@ -97,7 +97,7 @@ struct ServerOptions {
   unsigned storage_write_buffer_count_ = 5;
   // Maximum overlapping ordinary-block flushes on each worker's single
   // append stream. One additional block can accept writes during rollover.
-  unsigned flush_pipeline_count_ = 1;
+  unsigned flush_depth_ = 1;
   // Total read slot size, including headroom and tailroom.
   std::size_t storage_read_buffer_bytes_ = 32ULL * 1024;
   std::size_t replication_publish_queue_bytes_ = 16ULL * 1024 * 1024;

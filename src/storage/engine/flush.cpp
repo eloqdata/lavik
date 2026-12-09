@@ -193,7 +193,7 @@ bool StorageEngine::Impl::RecordFlushWindowHasRoom(WorkerStore& store) {
     }
     window.pop_front();
   }
-  return window.size() <= options_.flush_pipeline_count_;
+  return window.size() <= options_.flush_depth_;
 }
 
 void StorageEngine::Impl::RequestFlush(WorkerStore& store,
@@ -212,8 +212,8 @@ void StorageEngine::Impl::RequestFlush(WorkerStore& store,
 }
 
 void StorageEngine::Impl::StartPendingFlush(WorkerStore& store) {
-  if (store.flush_running_ >= options_.flush_pipeline_count_ ||
-      store.occupied_flush_positions_ == options_.flush_pipeline_count_ ||
+  if (store.flush_running_ >= options_.flush_depth_ ||
+      store.occupied_flush_positions_ == options_.flush_depth_ ||
       store.flush_queue_.empty() || store.write_failed_ ||
       RuntimeFailureLatched())
     return;
@@ -282,17 +282,16 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       const std::uint64_t block_id = store->flush_queue_.front();
       BlockState* state = FindBlockState(*store, block_id);
       const unsigned positions = state && state->kind_ != BlockKind::kRecords
-                                     ? options_.flush_pipeline_count_
+                                     ? options_.flush_depth_
                                      : 1;
-      if (positions >
-          options_.flush_pipeline_count_ - store->occupied_flush_positions_)
+      if (positions > options_.flush_depth_ - store->occupied_flush_positions_)
         co_return finish(absl::OkStatus());
       // At most P sealed blocks plus the append block have been admitted.
       // Only the newest can be P positions ahead of an unfinished block.
       // Its predecessor is already flushing or ahead of it in the queue;
       // a partial predecessor snapshot requeues its sealed tail at the front.
       const auto& window = store->record_flush_window_;
-      if (window.size() > options_.flush_pipeline_count_ &&
+      if (window.size() > options_.flush_depth_ &&
           window[window.size() - 1].block_id_ == block_id &&
           !RecordFlushWindowHasRoom(*store)) {
         co_return finish(absl::OkStatus());
@@ -300,7 +299,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       held_positions = positions;
       store->occupied_flush_positions_ += positions;
       store->flush_queue_.pop_front();
-      if (options_.flush_pipeline_count_ > 1) StartPendingFlush(*store);
+      if (options_.flush_depth_ > 1) StartPendingFlush(*store);
       if (state == nullptr) {
         continue;
       }
