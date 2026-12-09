@@ -2412,9 +2412,10 @@ class StorageEngine::Impl {
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
     unsigned flush_running_ = 0;
-    // An ordinary snapshot occupies one position. A transaction or indirect
-    // key snapshot occupies the entire pipeline until publication completes.
-    unsigned occupied_flush_positions_ = 0;
+    // Each of these streams publishes in append order. Independent streams
+    // share the worker's flush depth and can make progress concurrently.
+    bool tx_flush_running_ = false;
+    bool indirect_flush_running_ = false;
     bool write_failed_ = false;
     bool defrag_running_ = false;
     // Runtime record-block removal precedes the durable allocation bitmap.

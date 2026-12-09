@@ -1000,8 +1000,9 @@ tracks allocations in append order. At depth P, up to P ordinary blocks may
 flush concurrently while a successor accepts appends. Before block i can flush
 or roll over again, block i−P must be sealed and fully durable, including any
 tail appended during an earlier snapshot. Snapshots of one allocation publish
-in order. Transaction and indirect-key snapshots run exclusively in the
-worker's flush queue.
+in order. Transaction and indirect-key snapshots each use one position in the
+worker's flush queue. Each stream publishes its own blocks in order while
+independent streams may flush concurrently.
 
 The durable order is:
 

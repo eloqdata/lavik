@@ -463,6 +463,33 @@ class WriteBufferTestPeer {
     EXPECT_EQ(probe->published.size(), 2u);
     EXPECT_TRUE(store.buffers_.available_write_buffers() > 0);
     EXPECT_EQ(store.flush_queue_.size(), 1u);
+    // D is ineligible at the head of the queue. The indirect key, tagged
+    // value and commit for an independent transaction must all land while A
+    // is still held. A per-worker exclusive flush would deadlock here.
+    const auto commit_independent = [&]() -> Task<absl::Status> {
+      const auto txid = StorageEngine::AllocateWriteTxid();
+      TxShardWrites tx;
+      storage.InitializeTxWrites(txid, std::span(&tx, 1));
+      const std::string indirect_key(3072, 'k');
+      auto written = co_await storage.SetLocked(
+          0, indirect_key, ComputeDigest(indirect_key), "value", {}, &tx);
+      if (!written.ok()) co_return written.status();
+      std::vector<TxShardWrites*> shards{&tx};
+      co_return co_await storage.CommitTxWrites(txid, std::move(shards));
+    };
+    auto commit = commit_independent();
+    auto commit_handle = std::move(commit).ReleaseHandle();
+    commit = decltype(commit)(commit_handle);
+    commit_handle.resume();
+    const bool independent = co_await wait_until([&] { return commit.done(); });
+    if (!independent) probe->release.NotifyAll(worker);
+    if (!independent && !(co_await wait_until([&] { return commit.done(); })))
+      co_return absl::DeadlineExceededError("transaction did not drain");
+    if (!independent)
+      co_return absl::DeadlineExceededError(
+          "transaction waited for unrelated ordinary data");
+    if (auto committed = std::move(commit).TakeResult(); !committed.ok())
+      co_return committed;
     auto fifth = storage.Set(0, "E", "value");
     auto handle = std::move(fifth).ReleaseHandle();
     fifth = decltype(fifth)(handle);

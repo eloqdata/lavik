@@ -95,8 +95,8 @@ struct ServerOptions {
   std::uint64_t lua_time_limit_ms_ = 5000;
   std::size_t registered_buffer_bytes_ = 64ULL * 1024 * 1024;
   unsigned storage_write_buffer_count_ = 5;
-  // Maximum overlapping ordinary-block flushes on each worker's single
-  // append stream. One additional block can accept writes during rollover.
+  // Maximum concurrent record, transaction and indirect-key flushes per
+  // worker. One additional ordinary block can accept appends during rollover.
   unsigned flush_depth_ = 1;
   // Total read slot size, including headroom and tailroom.
   std::size_t storage_read_buffer_bytes_ = 32ULL * 1024;

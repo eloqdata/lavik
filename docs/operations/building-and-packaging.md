@@ -68,12 +68,13 @@ of 4 KiB and greater than 8 KiB. The arena must hold at least one payload page
 plus framing or startup fails. These startup options also work as Redis-style
 configuration directives without the leading `--`.
 
-`--flush-depth=P` controls the number of ordinary blocks a worker can
-flush concurrently, both locally and with object storage. The default is one.
-Budget `P + 1` write buffers for ordinary records so one block can accept
-appends while P flush. For mixed workloads start with `P + 4`, allowing one
-buffer each for transactions, indirect keys and extents. Startup warns when
-the configured count is below this recommendation. Increasing the count may
+`--flush-depth=P` controls how many record, transaction and indirect-key blocks a
+worker can flush concurrently, both locally and with object storage. The
+default is one. Budget `P + 1` write buffers for ordinary records so one
+block can accept appends while P flush. For mixed workloads start with
+`P + 4` buffers. This covers P snapshots in flight, an append buffer for each
+of the three streams, and one concurrent extent write. Startup warns when the
+shared pool is smaller than this recommendation. Increasing the count may
 also require increasing the registered-buffer budget to leave room for reads.
 
 Additional fixed DMA allocations are 24 MiB per data worker for three

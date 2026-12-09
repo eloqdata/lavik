@@ -264,7 +264,8 @@ int main(int argc, char** argv) {
       ->capture_default_str()
       ->check(CLI::PositiveNumber);
   app.add_option("--flush-depth", options.flush_depth_,
-                 "Maximum concurrent ordinary-block flushes per worker")
+                 "Maximum concurrent record, transaction and indirect-key "
+                 "flushes per worker")
       ->capture_default_str()
       ->check(CLI::Range(1u, std::numeric_limits<unsigned>::max()));
   app.add_option("--storage-write-buffers-per-worker",
