@@ -185,7 +185,9 @@ and extent writes, a starting point is `2 × ordinary pipelines + 3` buffers.
 This allows an old block to flush while its successor accepts writes on every
 ordinary pipeline, plus one concurrent write from each of the other three
 paths. These counts describe simultaneous use of a shared pool. Actual demand
-depends on the workload and how long flushes hold buffers.
+depends on the workload and how long flushes hold buffers. Lavik logs one
+startup warning when the shared pool is smaller than this estimate for the
+worker with the most ordinary pipelines, and continues with the configured size.
 
 For example, set `--flush-pipeline=3`, `--storage-write-buffers-per-worker=9`,
 and `--registered-buffer-mb-per-worker=96` for three ordinary pipelines. Nine

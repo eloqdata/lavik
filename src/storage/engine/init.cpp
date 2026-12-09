@@ -1086,6 +1086,18 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
           partition_store.replication_epoch_;
     }
   }
+  // Round-robin partition placement gives worker zero the largest lane count.
+  const auto max_lanes_per_worker = stores_.front()->record_lanes_.size();
+  const auto suggested_write_buffers = 2 * max_lanes_per_worker + 3;
+  if (options_.buffers_.storage_write_buffer_count_ < suggested_write_buffers) {
+    spdlog::warn(
+        "storage-write-buffers-per-worker={} is below the suggested {} for "
+        "{} ordinary flush pipelines per worker. Writers may wait for a buffer "
+        "during rollover. If increasing the pool, allow room for reads in "
+        "registered-buffer-mb-per-worker.",
+        options_.buffers_.storage_write_buffer_count_, suggested_write_buffers,
+        max_lanes_per_worker);
+  }
   absl::Status affinity = ConfigureWorkerDeviceAffinity();
   if (!affinity.ok()) {
     return affinity;

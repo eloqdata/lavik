@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -79,6 +80,28 @@ void CheckRecovered(const PrivateDisk& disk,
   for (const auto& key : keys)
     EXPECT_EQ(client.Command({"GET", key}).text_, value) << key;
   EXPECT_EQ(recovered.Wait(true), 0) << recovered.Log();
+}
+
+TEST(AdaptiveFlushE2e, WarnsOnceBelowSuggestedWriteBufferCount) {
+  for (std::string_view count : {"8", "9"}) {
+    PrivateDisk disk;
+    const std::array<std::string_view, 4> args{
+        "--flush-pipeline=3", "--registered-buffer-mb-per-worker=96",
+        "--storage-write-buffers-per-worker", count};
+    Server server(disk, 2, {}, {}, false, 2, "1G", {}, {}, 0, 20, args);
+    Client client(server.port());
+    ASSERT_EQ(client.Command({"PING"}).text_, "PONG");
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+    const std::string log = server.Log();
+    constexpr std::string_view warning = "is below the suggested 9 for 3";
+    const auto first = log.find(warning);
+    if (count == "8") {
+      ASSERT_NE(first, std::string::npos) << log;
+      EXPECT_EQ(log.find(warning, first + warning.size()), std::string::npos);
+    } else {
+      EXPECT_EQ(first, std::string::npos) << log;
+    }
+  }
 }
 
 TEST(AdaptiveFlushE2e, DirtyThresholdStartsFlushWithoutWaitingForAge) {
