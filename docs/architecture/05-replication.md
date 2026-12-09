@@ -1650,7 +1650,7 @@ streamed complete events larger than 1 GiB.
 | Canonical command format and deterministic expiration effects | `include/lavik/replication_command.h`, `src/replication/command.cpp` |
 | REPLICAOF/Sentinel commands, serving-generation fencing, blocking-wait invalidation, MSET publication admission/order, Function and PUBLISH capture, transaction/control capture, and trusted replay | `include/lavik/command.h`, `src/redis/command.cpp`, `src/redis/blocking_wait.cpp`, `src/redis/command_table.cpp` |
 | Authenticated listener handoff and module construction | `src/redis/server.cpp` |
-| Redis RDB Function catalog import/export and `FUNCTION2` encoding | `include/lavik/rdb.h`, `src/redis/rdb.cpp`, `src/redis/function_catalog.cpp`, `src/redis/server.cpp` |
+| Redis RDB Function catalog import/export and `FUNCTION2` encoding | `include/lavik/rdb.h`, `src/redis/rdb.cpp`, `src/redis/function_catalog.cpp`, `src/redis/data_worker_startup.cpp` |
 | Pub/Sub delivery and connection/session state used by replicated PUBLISH and Sentinel | `include/lavik/pubsub.h`, `src/redis/pubsub.cpp`, `src/redis/server.cpp` |
 | Runtime source-log and target full-sync interfaces | `include/lavik/storage/engine.h` |
 | Durable catalog, full-sync invalidation, population eligibility, and promotion base | `src/storage/engine/system_state.cpp`, `src/storage/engine/init.cpp` |

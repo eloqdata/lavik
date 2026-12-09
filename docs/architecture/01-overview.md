@@ -181,7 +181,7 @@ in the [deployment guide](../operations/cluster-deployment.md).
    In Meta-managed mode, optional exclusive Meta placement
    reserves its final logical CPU and keeps all data workers on the others;
    automatic sizing subtracts that reserved CPU from N.
-4. On every data worker, `RedisService::Run` binds the memory and transaction shards
+4. On every data worker, `DataWorkerStartup` binds the memory and transaction shards
    and awaits `StorageEngine::InitializeWorker`. Recovery barriers ensure all
    workers finish recovery and allocator cleanup before the process becomes
    ready. A fatal storage or catalog startup error stops the entire runtime,
@@ -385,7 +385,7 @@ those deployment boundaries remain unknown here.
 | Language level, targets, dependencies, source units, and test entry points | `CMakeLists.txt` |
 | Meta control-plane composition, failover reconciler, and Raft layering boundary | `CMakeLists.txt`, `app/lavik_meta.cpp`, `include/lavik/meta/`, `src/meta/`, `.gitmodules` |
 | CLI/config parsing and top-level process entry | `app/lavik.cpp`, `include/lavik/config.h`, `src/config.cpp` |
-| Module construction, worker startup barriers, readiness, and shutdown ordering | `include/lavik/server.h`, `src/redis/server.cpp` |
+| Module construction, worker startup barriers, readiness, and shutdown ordering | `include/lavik/server.h`, `src/redis/server.cpp`, `src/redis/data_worker_startup.cpp` |
 | Bycorf runtime and service dependency | `.gitmodules`, `bycorf/include/bycorf/runtime/`, `bycorf/include/bycorf/net/`, `bycorf/src/` |
 | Request/session/command flow and negotiated RESP semantics | `include/lavik/resp.h`, `include/lavik/resp_version.h`, `include/lavik/session.h`, `include/lavik/command.h`, `src/redis/server.cpp`, `src/redis/resp.cpp` |
 | Lua scripts, Function catalog lifecycle, and their transaction boundary | `src/redis/lua_eval.h`, `src/redis/lua_eval.cpp`, `src/redis/function_catalog.h`, `src/redis/function_catalog.cpp`, `src/redis/command.cpp` |

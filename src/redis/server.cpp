@@ -40,13 +40,13 @@
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -54,19 +54,14 @@
 #include "backup.h"
 #include "blocking_wait.h"
 #include "bycorf/io/backend_options.h"
-#if BYCORF_KERNEL_BYPASS
-#include "bycorf/io/dpdk_backend.h"
-#endif
-#include "absl/cleanup/cleanup.h"
 #include "bycorf/io/spdk_storage.h"
 #include "bycorf/net/server.h"
 #include "bycorf/net/tcp_service.h"
 #include "bycorf/net/tcp_stream.h"
 #include "bycorf/net/tls.h"
 #include "bycorf/runtime/cycle_clock.h"
-#include "bycorf/runtime/sync.h"
 #include "client_limit.h"
-#include "function_catalog.h"
+#include "data_worker_startup.h"
 #include "lavik/cluster/bootstrap.h"
 #include "lavik/cluster/meta_client.h"
 #include "lavik/cluster/runtime.h"
@@ -460,20 +455,15 @@ struct PendingReplyBatch;
 class RedisService final : public TcpService, public ClientLimit {
  public:
   RedisService(std::uint16_t port, storage::StorageEngine* storage,
-               ReplicationManager* replication,
-               RecoveryMemoryBudget* recovery_memory,
-               long online_mimalloc_purge_delay_ms,
-               std::string_view requirepass, std::string load_rdb_file,
-               std::uint64_t max_clients,
+               ReplicationManager* replication, DataWorkerStartup& startup,
+               std::string_view requirepass, std::uint64_t max_clients,
                std::size_t client_query_buffer_limit_bytes,
                ClientBufferLimit resp_buffer_cache_limit)
       : TcpService(port),
         storage_(storage),
         replication_(replication),
-        recovery_memory_(recovery_memory),
-        online_mimalloc_purge_delay_ms_(online_mimalloc_purge_delay_ms),
+        startup_(startup),
         authenticator_(requirepass),
-        load_rdb_file_(std::move(load_rdb_file)),
         max_clients_(max_clients),
         client_query_buffer_limit_bytes_(client_query_buffer_limit_bytes),
         resp_buffer_cache_limit_(resp_buffer_cache_limit) {}
@@ -482,9 +472,6 @@ class RedisService final : public TcpService, public ClientLimit {
   Task<absl::Status> Run(Worker& worker, ServiceContext ctx) override;
   void FinalizeWorker(Worker& worker) noexcept override {
     storage_->FinalizeWorker(worker);
-  }
-  bool startup_failed() const noexcept {
-    return startup_failed_.load(std::memory_order_acquire);
   }
   bool runtime_failure_cleanup_failed() const noexcept {
     return runtime_failure_cleanup_failed_.load(std::memory_order_acquire);
@@ -529,7 +516,6 @@ class RedisService final : public TcpService, public ClientLimit {
       ClientBufferReservation* client_buffers,
       std::size_t* unassigned_input_bytes, std::size_t* multi_input_bytes,
       std::optional<absl::Status>* deferred_read_error);
-  Task<absl::Status> ImportRdb();
   Task<absl::Status> MonitorRuntimeHealth(Worker& worker);
   Task<absl::Status> TrimRespBuffers(Worker& worker, RespBufferBudget& budget);
 
@@ -557,10 +543,8 @@ class RedisService final : public TcpService, public ClientLimit {
 
   storage::StorageEngine* storage_;
   ReplicationManager* replication_;
-  RecoveryMemoryBudget* recovery_memory_;
-  long online_mimalloc_purge_delay_ms_;
+  DataWorkerStartup& startup_;
   PasswordAuthenticator authenticator_;
-  std::string load_rdb_file_;
   // Only RedisService owns these counters. Other TcpService users, including
   // the metrics HTTP service, never participate in maxclients admission.
   std::atomic<std::uint64_t> max_clients_;
@@ -568,13 +552,6 @@ class RedisService final : public TcpService, public ClientLimit {
   std::atomic<std::size_t> client_query_buffer_limit_bytes_;
   const ClientBufferLimit resp_buffer_cache_limit_;
   std::atomic<std::uint64_t> active_clients_{0};
-  std::unique_ptr<CoroutineBarrier> recovery_ready_barrier_;
-  std::unique_ptr<CoroutineBarrier> recovery_collect_barrier_;
-  std::unique_ptr<CoroutineBarrier> online_allocator_barrier_;
-  std::unique_ptr<CoroutineBarrier> rdb_import_barrier_;
-  std::mutex rdb_import_status_mutex_;
-  absl::Status rdb_import_status_;
-  std::atomic<bool> startup_failed_{false};
   std::atomic<bool> runtime_failure_cleanup_failed_{false};
   std::atomic<bool> ready_{false};
   // The process main thread requests this barrier only after closing client
@@ -667,10 +644,6 @@ void RedisService::Prepare(unsigned thread_count) {
   }
   PrepareMonitor(thread_count);
   PreparePubSub(thread_count);
-  recovery_ready_barrier_ = std::make_unique<CoroutineBarrier>(thread_count);
-  recovery_collect_barrier_ = std::make_unique<CoroutineBarrier>(thread_count);
-  online_allocator_barrier_ = std::make_unique<CoroutineBarrier>(thread_count);
-  rdb_import_barrier_ = std::make_unique<CoroutineBarrier>(thread_count);
 }
 
 void RedisService::StopAcceptingRequests() noexcept {
@@ -706,223 +679,9 @@ void RedisService::EndRequest() noexcept {
   request_gate_.Leave(ThisWorker().id_);
 }
 
-Task<absl::Status> RedisService::ImportRdb() {
-  for (std::uint8_t db_id = 0; db_id < storage::kLogicalDatabaseCount;
-       ++db_id) {
-    for (unsigned worker = 0; worker < storage_->worker_count(); ++worker) {
-      const std::size_t keys = co_await SubmitTo(
-          worker, [this, db_id] { return storage_->LocalSize(db_id); });
-      if (keys != 0) {
-        co_return absl::FailedPreconditionError(
-            "load-rdb requires an empty Lavik dataset");
-      }
-    }
-  }
-
-  auto reader = rdb::FileReader::Open(load_rdb_file_);
-  if (!reader.ok()) co_return reader.status();
-
-  // Validate every object before mutating storage. The open file is then
-  // rewound and decoded a second time through bounded reads during application.
-  std::uint64_t entry_count = 0;
-  std::uint64_t skipped_count = 0;
-  std::vector<std::string> function_libraries;
-  while (true) {
-    auto entry = reader->NextStreaming();
-    if (!entry.ok()) co_return entry.status();
-    if (!entry->has_value()) break;
-    auto drained = reader->DrainCollection();
-    if (!drained.ok()) co_return drained;
-    if ((**entry).kind_ == rdb::FileEntryKind::kValue) {
-      ++entry_count;
-    } else if ((**entry).kind_ == rdb::FileEntryKind::kFunctionLibrary) {
-      function_libraries.push_back((**entry).function_code_);
-    } else {
-      ++skipped_count;
-    }
-  }
-  absl::Status functions_validated =
-      co_await ValidateLuaFunctionCatalog(function_libraries);
-  if (!functions_validated.ok()) co_return functions_validated;
-  reader->Rewind();
-
-  std::uint64_t imported = 0;
-  std::uint64_t expired = 0;
-  while (true) {
-    auto next = reader->NextStreaming();
-    if (!next.ok()) co_return next.status();
-    if (!next->has_value()) break;
-    rdb::FileEntry entry = std::move(**next);
-    if (entry.kind_ != rdb::FileEntryKind::kValue) {
-      if (entry.kind_ == rdb::FileEntryKind::kFunctionLibrary) {
-        continue;
-      } else if (entry.kind_ == rdb::FileEntryKind::kSkippedModuleValue) {
-        spdlog::warn(
-            "skipping unsupported Redis Module value from RDB db={} "
-            "key-bytes={}",
-            entry.db_id_, entry.key_.size());
-      } else if (entry.kind_ == rdb::FileEntryKind::kSkippedModuleAux) {
-        spdlog::warn(
-            "skipping unsupported Redis Module auxiliary data from "
-            "RDB");
-      }
-      continue;
-    }
-    auto result = co_await rdb::RestoreFileEntry(storage_, &*reader, entry);
-    if (!result.ok() || result->busy_) {
-      absl::Status failure =
-          result.ok() ? absl::AlreadyExistsError("duplicate key in RDB file")
-                      : result.status();
-      // Advancing all DB epochs makes any records written by this failed
-      // attempt unreachable and keeps a retry from recovering half an import.
-      absl::Status discarded = co_await storage_->FlushAllDetach();
-      if (!discarded.ok()) {
-        co_return absl::InternalError(absl::StrCat(
-            "RDB import failed: ", failure.message(),
-            "; failed to discard partial import: ", discarded.message()));
-      }
-      co_return failure;
-    }
-    if (result->changed_) {
-      ++imported;
-    } else {
-      ++expired;
-    }
-  }
-
-  absl::Status functions_installed =
-      co_await ReplaceLuaFunctionCatalog(function_libraries);
-  if (!functions_installed.ok()) {
-    absl::Status discarded = co_await storage_->FlushAllDetach();
-    if (!discarded.ok()) {
-      co_return absl::InternalError(absl::StrCat(
-          "RDB Function import failed: ", functions_installed.message(),
-          "; failed to discard imported keys: ", discarded.message()));
-    }
-    co_return functions_installed;
-  }
-
-  spdlog::info(
-      "loaded RDB file '{}' version={} entries={} imported={} expired={} "
-      "unsupported-skipped={}",
-      load_rdb_file_, reader->version(), entry_count, imported, expired,
-      skipped_count);
-  // A large String restore can acknowledge its grouped root while the
-  // transaction commit remains queued. Wait before recording the imported
-  // baseline, or that later commit will appear as a post-import dirty write.
-  // No client requests are admitted until startup import finishes.
-  while (true) {
-    if (storage_->RuntimeFailureLatched()) {
-      co_return absl::InternalError("storage failed during RDB import commit");
-    }
-    const auto durability = co_await storage_->DurabilityStats();
-    if (durability.tx_commits_pending_ == 0) break;
-    absl::Status slept = co_await bycorf::SleepFor(
-        *ThisWorker().self_, std::chrono::milliseconds(1));
-    if (!slept.ok()) co_return slept;
-  }
-  if (storage_->RuntimeFailureLatched()) {
-    co_return absl::InternalError("storage failed during RDB import commit");
-  }
-  // Startup import establishes the persisted baseline; loading the snapshot
-  // itself must not make INFO report unsaved changes.
-  for (unsigned worker = 0; worker < storage_->worker_count(); ++worker) {
-    co_await SubmitTo(worker, [] {
-      MarkLocalDatasetChangesSaved(LocalDatasetChangesTotal());
-      return true;
-    });
-  }
-  co_return absl::OkStatus();
-}
-
 Task<absl::Status> RedisService::Run(Worker& worker, ServiceContext ctx) {
-  BindMemoryAccountingShard(worker.id());
-  tx::TxRuntime::Get()->shard(worker.id()).Bind(worker);
-  absl::Status status = co_await storage_->InitializeWorker(worker);
-  if (!status.ok()) [[unlikely]] {
-    startup_failed_.store(true, std::memory_order_release);
-    spdlog::error("worker[{}] storage initialization failed: {}", worker.id(),
-                  status.message());
-    // Teardown joins every runtime worker, including the control worker which
-    // does not participate in storage recovery. A local stop strands peers at
-    // that barrier after a fatal startup error.
-    server_->RequestStop();
-    co_return status;
-  }
-
-  // mi_collect is local to the calling thread's heap. First wait until every
-  // recovery coroutine (and its temporary allocations) has been destroyed,
-  // then collect on every worker while mimalloc still uses its native purge
-  // delay. Switch the process-wide option only after all collectors finish.
-  status = co_await recovery_ready_barrier_->Wait(worker);
-  if (!status.ok()) [[unlikely]] {
-    co_return status;
-  }
-  mi_collect(true);
-  status = co_await recovery_collect_barrier_->Wait(worker);
-  if (!status.ok()) [[unlikely]] {
-    co_return status;
-  }
-  if (worker.id() == 0) {
-    status = recovery_memory_->Finish();
-    if (!status.ok()) {
-      startup_failed_.store(true, std::memory_order_release);
-      spdlog::error("storage recovery memory transition failed: {}",
-                    status.message());
-      online_allocator_barrier_->Abort(status);
-      server_->RequestStop();
-      co_return status;
-    }
-    mi_option_set(mi_option_purge_delay, online_mimalloc_purge_delay_ms_);
-    spdlog::info("mimalloc recovery collection complete; online purge_delay={}",
-                 mi_option_get(mi_option_purge_delay));
-  }
-  status = co_await online_allocator_barrier_->Wait(worker);
-  if (!status.ok()) [[unlikely]] {
-    co_return status;
-  }
-
-  if (worker.id() == 0) {
-    absl::Status imported = co_await GlobalFunctionCatalog().RecoverAtStartup();
-    if (imported.ok())
-      imported = co_await replication_->RecoverClusterPopulation();
-    if (imported.ok() && !load_rdb_file_.empty()) {
-      imported = co_await ImportRdb();
-    }
-#if BYCORF_KERNEL_BYPASS
-    if (imported.ok()) {
-      // All storage workers and startup imports have finished allocating.
-      // Check the actual shared EAL remainder after SPDK (if selected), before
-      // releasing maintenance, listener, replication, or cluster readiness.
-      // The existing startup barrier propagates failure to every data worker.
-      imported = bycorf::DpdkBackend::CheckMemoryBudget();
-    }
-#endif
-    if (imported.ok()) {
-      // Physical reclamation needs all recovered indexes and the complete
-      // startup catalog/import. It does not need a serving role or lease;
-      // storage retains the gate if recovery found an unfinished FULL.
-      imported = co_await storage_->CompleteStorageStartup();
-    }
-    std::lock_guard lock(rdb_import_status_mutex_);
-    rdb_import_status_ = std::move(imported);
-  }
-  status = co_await rdb_import_barrier_->Wait(worker);
-  if (!status.ok()) [[unlikely]] {
-    co_return status;
-  }
-  {
-    std::lock_guard lock(rdb_import_status_mutex_);
-    status = rdb_import_status_;
-  }
-  if (!status.ok()) [[unlikely]] {
-    startup_failed_.store(true, std::memory_order_release);
-    if (worker.id() == 0) {
-      spdlog::error("storage startup failed: {}", status.message());
-    }
-    server_->RequestStop();
-    co_return status;
-  }
+  const auto status = co_await startup_.Recover(worker, *server_);
+  if (!status.ok()) co_return status;
 
   if (worker.id() == 0) {
     // Every worker has completed recovery and online allocator setup before
@@ -2714,9 +2473,11 @@ int RunServer(ServerOptions options) {
   runtime_options.spdk_foreground_pre_poll_us_ =
       options.spdk_foreground_pre_poll_us_;
 
-  RedisService redis(options.port_, &storage, &replication, &recovery_memory,
-                     options.mimalloc_purge_delay_ms_, options.requirepass_,
-                     std::move(options.load_rdb_file_), options.max_clients_,
+  DataWorkerStartup startup(storage, replication, recovery_memory,
+                            options.mimalloc_purge_delay_ms_,
+                            std::move(options.load_rdb_file_));
+  RedisService redis(options.port_, &storage, &replication, startup,
+                     options.requirepass_, options.max_clients_,
                      options.client_query_buffer_limit_bytes_,
                      options.resp_buffer_cache_limit_);
   InitClientLimit(&redis);
@@ -2827,8 +2588,7 @@ int RunServer(ServerOptions options) {
   server.WaitUntilStopped();
   StopLatencyDiagnostics();
   InitClientLimit(nullptr);
-  int exit_code = redis.startup_failed() ||
-                          redis.runtime_failure_cleanup_failed() ||
+  int exit_code = startup.failed() || redis.runtime_failure_cleanup_failed() ||
                           shutdown_exit_code != 0
                       ? 1
                       : server.exit_code();
