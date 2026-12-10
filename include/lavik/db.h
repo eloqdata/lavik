@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -32,8 +33,9 @@ struct DBOptions {
   unsigned workers = 1;
 };
 
-// Owned RESP2 result. Null and empty bulk strings are distinct. Redis errors
-// (e.g. WRONGTYPE) are replies; submission and runtime errors are Statuses.
+// Owned RESP3 command result. Null and empty bulk strings are distinct. Redis
+// errors (e.g. WRONGTYPE) are replies; submission and runtime errors are
+// Statuses.
 struct DBReply {
   struct SimpleString {
     std::string text;
@@ -42,8 +44,21 @@ struct DBReply {
     std::string text;
   };
   using Array = std::vector<DBReply>;
+  struct Set {
+    Array members;
+  };
+  struct Map {
+    std::vector<std::pair<DBReply, DBReply>> entries;
+  };
+  struct BigNumber {
+    std::string digits;
+  };
+  struct VerbatimString {
+    std::string format;
+    std::string text;
+  };
   std::variant<std::monostate, SimpleString, Error, std::int64_t, std::string,
-               Array>
+               Array, bool, double, Set, Map, BigNumber, VerbatimString>
       value;
 };
 

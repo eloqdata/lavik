@@ -75,6 +75,9 @@ enum CommandFlag : std::uint32_t {
   // shard. Internal admission metadata: it must never surface as a
   // Redis-visible COMMAND flag.
   kCmdKeyViewComplete = 1u << 12,
+  // Needs a persistent session or a server facility (e.g. scripting,
+  // replication, or server-wide control). Internal execution metadata.
+  kCmdRequiresServer = 1u << 13,
 };
 
 // Key positions follow the Redis key-spec convention: `first_key` is the
