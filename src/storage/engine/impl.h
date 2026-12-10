@@ -2449,6 +2449,9 @@ class StorageEngine::Impl {
     // share the worker's flush depth and can make progress concurrently.
     bool tx_flush_running_ = false;
     bool indirect_flush_running_ = false;
+    // Sealed or yielded buffers whose flush can still satisfy a FIFO waiter.
+    // A buffer deferred to a reader pin does not promise an immediate return.
+    std::size_t returning_write_buffers_ = 0;
     bool write_failed_ = false;
     bool defrag_running_ = false;
     // Runtime record-block removal precedes the durable allocation bitmap.
@@ -5170,8 +5173,11 @@ class StorageEngine::Impl {
       TxUndoLog* tx_undo = nullptr);
 
   void SealAppendStream(WorkerStore& store, std::optional<ActiveBlock>& active);
-  // Flush and yield buffers without ending their physical append streams.
-  void YieldActiveWriteBuffers(WorkerStore& store);
+  void RequestBufferReturn(WorkerStore& store, BlockState& state,
+                           std::uint64_t block_id);
+  // Pause at most one append stream if outstanding returns fall short of
+  // demand.
+  void YieldOneWriteBuffer(WorkerStore& store, std::size_t demand);
   void SealActiveBlocks(WorkerStore& store);
 
   // Make the active block's tail durable without retiring it. The block stays
