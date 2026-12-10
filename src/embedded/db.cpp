@@ -146,11 +146,11 @@ bool WorkersExited(const bycorf::Server& server) {
 // The waiting application thread owns the future. The worker owns the promise
 // until the command finishes, including any cross-worker hops and storage IO.
 template <class T, class Fn>
-Task<absl::Status> Complete(std::promise<T> done, Fn fn) {
+Task<absl::Status> Complete(std::shared_ptr<std::promise<T>> done, Fn fn) {
   try {
-    done.set_value(co_await fn());
+    done->set_value(co_await fn());
   } catch (const std::exception& e) {
-    done.set_value(T(absl::InternalError(e.what())));
+    done->set_value(T(absl::InternalError(e.what())));
   }
   co_return absl::OkStatus();
 }
@@ -172,16 +172,17 @@ T Await(const bycorf::Server& server, std::future<T>& result) {
 template <class T, class Fn>
 T Submit(const bycorf::Server& server, bycorf::ForeignExecutor executor,
          Fn fn) try {
-  std::promise<T> done;
-  auto future = done.get_future();
+  auto done = std::make_shared<std::promise<T>>();
+  auto future = done->get_future();
   bool accepted = executor.Notify(
       [done = std::move(done), fn = std::move(fn)]() mutable noexcept {
         try {
-          bycorf::ThisWorker().self_->Spawn(
-              Complete(std::move(done), std::move(fn)));
+          bycorf::ThisWorker().self_->Spawn(Complete(done, std::move(fn)));
         } catch (const std::bad_alloc&) {
-          // If the coroutine frame cannot be allocated, destroying the producer
-          // wakes the waiter with a broken promise.
+          // Spawn can fail after taking ownership of the frame. Keep the
+          // producer alive here so the application thread still wakes.
+          done->set_value(
+              T(absl::Status(absl::StatusCode::kResourceExhausted, "")));
         }
       });
   if (!accepted)
