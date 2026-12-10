@@ -2016,6 +2016,11 @@ Task<absl::Status> RedisService::Serve(TcpStream& stream,
 }  // namespace
 
 int RunServer(ServerOptions options) {
+  DataRuntimeLease lease;
+  if (!lease.acquired()) {
+    spdlog::error("a Lavik data runtime is already active");
+    return 1;
+  }
   options.meta_managed_ = !options.meta_seeds_.empty();
   options.client_mode_ = ClientMode::kSingle;
   const absl::Status validated = ValidateServerOptions(options);
@@ -2395,6 +2400,10 @@ int RunServer(ServerOptions options) {
   SetServerInfo(std::move(advertised_bind), advertised_port,
                 options.shard_count_, options.config_file_);
   tx::TxRuntime::Create(options.shard_count_);
+  absl::Cleanup release_bindings = [] {
+    InitStorage(nullptr, nullptr);
+    tx::TxRuntime::Destroy();
+  };
 
   // Meta control: install the process-wide runtime before any
   // listener accepts a client. It starts without serving topology and stays

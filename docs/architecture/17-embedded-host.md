@@ -1,0 +1,45 @@
+<!--
+Copyright (C) 2026 EloqData Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# Embedded C++ host
+
+An application links the CMake target `lavik::embedded` and includes
+`lavik/db.h`. `DB::Open` starts dedicated io_uring workers and waits for data
+recovery on every worker. The application provisions the storage files and
+grants this process exclusive use for the lifetime of the handle. It retains
+ownership of its signals and network endpoints. The process can host one Lavik
+data runtime at a time because command bindings and the transaction runtime
+are process-wide.
+
+`Execute` takes binary-safe arguments on an application thread. A foreign
+executor schedules a command coroutine on a data worker. The worker uses the
+Redis command dispatcher with a fresh DB0 context and materializes an owned
+RESP2 result before releasing the request's buffers. Command errors are reply
+values. Submission, runtime and unsupported-command failures are statuses.
+The supported stateless commands are listed in the public header.
+
+`Close` rejects new work and waits for admitted calls, quiesces replication
+state, flushes storage, and joins the workers. After a successful close the
+application may reopen the same storage in the same process. An ordinary write
+reply follows Lavik's asynchronous durability semantics.
+
+## Source map
+
+| Interface | Source |
+|---|---|
+| Public lifecycle, supported commands and result ownership | `include/lavik/db.h` |
+| Worker startup, submission and shutdown | `src/embedded/db.cpp`, `src/redis/data_worker_startup.cpp` |
+| External caller, binary replies, concurrent close and reopen | `tests/embedded_db_test.cpp` |

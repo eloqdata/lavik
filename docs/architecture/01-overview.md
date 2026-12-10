@@ -30,6 +30,10 @@ of networked services. Redis serving, metrics, replication, transaction
 coordination, the cluster data plane, and storage are composed in `RunServer`;
 Bycorf owns the worker and socket lifecycle underneath those Lavik modules.
 
+The [embedded C++ host](17-embedded-host.md) runs the same data-worker recovery
+and command handlers inside an application process. It owns its workers and
+accepts synchronous submissions from application threads.
+
 Network and storage backends are independently selected at startup and remain
 fixed for the process lifetime, including storage preparation before workers
 start. The default build includes only Linux TCP and io_uring. The opt-in

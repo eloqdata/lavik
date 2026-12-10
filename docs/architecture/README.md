@@ -27,6 +27,7 @@ references rather than current architecture.
 | Subsystem | Responsibility | Architecture document |
 |---|---|---|
 | System composition | Process lifecycle, runtime dependency, cross-cutting flows, and integrations | [System overview](01-overview.md) |
+| Embedded C++ host | Synchronous in-process command submission, recovery and graceful close | [Embedded host](17-embedded-host.md) |
 | S3 object storage client | Bucket-scoped SigV4 object operations, conditional writes and paginated prefix listing | [S3 object storage client](14-s3-object-client.md) |
 | Azure Blob client | Container-scoped Shared Key object operations, conditional writes and paginated prefix listing | [Azure Blob client](15-azure-blob-client.md) |
 | Record and transaction block flush objects | Live block and metadata publication, transaction ordering, startup reconciliation and cross-layout database restore | [Block flush objects](16-record-block-objects.md) |
@@ -93,7 +94,7 @@ architecture update.
 
 | Claim | Repository source |
 |---|---|
-| The process composes the `lavik` data-plane executable and one main Lavik library around Bycorf, plus the separate `lavik-meta` service and Raft-free `lavik-ctl` operator client | `CMakeLists.txt`, `app/lavik.cpp`, `app/lavik_meta.cpp`, `app/lavik_ctl.cpp`, `src/redis/server.cpp`, `include/lavik/meta/`, `src/meta/` |
+| The standalone and embedded data hosts share the Bycorf-backed data plane, alongside the separate Meta service and operator client | `CMakeLists.txt`, `app/lavik.cpp`, `app/lavik_meta.cpp`, `app/lavik_ctl.cpp`, `src/embedded/db.cpp`, `src/redis/server.cpp`, `include/lavik/meta/`, `src/meta/` |
 | Request serving has distinct RESP-version, session, command, scripting, Function-catalog, Pub/Sub, and observability boundaries | `include/lavik/resp.h`, `include/lavik/resp_version.h`, `include/lavik/session.h`, `include/lavik/command.h`, `include/lavik/pubsub.h`, `include/lavik/slowlog.h`, `src/redis/` |
 | The Function catalog is a durable module with one complete-catalog commit boundary | `src/redis/function_catalog.h`, `src/redis/function_catalog.cpp`, `src/storage/engine/system_state.cpp` |
 | Transaction coordination has its own interfaces and implementation lifecycle | `include/lavik/tx/`, `src/tx/` |

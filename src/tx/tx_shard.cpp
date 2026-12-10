@@ -155,14 +155,19 @@ void TxShard::Poll() {
 
 void TxRuntime::Create(unsigned worker_count) {
   assert(g_runtime == nullptr);
-  auto* runtime = new TxRuntime();
+  auto runtime = std::make_unique<TxRuntime>();
   runtime->shards_.reserve(worker_count);
   for (unsigned i = 0; i < worker_count; ++i) {
     auto shard = std::make_unique<TxShard>();
     shard->BindTxidCounter(&runtime->next_txid_);
     runtime->shards_.push_back(std::move(shard));
   }
-  g_runtime = runtime;
+  g_runtime = runtime.release();
+}
+
+void TxRuntime::Destroy() {
+  delete g_runtime;
+  g_runtime = nullptr;
 }
 
 TxRuntime* TxRuntime::Get() noexcept { return g_runtime; }

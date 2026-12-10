@@ -33,6 +33,23 @@ namespace storage {
 class StorageEngine;
 }
 
+// Command and transaction bindings are process-wide. Both public hosts take
+// this lease before configuring them and release it after worker teardown.
+class DataRuntimeLease {
+ public:
+  DataRuntimeLease() = default;
+  DataRuntimeLease(const DataRuntimeLease&) = delete;
+  DataRuntimeLease& operator=(const DataRuntimeLease&) = delete;
+  ~DataRuntimeLease() {
+    if (acquired_) in_use_.clear();
+  }
+  bool acquired() const noexcept { return acquired_; }
+
+ private:
+  inline static std::atomic_flag in_use_;
+  const bool acquired_ = !in_use_.test_and_set();
+};
+
 // One recovery cohort per data runtime. Only storage workers participate;
 // an optional Meta control worker must never be counted by these barriers.
 class DataWorkerStartup {

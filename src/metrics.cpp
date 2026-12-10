@@ -998,6 +998,13 @@ void AppendCommandResults(const WorkerMetricsSnapshot& snapshot,
 
 }  // namespace
 
+void ReleaseWorkerMetrics() noexcept {
+  g_worker_metrics.reset();
+  g_worker_metrics_count = 0;
+  std::vector<std::string>().swap(g_worker_text);
+  std::vector<std::string>().swap(g_worker_labels);
+}
+
 bycorf::Task<absl::Status> RenderPrometheusMetrics(
     const storage::StorageEngine& storage, bool server_ready,
     bycorf::HttpResponse* response, const ReplicationManager* replication) {

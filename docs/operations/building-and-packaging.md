@@ -240,6 +240,22 @@ cmake --build <build-dir> --target lavik-meta lavik-ctl
 
 The downloadable release archive below includes all three executables.
 
+### Linking an embedded application
+
+With the source checkout and its submodules available under `vendor/lavik`,
+a C++ application can consume the embedded target in its CMake project:
+
+```cmake
+add_subdirectory(vendor/lavik)
+target_link_libraries(my_app PRIVATE lavik::embedded)
+```
+
+Include `lavik/db.h` and pass the paths of exclusively provisioned Lavik data
+files to `lavik::DB::Open`. Use the returned handle on application threads.
+Call `Close()` explicitly to observe flush errors. The
+[embedded host](../architecture/17-embedded-host.md) describes result ownership,
+supported operations and lifecycle.
+
 ### Experimental DPDK networking
 
 DPDK startup requires an EAL memory allowance after storage initialization.
