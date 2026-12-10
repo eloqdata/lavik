@@ -62,6 +62,8 @@ class DB {
   // invalid index returns InvalidArgument. SELECT, FLUSHALL, scripts and
   // session commands are unavailable. Arguments and bulk replies are binary
   // safe. Caller-thread allocation failures may throw std::bad_alloc.
+  // A failure to allocate the owned reply returns ResourceExhausted. The
+  // command may already have applied its writes when this happens.
   // An unhandled exception in a Bycorf worker coroutine terminates the process.
   absl::StatusOr<DBReply> Execute(std::vector<std::string> args, int db_id = 0);
 

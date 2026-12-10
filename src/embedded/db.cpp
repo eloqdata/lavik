@@ -40,6 +40,7 @@
 #include "lavik/cluster/runtime.h"
 #include "lavik/command.h"
 #include "lavik/command_table.h"
+#include "lavik/fault_injection.h"
 #include "lavik/memory.h"
 #include "lavik/metrics.h"
 #include "lavik/session.h"
@@ -132,6 +133,9 @@ Task<absl::Status> RunCommand(
     ConnectionContext connection;
     connection.selected_db_ = db_id;
     auto reply = co_await DispatchCommand(connection, *request);
+    LAVIK_FAULT_INJECT(
+        if (LAVIK_FAULT_MATCHES("LAVIK_EMBEDDED_REPLY_OOM",
+                                request->args_[0])) throw std::bad_alloc(););
     if (reply.disk_value_.valid()) {
       const auto value = reply.disk_value_.value_bytes();
       co_return finish(DBReply{std::string(
@@ -154,8 +158,9 @@ Task<absl::Status> RunCommand(
     if (result.ok() && !bytes.empty()) co_return finish(BadReply());
     co_return finish(std::move(result));
   } catch (const std::bad_alloc&) {
-    co_return finish(
-        absl::ResourceExhaustedError("allocating embedded command or reply"));
+    // An empty Abseil status message fits inline even if allocation keeps
+    // failing. Dispatch may already have applied a write before reply copying.
+    co_return finish(absl::Status(absl::StatusCode::kResourceExhausted, ""));
   } catch (const std::length_error& e) {
     co_return finish(absl::InvalidArgumentError(e.what()));
   }

@@ -144,6 +144,20 @@ TEST_F(EmbeddedDBTest, PerCallDatabase) {
 }
 
 #if LAVIK_FAULTS_ENABLED
+TEST_F(EmbeddedDBTest, ReplyAllocationFailureAfterWrite) {
+  struct ResetFault {
+    ~ResetFault() { unsetenv("LAVIK_EMBEDDED_REPLY_OOM"); }
+  } reset;
+  ASSERT_EQ(setenv("LAVIK_EMBEDDED_REPLY_OOM", "INCR", 1), 0);
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  auto increment = (*db)->Execute({"INCR", "count"});
+  EXPECT_TRUE(absl::IsResourceExhausted(increment.status()));
+  auto value = (*db)->Execute({"GET", "count"});
+  ASSERT_TRUE(value.ok()) << value.status();
+  EXPECT_EQ(std::get<std::string>(value->value), "1");
+}
+
 TEST_F(EmbeddedDBTest, MultiKeyPreparationFailureLeavesKeysIntact) {
   struct ResetFault {
     ~ResetFault() { unsetenv("LAVIK_MULTIKEY_PREPARE_OOM"); }
