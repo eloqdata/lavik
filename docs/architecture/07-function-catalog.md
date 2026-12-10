@@ -183,7 +183,7 @@ root codec and unknown-version rejection.
 |---|---|
 | Module API, guard, hidden staging, durable-before-visible commit, and startup recovery | `src/redis/function_catalog.h`, `src/redis/function_catalog.cpp` |
 | Worker runtime staging and non-failing swap | `src/redis/lua_eval.h`, `src/redis/lua_eval.cpp` |
-| Redis commands, replication admission/publication, strict replay, and RDB installation | `src/redis/command.cpp`, `src/redis/server.cpp` |
+| Redis commands, replication admission/publication, strict replay, and RDB installation | `src/redis/command.cpp`, `src/redis/data_worker_startup.cpp` |
 | Existing dump and FUNCTION2 codecs | `include/lavik/rdb.h`, `src/redis/rdb.cpp` |
 | System-state root, manifest, catalog token, full-sync invalidation, and promotion base | `include/lavik/storage/format.h`, `include/lavik/storage/engine.h`, `src/storage/engine/system_state.cpp` |
 | Native full-sync catalog transfer and online event handling | `src/replication/replication.cpp`, `src/storage/engine/replication_log.cpp` |

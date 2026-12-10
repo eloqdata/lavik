@@ -513,6 +513,7 @@ add_library(lavik_module
   src/object_store/restore.cpp
   src/object_store/raw_archive.cpp
   src/object_store/database_archive.cpp
+  src/redis/data_worker_startup.cpp
   src/redis/server.cpp
   src/tx/tx_shard.cpp
   src/tx/transaction.cpp
