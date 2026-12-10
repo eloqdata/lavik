@@ -680,7 +680,7 @@ void RedisService::EndRequest() noexcept {
 }
 
 Task<absl::Status> RedisService::Run(Worker& worker, ServiceContext ctx) {
-  const auto status = co_await startup_.Recover(worker, *server_);
+  const auto status = co_await startup_.Recover(worker, *server_, replication_);
   if (!status.ok()) co_return status;
 
   if (worker.id() == 0) {
@@ -2016,6 +2016,11 @@ Task<absl::Status> RedisService::Serve(TcpStream& stream,
 }  // namespace
 
 int RunServer(ServerOptions options) {
+  DataRuntimeLease lease;
+  if (!lease.acquired()) {
+    spdlog::error("a Lavik data runtime is already active");
+    return 1;
+  }
   options.meta_managed_ = !options.meta_seeds_.empty();
   options.client_mode_ = ClientMode::kSingle;
   const absl::Status validated = ValidateServerOptions(options);
@@ -2395,6 +2400,10 @@ int RunServer(ServerOptions options) {
   SetServerInfo(std::move(advertised_bind), advertised_port,
                 options.shard_count_, options.config_file_);
   tx::TxRuntime::Create(options.shard_count_);
+  absl::Cleanup release_bindings = [] {
+    InitStorage(nullptr, nullptr);
+    tx::TxRuntime::Destroy();
+  };
 
   // Meta control: install the process-wide runtime before any
   // listener accepts a client. It starts without serving topology and stays
@@ -2473,7 +2482,7 @@ int RunServer(ServerOptions options) {
   runtime_options.spdk_foreground_pre_poll_us_ =
       options.spdk_foreground_pre_poll_us_;
 
-  DataWorkerStartup startup(storage, replication, recovery_memory,
+  DataWorkerStartup startup(storage, recovery_memory,
                             options.mimalloc_purge_delay_ms_,
                             std::move(options.load_rdb_file_));
   RedisService redis(options.port_, &storage, &replication, startup,

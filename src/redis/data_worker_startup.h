@@ -33,12 +33,28 @@ namespace storage {
 class StorageEngine;
 }
 
+// Command and transaction bindings are process-wide. Both public hosts take
+// this lease before configuring them and release it after worker teardown.
+class DataRuntimeLease {
+ public:
+  DataRuntimeLease() = default;
+  DataRuntimeLease(const DataRuntimeLease&) = delete;
+  DataRuntimeLease& operator=(const DataRuntimeLease&) = delete;
+  ~DataRuntimeLease() {
+    if (acquired_) in_use_.clear();
+  }
+  bool acquired() const noexcept { return acquired_; }
+
+ private:
+  inline static std::atomic_flag in_use_;
+  const bool acquired_ = !in_use_.test_and_set();
+};
+
 // One recovery cohort per data runtime. Only storage workers participate;
 // an optional Meta control worker must never be counted by these barriers.
 class DataWorkerStartup {
  public:
   DataWorkerStartup(storage::StorageEngine& storage,
-                    ReplicationManager& replication,
                     RecoveryMemoryBudget& recovery_memory,
                     long online_mimalloc_purge_delay_ms,
                     std::string load_rdb_file);
@@ -46,7 +62,8 @@ class DataWorkerStartup {
   // Await once on each data worker before publishing readiness or serving.
   // Fatal recovery errors request a stop across the entire host runtime.
   bycorf::Task<absl::Status> Recover(bycorf::Worker& worker,
-                                     bycorf::Server& server);
+                                     bycorf::Server& server,
+                                     ReplicationManager* replication);
   bool failed() const noexcept {
     return failed_.load(std::memory_order_acquire);
   }
@@ -55,7 +72,6 @@ class DataWorkerStartup {
   bycorf::Task<absl::Status> ImportRdb();
 
   storage::StorageEngine& storage_;
-  ReplicationManager& replication_;
   RecoveryMemoryBudget& recovery_memory_;
   long online_mimalloc_purge_delay_ms_;
   std::string load_rdb_file_;

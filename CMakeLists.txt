@@ -576,6 +576,19 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   endif()
 endif()
 
+add_library(lavik_embedded STATIC src/embedded/db.cpp)
+add_library(lavik::embedded ALIAS lavik_embedded)
+target_compile_features(lavik_embedded PUBLIC cxx_std_23)
+target_include_directories(lavik_embedded PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(lavik_embedded PUBLIC absl::statusor PRIVATE lavik::module)
+if (LAVIK_ENABLE_OPT AND LAVIK_IPO_SUPPORTED AND
+    CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # Parent projects may compile their own sources without IPO. Their final
+  # link still needs the LLVM plugin to read our optimized static archives.
+  target_link_options(lavik_embedded INTERFACE
+    "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-flto=thin>")
+endif()
+
 add_executable(lavik
   app/lavik.cpp
   app/mimalloc_new_delete.cpp
@@ -1877,6 +1890,11 @@ if (BUILD_TESTING)
       target_compile_options(lavik_tlsf_range_allocator_tests PRIVATE -Werror)
     endif()
   endif()
+
+  add_executable(lavik_embedded_test tests/embedded_db_test.cpp)
+  target_link_libraries(lavik_embedded_test PRIVATE lavik::embedded GTest::gtest_main)
+  add_test(NAME lavik_embedded_lifecycle COMMAND lavik_embedded_test)
+  set_tests_properties(lavik_embedded_lifecycle PROPERTIES TIMEOUT 90)
 
   add_executable(lavik_unit_tests
     tests/buffer_pool_test.cpp

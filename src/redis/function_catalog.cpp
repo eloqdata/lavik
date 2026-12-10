@@ -279,7 +279,11 @@ std::string FunctionCatalog::SnapshotDump() const {
 }
 
 void InitFunctionCatalog(storage::StorageEngine* storage) {
-  g_function_catalog = std::make_unique<FunctionCatalog>(storage);
+  // Worker-local Lua states die with their threads. Drop the process copy
+  // too so reopening a file without a catalog starts with empty metadata.
+  if (storage == nullptr) ReplaceStoredLuaFunctionCatalog({});
+  g_function_catalog =
+      storage ? std::make_unique<FunctionCatalog>(storage) : nullptr;
 }
 
 FunctionCatalog& GlobalFunctionCatalog() {

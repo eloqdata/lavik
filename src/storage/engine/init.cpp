@@ -2393,6 +2393,16 @@ bool StorageEngine::Impl::ReadIntentReady(void* context,
 }
 
 void StorageEngine::Impl::FinalizeWorker(unsigned worker_id) noexcept {
+  // Finalizers run after all workers have left their loops and all detached
+  // coroutines have been destroyed. An unexpected runtime exit can destroy a
+  // periodic flusher before it acknowledges a concurrent Close. Fail that
+  // drain and wake its caller once no worker can advance the count.
+  if (shutdown_flush_completed_.load(std::memory_order_acquire) <
+      worker_count_) {
+    shutdown_flush_failed_.store(true, std::memory_order_release);
+    shutdown_flush_completed_.store(worker_count_, std::memory_order_release);
+    shutdown_flush_completed_.notify_all();
+  }
   assert(worker_id < stores_.size());
   tx::CurrentTxShard().BindReadAdmission({});
   stores_[worker_id]->remote_reads_ready_.store(false,

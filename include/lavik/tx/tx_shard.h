@@ -412,6 +412,8 @@ class TxShard {
 class TxRuntime {
  public:
   static void Create(unsigned worker_count);
+  // Release the process binding after all data workers have finalized.
+  static void Destroy();
   static TxRuntime* Get() noexcept;
 
   TxShard& shard(unsigned worker_id) {

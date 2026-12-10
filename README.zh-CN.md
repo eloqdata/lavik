@@ -250,6 +250,8 @@ sudo install -m 0755 build/lavik build/lavik-meta build/lavik-ctl /usr/local/bin
 
 ## 快速开始
 
+在 C++ 应用内使用 Lavik，可以参考[嵌入式示例](examples/embedded/main.cpp)和[编译运行步骤](docs/operations/building-and-packaging.md#linking-an-embedded-application)。
+
 如需超出下方基础示例的部署方式，请参阅：
 
 - [快速启动调优](docs/operations/quick-start-tuning.md)：为当前机器生成 CPU 规划并启动 Lavik。

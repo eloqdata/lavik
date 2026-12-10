@@ -148,6 +148,8 @@ void RecordClusterControlWait(ClusterControlWait stage,
 ClusterControlMetricsSnapshot GetClusterControlMetrics() noexcept;
 
 void InitWorkerMetrics(unsigned worker_count);
+// Release per-worker storage after all metrics producers and readers stop.
+void ReleaseWorkerMetrics() noexcept;
 void RecordCommandMetric(CommandKind kind,
                          std::uint64_t elapsed_ticks) noexcept;
 // Malformed/unadmitted request bytes have no logical command identity.

@@ -42,12 +42,10 @@ namespace lavik {
 using namespace bycorf;
 
 DataWorkerStartup::DataWorkerStartup(storage::StorageEngine& storage,
-                                     ReplicationManager& replication,
                                      RecoveryMemoryBudget& recovery_memory,
                                      long online_mimalloc_purge_delay_ms,
                                      std::string load_rdb_file)
     : storage_(storage),
-      replication_(replication),
       recovery_memory_(recovery_memory),
       online_mimalloc_purge_delay_ms_(online_mimalloc_purge_delay_ms),
       load_rdb_file_(std::move(load_rdb_file)),
@@ -185,7 +183,8 @@ Task<absl::Status> DataWorkerStartup::ImportRdb() {
   co_return absl::OkStatus();
 }
 
-Task<absl::Status> DataWorkerStartup::Recover(Worker& worker, Server& server) {
+Task<absl::Status> DataWorkerStartup::Recover(Worker& worker, Server& server,
+                                              ReplicationManager* replication) {
   BindMemoryAccountingShard(worker.id());
   tx::TxRuntime::Get()->shard(worker.id()).Bind(worker);
   absl::Status status = co_await storage_.InitializeWorker(worker);
@@ -234,8 +233,16 @@ Task<absl::Status> DataWorkerStartup::Recover(Worker& worker, Server& server) {
 
   if (worker.id() == 0) {
     absl::Status imported = co_await GlobalFunctionCatalog().RecoverAtStartup();
-    if (imported.ok())
-      imported = co_await replication_.RecoverClusterPopulation();
+    if (imported.ok()) {
+      if (replication) {
+        imported = co_await replication->RecoverClusterPopulation();
+      } else {
+        // Consume the previous clean-shutdown proof before admitting local
+        // writes. A later managed restart must not trust that stale proof.
+        auto record = co_await storage_.ConsumePopulationRecovery();
+        imported = record.status();
+      }
+    }
     if (imported.ok() && !load_rdb_file_.empty()) {
       imported = co_await ImportRdb();
     }
