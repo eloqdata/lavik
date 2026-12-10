@@ -110,25 +110,32 @@ bool SupportsEmbeddedCommand(const CommandRequest& request) {
   }
 }
 
-Task<absl::StatusOr<DBReply>> RunCommand(std::vector<std::string> args,
-                                         std::uint8_t db_id) {
+Task<absl::Status> RunCommand(
+    std::vector<std::string> args, std::uint8_t db_id,
+    std::shared_ptr<std::promise<absl::StatusOr<DBReply>>> done) {
+  // The command outcome belongs to the application. The detached task
+  // completes successfully once it has delivered that outcome.
+  auto finish = [&](absl::StatusOr<DBReply> result) {
+    done->set_value(std::move(result));
+    return absl::OkStatus();
+  };
   try {
     auto request = BuildCommandRequest(
         RespCommand{CommandArgsHandle(args.begin(), args.end())}, db_id);
-    if (!request.ok()) co_return request.status();
+    if (!request.ok()) co_return finish(request.status());
     if (request->kind_ == CommandKind::kSelect)
-      co_return absl::UnimplementedError(
-          "pass the database index to Execute instead of SELECT");
+      co_return finish(absl::UnimplementedError(
+          "pass the database index to Execute instead of SELECT"));
     if (!SupportsEmbeddedCommand(*request))
-      co_return absl::UnimplementedError(
-          "command unavailable in embedded mode");
+      co_return finish(
+          absl::UnimplementedError("command unavailable in embedded mode"));
     ConnectionContext connection;
     connection.selected_db_ = db_id;
     auto reply = co_await DispatchCommand(connection, *request);
     if (reply.disk_value_.valid()) {
       const auto value = reply.disk_value_.value_bytes();
-      co_return DBReply{std::string(reinterpret_cast<const char*>(value.data()),
-                                    value.size())};
+      co_return finish(DBReply{std::string(
+          reinterpret_cast<const char*>(value.data()), value.size())});
     }
     std::string joined;
     std::string_view bytes = reply.encoded_;
@@ -137,38 +144,26 @@ Task<absl::StatusOr<DBReply>> RunCommand(std::vector<std::string> args,
       for (const auto& part : reply.continuation_->fragments_) joined += part;
       while (reply.continuation_->source_) {
         auto part = co_await reply.continuation_->source_();
-        if (!part.ok()) co_return part.status();
+        if (!part.ok()) co_return finish(part.status());
         if (part->empty()) break;
         joined += *part;
       }
       bytes = joined;
     }
     auto result = Decode(bytes);
-    if (result.ok() && !bytes.empty()) co_return BadReply();
-    co_return result;
+    if (result.ok() && !bytes.empty()) co_return finish(BadReply());
+    co_return finish(std::move(result));
   } catch (const std::bad_alloc&) {
-    co_return absl::ResourceExhaustedError(
-        "allocating embedded command or reply");
+    co_return finish(
+        absl::ResourceExhaustedError("allocating embedded command or reply"));
   } catch (const std::length_error& e) {
-    co_return absl::InvalidArgumentError(e.what());
+    co_return finish(absl::InvalidArgumentError(e.what()));
   }
 }
 
 bool WorkersExited(const bycorf::Server& server) {
   pollfd fd{server.completion_fd(), POLLIN, 0};
   return poll(&fd, 1, 0) > 0;
-}
-
-// The waiting application thread owns the future. The worker owns the promise
-// until the command finishes, including any cross-worker hops and storage IO.
-template <class T, class Fn>
-Task<absl::Status> Complete(std::shared_ptr<std::promise<T>> done, Fn fn) {
-  try {
-    done->set_value(co_await fn());
-  } catch (const std::exception& e) {
-    done->set_value(T(absl::InternalError(e.what())));
-  }
-  co_return absl::OkStatus();
 }
 
 template <class T>
@@ -193,7 +188,7 @@ T Submit(const bycorf::Server& server, bycorf::ForeignExecutor executor,
   bool accepted = executor.Notify(
       [done = std::move(done), fn = std::move(fn)]() mutable noexcept {
         try {
-          bycorf::ThisWorker().self_->Spawn(Complete(done, std::move(fn)));
+          bycorf::ThisWorker().self_->Spawn(fn(done));
         } catch (const std::bad_alloc&) {
           // Spawn can fail after taking ownership of the frame. Keep the
           // producer alive here so the application thread still wakes.
@@ -299,12 +294,21 @@ struct Host {
     return absl::OkStatus();
   }
 
+  Task<absl::Status> Quiesce(std::shared_ptr<std::promise<absl::Status>> done) {
+    try {
+      done->set_value(co_await replication->QuiesceForShutdown());
+    } catch (const std::exception& e) {
+      done->set_value(absl::InternalError(e.what()));
+    }
+    co_return absl::OkStatus();
+  }
+
   absl::Status Drain() {
     storage.BeginShutdown();
     replication->RequestShutdown();
     auto status = Submit<absl::Status>(
         service->server, service->executors[0],
-        [this] { return replication->QuiesceForShutdown(); });
+        [this](auto done) { return Quiesce(std::move(done)); });
     if (status.ok()) status = storage.FlushForShutdown();
     return status;
   }
@@ -376,8 +380,8 @@ absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
   return Submit<absl::StatusOr<DBReply>>(
       service.server, service.executors[owner],
       [args = std::move(args),
-       db_id = static_cast<std::uint8_t>(db_id)]() mutable {
-        return RunCommand(std::move(args), db_id);
+       db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
+        return RunCommand(std::move(args), db_id, std::move(done));
       });
 }
 
