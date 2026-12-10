@@ -53,6 +53,7 @@ struct DBReply {
 class DB {
  public:
   // Returns only after every data worker has recovered and can accept commands.
+  // C++ exceptions raised during setup on the calling thread propagate.
   static absl::StatusOr<std::unique_ptr<DB>> Open(DBOptions options);
   ~DB();
 

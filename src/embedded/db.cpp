@@ -339,7 +339,7 @@ struct DB::Impl {
 DB::DB() : impl_(std::make_unique<Impl>()) {}
 DB::~DB() { (void)Close(); }
 
-absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) try {
+absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) {
   if (bycorf::ThisWorker().self_)
     return absl::FailedPreconditionError("Open requires an application thread");
   if (options.data_files.empty() || options.workers == 0)
@@ -355,25 +355,22 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) try {
   if (!status.ok()) return status;
   db->impl_->host = std::move(host);
   return db;
-} catch (const std::bad_alloc&) {
-  return absl::ResourceExhaustedError("allocating embedded runtime");
-} catch (const std::exception& e) {
-  return absl::InternalError(e.what());
 }
 
 absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
-  if (bycorf::ThisWorker().self_)
+  if (bycorf::ThisWorker().self_) [[unlikely]]
     return absl::FailedPreconditionError(
         "Execute requires an application thread");
   auto* caller = impl_->CurrentCaller();
-  if (!caller) return absl::FailedPreconditionError("database closed");
-  std::lock_guard lock(caller->gate);
-  if (impl_->closing.load())
+  if (!caller) [[unlikely]]
     return absl::FailedPreconditionError("database closed");
-  if (db_id < 0 || db_id >= storage::kLogicalDatabaseCount)
+  std::lock_guard lock(caller->gate);
+  if (impl_->closing.load()) [[unlikely]]
+    return absl::FailedPreconditionError("database closed");
+  if (db_id < 0 || db_id >= storage::kLogicalDatabaseCount) [[unlikely]]
     return absl::InvalidArgumentError("DB index is out of range");
   auto& host = *impl_->host;
-  if (host.storage.RuntimeFailureLatched())
+  if (host.storage.RuntimeFailureLatched()) [[unlikely]]
     return absl::UnavailableError("storage failed");
   auto& service = *host.service;
   // Start near the first declared key. The shared dispatcher resolves the
