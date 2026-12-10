@@ -29,14 +29,17 @@ are process-wide.
 `Execute` takes binary-safe arguments on an application thread. A foreign
 executor schedules a command coroutine on a data worker. The worker uses the
 Redis command dispatcher with a fresh per-call context and materializes an owned
-RESP2 result before releasing the request's buffers. Command errors are reply
+RESP3 result before releasing the request's buffers. Command errors are reply
 values. A rejected submission, runtime error or unsupported command returns a
 status. Allocation failures on the calling thread may propagate as C++ exceptions.
 Each call selects its logical database by index, defaulting to DB 0.
 Concurrent callers can use different databases on the same handle. COPY
 uses the call's database as its source and accepts an explicit destination DB.
-The host admits nonblocking keyed data commands, DB-local keyspace operations,
-PING and ECHO. It rejects SELECT (including SELECT 0), FLUSHALL, scripting,
+Command metadata declares server dependencies and potentially blocking handlers.
+The host admits commands that require neither. Arrays, maps, sets, and doubles
+retain their protocol types in the public reply. Floating-point results outside
+the range of C++ `double` retain their decimal text in `DBReply::Decimal`.
+The host rejects SELECT (including SELECT 0), FLUSHALL, scripting,
 session management and commands that may wait for another caller.
 
 `Close` rejects new work and waits for admitted calls, flushes storage, and

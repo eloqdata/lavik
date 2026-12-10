@@ -21,6 +21,7 @@
 #include <array>
 #include <future>
 #include <latch>
+#include <limits>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -112,6 +113,72 @@ TEST_F(EmbeddedDBTest, RepliesAndReopen) {
   ASSERT_TRUE(disk.ok()) << disk.status();
   EXPECT_EQ(std::get<std::string>(disk->value), large);
   EXPECT_TRUE((*reopened)->Close().ok());
+}
+
+TEST_F(EmbeddedDBTest, CommandRequirementsAndTypedReplies) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  auto exec = [&](std::vector<std::string> args) {
+    return (*db)->Execute(std::move(args)).value().value;
+  };
+  EXPECT_EQ(std::get<std::int64_t>(exec({"DBSIZE"})), 0);
+  exec({"HSET", "hash", "field", "value"});
+  auto map = std::get<DBReply::Map>(exec({"HGETALL", "hash"}));
+  ASSERT_EQ(map.entries.size(), 1u);
+  EXPECT_EQ(std::get<std::string>(map.entries.front().first.value), "field");
+  EXPECT_EQ(std::get<std::string>(map.entries.front().second.value), "value");
+  exec({"SADD", "set", "member"});
+  auto set = std::get<DBReply::Set>(exec({"SMEMBERS", "set"}));
+  ASSERT_EQ(set.members.size(), 1u);
+  EXPECT_EQ(std::get<std::string>(set.members.front().value), "member");
+  exec({"ZADD", "scores", "1.5", "member"});
+  EXPECT_EQ(std::get<double>(exec({"ZSCORE", "scores", "member"})), 1.5);
+  auto scored = std::get<DBReply::Array>(
+      exec({"ZRANGE", "scores", "0", "-1", "WITHSCORES"}));
+  ASSERT_EQ(scored.size(), 1u);
+  auto& entry = std::get<DBReply::Array>(scored.front().value);
+  ASSERT_EQ(entry.size(), 2u);
+  EXPECT_EQ(std::get<std::string>(entry[0].value), "member");
+  EXPECT_EQ(std::get<double>(entry[1].value), 1.5);
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(
+      exec({"ZSCORE", "scores", "missing"})));
+  for (auto args :
+       std::vector<std::vector<std::string>>{{"SUBSCRIBE", "channel"},
+                                             {"FUNCTION", "LIST"},
+                                             {"SELECT", "0"},
+                                             {"BLPOP", "list", "0"}}) {
+    EXPECT_TRUE(absl::IsUnimplemented((*db)->Execute(args).status()))
+        << args.front();
+  }
+}
+
+TEST_F(EmbeddedDBTest, FloatingPointIncrementsPreserveExtendedRange) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  for (const auto& cmd : std::vector<std::vector<std::string>>{
+           {"INCRBYFLOAT", "number"}, {"HINCRBYFLOAT", "hash", "field"}}) {
+    auto increment = [&](std::string delta) {
+      auto args = cmd;
+      args.push_back(std::move(delta));
+      return (*db)->Execute(std::move(args));
+    };
+    auto ordinary = increment("1.5");
+    ASSERT_TRUE(ordinary.ok()) << ordinary.status();
+    EXPECT_EQ(std::get<double>(ordinary->value), 1.5);
+    if constexpr (std::numeric_limits<long double>::max_exponent10 >= 400) {
+      auto wide = increment("-1e400");
+      ASSERT_TRUE(wide.ok()) << wide.status();
+      auto text = std::get_if<DBReply::Decimal>(&wide->value);
+      ASSERT_NE(text, nullptr);
+      EXPECT_TRUE(text->text.starts_with("-"));
+      EXPECT_GE(text->text.size(), 401u);
+      auto read = cmd;
+      read[0] = cmd.size() == 2 ? "GET" : "HGET";
+      auto stored = (*db)->Execute(std::move(read));
+      ASSERT_TRUE(stored.ok()) << stored.status();
+      EXPECT_EQ(text->text, std::get<std::string>(stored->value));
+    }
+  }
 }
 
 TEST_F(EmbeddedDBTest, PerCallDatabase) {

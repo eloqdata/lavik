@@ -56,8 +56,7 @@ absl::Status BadReply() {
   return absl::InternalError("malformed embedded command reply");
 }
 
-// Dispatch builds RESP2 replies. Decode the supported commands' scalar and
-// array results while the owning worker still holds the connection buffers.
+// Decode before releasing the worker-owned reply buffers.
 absl::StatusOr<DBReply> Decode(std::string_view& bytes) {
   const auto end = bytes.find("\r\n");
   if (end == bytes.npos || end == 0) return BadReply();
@@ -66,20 +65,52 @@ absl::StatusOr<DBReply> Decode(std::string_view& bytes) {
   bytes.remove_prefix(end + 2);
   if (kind == '+') return DBReply{DBReply::SimpleString{std::string(field)}};
   if (kind == '-') return DBReply{DBReply::Error{std::string(field)}};
+  if (kind == '_' && field.empty()) return DBReply{};
+  if (kind == '#' && (field == "t" || field == "f"))
+    return DBReply{field == "t"};
+  if (kind == '(') return DBReply{DBReply::BigNumber{std::string(field)}};
+  if (kind == ',') {
+    double value;
+    auto [endptr, error] =
+        std::from_chars(field.data(), field.data() + field.size(), value);
+    if (endptr != field.data() + field.size()) return BadReply();
+    if (error == std::errc::result_out_of_range)
+      return DBReply{DBReply::Decimal{std::string(field)}};
+    if (error != std::errc{}) return BadReply();
+    return DBReply{value};
+  }
   std::int64_t n;
   const auto [ptr, ec] =
       std::from_chars(field.data(), field.data() + field.size(), n);
   if (ec != std::errc{} || ptr != field.data() + field.size())
     return BadReply();
   if (kind == ':') return DBReply{n};
-  if (kind != '$' && kind != '*') return BadReply();
+  if (kind != '$' && kind != '*' && kind != '%' && kind != '~' && kind != '=')
+    return BadReply();
   if (n == -1) return DBReply{};
   if (n < 0 || static_cast<std::uint64_t>(n) > bytes.size()) return BadReply();
-  if (kind == '$') {
+  if (kind == '$' || kind == '=') {
     if (!bytes.substr(n).starts_with("\r\n")) return BadReply();
-    DBReply reply{std::string(bytes.substr(0, n))};
+    auto payload = bytes.substr(0, n);
     bytes.remove_prefix(n + 2);
-    return reply;
+    if (kind == '=') {
+      if (payload.size() < 4 || payload[3] != ':') return BadReply();
+      return DBReply{DBReply::VerbatimString{std::string(payload.substr(0, 3)),
+                                             std::string(payload.substr(4))}};
+    }
+    return DBReply{std::string(payload)};
+  }
+  if (kind == '%') {
+    DBReply::Map map;
+    map.entries.reserve(n);
+    for (std::int64_t i = 0; i < n; ++i) {
+      auto key = Decode(bytes);
+      if (!key.ok()) return key.status();
+      auto value = Decode(bytes);
+      if (!value.ok()) return value.status();
+      map.entries.emplace_back(*std::move(key), *std::move(value));
+    }
+    return DBReply{std::move(map)};
   }
   DBReply::Array values;
   values.reserve(n);
@@ -88,27 +119,8 @@ absl::StatusOr<DBReply> Decode(std::string_view& bytes) {
     if (!child.ok()) return child.status();
     values.push_back(*std::move(child));
   }
+  if (kind == '~') return DBReply{DBReply::Set{std::move(values)}};
   return DBReply{std::move(values)};
-}
-
-// Each invocation owns a fresh connection context. Commands that retain
-// session state or wait for future requests cannot use this lifecycle.
-bool SupportsEmbeddedCommand(const CommandRequest& request) {
-  switch (request.kind_) {
-    case CommandKind::kPing:
-    case CommandKind::kEcho:
-    case CommandKind::kKeys:
-    case CommandKind::kScan:
-    case CommandKind::kRandomKey:
-    case CommandKind::kDbSize:
-    case CommandKind::kFlushDb:
-      return true;
-    case CommandKind::kWatch:
-      return false;
-    default:
-      return request.spec_ && request.spec_->first_key_ != 0 &&
-             !(request.spec_->flags_ & kCmdMayBlock);
-  }
 }
 
 Task<absl::Status> RunCommand(
@@ -124,14 +136,13 @@ Task<absl::Status> RunCommand(
     auto request = BuildCommandRequest(
         RespCommand{CommandArgsHandle(args.begin(), args.end())}, db_id);
     if (!request.ok()) co_return finish(request.status());
-    if (request->kind_ == CommandKind::kSelect)
-      co_return finish(absl::UnimplementedError(
-          "pass the database index to Execute instead of SELECT"));
-    if (!SupportsEmbeddedCommand(*request))
+    if (!request->spec_ ||
+        (request->spec_->flags_ & (kCmdMayBlock | kCmdRequiresServer)))
       co_return finish(
           absl::UnimplementedError("command unavailable in embedded mode"));
     ConnectionContext connection;
     connection.selected_db_ = db_id;
+    connection.SetRespVersion(RespVersion::k3);
     auto reply = co_await DispatchCommand(connection, *request);
     LAVIK_FAULT_INJECT(
         if (LAVIK_FAULT_MATCHES("LAVIK_EMBEDDED_REPLY_OOM",
