@@ -26,13 +26,15 @@ are process-wide.
 
 `Execute` takes binary-safe arguments on an application thread. A foreign
 executor schedules a command coroutine on a data worker. The worker uses the
-Redis command dispatcher with a fresh DB0 context and materializes an owned
+Redis command dispatcher with a fresh per-call context and materializes an owned
 RESP2 result before releasing the request's buffers. Command errors are reply
 values. Submission, runtime and unsupported-command failures are statuses.
-The handle is bound to DB 0. It admits nonblocking keyed data commands,
-DB-local keyspace operations, PING and ECHO. It rejects SELECT (including
-SELECT 0), cross-database COPY, FLUSHALL, scripting, session management
-and commands that may wait for another caller.
+Each call selects its logical database by index, defaulting to DB 0.
+Concurrent callers can use different databases on the same handle. COPY
+uses the call's database as its source and accepts an explicit destination DB.
+The host admits nonblocking keyed data commands, DB-local keyspace operations,
+PING and ECHO. It rejects SELECT (including SELECT 0), FLUSHALL, scripting,
+session management and commands that may wait for another caller.
 
 `Close` rejects new work and waits for admitted calls, quiesces replication
 state, flushes storage, and joins the workers. After a successful close the

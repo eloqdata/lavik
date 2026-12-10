@@ -35,7 +35,6 @@
 #include <utility>
 
 #include "../redis/data_worker_startup.h"
-#include "absl/strings/match.h"
 #include "bycorf/io/backend_options.h"
 #include "bycorf/net/server.h"
 #include "lavik/cluster/runtime.h"
@@ -44,6 +43,7 @@
 #include "lavik/memory.h"
 #include "lavik/metrics.h"
 #include "lavik/session.h"
+#include "lavik/storage/format.h"
 #include "lavik/tx/tx_shard.h"
 
 namespace lavik {
@@ -104,32 +104,26 @@ bool SupportsEmbeddedCommand(const CommandRequest& request) {
       return true;
     case CommandKind::kWatch:
       return false;
-    case CommandKind::kCopy:
-      // COPY can name a destination DB even without SELECT. Check options
-      // only, so a source or destination key named "db" remains valid.
-      for (std::size_t i = 3; i + 1 < request.args_.size(); ++i)
-        if (absl::EqualsIgnoreCase(request.args_[i], "db") &&
-            request.args_[i + 1] != "0")
-          return false;
-      return true;
     default:
       return request.spec_ && request.spec_->first_key_ != 0 &&
              !(request.spec_->flags_ & kCmdMayBlock);
   }
 }
 
-Task<absl::StatusOr<DBReply>> RunCommand(std::vector<std::string> args) {
+Task<absl::StatusOr<DBReply>> RunCommand(std::vector<std::string> args,
+                                         std::uint8_t db_id) {
   try {
     auto request = BuildCommandRequest(
-        RespCommand{CommandArgsHandle(args.begin(), args.end())}, 0);
+        RespCommand{CommandArgsHandle(args.begin(), args.end())}, db_id);
     if (!request.ok()) co_return request.status();
     if (request->kind_ == CommandKind::kSelect)
       co_return absl::UnimplementedError(
-          "embedded Execute uses DB 0; SELECT is unavailable");
+          "pass the database index to Execute instead of SELECT");
     if (!SupportsEmbeddedCommand(*request))
       co_return absl::UnimplementedError(
           "command unavailable in embedded mode");
     ConnectionContext connection;
+    connection.selected_db_ = db_id;
     auto reply = co_await DispatchCommand(connection, *request);
     if (reply.disk_value_.valid()) {
       const auto value = reply.disk_value_.value_bytes();
@@ -358,7 +352,7 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) try {
   return absl::InternalError(e.what());
 }
 
-absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args) {
+absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
   if (bycorf::ThisWorker().self_)
     return absl::FailedPreconditionError(
         "Execute requires an application thread");
@@ -367,6 +361,8 @@ absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args) {
   std::shared_lock lock(impl_->gate);
   if (!impl_->host || impl_->closing.load())
     return absl::FailedPreconditionError("database closed");
+  if (db_id < 0 || db_id >= storage::kLogicalDatabaseCount)
+    return absl::InvalidArgumentError("DB index is out of range");
   auto& host = *impl_->host;
   if (host.storage.RuntimeFailureLatched())
     return absl::UnavailableError("storage failed");
@@ -377,11 +373,12 @@ absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args) {
   const auto owner = spec && spec->first_key_ && spec->first_key_ < args.size()
                          ? host.storage.OwnerForKey(args[spec->first_key_])
                          : 0;
-  return Submit<absl::StatusOr<DBReply>>(service.server,
-                                         service.executors[owner],
-                                         [args = std::move(args)]() mutable {
-                                           return RunCommand(std::move(args));
-                                         });
+  return Submit<absl::StatusOr<DBReply>>(
+      service.server, service.executors[owner],
+      [args = std::move(args),
+       db_id = static_cast<std::uint8_t>(db_id)]() mutable {
+        return RunCommand(std::move(args), db_id);
+      });
 }
 
 absl::Status DB::Close() {

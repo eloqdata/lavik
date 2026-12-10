@@ -57,10 +57,11 @@ class DB {
   ~DB();
 
   // Executes nonblocking keyed data commands and DB-local keyspace operations
-  // in DB 0. SELECT (including SELECT 0), cross-DB operations, scripts and
+  // in the database selected for this call (0 through 15, default 0). An
+  // invalid index returns InvalidArgument. SELECT, FLUSHALL, scripts and
   // session commands are unavailable. Arguments and bulk replies are binary
   // safe.
-  absl::StatusOr<DBReply> Execute(std::vector<std::string> args);
+  absl::StatusOr<DBReply> Execute(std::vector<std::string> args, int db_id = 0);
 
   // Rejects further submissions, drains accepted work, flushes and joins all
   // workers. Concurrent callers receive the same terminal status.

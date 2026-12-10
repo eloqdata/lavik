@@ -88,7 +88,6 @@ TEST_F(EmbeddedDBTest, RepliesAndReopen) {
   EXPECT_EQ(std::get<std::int64_t>(exec({"INCR", "counter"})), 1);
   EXPECT_EQ(std::get<std::int64_t>(exec({"SADD", "set", value})), 1);
   EXPECT_EQ(std::get<std::int64_t>(exec({"COPY", key, "db", "DB", "0"})), 1);
-  EXPECT_FALSE((*db)->Execute({"COPY", key, "dst", "db", "1"}).ok());
   EXPECT_FALSE((*db)->Execute({"FLUSHALL"}).ok());
   EXPECT_FALSE((*db)->Execute({"WATCH", key}).ok());
   EXPECT_FALSE((*db)->Execute({"BLPOP", "absent", "0"}).ok());
@@ -112,6 +111,35 @@ TEST_F(EmbeddedDBTest, RepliesAndReopen) {
   ASSERT_TRUE(disk.ok()) << disk.status();
   EXPECT_EQ(std::get<std::string>(disk->value), large);
   EXPECT_TRUE((*reopened)->Close().ok());
+}
+
+TEST_F(EmbeddedDBTest, PerCallDatabase) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  auto exec = [&](std::vector<std::string> args, int db_id) {
+    return (*db)->Execute(std::move(args), db_id).value().value;
+  };
+  ASSERT_TRUE((*db)->Execute({"SET", "same", "default"}).ok());
+  ASSERT_TRUE((*db)->Execute({"SET", "same", "other"}, 15).ok());
+  for (int invalid : {-1, 16, 256}) {
+    EXPECT_TRUE(absl::IsInvalidArgument(
+        (*db)->Execute({"SET", "same", "invalid"}, invalid).status()));
+  }
+  EXPECT_TRUE(
+      absl::IsUnimplemented((*db)->Execute({"SELECT", "0"}, 15).status()));
+  EXPECT_EQ(
+      std::get<std::int64_t>(exec({"COPY", "same", "copied", "DB", "3"}, 15)),
+      1);
+  EXPECT_EQ(std::get<std::string>(exec({"GET", "copied"}, 3)), "other");
+  EXPECT_TRUE(
+      std::holds_alternative<std::monostate>(exec({"GET", "copied"}, 15)));
+  ASSERT_TRUE(
+      std::holds_alternative<DBReply::SimpleString>(exec({"FLUSHDB"}, 3)));
+  EXPECT_EQ(std::get<std::string>(exec({"GET", "same"}, 15)), "other");
+  EXPECT_EQ(std::get<std::string>((*db)->Execute({"GET", "same"})->value),
+            "default");
+  EXPECT_TRUE(
+      std::holds_alternative<std::monostate>(exec({"GET", "copied"}, 3)));
 }
 
 TEST_F(EmbeddedDBTest, CloseDrainsConcurrentCallers) {
