@@ -18,7 +18,9 @@ limitations under the License.
 
 An application links the CMake target `lavik::embedded` and includes
 `lavik/db.h`. `DB::Open` starts dedicated io_uring workers and waits for data
-recovery on every worker. The application provisions the storage files and
+recovery on every worker. Startup consumes any previous clean-shutdown proof
+before admitting writes. The embedded host runs storage and transactions
+without a replication manager. The application provisions the storage files and
 grants this process exclusive use for the lifetime of the handle. It retains
 ownership of its signals and network endpoints. The process can host one Lavik
 data runtime at a time because command bindings and the transaction runtime
@@ -37,9 +39,9 @@ The host admits nonblocking keyed data commands, DB-local keyspace operations,
 PING and ECHO. It rejects SELECT (including SELECT 0), FLUSHALL, scripting,
 session management and commands that may wait for another caller.
 
-`Close` rejects new work and waits for admitted calls, quiesces replication
-state, flushes storage, and joins the workers. After a successful close the
-application may reopen the same storage in the same process. An ordinary write
+`Close` rejects new work and waits for admitted calls, flushes storage, and
+joins the workers. After a successful close the application may reopen the same
+storage in the same process. An ordinary write
 reply follows Lavik's asynchronous durability semantics.
 
 ## Source map

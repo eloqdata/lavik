@@ -55,7 +55,6 @@ class DataRuntimeLease {
 class DataWorkerStartup {
  public:
   DataWorkerStartup(storage::StorageEngine& storage,
-                    ReplicationManager& replication,
                     RecoveryMemoryBudget& recovery_memory,
                     long online_mimalloc_purge_delay_ms,
                     std::string load_rdb_file);
@@ -63,7 +62,8 @@ class DataWorkerStartup {
   // Await once on each data worker before publishing readiness or serving.
   // Fatal recovery errors request a stop across the entire host runtime.
   bycorf::Task<absl::Status> Recover(bycorf::Worker& worker,
-                                     bycorf::Server& server);
+                                     bycorf::Server& server,
+                                     ReplicationManager* replication);
   bool failed() const noexcept {
     return failed_.load(std::memory_order_acquire);
   }
@@ -72,7 +72,6 @@ class DataWorkerStartup {
   bycorf::Task<absl::Status> ImportRdb();
 
   storage::StorageEngine& storage_;
-  ReplicationManager& replication_;
   RecoveryMemoryBudget& recovery_memory_;
   long online_mimalloc_purge_delay_ms_;
   std::string load_rdb_file_;

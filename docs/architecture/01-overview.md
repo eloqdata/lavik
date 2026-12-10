@@ -315,7 +315,7 @@ cleanup as another durable phase.
   until it finishes or an eligible kill succeeds.
 - A node configured as a replica does not create authoritative local expiry
   mutations, and replayed commands do not republish themselves.
-- Each process owns exactly one replication group. Boot, history, and replica
+- Each data server owns one replication group. Boot, history, and replica
   incarnation identities are distinct; a process restart creates a new
   history and therefore requires whole-group full synchronization.
 - Full-sync start durably fences the prior population, promotion base, and

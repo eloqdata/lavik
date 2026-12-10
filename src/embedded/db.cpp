@@ -203,23 +203,17 @@ T Submit(const bycorf::Server& server, bycorf::ForeignExecutor executor,
 
 class EmbeddedService final : public bycorf::Service {
  public:
-  EmbeddedService(storage::StorageEngine& engine, ReplicationManager& manager,
-                  RecoveryMemoryBudget& memory)
+  EmbeddedService(storage::StorageEngine& engine, RecoveryMemoryBudget& memory)
       : storage(engine),
-        replication(manager),
-        startup(engine, manager, memory, mi_option_get(mi_option_purge_delay),
-                {}) {}
+        startup(engine, memory, mi_option_get(mi_option_purge_delay), {}) {}
   void Prepare(unsigned n) override {
     ready.resize(n);
     executors.resize(n);
   }
   Task<absl::Status> Run(bycorf::Worker& worker,
                          bycorf::ServiceContext ctx) override {
-    auto status = co_await startup.Recover(worker, server);
-    if (status.ok()) {
-      replication.StorageReady(worker);
-      executors[worker.id()] = ctx.control_executor_;
-    }
+    auto status = co_await startup.Recover(worker, server, nullptr);
+    if (status.ok()) executors[worker.id()] = ctx.control_executor_;
     ready[worker.id()].set_value(status);
     co_return status;
   }
@@ -228,7 +222,6 @@ class EmbeddedService final : public bycorf::Service {
     storage.FinalizeWorker(worker);
   }
   storage::StorageEngine& storage;
-  ReplicationManager& replication;
   DataWorkerStartup startup;
   std::vector<std::promise<absl::Status>> ready;
   std::vector<bycorf::ForeignExecutor> executors;
@@ -271,13 +264,12 @@ struct Host {
     if (!status.ok()) return status;
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
-    replication.emplace(&storage, ReplicationOptions{}, std::nullopt);
     cluster::SetClientMode(ClientMode::kSingle);
     tx::TxRuntime::Create(workers);
     bound = true;
-    InitStorage(&storage, &*replication);
+    InitStorage(&storage, nullptr);
     InitWorkerMetrics(workers);
-    service.emplace(storage, *replication, memory);
+    service.emplace(storage, memory);
     auto& server = service->server;
     server.AddService(&*service);
     status = server.Start({.thread_count_ = workers,
@@ -292,23 +284,9 @@ struct Host {
     return absl::OkStatus();
   }
 
-  Task<absl::Status> Quiesce(std::shared_ptr<std::promise<absl::Status>> done) {
-    try {
-      done->set_value(co_await replication->QuiesceForShutdown());
-    } catch (const std::exception& e) {
-      done->set_value(absl::InternalError(e.what()));
-    }
-    co_return absl::OkStatus();
-  }
-
   absl::Status Drain() try {
     storage.BeginShutdown();
-    replication->RequestShutdown();
-    auto status = Submit<absl::Status>(
-        service->server, service->executors[0],
-        [this](auto done) { return Quiesce(std::move(done)); });
-    if (status.ok()) status = storage.FlushForShutdown();
-    return status;
+    return storage.FlushForShutdown();
   } catch (const std::bad_alloc&) {
     // Close also runs from the destructor. Report allocation failure without
     // allocating an error message during teardown.
@@ -317,7 +295,6 @@ struct Host {
   std::vector<int> locked_files;
   RecoveryMemoryBudget memory;
   storage::StorageEngine storage;
-  std::optional<ReplicationManager> replication;
   std::optional<EmbeddedService> service;
   bool bound = false;
 };

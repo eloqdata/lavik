@@ -680,7 +680,7 @@ void RedisService::EndRequest() noexcept {
 }
 
 Task<absl::Status> RedisService::Run(Worker& worker, ServiceContext ctx) {
-  const auto status = co_await startup_.Recover(worker, *server_);
+  const auto status = co_await startup_.Recover(worker, *server_, replication_);
   if (!status.ok()) co_return status;
 
   if (worker.id() == 0) {
@@ -2482,7 +2482,7 @@ int RunServer(ServerOptions options) {
   runtime_options.spdk_foreground_pre_poll_us_ =
       options.spdk_foreground_pre_poll_us_;
 
-  DataWorkerStartup startup(storage, replication, recovery_memory,
+  DataWorkerStartup startup(storage, recovery_memory,
                             options.mimalloc_purge_delay_ms_,
                             std::move(options.load_rdb_file_));
   RedisService redis(options.port_, &storage, &replication, startup,
