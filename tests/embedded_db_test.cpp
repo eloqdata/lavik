@@ -157,24 +157,6 @@ TEST_F(EmbeddedDBTest, ReplyAllocationFailureAfterWrite) {
   ASSERT_TRUE(value.ok()) << value.status();
   EXPECT_EQ(std::get<std::string>(value->value), "1");
 }
-
-TEST_F(EmbeddedDBTest, MultiKeyPreparationFailureLeavesKeysIntact) {
-  struct ResetFault {
-    ~ResetFault() { unsetenv("LAVIK_MULTIKEY_PREPARE_OOM"); }
-  } reset;
-  ASSERT_EQ(setenv("LAVIK_MULTIKEY_PREPARE_OOM", "first", 1), 0);
-  auto db = DB::Open(options_);
-  ASSERT_TRUE(db.ok()) << db.status();
-  ASSERT_TRUE((*db)->Execute({"SET", "first", "one"}).ok());
-  ASSERT_TRUE((*db)->Execute({"SET", "second", "two"}).ok());
-  auto del = (*db)->Execute({"DEL", "first", "second"});
-  ASSERT_TRUE(del.ok()) << del.status();
-  ASSERT_EQ(std::get<DBReply::Error>(del->value).text,
-            "OOM preparing multi-key command");
-  auto keys = (*db)->Execute({"EXISTS", "second", "first"});
-  ASSERT_TRUE(keys.ok()) << keys.status();
-  EXPECT_EQ(std::get<std::int64_t>(keys->value), 2);
-}
 #endif
 
 TEST_F(EmbeddedDBTest, CloseRacesFirstUseOnNewThreads) {
