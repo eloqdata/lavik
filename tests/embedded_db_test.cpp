@@ -181,6 +181,34 @@ TEST_F(EmbeddedDBTest, FloatingPointIncrementsPreserveExtendedRange) {
   }
 }
 
+TEST_F(EmbeddedDBTest, GetReusesCallerStorage) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  const std::string key("k\0x", 3);
+  std::string payload(256 << 10, '\0');
+  payload.back() = 'z';
+  const std::array<std::string_view, 3> args = {"SET", key, payload};
+  ASSERT_TRUE((*db)->Execute(args, 3).ok());
+  ASSERT_TRUE((*db)->Close().ok());
+  db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  std::string out;
+  out.reserve(payload.size() + 1);
+  out.assign(key);
+  const char* buffer = out.data();
+  ASSERT_TRUE((*db)->Get(out, out, 3).ok());
+  EXPECT_EQ(out, payload);
+  EXPECT_EQ(out.data(), buffer);
+  EXPECT_TRUE(absl::IsNotFound((*db)->Get(key, out)));
+  EXPECT_EQ(out, payload);
+  ASSERT_TRUE((*db)->Execute({"HSET", "hash", "f", "v"}).ok());
+  EXPECT_TRUE(absl::IsFailedPrecondition((*db)->Get("hash", out)));
+  EXPECT_EQ(out, payload);
+  ASSERT_TRUE((*db)->Execute({"SET", key, ""}).ok());
+  ASSERT_TRUE((*db)->Get(key, out).ok());
+  EXPECT_TRUE(out.empty());
+}
+
 TEST_F(EmbeddedDBTest, PerCallDatabase) {
   auto db = DB::Open(options_);
   ASSERT_TRUE(db.ok()) << db.status();

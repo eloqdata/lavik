@@ -39,17 +39,13 @@ int main(int argc, char** argv) {
     std::cerr << error->text << '\n';
     return 1;
   }
-  auto get = (*db)->Execute({"GET", "greeting"}, 3);
+  std::string value;
+  auto get = (*db)->Get("greeting", value, 3);
   if (!get.ok()) {
-    std::cerr << get.status() << '\n';
+    std::cerr << get << '\n';
     return 1;
   }
-  if (auto* value = std::get_if<std::string>(&get->value)) {
-    std::cout << *value << '\n';
-  } else {
-    std::cerr << "GET did not return a string\n";
-    return 1;
-  }
+  std::cout << value << '\n';
   auto status = (*db)->Close();
   if (!status.ok()) {
     std::cerr << status << '\n';

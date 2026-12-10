@@ -17,8 +17,11 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -87,6 +90,20 @@ class DB {
   // command may already have applied its writes when this happens.
   // An unhandled exception in a Bycorf worker coroutine terminates the process.
   absl::StatusOr<DBReply> Execute(std::vector<std::string> args, int db_id = 0);
+
+  // Views are binary safe and need only remain valid until Execute returns.
+  absl::StatusOr<DBReply> Execute(std::span<const std::string_view> args,
+                                  int db_id = 0);
+  absl::StatusOr<DBReply> Execute(std::initializer_list<std::string_view> args,
+                                  int db_id = 0) {
+    return Execute(std::span<const std::string_view>(args), db_id);
+  }
+
+  // Copies a GET hit directly into value, reusing its capacity. An empty
+  // stored string is a hit. A missing key returns NotFound. On failure value
+  // retains its previous contents. The caller grants exclusive access to
+  // value until Get returns. key may refer to bytes in value.
+  absl::Status Get(std::string_view key, std::string& value, int db_id = 0);
 
   // Rejects further submissions, drains accepted work, flushes and joins all
   // workers. Concurrent callers receive the same terminal status.

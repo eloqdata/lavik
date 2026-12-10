@@ -57,7 +57,8 @@ absl::Status BadReply() {
 }
 
 // Decode before releasing the worker-owned reply buffers.
-absl::StatusOr<DBReply> Decode(std::string_view& bytes) {
+absl::StatusOr<DBReply> Decode(std::string_view& bytes,
+                               std::string* get_output = nullptr) {
   const auto end = bytes.find("\r\n");
   if (end == bytes.npos || end == 0) return BadReply();
   const char kind = bytes.front();
@@ -98,6 +99,11 @@ absl::StatusOr<DBReply> Decode(std::string_view& bytes) {
       return DBReply{DBReply::VerbatimString{std::string(payload.substr(0, 3)),
                                              std::string(payload.substr(4))}};
     }
+    if (get_output) {
+      if (!bytes.empty()) return BadReply();
+      get_output->assign(payload);
+      return DBReply{true};
+    }
     return DBReply{std::string(payload)};
   }
   if (kind == '%') {
@@ -124,7 +130,7 @@ absl::StatusOr<DBReply> Decode(std::string_view& bytes) {
 }
 
 Task<absl::Status> RunCommand(
-    std::vector<std::string> args, std::uint8_t db_id,
+    CommandArgsHandle args, std::uint8_t db_id, std::string* get_output,
     std::shared_ptr<std::promise<absl::StatusOr<DBReply>>> done) {
   // The command outcome belongs to the application. The detached task
   // completes successfully once it has delivered that outcome.
@@ -133,8 +139,7 @@ Task<absl::Status> RunCommand(
     return absl::OkStatus();
   };
   try {
-    auto request = BuildCommandRequest(
-        RespCommand{CommandArgsHandle(args.begin(), args.end())}, db_id);
+    auto request = BuildCommandRequest(RespCommand{std::move(args)}, db_id);
     if (!request.ok()) co_return finish(request.status());
     if (!request->spec_ ||
         (request->spec_->flags_ & (kCmdMayBlock | kCmdRequiresServer)))
@@ -149,8 +154,13 @@ Task<absl::Status> RunCommand(
                                 request->args_[0])) throw std::bad_alloc(););
     if (reply.disk_value_.valid()) {
       const auto value = reply.disk_value_.value_bytes();
-      co_return finish(DBReply{std::string(
-          reinterpret_cast<const char*>(value.data()), value.size())});
+      const std::string_view bytes(reinterpret_cast<const char*>(value.data()),
+                                   value.size());
+      if (get_output) {
+        get_output->assign(bytes);
+        co_return finish(DBReply{true});
+      }
+      co_return finish(DBReply{std::string(bytes)});
     }
     std::string joined;
     std::string_view bytes = reply.encoded_;
@@ -165,7 +175,7 @@ Task<absl::Status> RunCommand(
       }
       bytes = joined;
     }
-    auto result = Decode(bytes);
+    auto result = Decode(bytes, get_output);
     if (result.ok() && !bytes.empty()) co_return finish(BadReply());
     co_return finish(std::move(result));
   } catch (const std::bad_alloc&) {
@@ -186,8 +196,12 @@ template <class T>
 T Await(const bycorf::Server& server, std::future<T>& result) {
   // A failed backend may stop a worker before it runs an accepted callback.
   while (result.wait_for(100ms) != std::future_status::ready) {
-    if (WorkersExited(server))
+    if (WorkersExited(server)) {
+      // A worker may have delivered the reply between the timeout and exit.
+      // Prefer that outcome, especially when it already filled caller storage.
+      if (result.wait_for(0ms) == std::future_status::ready) break;
       return T(absl::UnavailableError("data workers stopped"));
+    }
   }
   try {
     return result.get();
@@ -347,6 +361,9 @@ struct DB::Impl {
     local = {id, std::move(caller)};
     return local.caller.get();
   }
+  template <class Arg>
+  absl::StatusOr<DBReply> Execute(std::span<const Arg> args, int db_id,
+                                  std::string* get_output);
   std::optional<DataRuntimeLease> lease;
   std::unique_ptr<Host> host;
   absl::Status closed_status;
@@ -373,34 +390,58 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) {
   return db;
 }
 
-absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
+template <class Arg>
+absl::StatusOr<DBReply> DB::Impl::Execute(std::span<const Arg> args, int db_id,
+                                          std::string* get_output) {
   if (bycorf::ThisWorker().self_) [[unlikely]]
     return absl::FailedPreconditionError(
         "Execute requires an application thread");
-  auto* caller = impl_->CurrentCaller();
+  auto* caller = CurrentCaller();
   if (!caller) [[unlikely]]
     return absl::FailedPreconditionError("database closed");
   std::lock_guard lock(caller->gate);
-  if (impl_->closing.load()) [[unlikely]]
+  if (closing.load()) [[unlikely]]
     return absl::FailedPreconditionError("database closed");
   if (db_id < 0 || db_id >= storage::kLogicalDatabaseCount) [[unlikely]]
     return absl::InvalidArgumentError("DB index is out of range");
-  auto& host = *impl_->host;
-  if (host.storage.RuntimeFailureLatched()) [[unlikely]]
+  auto& active = *host;
+  if (active.storage.RuntimeFailureLatched()) [[unlikely]]
     return absl::UnavailableError("storage failed");
-  auto& service = *host.service;
+  auto& service = *active.service;
   // Start near the first declared key. The shared dispatcher resolves the
   // full key set and coordinates commands that span several workers.
   const auto* spec = args.empty() ? nullptr : FindCommand(args.front());
   const auto owner = spec && spec->first_key_ && spec->first_key_ < args.size()
-                         ? host.storage.OwnerForKey(args[spec->first_key_])
+                         ? active.storage.OwnerForKey(args[spec->first_key_])
                          : 0;
   return Submit<absl::StatusOr<DBReply>>(
       service.server, service.executors[owner],
-      [args = std::move(args),
+      [args = CommandArgsHandle(args.begin(), args.end()), get_output,
        db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
-        return RunCommand(std::move(args), db_id, std::move(done));
+        return RunCommand(std::move(args), db_id, get_output, std::move(done));
       });
+}
+
+absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
+  return impl_->Execute(std::span<const std::string>(args), db_id, nullptr);
+}
+
+absl::StatusOr<DBReply> DB::Execute(std::span<const std::string_view> args,
+                                    int db_id) {
+  return impl_->Execute(args, db_id, nullptr);
+}
+
+absl::Status DB::Get(std::string_view key, std::string& value, int db_id) {
+  const std::string_view args[] = {"GET", key};
+  auto result =
+      impl_->Execute(std::span<const std::string_view>(args), db_id, &value);
+  if (!result.ok()) return result.status();
+  if (std::holds_alternative<bool>(result->value)) return absl::OkStatus();
+  if (std::holds_alternative<std::monostate>(result->value))
+    return absl::NotFoundError("key not found");
+  if (auto* error = std::get_if<DBReply::Error>(&result->value))
+    return absl::FailedPreconditionError(error->text);
+  return BadReply();
 }
 
 absl::Status DB::Close() {
