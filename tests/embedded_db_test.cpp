@@ -142,6 +142,34 @@ TEST_F(EmbeddedDBTest, PerCallDatabase) {
       std::holds_alternative<std::monostate>(exec({"GET", "copied"}, 3)));
 }
 
+TEST_F(EmbeddedDBTest, CloseRacesFirstUseOnNewThreads) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  std::array<std::thread, 12> callers;
+  std::array<bool, 12> accepted{};
+  std::latch ready(callers.size() + 1);
+  for (unsigned i = 0; i < callers.size(); ++i) {
+    callers[i] = std::thread([&, i] {
+      ready.arrive_and_wait();
+      auto result = (*db)->Execute({"SET", std::to_string(i), "value"});
+      accepted[i] = result.ok();
+      if (!result.ok())
+        EXPECT_TRUE(absl::IsFailedPrecondition(result.status()));
+    });
+  }
+  ready.arrive_and_wait();
+  EXPECT_TRUE((*db)->Close().ok());
+  for (auto& caller : callers) caller.join();
+
+  auto reopened = DB::Open(options_);
+  ASSERT_TRUE(reopened.ok()) << reopened.status();
+  for (unsigned i = 0; i < callers.size(); ++i) {
+    auto value = (*reopened)->Execute({"GET", std::to_string(i)});
+    ASSERT_TRUE(value.ok()) << value.status();
+    EXPECT_EQ(std::holds_alternative<std::string>(value->value), accepted[i]);
+  }
+}
+
 TEST_F(EmbeddedDBTest, CloseDrainsConcurrentCallers) {
   auto db = DB::Open(options_);
   ASSERT_TRUE(db.ok()) << db.status();

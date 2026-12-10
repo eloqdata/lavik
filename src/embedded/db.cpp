@@ -22,6 +22,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -30,7 +31,6 @@
 #include <future>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <string_view>
 #include <utility>
 
@@ -322,10 +322,36 @@ struct Host {
 }  // namespace
 
 struct DB::Impl {
-  // Only application threads acquire this lock. Workers deliver completion
-  // directly and never contend with Close or a waiting Execute.
-  std::shared_mutex gate;
+  // Only the owning application thread and Close touch this mutex. Keep
+  // adjacent callers' lock words on separate cache lines.
+  struct alignas(64) Caller {
+    std::mutex gate;
+  };
+
+  // A thread can outlive a DB and its address can be reused after reopening.
+  // Compare an instance ID on the hot path without touching a shared refcount.
+  inline static std::atomic<std::uint64_t> next_id{0};
+  const std::uint64_t id = next_id.fetch_add(1, std::memory_order_relaxed);
   std::atomic<bool> closing{false};
+  std::mutex lifecycle;
+  std::vector<std::weak_ptr<Caller>> callers;
+
+  Caller* CurrentCaller() {
+    struct Registration {
+      std::uint64_t id;
+      std::shared_ptr<Caller> caller;
+    };
+    thread_local Registration local{};
+    if (local.caller && local.id == id) return local.caller.get();
+
+    std::lock_guard lock(lifecycle);
+    if (closing.load()) return nullptr;
+    auto caller = std::make_shared<Caller>();
+    std::erase_if(callers, [](const auto& slot) { return slot.expired(); });
+    callers.emplace_back(caller);
+    local = {id, std::move(caller)};
+    return local.caller.get();
+  }
   std::optional<DataRuntimeLease> lease;
   std::unique_ptr<Host> host;
   absl::Status closed_status;
@@ -356,14 +382,15 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) try {
   return absl::InternalError(e.what());
 }
 
-absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
+absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args,
+                                    int db_id) try {
   if (bycorf::ThisWorker().self_)
     return absl::FailedPreconditionError(
         "Execute requires an application thread");
+  auto* caller = impl_->CurrentCaller();
+  if (!caller) return absl::FailedPreconditionError("database closed");
+  std::lock_guard lock(caller->gate);
   if (impl_->closing.load())
-    return absl::FailedPreconditionError("database closed");
-  std::shared_lock lock(impl_->gate);
-  if (!impl_->host || impl_->closing.load())
     return absl::FailedPreconditionError("database closed");
   if (db_id < 0 || db_id >= storage::kLogicalDatabaseCount)
     return absl::InvalidArgumentError("DB index is out of range");
@@ -383,6 +410,8 @@ absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
        db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
         return RunCommand(std::move(args), db_id, std::move(done));
       });
+} catch (const std::bad_alloc&) {
+  return absl::ResourceExhaustedError("allocating embedded request");
 }
 
 absl::Status DB::Close() {
@@ -390,8 +419,16 @@ absl::Status DB::Close() {
     return absl::FailedPreconditionError(
         "Close requires an application thread");
   impl_->closing.store(true);
-  std::unique_lock lock(impl_->gate);
+  std::lock_guard lock(impl_->lifecycle);
   if (impl_->host) {
+    // Registration is sealed. Crossing each live caller's gate waits for its
+    // admitted request; subsequent requests see closing under that same gate.
+    for (const auto& slot : impl_->callers) {
+      if (auto caller = slot.lock()) {
+        std::lock_guard wait(caller->gate);
+      }
+    }
+    impl_->callers.clear();
     impl_->closed_status = impl_->host->Drain();
     impl_->host.reset();
     impl_->lease.reset();
