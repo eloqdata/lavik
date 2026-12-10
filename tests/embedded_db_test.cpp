@@ -21,6 +21,7 @@
 #include <array>
 #include <future>
 #include <latch>
+#include <limits>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -148,6 +149,35 @@ TEST_F(EmbeddedDBTest, CommandRequirementsAndTypedReplies) {
                                              {"BLPOP", "list", "0"}}) {
     EXPECT_TRUE(absl::IsUnimplemented((*db)->Execute(args).status()))
         << args.front();
+  }
+}
+
+TEST_F(EmbeddedDBTest, FloatingPointIncrementsPreserveExtendedRange) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  for (const auto& cmd : std::vector<std::vector<std::string>>{
+           {"INCRBYFLOAT", "number"}, {"HINCRBYFLOAT", "hash", "field"}}) {
+    auto increment = [&](std::string delta) {
+      auto args = cmd;
+      args.push_back(std::move(delta));
+      return (*db)->Execute(std::move(args));
+    };
+    auto ordinary = increment("1.5");
+    ASSERT_TRUE(ordinary.ok()) << ordinary.status();
+    EXPECT_EQ(std::get<double>(ordinary->value), 1.5);
+    if constexpr (std::numeric_limits<long double>::max_exponent10 >= 400) {
+      auto wide = increment("-1e400");
+      ASSERT_TRUE(wide.ok()) << wide.status();
+      auto text = std::get_if<DBReply::Decimal>(&wide->value);
+      ASSERT_NE(text, nullptr);
+      EXPECT_TRUE(text->text.starts_with("-"));
+      EXPECT_GE(text->text.size(), 401u);
+      auto read = cmd;
+      read[0] = cmd.size() == 2 ? "GET" : "HGET";
+      auto stored = (*db)->Execute(std::move(read));
+      ASSERT_TRUE(stored.ok()) << stored.status();
+      EXPECT_EQ(text->text, std::get<std::string>(stored->value));
+    }
   }
 }
 

@@ -37,7 +37,9 @@ Concurrent callers can use different databases on the same handle. COPY
 uses the call's database as its source and accepts an explicit destination DB.
 Command metadata declares server dependencies and potentially blocking handlers.
 The host admits commands that require neither. Arrays, maps, sets, and doubles
-retain their protocol types in the public reply. It rejects SELECT (including SELECT 0), FLUSHALL, scripting,
+retain their protocol types in the public reply. Floating-point results outside
+the range of C++ `double` retain their decimal text in `DBReply::Decimal`.
+The host rejects SELECT (including SELECT 0), FLUSHALL, scripting,
 session management and commands that may wait for another caller.
 
 `Close` rejects new work and waits for admitted calls, flushes storage, and

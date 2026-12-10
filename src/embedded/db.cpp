@@ -73,8 +73,10 @@ absl::StatusOr<DBReply> Decode(std::string_view& bytes) {
     double value;
     auto [endptr, error] =
         std::from_chars(field.data(), field.data() + field.size(), value);
-    if (error != std::errc{} || endptr != field.data() + field.size())
-      return BadReply();
+    if (endptr != field.data() + field.size()) return BadReply();
+    if (error == std::errc::result_out_of_range)
+      return DBReply{DBReply::Decimal{std::string(field)}};
+    if (error != std::errc{}) return BadReply();
     return DBReply{value};
   }
   std::int64_t n;

@@ -53,12 +53,18 @@ struct DBReply {
   struct BigNumber {
     std::string digits;
   };
+  // Exact decimal text of a floating-point reply outside the range of double.
+  // INCRBYFLOAT and HINCRBYFLOAT use long double for their arithmetic.
+  struct Decimal {
+    std::string text;
+  };
   struct VerbatimString {
     std::string format;
     std::string text;
   };
   std::variant<std::monostate, SimpleString, Error, std::int64_t, std::string,
-               Array, bool, double, Set, Map, BigNumber, VerbatimString>
+               Array, bool, double, Set, Map, BigNumber, VerbatimString,
+               Decimal>
       value;
 };
 
