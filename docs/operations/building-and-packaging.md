@@ -242,6 +242,21 @@ The downloadable release archive below includes all three executables.
 
 ### Linking an embedded application
 
+The [standalone C++ example](../../examples/embedded/main.cpp) opens a data
+file, writes and reads a string in logical DB 3, checks both the command reply
+and the host status, and closes the database. From the repository root on Linux:
+
+```bash
+cmake -S examples/embedded -B build/example -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/example --target embedded_example
+data_file=$(mktemp)
+truncate -s 256M "$data_file"
+build/example/embedded_example "$data_file"
+```
+
+The program prints `hello`. Run it again with the same path to reopen the file.
+Omit the second argument to `Execute` to use DB 0.
+
 With the source checkout and its submodules available under `vendor/lavik`,
 a C++ application can consume the embedded target in its CMake project:
 

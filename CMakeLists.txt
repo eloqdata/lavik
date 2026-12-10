@@ -581,6 +581,13 @@ add_library(lavik::embedded ALIAS lavik_embedded)
 target_compile_features(lavik_embedded PUBLIC cxx_std_23)
 target_include_directories(lavik_embedded PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(lavik_embedded PUBLIC absl::statusor PRIVATE lavik::module)
+if (LAVIK_ENABLE_OPT AND LAVIK_IPO_SUPPORTED AND
+    CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # Parent projects may compile their own sources without IPO. Their final
+  # link still needs the LLVM plugin to read our optimized static archives.
+  target_link_options(lavik_embedded INTERFACE
+    "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-flto=thin>")
+endif()
 
 add_executable(lavik
   app/lavik.cpp

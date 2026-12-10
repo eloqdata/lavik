@@ -258,6 +258,8 @@ retained for 30 days.
 
 ## Quick Start
 
+To use Lavik inside a C++ application, see the [embedded example](examples/embedded/main.cpp) and its [build and run instructions](docs/operations/building-and-packaging.md#linking-an-embedded-application).
+
 For deployment beyond the basic example below:
 
 - [Quick startup tuning](docs/operations/quick-start-tuning.md): generate this
