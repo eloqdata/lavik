@@ -6719,56 +6719,70 @@ Task<CommandReply> ExecuteMultiKey(
 
   const bool write = (request.spec_->flags_ & kCmdWrite) != 0;
   tx::Transaction txn(request.latency_trace_);
-  for (std::size_t i = keys->first_; i <= keys->last_; i += keys->step_) {
-    txn.AddKey(ShardForKey(args[i]), request.db_id_,
-               storage::ComputeDigest(args[i]), static_cast<std::uint32_t>(i),
-               write ? tx::LockMode::kExclusive : tx::LockMode::kShared,
-               storage::RedisSlot(args[i]));
-  }
-  txn.Seal();
   ClusterShardValidatorContext cluster_validator;
-  if (write) {
-    InstallClusterShardValidator(txn, request, cluster_validator);
-  }
   std::unique_ptr<ReplicationTransactionGuard> replication;
-  if (keys->count() > 1) {
-    replication = std::make_unique<ReplicationTransactionGuard>(request, &txn);
-  }
-  if (replication != nullptr && !replication->status().ok()) {
-    if (replication_order != nullptr) replication_order->Release();
-    co_return BuiltReply(
-        AppendStorageError(reply_builder, replication->status()));
-  }
-  if (replication_order != nullptr) {
-    if (replication != nullptr && replication->active()) {
-      // Entry hooks run after the transaction owns its shard locks and before
-      // the storage callbacks. Once every marker is queued, later transactions
-      // cannot overtake this one on an overlapping flow, so storage IO no
-      // longer needs to hold the global publication-order slot.
-      replication->SetParticipantsEnteredHook(
-          &ReleaseReplicationOrderAfterMarkers, replication_order);
-    } else {
-      // A one-key MSET has no cross-flow rendezvous to order.
-      replication_order->Release();
-    }
-  }
-
   MultiKeyContext ctx;
-  ctx.request_ = &request;
-  ctx.mutation_precondition_ = ClusterMutationPrecondition(request);
-  if (request.kind_ == CommandKind::kMGet) {
-    ctx.frames_.resize(keys->count());
-  }
   std::uint64_t write_txid = 0;
-  if (write && keys->count() > 1) {
-    write_txid = storage::StorageEngine::AllocateWriteTxid();
-    ctx.tx_writes_.resize(g_storage->worker_count());
-    g_storage->InitializeTxWrites(write_txid, ctx.tx_writes_,
-                                  ClusterMutationPrecondition(request),
-                                  request.latency_trace_);
-    for (auto& shard : ctx.tx_writes_) {
-      shard.collect_undo_ = true;
+  // The coordinator still owns all preparation state here. Once scheduling
+  // begins, shard callbacks and rollback have their own failure boundaries.
+  try {
+    for (std::size_t i = keys->first_; i <= keys->last_; i += keys->step_) {
+      txn.AddKey(ShardForKey(args[i]), request.db_id_,
+                 storage::ComputeDigest(args[i]), static_cast<std::uint32_t>(i),
+                 write ? tx::LockMode::kExclusive : tx::LockMode::kShared,
+                 storage::RedisSlot(args[i]));
     }
+    LAVIK_FAULT_INJECT(
+        if (LAVIK_FAULT_MATCHES("LAVIK_MULTIKEY_PREPARE_OOM",
+                                args[keys->first_])) throw std::bad_alloc(););
+    txn.Seal();
+    if (write) {
+      InstallClusterShardValidator(txn, request, cluster_validator);
+    }
+    if (keys->count() > 1) {
+      replication =
+          std::make_unique<ReplicationTransactionGuard>(request, &txn);
+    }
+    if (replication != nullptr && !replication->status().ok()) {
+      if (replication_order != nullptr) replication_order->Release();
+      co_return BuiltReply(
+          AppendStorageError(reply_builder, replication->status()));
+    }
+    if (replication_order != nullptr) {
+      if (replication != nullptr && replication->active()) {
+        // Entry hooks run after the transaction owns its shard locks and before
+        // the storage callbacks. Once every marker is queued, later
+        // transactions cannot overtake this one on an overlapping flow, so
+        // storage IO no longer needs to hold the global publication-order slot.
+        replication->SetParticipantsEnteredHook(
+            &ReleaseReplicationOrderAfterMarkers, replication_order);
+      } else {
+        // A one-key MSET has no cross-flow rendezvous to order.
+        replication_order->Release();
+      }
+    }
+
+    ctx.request_ = &request;
+    ctx.mutation_precondition_ = ClusterMutationPrecondition(request);
+    if (request.kind_ == CommandKind::kMGet) {
+      ctx.frames_.resize(keys->count());
+    }
+    if (write && keys->count() > 1) {
+      write_txid = storage::StorageEngine::AllocateWriteTxid();
+      ctx.tx_writes_.resize(g_storage->worker_count());
+      g_storage->InitializeTxWrites(write_txid, ctx.tx_writes_,
+                                    ClusterMutationPrecondition(request),
+                                    request.latency_trace_);
+      for (auto& shard : ctx.tx_writes_) {
+        shard.collect_undo_ = true;
+      }
+    }
+  } catch (const std::bad_alloc&) {
+    if (replication_order != nullptr) replication_order->Release();
+    reply_builder.SetOutcome({CommandResult::kRejected,
+                              CommandErrorReason::kOom,
+                              CommandErrorPrefix::kOom});
+    co_return BuiltReply("-OOM preparing multi-key command\r\n");
   }
 
   absl::Status scheduled = co_await txn.Schedule();
