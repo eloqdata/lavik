@@ -37,10 +37,11 @@ preparation; those revisions do not identify commit decisions.
 
 ## Interfaces and state
 
-`TxRuntime` is created once with one `TxShard` per Bycorf worker before the
-workers start. Each worker binds its shard before storage initialization; recovery
-on worker 0 later advances the shared id counter above recovered transaction
-IDs, batch IDs, grouped incarnations and revisions. The shard's lock tables,
+Before startup, `TxRuntime` creates one `TxShard` per data worker.
+Each data worker binds its shard before initializing storage. The optional
+Meta control worker runs the Meta client and owns no transaction shard.
+Recovery on data worker 0 later advances the shared id counter above recovered
+transaction IDs, batch IDs, grouped incarnations and revisions. The shard's lock tables,
 queue, WATCH table, committed-id
 watermark, and counters are mutable only on its owning worker.
 
