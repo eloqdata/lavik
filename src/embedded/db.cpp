@@ -182,7 +182,7 @@ T Await(const bycorf::Server& server, std::future<T>& result) {
 
 template <class T, class Fn>
 T Submit(const bycorf::Server& server, bycorf::ForeignExecutor executor,
-         Fn fn) try {
+         Fn fn) {
   auto done = std::make_shared<std::promise<T>>();
   auto future = done->get_future();
   bool accepted = executor.Notify(
@@ -199,8 +199,6 @@ T Submit(const bycorf::Server& server, bycorf::ForeignExecutor executor,
   if (!accepted)
     return T(absl::UnavailableError("data worker rejected submission"));
   return Await(server, future);
-} catch (const std::bad_alloc&) {
-  return T(absl::ResourceExhaustedError("allocating command submission"));
 }
 
 class EmbeddedService final : public bycorf::Service {
@@ -303,7 +301,7 @@ struct Host {
     co_return absl::OkStatus();
   }
 
-  absl::Status Drain() {
+  absl::Status Drain() try {
     storage.BeginShutdown();
     replication->RequestShutdown();
     auto status = Submit<absl::Status>(
@@ -311,6 +309,10 @@ struct Host {
         [this](auto done) { return Quiesce(std::move(done)); });
     if (status.ok()) status = storage.FlushForShutdown();
     return status;
+  } catch (const std::bad_alloc&) {
+    // Close also runs from the destructor. Report allocation failure without
+    // allocating an error message during teardown.
+    return absl::Status(absl::StatusCode::kResourceExhausted, "");
   }
   std::vector<int> locked_files;
   RecoveryMemoryBudget memory;
@@ -382,8 +384,7 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) try {
   return absl::InternalError(e.what());
 }
 
-absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args,
-                                    int db_id) try {
+absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
   if (bycorf::ThisWorker().self_)
     return absl::FailedPreconditionError(
         "Execute requires an application thread");
@@ -410,8 +411,6 @@ absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args,
        db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
         return RunCommand(std::move(args), db_id, std::move(done));
       });
-} catch (const std::bad_alloc&) {
-  return absl::ResourceExhaustedError("allocating embedded request");
 }
 
 absl::Status DB::Close() {

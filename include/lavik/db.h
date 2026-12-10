@@ -60,7 +60,7 @@ class DB {
   // in the database selected for this call (0 through 15, default 0). An
   // invalid index returns InvalidArgument. SELECT, FLUSHALL, scripts and
   // session commands are unavailable. Arguments and bulk replies are binary
-  // safe.
+  // safe. Caller-thread allocation failures may throw std::bad_alloc.
   absl::StatusOr<DBReply> Execute(std::vector<std::string> args, int db_id = 0);
 
   // Rejects further submissions, drains accepted work, flushes and joins all

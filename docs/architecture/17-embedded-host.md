@@ -28,7 +28,8 @@ are process-wide.
 executor schedules a command coroutine on a data worker. The worker uses the
 Redis command dispatcher with a fresh per-call context and materializes an owned
 RESP2 result before releasing the request's buffers. Command errors are reply
-values. Submission, runtime and unsupported-command failures are statuses.
+values. A rejected submission, runtime error or unsupported command returns a
+status. Allocation failures on the calling thread may propagate as C++ exceptions.
 Each call selects its logical database by index, defaulting to DB 0.
 Concurrent callers can use different databases on the same handle. COPY
 uses the call's database as its source and accepts an explicit destination DB.
