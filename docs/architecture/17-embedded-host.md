@@ -29,7 +29,10 @@ executor schedules a command coroutine on a data worker. The worker uses the
 Redis command dispatcher with a fresh DB0 context and materializes an owned
 RESP2 result before releasing the request's buffers. Command errors are reply
 values. Submission, runtime and unsupported-command failures are statuses.
-The supported stateless commands are listed in the public header.
+The handle is bound to DB 0. It admits nonblocking keyed data commands,
+DB-local keyspace operations, PING and ECHO. It rejects SELECT (including
+SELECT 0), cross-database COPY, FLUSHALL, scripting, session management
+and commands that may wait for another caller.
 
 `Close` rejects new work and waits for admitted calls, quiesces replication
 state, flushes storage, and joins the workers. After a successful close the

@@ -80,6 +80,24 @@ TEST_F(EmbeddedDBTest, RepliesAndReopen) {
   auto array = std::get<DBReply::Array>(exec({"LRANGE", "list", "0", "-1"}));
   ASSERT_EQ(array.size(), 2u);
   EXPECT_EQ(std::get<std::string>(array[1].value), value);
+  for (const char* index : {"0", "1"}) {
+    auto select = (*db)->Execute({"sElEcT", index});
+    EXPECT_TRUE(absl::IsUnimplemented(select.status()));
+    EXPECT_EQ(std::get<std::string>(exec({"GET", key})), value);
+  }
+  EXPECT_EQ(std::get<std::int64_t>(exec({"INCR", "counter"})), 1);
+  EXPECT_EQ(std::get<std::int64_t>(exec({"SADD", "set", value})), 1);
+  EXPECT_EQ(std::get<std::int64_t>(exec({"COPY", key, "db", "DB", "0"})), 1);
+  EXPECT_FALSE((*db)->Execute({"COPY", key, "dst", "db", "1"}).ok());
+  EXPECT_FALSE((*db)->Execute({"FLUSHALL"}).ok());
+  EXPECT_FALSE((*db)->Execute({"WATCH", key}).ok());
+  EXPECT_FALSE((*db)->Execute({"BLPOP", "absent", "0"}).ok());
+  auto values =
+      std::get<DBReply::Array>(exec({"MGET", "db", "counter", "absent"}));
+  ASSERT_EQ(values.size(), 3u);
+  EXPECT_EQ(std::get<std::string>(values[0].value), value);
+  EXPECT_EQ(std::get<std::string>(values[1].value), "1");
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(values[2].value));
   EXPECT_FALSE((*db)->Execute({"MULTI"}).ok());
   ASSERT_TRUE((*db)->Close().ok());
   EXPECT_FALSE((*db)->Execute({"GET", key}).ok());

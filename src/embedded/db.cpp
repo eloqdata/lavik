@@ -35,10 +35,12 @@
 #include <utility>
 
 #include "../redis/data_worker_startup.h"
+#include "absl/strings/match.h"
 #include "bycorf/io/backend_options.h"
 #include "bycorf/net/server.h"
 #include "lavik/cluster/runtime.h"
 #include "lavik/command.h"
+#include "lavik/command_table.h"
 #include "lavik/memory.h"
 #include "lavik/metrics.h"
 #include "lavik/session.h"
@@ -88,25 +90,45 @@ absl::StatusOr<DBReply> Decode(std::string_view& bytes) {
   return DBReply{std::move(values)};
 }
 
+// Each invocation owns a fresh connection context. Commands that retain
+// session state or wait for future requests cannot use this lifecycle.
+bool SupportsEmbeddedCommand(const CommandRequest& request) {
+  switch (request.kind_) {
+    case CommandKind::kPing:
+    case CommandKind::kEcho:
+    case CommandKind::kKeys:
+    case CommandKind::kScan:
+    case CommandKind::kRandomKey:
+    case CommandKind::kDbSize:
+    case CommandKind::kFlushDb:
+      return true;
+    case CommandKind::kWatch:
+      return false;
+    case CommandKind::kCopy:
+      // COPY can name a destination DB even without SELECT. Check options
+      // only, so a source or destination key named "db" remains valid.
+      for (std::size_t i = 3; i + 1 < request.args_.size(); ++i)
+        if (absl::EqualsIgnoreCase(request.args_[i], "db") &&
+            request.args_[i + 1] != "0")
+          return false;
+      return true;
+    default:
+      return request.spec_ && request.spec_->first_key_ != 0 &&
+             !(request.spec_->flags_ & kCmdMayBlock);
+  }
+}
+
 Task<absl::StatusOr<DBReply>> RunCommand(std::vector<std::string> args) {
   try {
     auto request = BuildCommandRequest(
         RespCommand{CommandArgsHandle(args.begin(), args.end())}, 0);
     if (!request.ok()) co_return request.status();
-    switch (request->kind_) {
-      case CommandKind::kGet:
-      case CommandKind::kSet:
-      case CommandKind::kDel:
-      case CommandKind::kHGet:
-      case CommandKind::kHSet:
-      case CommandKind::kLPush:
-      case CommandKind::kRPush:
-      case CommandKind::kLRange:
-        break;
-      default:
-        co_return absl::UnimplementedError(
-            "command unavailable in embedded mode");
-    }
+    if (request->kind_ == CommandKind::kSelect)
+      co_return absl::UnimplementedError(
+          "embedded Execute uses DB 0; SELECT is unavailable");
+    if (!SupportsEmbeddedCommand(*request))
+      co_return absl::UnimplementedError(
+          "command unavailable in embedded mode");
     ConnectionContext connection;
     auto reply = co_await DispatchCommand(connection, *request);
     if (reply.disk_value_.valid()) {
@@ -349,7 +371,12 @@ absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args) {
   if (host.storage.RuntimeFailureLatched())
     return absl::UnavailableError("storage failed");
   auto& service = *host.service;
-  const auto owner = args.size() >= 2 ? host.storage.OwnerForKey(args[1]) : 0;
+  // Start near the first declared key. The shared dispatcher resolves the
+  // full key set and coordinates commands that span several workers.
+  const auto* spec = args.empty() ? nullptr : FindCommand(args.front());
+  const auto owner = spec && spec->first_key_ && spec->first_key_ < args.size()
+                         ? host.storage.OwnerForKey(args[spec->first_key_])
+                         : 0;
   return Submit<absl::StatusOr<DBReply>>(service.server,
                                          service.executors[owner],
                                          [args = std::move(args)]() mutable {

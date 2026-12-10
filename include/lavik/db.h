@@ -56,8 +56,9 @@ class DB {
   static absl::StatusOr<std::unique_ptr<DB>> Open(DBOptions options);
   ~DB();
 
-  // Executes a stateless DB0 command. Supports GET, SET, DEL, HGET, HSET,
-  // LPUSH, RPUSH and LRANGE. Arguments and returned bulk strings are binary
+  // Executes nonblocking keyed data commands and DB-local keyspace operations
+  // in DB 0. SELECT (including SELECT 0), cross-DB operations, scripts and
+  // session commands are unavailable. Arguments and bulk replies are binary
   // safe.
   absl::StatusOr<DBReply> Execute(std::vector<std::string> args);
 
