@@ -17,8 +17,11 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -87,6 +90,27 @@ class DB {
   // command may already have applied its writes when this happens.
   // An unhandled exception in a Bycorf worker coroutine terminates the process.
   absl::StatusOr<DBReply> Execute(std::vector<std::string> args, int db_id = 0);
+
+  // Views are binary safe and need only remain valid until Execute returns.
+  absl::StatusOr<DBReply> Execute(std::span<const std::string_view> args,
+                                  int db_id = 0);
+  absl::StatusOr<DBReply> Execute(std::initializer_list<std::string_view> args,
+                                  int db_id = 0) {
+    return Execute(std::span<const std::string_view>(args), db_id);
+  }
+
+  // Decodes directly into out, reusing matching strings and containers
+  // recursively. Grant exclusive access until the call returns. A Redis
+  // error is a successful call containing DBReply::Error. On a non-OK
+  // status, out may be partially updated and can be reused for another call.
+  absl::Status Execute(std::span<const std::string_view> args, DBReply& out,
+                       int db_id = 0);
+  absl::Status Execute(std::span<const std::string> args, DBReply& out,
+                       int db_id = 0);
+  absl::Status Execute(std::initializer_list<std::string_view> args,
+                       DBReply& out, int db_id = 0) {
+    return Execute(std::span<const std::string_view>(args), out, db_id);
+  }
 
   // Rejects further submissions, drains accepted work, flushes and joins all
   // workers. Concurrent callers receive the same terminal status.

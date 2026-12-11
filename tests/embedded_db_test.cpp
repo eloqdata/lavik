@@ -24,12 +24,41 @@
 #include <limits>
 #include <thread>
 
+#include "../src/embedded/reply.h"
 #include "gtest/gtest.h"
 #include "lavik/db.h"
 #include "lavik/fault_injection.h"
 
 namespace lavik {
 namespace {
+
+TEST(EmbeddedReplyTest, ReusesNestedStorageAcrossDecodes) {
+  DBReply reply;
+  const std::string nested =
+      "%1\r\n+key\r\n*1\r\n~1\r\n$64\r\n" + std::string(64, 'x') + "\r\n";
+  auto decode = [&](std::string_view frame) {
+    auto status = embedded::Decode(frame, reply);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(frame.empty());
+  };
+  decode(nested);
+  auto buffers = [&](std::string_view expected) {
+    auto& entries = std::get<DBReply::Map>(reply.value).entries;
+    auto& array = std::get<DBReply::Array>(entries.at(0).second.value);
+    auto& members = std::get<DBReply::Set>(array.at(0).value).members;
+    auto& text = std::get<std::string>(members.at(0).value);
+    EXPECT_EQ(text, expected);
+    return std::array<const void*, 4>{entries.data(), array.data(),
+                                      members.data(), text.data()};
+  };
+  auto before = buffers(std::string(64, 'x'));
+  decode("%1\r\n+new\r\n*1\r\n~1\r\n$3\r\naaa\r\n");
+  EXPECT_EQ(buffers("aaa"), before);
+  decode("%0\r\n");
+  EXPECT_TRUE(std::get<DBReply::Map>(reply.value).entries.empty());
+  decode(":17\r\n");
+  EXPECT_EQ(std::get<std::int64_t>(reply.value), 17);
+}
 
 class EmbeddedDBTest : public ::testing::Test {
  protected:
@@ -179,6 +208,46 @@ TEST_F(EmbeddedDBTest, FloatingPointIncrementsPreserveExtendedRange) {
       EXPECT_EQ(text->text, std::get<std::string>(stored->value));
     }
   }
+}
+
+TEST_F(EmbeddedDBTest, ExecuteIntoCallerReply) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  DBReply reply;
+  const std::vector<std::string> set = {"HSET", "hash", "name", "value"};
+  ASSERT_TRUE((*db)->Execute(set, reply, 3).ok());
+  EXPECT_EQ(std::get<std::int64_t>(reply.value), 1);
+  ASSERT_TRUE((*db)->Execute({"HGETALL", "hash"}, reply, 3).ok());
+  auto& entries = std::get<DBReply::Map>(reply.value).entries;
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(std::get<std::string>(entries[0].second.value), "value");
+  ASSERT_TRUE((*db)->Execute({"GET", "hash"}, reply, 3).ok());
+  EXPECT_TRUE(std::holds_alternative<DBReply::Error>(reply.value));
+}
+
+TEST_F(EmbeddedDBTest, GetReusesCallerStorage) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  const std::string key("k\0x", 3);
+  std::string payload(256 << 10, '\0');
+  payload.back() = 'z';
+  const std::array<std::string_view, 3> args = {"SET", key, payload};
+  ASSERT_TRUE((*db)->Execute(args, 3).ok());
+  ASSERT_TRUE((*db)->Close().ok());
+  db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  DBReply reply;
+  auto& out = reply.value.emplace<std::string>(key);
+  out.reserve(payload.size() + 1);
+  const char* buffer = out.data();
+  ASSERT_TRUE((*db)->Execute({"GET", out}, reply, 3).ok());
+  ASSERT_EQ(std::get<std::string>(reply.value), payload);
+  EXPECT_EQ(std::get<std::string>(reply.value).data(), buffer);
+  ASSERT_TRUE((*db)->Execute({"GET", key}, reply).ok());
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(reply.value));
+  ASSERT_TRUE((*db)->Execute({"SET", key, ""}).ok());
+  ASSERT_TRUE((*db)->Execute({"GET", key}, reply).ok());
+  EXPECT_TRUE(std::get<std::string>(reply.value).empty());
 }
 
 TEST_F(EmbeddedDBTest, PerCallDatabase) {
