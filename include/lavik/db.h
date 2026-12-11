@@ -99,6 +99,19 @@ class DB {
     return Execute(std::span<const std::string_view>(args), db_id);
   }
 
+  // Decodes directly into out, reusing matching strings and containers
+  // recursively. Grant exclusive access until the call returns. A Redis
+  // error is a successful call containing DBReply::Error. On a non-OK
+  // status, out may be partially updated and can be reused for another call.
+  absl::Status Execute(std::span<const std::string_view> args, DBReply& out,
+                       int db_id = 0);
+  absl::Status Execute(std::span<const std::string> args, DBReply& out,
+                       int db_id = 0);
+  absl::Status Execute(std::initializer_list<std::string_view> args,
+                       DBReply& out, int db_id = 0) {
+    return Execute(std::span<const std::string_view>(args), out, db_id);
+  }
+
   // Copies a GET hit directly into value, reusing its capacity. An empty
   // stored string is a hit. A missing key returns NotFound. On failure value
   // retains its previous contents. The caller grants exclusive access to

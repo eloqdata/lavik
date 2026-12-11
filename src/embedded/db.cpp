@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <exception>
 #include <future>
@@ -46,6 +45,7 @@
 #include "lavik/session.h"
 #include "lavik/storage/format.h"
 #include "lavik/tx/tx_shard.h"
+#include "reply.h"
 
 namespace lavik {
 namespace {
@@ -56,85 +56,12 @@ absl::Status BadReply() {
   return absl::InternalError("malformed embedded command reply");
 }
 
-// Decode before releasing the worker-owned reply buffers.
-absl::StatusOr<DBReply> Decode(std::string_view& bytes,
-                               std::string* get_output = nullptr) {
-  const auto end = bytes.find("\r\n");
-  if (end == bytes.npos || end == 0) return BadReply();
-  const char kind = bytes.front();
-  const auto field = bytes.substr(1, end - 1);
-  bytes.remove_prefix(end + 2);
-  if (kind == '+') return DBReply{DBReply::SimpleString{std::string(field)}};
-  if (kind == '-') return DBReply{DBReply::Error{std::string(field)}};
-  if (kind == '_' && field.empty()) return DBReply{};
-  if (kind == '#' && (field == "t" || field == "f"))
-    return DBReply{field == "t"};
-  if (kind == '(') return DBReply{DBReply::BigNumber{std::string(field)}};
-  if (kind == ',') {
-    double value;
-    auto [endptr, error] =
-        std::from_chars(field.data(), field.data() + field.size(), value);
-    if (endptr != field.data() + field.size()) return BadReply();
-    if (error == std::errc::result_out_of_range)
-      return DBReply{DBReply::Decimal{std::string(field)}};
-    if (error != std::errc{}) return BadReply();
-    return DBReply{value};
-  }
-  std::int64_t n;
-  const auto [ptr, ec] =
-      std::from_chars(field.data(), field.data() + field.size(), n);
-  if (ec != std::errc{} || ptr != field.data() + field.size())
-    return BadReply();
-  if (kind == ':') return DBReply{n};
-  if (kind != '$' && kind != '*' && kind != '%' && kind != '~' && kind != '=')
-    return BadReply();
-  if (n == -1) return DBReply{};
-  if (n < 0 || static_cast<std::uint64_t>(n) > bytes.size()) return BadReply();
-  if (kind == '$' || kind == '=') {
-    if (!bytes.substr(n).starts_with("\r\n")) return BadReply();
-    auto payload = bytes.substr(0, n);
-    bytes.remove_prefix(n + 2);
-    if (kind == '=') {
-      if (payload.size() < 4 || payload[3] != ':') return BadReply();
-      return DBReply{DBReply::VerbatimString{std::string(payload.substr(0, 3)),
-                                             std::string(payload.substr(4))}};
-    }
-    if (get_output) {
-      if (!bytes.empty()) return BadReply();
-      get_output->assign(payload);
-      return DBReply{true};
-    }
-    return DBReply{std::string(payload)};
-  }
-  if (kind == '%') {
-    DBReply::Map map;
-    map.entries.reserve(n);
-    for (std::int64_t i = 0; i < n; ++i) {
-      auto key = Decode(bytes);
-      if (!key.ok()) return key.status();
-      auto value = Decode(bytes);
-      if (!value.ok()) return value.status();
-      map.entries.emplace_back(*std::move(key), *std::move(value));
-    }
-    return DBReply{std::move(map)};
-  }
-  DBReply::Array values;
-  values.reserve(n);
-  for (std::int64_t i = 0; i < n; ++i) {
-    auto child = Decode(bytes);
-    if (!child.ok()) return child.status();
-    values.push_back(*std::move(child));
-  }
-  if (kind == '~') return DBReply{DBReply::Set{std::move(values)}};
-  return DBReply{std::move(values)};
-}
-
 Task<absl::Status> RunCommand(
-    CommandArgsHandle args, std::uint8_t db_id, std::string* get_output,
-    std::shared_ptr<std::promise<absl::StatusOr<DBReply>>> done) {
+    CommandArgsHandle args, std::uint8_t db_id, DBReply& out,
+    std::string* get_output, std::shared_ptr<std::promise<absl::Status>> done) {
   // The command outcome belongs to the application. The detached task
   // completes successfully once it has delivered that outcome.
-  auto finish = [&](absl::StatusOr<DBReply> result) {
+  auto finish = [&](absl::Status result) {
     done->set_value(std::move(result));
     return absl::OkStatus();
   };
@@ -158,9 +85,13 @@ Task<absl::Status> RunCommand(
                                    value.size());
       if (get_output) {
         get_output->assign(bytes);
-        co_return finish(DBReply{true});
+        out.value = true;
+      } else {
+        auto* value_out = std::get_if<std::string>(&out.value);
+        if (!value_out) value_out = &out.value.emplace<std::string>();
+        value_out->assign(bytes);
       }
-      co_return finish(DBReply{std::string(bytes)});
+      co_return finish(absl::OkStatus());
     }
     std::string joined;
     std::string_view bytes = reply.encoded_;
@@ -175,7 +106,7 @@ Task<absl::Status> RunCommand(
       }
       bytes = joined;
     }
-    auto result = Decode(bytes, get_output);
+    auto result = embedded::Decode(bytes, out, get_output);
     if (result.ok() && !bytes.empty()) co_return finish(BadReply());
     co_return finish(std::move(result));
   } catch (const std::bad_alloc&) {
@@ -362,8 +293,8 @@ struct DB::Impl {
     return local.caller.get();
   }
   template <class Arg>
-  absl::StatusOr<DBReply> Execute(std::span<const Arg> args, int db_id,
-                                  std::string* get_output);
+  absl::Status Execute(std::span<const Arg> args, int db_id, DBReply& out,
+                       std::string* get_output);
   std::optional<DataRuntimeLease> lease;
   std::unique_ptr<Host> host;
   absl::Status closed_status;
@@ -391,8 +322,8 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) {
 }
 
 template <class Arg>
-absl::StatusOr<DBReply> DB::Impl::Execute(std::span<const Arg> args, int db_id,
-                                          std::string* get_output) {
+absl::Status DB::Impl::Execute(std::span<const Arg> args, int db_id,
+                               DBReply& out, std::string* get_output) {
   if (bycorf::ThisWorker().self_) [[unlikely]]
     return absl::FailedPreconditionError(
         "Execute requires an application thread");
@@ -414,32 +345,50 @@ absl::StatusOr<DBReply> DB::Impl::Execute(std::span<const Arg> args, int db_id,
   const auto owner = spec && spec->first_key_ && spec->first_key_ < args.size()
                          ? active.storage.OwnerForKey(args[spec->first_key_])
                          : 0;
-  return Submit<absl::StatusOr<DBReply>>(
+  return Submit<absl::Status>(
       service.server, service.executors[owner],
-      [args = CommandArgsHandle(args.begin(), args.end()), get_output,
+      [args = CommandArgsHandle(args.begin(), args.end()), &out, get_output,
        db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
-        return RunCommand(std::move(args), db_id, get_output, std::move(done));
+        return RunCommand(std::move(args), db_id, out, get_output,
+                          std::move(done));
       });
 }
 
 absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
-  return impl_->Execute(std::span<const std::string>(args), db_id, nullptr);
+  DBReply out;
+  auto status = Execute(args, out, db_id);
+  if (!status.ok()) return status;
+  return out;
 }
 
 absl::StatusOr<DBReply> DB::Execute(std::span<const std::string_view> args,
                                     int db_id) {
-  return impl_->Execute(args, db_id, nullptr);
+  DBReply out;
+  auto status = Execute(args, out, db_id);
+  if (!status.ok()) return status;
+  return out;
+}
+
+absl::Status DB::Execute(std::span<const std::string> args, DBReply& out,
+                         int db_id) {
+  return impl_->Execute(args, db_id, out, nullptr);
+}
+
+absl::Status DB::Execute(std::span<const std::string_view> args, DBReply& out,
+                         int db_id) {
+  return impl_->Execute(args, db_id, out, nullptr);
 }
 
 absl::Status DB::Get(std::string_view key, std::string& value, int db_id) {
   const std::string_view args[] = {"GET", key};
-  auto result =
-      impl_->Execute(std::span<const std::string_view>(args), db_id, &value);
-  if (!result.ok()) return result.status();
-  if (std::holds_alternative<bool>(result->value)) return absl::OkStatus();
-  if (std::holds_alternative<std::monostate>(result->value))
+  DBReply result;
+  auto status = impl_->Execute(std::span<const std::string_view>(args), db_id,
+                               result, &value);
+  if (!status.ok()) return status;
+  if (std::holds_alternative<bool>(result.value)) return absl::OkStatus();
+  if (std::holds_alternative<std::monostate>(result.value))
     return absl::NotFoundError("key not found");
-  if (auto* error = std::get_if<DBReply::Error>(&result->value))
+  if (auto* error = std::get_if<DBReply::Error>(&result.value))
     return absl::FailedPreconditionError(error->text);
   return BadReply();
 }

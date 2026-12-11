@@ -576,7 +576,7 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   endif()
 endif()
 
-add_library(lavik_embedded STATIC src/embedded/db.cpp)
+add_library(lavik_embedded STATIC src/embedded/db.cpp src/embedded/reply.cpp)
 add_library(lavik::embedded ALIAS lavik_embedded)
 target_compile_features(lavik_embedded PUBLIC cxx_std_23)
 target_include_directories(lavik_embedded PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
