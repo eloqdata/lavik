@@ -32,7 +32,7 @@ references rather than current architecture.
 | Azure Blob client | Container-scoped Shared Key object operations, conditional writes and paginated prefix listing | [Azure Blob client](15-azure-blob-client.md) |
 | Record and transaction block flush objects | Live block and metadata publication, transaction ordering, startup reconciliation and cross-layout database restore | [Block flush objects](16-record-block-objects.md) |
 | Outbound HTTP | Worker-owned HTTP and HTTPS client exchanges, deadlines and response framing | [Outbound HTTP client](13-outbound-http.md) |
-| Request and Redis serving | TCP/TLS sessions, RESP2/RESP3 negotiation, command dispatch, connection state, Lua/Functions, Pub/Sub, replies, and command handlers | [Request and Redis serving](02-request-serving.md) |
+| Request and Redis serving | TCP, TLS and Unix socket sessions, RESP2/RESP3 negotiation, command dispatch, connection state, Lua/Functions, Pub/Sub, replies, and command handlers | [Request and Redis serving](02-request-serving.md) |
 | Function catalog | Process-global Function ownership, hidden staging, crash-durable catalog commits, startup recovery, and replication integration | [Function catalog](07-function-catalog.md) |
 | Transaction coordination | Per-worker intent arbitration, cross-worker scheduling, multi-hop execution, WATCH, and transaction completion | [Transaction coordination](03-transaction-coordination.md) |
 | Storage and recovery | Logical indexes, append/read paths, durable format, shared long-key storage, devices, recovery, shutdown checkpoints, flushing, expiry, and reclamation | [Storage and recovery](04-storage-and-recovery.md), [Grouped collections](09-grouped-collections.md), [Shutdown index checkpoints](06-shutdown-index-checkpoints.md) |
