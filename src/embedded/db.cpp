@@ -58,7 +58,7 @@ absl::Status BadReply() {
 
 Task<absl::Status> RunCommand(
     CommandArgsHandle args, std::uint8_t db_id, DBReply& out,
-    std::string* get_output, std::shared_ptr<std::promise<absl::Status>> done) {
+    std::shared_ptr<std::promise<absl::Status>> done) {
   // The command outcome belongs to the application. The detached task
   // completes successfully once it has delivered that outcome.
   auto finish = [&](absl::Status result) {
@@ -83,14 +83,10 @@ Task<absl::Status> RunCommand(
       const auto value = reply.disk_value_.value_bytes();
       const std::string_view bytes(reinterpret_cast<const char*>(value.data()),
                                    value.size());
-      if (get_output) {
-        get_output->assign(bytes);
-        out.value = true;
-      } else {
-        auto* value_out = std::get_if<std::string>(&out.value);
-        if (!value_out) value_out = &out.value.emplace<std::string>();
-        value_out->assign(bytes);
-      }
+
+      auto* value_out = std::get_if<std::string>(&out.value);
+      if (!value_out) value_out = &out.value.emplace<std::string>();
+      value_out->assign(bytes);
       co_return finish(absl::OkStatus());
     }
     std::string joined;
@@ -106,7 +102,7 @@ Task<absl::Status> RunCommand(
       }
       bytes = joined;
     }
-    auto result = embedded::Decode(bytes, out, get_output);
+    auto result = embedded::Decode(bytes, out);
     if (result.ok() && !bytes.empty()) co_return finish(BadReply());
     co_return finish(std::move(result));
   } catch (const std::bad_alloc&) {
@@ -293,8 +289,7 @@ struct DB::Impl {
     return local.caller.get();
   }
   template <class Arg>
-  absl::Status Execute(std::span<const Arg> args, int db_id, DBReply& out,
-                       std::string* get_output);
+  absl::Status Execute(std::span<const Arg> args, int db_id, DBReply& out);
   std::optional<DataRuntimeLease> lease;
   std::unique_ptr<Host> host;
   absl::Status closed_status;
@@ -323,7 +318,7 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) {
 
 template <class Arg>
 absl::Status DB::Impl::Execute(std::span<const Arg> args, int db_id,
-                               DBReply& out, std::string* get_output) {
+                               DBReply& out) {
   if (bycorf::ThisWorker().self_) [[unlikely]]
     return absl::FailedPreconditionError(
         "Execute requires an application thread");
@@ -347,10 +342,9 @@ absl::Status DB::Impl::Execute(std::span<const Arg> args, int db_id,
                          : 0;
   return Submit<absl::Status>(
       service.server, service.executors[owner],
-      [args = CommandArgsHandle(args.begin(), args.end()), &out, get_output,
+      [args = CommandArgsHandle(args.begin(), args.end()), &out,
        db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
-        return RunCommand(std::move(args), db_id, out, get_output,
-                          std::move(done));
+        return RunCommand(std::move(args), db_id, out, std::move(done));
       });
 }
 
@@ -371,26 +365,12 @@ absl::StatusOr<DBReply> DB::Execute(std::span<const std::string_view> args,
 
 absl::Status DB::Execute(std::span<const std::string> args, DBReply& out,
                          int db_id) {
-  return impl_->Execute(args, db_id, out, nullptr);
+  return impl_->Execute(args, db_id, out);
 }
 
 absl::Status DB::Execute(std::span<const std::string_view> args, DBReply& out,
                          int db_id) {
-  return impl_->Execute(args, db_id, out, nullptr);
-}
-
-absl::Status DB::Get(std::string_view key, std::string& value, int db_id) {
-  const std::string_view args[] = {"GET", key};
-  DBReply result;
-  auto status = impl_->Execute(std::span<const std::string_view>(args), db_id,
-                               result, &value);
-  if (!status.ok()) return status;
-  if (std::holds_alternative<bool>(result.value)) return absl::OkStatus();
-  if (std::holds_alternative<std::monostate>(result.value))
-    return absl::NotFoundError("key not found");
-  if (auto* error = std::get_if<DBReply::Error>(&result.value))
-    return absl::FailedPreconditionError(error->text);
-  return BadReply();
+  return impl_->Execute(args, db_id, out);
 }
 
 absl::Status DB::Close() {

@@ -236,21 +236,18 @@ TEST_F(EmbeddedDBTest, GetReusesCallerStorage) {
   ASSERT_TRUE((*db)->Close().ok());
   db = DB::Open(options_);
   ASSERT_TRUE(db.ok()) << db.status();
-  std::string out;
+  DBReply reply;
+  auto& out = reply.value.emplace<std::string>(key);
   out.reserve(payload.size() + 1);
-  out.assign(key);
   const char* buffer = out.data();
-  ASSERT_TRUE((*db)->Get(out, out, 3).ok());
-  EXPECT_EQ(out, payload);
-  EXPECT_EQ(out.data(), buffer);
-  EXPECT_TRUE(absl::IsNotFound((*db)->Get(key, out)));
-  EXPECT_EQ(out, payload);
-  ASSERT_TRUE((*db)->Execute({"HSET", "hash", "f", "v"}).ok());
-  EXPECT_TRUE(absl::IsFailedPrecondition((*db)->Get("hash", out)));
-  EXPECT_EQ(out, payload);
+  ASSERT_TRUE((*db)->Execute({"GET", out}, reply, 3).ok());
+  ASSERT_EQ(std::get<std::string>(reply.value), payload);
+  EXPECT_EQ(std::get<std::string>(reply.value).data(), buffer);
+  ASSERT_TRUE((*db)->Execute({"GET", key}, reply).ok());
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(reply.value));
   ASSERT_TRUE((*db)->Execute({"SET", key, ""}).ok());
-  ASSERT_TRUE((*db)->Get(key, out).ok());
-  EXPECT_TRUE(out.empty());
+  ASSERT_TRUE((*db)->Execute({"GET", key}, reply).ok());
+  EXPECT_TRUE(std::get<std::string>(reply.value).empty());
 }
 
 TEST_F(EmbeddedDBTest, PerCallDatabase) {

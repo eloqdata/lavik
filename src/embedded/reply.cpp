@@ -34,8 +34,7 @@ T& Reuse(DBReply& reply) {
 
 }  // namespace
 
-absl::Status Decode(std::string_view& bytes, DBReply& out,
-                    std::string* get_output) {
+absl::Status Decode(std::string_view& bytes, DBReply& out) {
   const auto end = bytes.find("\r\n");
   if (end == bytes.npos || end == 0) return BadReply();
   const char kind = bytes.front();
@@ -98,12 +97,9 @@ absl::Status Decode(std::string_view& bytes, DBReply& out,
       auto& value = Reuse<DBReply::VerbatimString>(out);
       value.format.assign(payload.substr(0, 3));
       value.text.assign(payload.substr(4));
-    } else if (get_output) {
-      if (!bytes.empty()) return BadReply();
-      get_output->assign(payload);
-      out.value = true;
-    } else
+    } else {
       Reuse<std::string>(out).assign(payload);
+    }
     return absl::OkStatus();
   }
   if (kind == '%') {

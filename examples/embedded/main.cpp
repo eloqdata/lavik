@@ -30,22 +30,27 @@ int main(int argc, char** argv) {
     std::cerr << db.status() << '\n';
     return 1;
   }
-  auto set = (*db)->Execute({"SET", "greeting", "hello"}, 3);
+  lavik::DBReply reply;
+  auto set = (*db)->Execute({"SET", "greeting", "hello"}, reply, 3);
   if (!set.ok()) {
-    std::cerr << set.status() << '\n';
+    std::cerr << set << '\n';
     return 1;
   }
-  if (auto* error = std::get_if<lavik::DBReply::Error>(&set->value)) {
+  if (auto* error = std::get_if<lavik::DBReply::Error>(&reply.value)) {
     std::cerr << error->text << '\n';
     return 1;
   }
-  std::string value;
-  auto get = (*db)->Get("greeting", value, 3);
+  auto get = (*db)->Execute({"GET", "greeting"}, reply, 3);
   if (!get.ok()) {
     std::cerr << get << '\n';
     return 1;
   }
-  std::cout << value << '\n';
+  auto* value = std::get_if<std::string>(&reply.value);
+  if (!value) {
+    std::cerr << "GET did not return a string\n";
+    return 1;
+  }
+  std::cout << *value << '\n';
   auto status = (*db)->Close();
   if (!status.ok()) {
     std::cerr << status << '\n';

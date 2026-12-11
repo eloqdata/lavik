@@ -35,10 +35,7 @@ status. Allocation failures on the calling thread may propagate as C++ exception
 Callers can supply argument views. Submission copies their bytes into the
 command's owned storage before handing it to the worker. The output overload of `Execute` decodes into a caller-owned `DBReply`,
 reusing matching strings and aggregate elements recursively. The worker has
-exclusive access until the synchronous call returns. For repeated GETs,
-`Get(key, value, db_id)` copies a hit into the caller's string while the worker
-holds the result buffer. The caller can reuse its reserved capacity. Missing
-keys return NotFound and leave the destination intact.
+exclusive access until the synchronous call returns.
 Each call selects its logical database by index, defaulting to DB 0.
 Concurrent callers can use different databases on the same handle. COPY
 uses the call's database as its source and accepts an explicit destination DB.

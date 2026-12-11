@@ -20,7 +20,5 @@
 
 namespace lavik::embedded {
 // Consumes one RESP value while its worker-owned bytes remain valid.
-// Get can redirect a top-level bulk payload into its external string.
-absl::Status Decode(std::string_view& bytes, DBReply& out,
-                    std::string* get_output = nullptr);
+absl::Status Decode(std::string_view& bytes, DBReply& out);
 }  // namespace lavik::embedded
