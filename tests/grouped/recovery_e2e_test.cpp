@@ -317,6 +317,14 @@ class RecordImage {
     Append({}, {}, RecordHeader{.kind_ = RecordKind::kTxCommit, .txid_ = txid});
   }
 
+  void CommitInNextBlock(std::uint64_t txid) {
+    // Persist the prepare block, then put the decision on the next physical
+    // stripe so the two-worker cold scan reads it on a different worker.
+    Finish();
+    records_.erase(true);
+    Commit(txid);
+  }
+
   // Retirement clears the allocation bit but deliberately leaves the durable
   // bytes behind. In this image the retired transaction is above every live
   // block, so a restarted allocator cannot infer its history from the bitmap.
@@ -672,6 +680,25 @@ HashGroupSnapshot SingleGroup(std::size_t value_bytes = 128) {
                 .field_ = "field",
                 .value_ = std::string(value_bytes, 'v')});
   return group;
+}
+
+TEST(GroupedRecoveryE2e, ResolvesPreparesUsingAnotherScanWorkersDecision) {
+  RecordImage image;
+  image.GroupPayload("key", "yes",
+                     RecordHeader{.value_type_ = ValueType::kString,
+                                  .logical_size_ = 3,
+                                  .txid_ = 41,
+                                  .mutation_sequence_ = 1});
+  image.GroupPayload("key", "bad",
+                     RecordHeader{.value_type_ = ValueType::kString,
+                                  .logical_size_ = 3,
+                                  .txid_ = 42,
+                                  .mutation_sequence_ = 2});
+  image.CommitInNextBlock(41);
+  image.Finish();
+  ChildServer server(image);
+  EXPECT_EQ(server.Command({"GET", "key"}), "yes");
+  EXPECT_EQ(server.Command({"DBSIZE"}), ":1");
 }
 
 TEST(GroupedRecoveryE2e, RestoresRootAndAuxiliaryWithoutExposingExtraKeys) {

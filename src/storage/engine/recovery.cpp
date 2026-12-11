@@ -296,8 +296,8 @@ Task<absl::Status> StorageEngine::Impl::ApplyRecoveryBatches(
 Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
     WorkerStore& store, std::vector<RecoveryBatch>* batches,
     std::vector<std::uint64_t>* zero_blocks,
-    absl::flat_hash_set<std::uint64_t>* committed_txids,
-    bool indirect_key_pass) {
+    absl::flat_hash_set<std::uint64_t>* prerequisite_decisions) {
+  const bool prerequisite_pass = prerequisite_decisions != nullptr;
   // Startup drains checkpoint prefetch before this phase. All scan/grouped
   // recovery passes finish before maintenance can use these images; nested
   // extent validation borrows the separate Tomb Raider workspace.
@@ -365,7 +365,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       const unsigned bitmap_bit = local_block % 8;
       if ((std::to_integer<unsigned>(allocator.scan_bitmap_[bitmap_byte]) &
            (1U << bitmap_bit)) == 0) {
-        if (!indirect_key_pass) ReportRecoveryProgress(0, /*allocated=*/false);
+        if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/false);
         continue;
       }
       const std::uint32_t file_id = device.file_index_;
@@ -384,8 +384,8 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       std::span<const std::byte, kBlockHeaderBytes> block_bytes(
           header_buffer.data_, kBlockHeaderBytes);
       if (IsZero(block_bytes)) {
-        if (!indirect_key_pass) zero_blocks->push_back(block_id);
-        if (!indirect_key_pass) ReportRecoveryProgress(0, /*allocated=*/true);
+        if (!prerequisite_pass) zero_blocks->push_back(block_id);
+        if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
         continue;
       }
 
@@ -393,8 +393,8 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       if (!DecodeBlockHeaderPages(block_bytes, &block)) {
         // Activation can precede the first flush. A slot with no valid header
         // is reusable.
-        if (!indirect_key_pass) zero_blocks->push_back(block_id);
-        if (!indirect_key_pass) ReportRecoveryProgress(0, /*allocated=*/true);
+        if (!prerequisite_pass) zero_blocks->push_back(block_id);
+        if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
         continue;
       }
       if (!RecordLocation::CanEncodeBlockIdentity(block_id,
@@ -414,8 +414,8 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         // must start a new FULLRESYNC, so no command in this block is replayed.
         // Recovery scans every allocated block twice: release and count this
         // runtime-only block only in the final pass.
-        if (!indirect_key_pass) zero_blocks->push_back(block_id);
-        if (!indirect_key_pass) ReportRecoveryProgress(0, /*allocated=*/true);
+        if (!prerequisite_pass) zero_blocks->push_back(block_id);
+        if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
         continue;
       }
       if (block.kind_ == BlockKind::kCheckpointIndex) {
@@ -423,8 +423,8 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         // The selected generation was already loaded through its bitmap;
         // every selected or stale checkpoint block becomes ordinary free space
         // once this startup completes.
-        if (!indirect_key_pass) zero_blocks->push_back(block_id);
-        if (!indirect_key_pass) ReportRecoveryProgress(0, /*allocated=*/true);
+        if (!prerequisite_pass) zero_blocks->push_back(block_id);
+        if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
         continue;
       }
 
@@ -436,7 +436,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         // copies cannot contribute winners or decisions to this snapshot;
         // reclaim them before rebuilding runtime ownership. Failed checkpoint
         // validation still takes the ordinary transactional recovery path.
-        if (!indirect_key_pass) {
+        if (!prerequisite_pass) {
           // A reusable scan slot keeps its allocation bit set. zero_blocks is
           // scan-local scratch: the caller publishes it only after this scan
           // and the recovery barriers succeed. Batch the durability fence by
@@ -463,22 +463,29 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
                                  block.kind_ == BlockKind::kPayloadExtent;
       // Each allocated block reports progress in the pass that consumes it.
       // Free or unused blocks are counted only in the second pass above.
-      if (indirect_key_pass != key_or_extent) continue;
+      // Transaction decisions are independent of key ownership and epochs.
+      // Read transaction blocks in both passes so the ordinary scan can
+      // resolve each prepare within its routing batch.
+      const bool decisions_only =
+          prerequisite_pass && block.kind_ == BlockKind::kTransaction;
+      if (!decisions_only && prerequisite_pass != key_or_extent) continue;
       const std::uint16_t block_owner = RecoveredBlockOwner(block, block_id);
-      batches->at(block_owner)
-          .blocks_.push_back(RecoveryBlock{ActiveBlock{
-              .block_id_ = block_id,
-              .writer_id_ = block.writer_id_,
-              .layout_worker_count_ = block.layout_worker_count_,
-              .allocation_epoch_ = block.allocation_epoch_,
-              .committed_bytes_ = block.committed_bytes_,
-              .record_count_ = block.record_count_,
-              .max_lsn_ = block.max_lsn_,
-              .kind_ = block.kind_,
-              .extent_index_ = block.extent_index_,
-              .extent_payload_checksum_ = block.extent_payload_checksum_,
-          }});
-      buffered_bytes += sizeof(RecoveryBlock);
+      if (!decisions_only) {
+        batches->at(block_owner)
+            .blocks_.push_back(RecoveryBlock{ActiveBlock{
+                .block_id_ = block_id,
+                .writer_id_ = block.writer_id_,
+                .layout_worker_count_ = block.layout_worker_count_,
+                .allocation_epoch_ = block.allocation_epoch_,
+                .committed_bytes_ = block.committed_bytes_,
+                .record_count_ = block.record_count_,
+                .max_lsn_ = block.max_lsn_,
+                .kind_ = block.kind_,
+                .extent_index_ = block.extent_index_,
+                .extent_payload_checksum_ = block.extent_payload_checksum_,
+            }});
+        buffered_bytes += sizeof(RecoveryBlock);
+      }
 
       if (block.kind_ == BlockKind::kPayloadExtent) {
         ReportRecoveryProgress(0, /*allocated=*/true);
@@ -494,7 +501,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
 
       if (block.kind_ == BlockKind::kRecords &&
           checkpoint_active_.load(std::memory_order_acquire)) {
-        if (!indirect_key_pass) ReportRecoveryProgress(0, /*allocated=*/true);
+        if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
         if (buffered_bytes >= batch_target_bytes) {
           absl::Status applied = co_await ApplyRecoveryBatches(store, batches);
           if (!applied.ok()) co_return applied;
@@ -538,6 +545,24 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           co_return absl::Status(absl::StatusCode::kInternal,
                                  "invalid or corrupt committed record header");
         }
+        if ((block.kind_ == BlockKind::kTransaction) != (record.txid_ != 0)) {
+          co_return absl::Status(
+              absl::StatusCode::kInternal,
+              "record txid does not match its physical block kind");
+        }
+        if (record.kind_ == RecordKind::kTxCommit &&
+            block.kind_ != BlockKind::kTransaction) {
+          co_return absl::Status(
+              absl::StatusCode::kInternal,
+              "TxCommit appears outside a transaction block");
+        }
+        if (decisions_only) {
+          if (record.kind_ == RecordKind::kTxCommit)
+            prerequisite_decisions->insert(record.txid_);
+          record_offset += record.total_disk_bytes_;
+          ++records;
+          continue;
+        }
         AtomicMax(&recovery_max_lsn_, record.lsn_);
         AtomicMax(&recovery_max_txid_, record.txid_);
         // A batch prepare can survive without its decision. Never reuse that
@@ -550,23 +575,11 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           AtomicMax(&recovery_max_txid_, record.mutation_sequence_);
           AtomicMax(&recovery_max_txid_, record.group_incarnation_);
         }
-        if ((block.kind_ == BlockKind::kTransaction) != (record.txid_ != 0)) {
-          co_return absl::Status(
-              absl::StatusCode::kInternal,
-              "record txid does not match its physical block kind");
-        }
-        if (record.kind_ == RecordKind::kTxCommit &&
-            block.kind_ != BlockKind::kTransaction) {
-          co_return absl::Status(
-              absl::StatusCode::kInternal,
-              "TxCommit appears outside a transaction block");
-        }
         if (record.kind_ == RecordKind::kTxCommit) {
           // A commit decision, not a keyed record: exempt from the key and
           // epoch filters below — the transaction it commits may span
           // databases and partitions whose epochs are unrelated to this
           // record's own header fields.
-          committed_txids->insert(record.txid_);
           batches->at(block_owner)
               .commit_records_.push_back(RecoveryBatch::CommitRecord{
                   .block_id_ = block_id,
@@ -934,7 +947,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
             absl::StatusCode::kInternal,
             "block committed boundary does not match records");
       }
-      ReportRecoveryProgress(records, /*allocated=*/true);
+      if (!decisions_only) ReportRecoveryProgress(records, /*allocated=*/true);
       if (buffered_bytes >= batch_target_bytes) {
         absl::Status applied = co_await ApplyRecoveryBatches(store, batches);
         if (!applied.ok()) {
@@ -1022,13 +1035,9 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
       store.recovery_hash_groups_.emplace_back(key, recovered, extent_token);
       continue;
     }
-    if (recovered.txid_ != 0) {
-      // Whether this record's transaction committed is only decidable once
-      // every worker's scan has fed the committed set; park it until after
-      // the recovery barrier.
-      store.recovery_tx_records_.emplace_back(std::move(recovered));
+    if (recovered.txid_ != 0 &&
+        !recovery_committed_txids_.contains(recovered.txid_))
       continue;
-    }
     absl::Status applied = ApplyRecoveredRecord(store, recovered);
     if (!applied.ok()) return applied;
   }
