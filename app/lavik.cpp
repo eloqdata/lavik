@@ -87,6 +87,8 @@ int main(int argc, char** argv) {
       ->capture_default_str();
   app.add_option("-p,--port", options.port_, "Listen port")
       ->capture_default_str();
+  app.add_option("--unixsocket", options.unix_socket_path_,
+                 "Additional Unix socket path for Redis clients");
   app.add_option("--tls-port", options.tls_port_,
                  "TLS listen port (0 disables)")
       ->capture_default_str()
