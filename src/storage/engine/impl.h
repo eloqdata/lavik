@@ -5554,8 +5554,8 @@ class StorageEngine::Impl {
   std::atomic<std::uint64_t> tx_commit_retries_{0};
   std::atomic<bool> tx_commit_failed_{false};
   std::atomic<bool> shutdown_started_{false};
-  // Committed transactions seen during the block scans; merged by each
-  // worker before the recovery barrier, read only after it.
+  // Each scan worker merges its decisions before the prerequisite barrier.
+  // The data scan and grouped reconstruction share the resulting immutable set.
   std::mutex recovery_committed_mutex_;
   absl::flat_hash_set<std::uint64_t> recovery_committed_txids_;
   std::atomic<std::uint64_t> recovery_scanned_allocated_{0};
