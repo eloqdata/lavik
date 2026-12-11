@@ -531,8 +531,10 @@ Recovery proceeds as follows:
    retained.
 4. Records from obsolete database or partition replication epochs are ignored.
    Commit decisions are collected independently of those keyed-record filters.
-   Tagged records remain parked until every worker has contributed to the
-   global committed-transaction set.
+   The prerequisite scan reads transaction blocks to collect commit decisions
+   alongside indirect keys and extent identities. After all workers publish
+   these decisions, the data scan rereads the transaction blocks and merges
+   committed tagged winners within the same bounded batches as ordinary keys.
 5. Each key owner chooses the highest mutation sequence. Equal sequences are
    physical relocation copies of one logical version, so the higher physical
    LSN wins. Recovery also rebuilds whether the winner shields an older,
@@ -716,7 +718,7 @@ its in-memory invariants.
 `--max-memory` is divided into fixed worker shares; a worker does not borrow
 another worker's unused balance. Retained state is admitted up to 90 percent of
 each share during normal operation. Startup recovery can use 100 percent;
-its candidate deques, prepared-record vectors, winner maps, and grouped
+its candidate deques, winner maps, and grouped
 reconstruction vectors participate in the same accounting. Scan/apply batches
 check the accumulated footprint, and retained index growth continues to use
 admission. Temporary-container growth is checked at batch boundaries rather

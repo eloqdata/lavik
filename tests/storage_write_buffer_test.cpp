@@ -286,9 +286,7 @@ class WriteBufferTestPeer {
     {
       std::vector<RecoveryBatch> batches(1);
       std::vector<std::uint64_t> zero_blocks;
-      absl::flat_hash_set<std::uint64_t> committed;
-      status = co_await impl.ScanAssignedBlocks(store, &batches, &zero_blocks,
-                                                &committed, false);
+      status = co_await impl.ScanAssignedBlocks(store, &batches, &zero_blocks);
       if (!status.ok()) co_return status;
       if (batches[0].records_.size() != 1 ||
           batches[0].records_[0].key_ != "recovery-source")

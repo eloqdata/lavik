@@ -1551,15 +1551,23 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
 
   absl::flat_hash_set<std::uint64_t> committed_txids;
-  // UUIDs and extent owners must exist before any data record is decoded.
-  // Each pass retains bounded batches; the barrier also covers foreign owners.
+  // Publish UUIDs, extent owners and all durable commit decisions before
+  // any worker routes data records. A decision may live on another device.
   status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks,
-                                       &committed_txids, true);
+                                       &committed_txids);
   if (status.ok()) status = co_await ApplyRecoveryBatches(store, &batches);
   if (!status.ok()) {
     Fail(status);
     co_return status;
   }
+  if (!committed_txids.empty()) {
+    std::lock_guard<std::mutex> lock(recovery_committed_mutex_);
+    recovery_committed_txids_.merge(committed_txids);
+  }
+  // merge leaves the source allocation (and duplicate decisions) behind.
+  // Only the global set is consulted after the scan barrier.
+  absl::flat_hash_set<std::uint64_t>{}.swap(committed_txids);
+
   status = co_await indirect_key_recovery_barrier_->Wait(worker);
   if (!status.ok()) co_return status;
   // KeyRecord recovery restores every durable UUID copy, including obsolete
@@ -1581,20 +1589,11 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       co_return status;
     }
   }
-  status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks,
-                                       &committed_txids);
+  status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks);
   if (!status.ok()) {
     Fail(status);
     co_return status;
   }
-  if (!committed_txids.empty()) {
-    std::lock_guard<std::mutex> lock(recovery_committed_mutex_);
-    recovery_committed_txids_.merge(committed_txids);
-  }
-  // merge leaves the source allocation (and duplicate decisions) behind.
-  // Only the global set is consulted after the scan barrier.
-  absl::flat_hash_set<std::uint64_t>{}.swap(committed_txids);
-
   status = co_await ApplyRecoveryBatches(store, &batches);
   if (!status.ok()) {
     Fail(status);
@@ -1638,24 +1637,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
   store.next_lsn_ = recovered_max_lsn + 1 + worker.id();
 
-  // Every scan has fed the committed set by now (merges happen before the
-  // barrier); decide the parked transaction-tagged records. A tagged record
-  // without its commit record is a prepare whose transaction never durably
-  // committed — recovery drops it, which is exactly the all-or-nothing the
-  // commit protocol promises.
-  for (const RecoveryPreparedRecord& parked : store.recovery_tx_records_) {
-    if (recovery_committed_txids_.contains(parked.txid_)) {
-      status = ApplyRecoveredRecord(store, PartitionForKey(store, parked.key()),
-                                    parked.View());
-      if (!status.ok()) {
-        Fail(status);
-        co_return status;
-      }
-    }
-  }
-  // Group reconstruction no longer needs parked keys, roots or manifests.
-  // Release them before allocating the final grouped directories.
-  RecoveryVector<RecoveryPreparedRecord>{}.swap(store.recovery_tx_records_);
   // Top-level winners are final. Drop their physical-copy tie-breakers before
   // allocating grouped directories; auxiliary candidates carry their own LSN.
   store.recovery_lsns_.clear();

@@ -545,9 +545,7 @@ struct RecoveryRecord {
                          : std::string_view(key_);
   }
   std::uint8_t db_id_ = 0;
-  // Multi-key transaction tag. Tagged records are parked until every
-  // worker's scan has contributed its kTxCommit sightings, then applied only
-  // if their transaction committed.
+  // Nonzero for records that require a durable multi-key commit decision.
   std::uint64_t txid_ = 0;
   // Physical append order, used only to choose between defrag copies with
   // the same logical mutation sequence during recovery.
@@ -679,57 +677,6 @@ struct RecoveryRecordView {
   const RecoveredGroupedRoot* grouped_root_ = nullptr;
   bool checkpoint_snapshot_ = false;
 };
-
-// Transaction candidates cannot be auxiliaries (those take the branch above
-// the transaction parking path). Move their owned key/manifest out of the scan
-// batch and allocate root metadata only when the record actually has a root.
-struct RecoveryPreparedRecord {
-  explicit RecoveryPreparedRecord(RecoveryRecord&& record)
-      : digest_(record.digest_),
-        key_(std::move(record.key_)),
-        indirect_key_(std::move(record.indirect_key_)),
-        txid_(record.txid_),
-        lsn_(record.lsn_),
-        replication_epoch_(record.replication_epoch_),
-        location_(record.location_),
-        extents_(std::move(record.extents_)),
-        grouped_root_(record.grouped_root_
-                          ? std::make_unique<RecoveredGroupedRoot>(
-                                std::move(*record.grouped_root_))
-                          : nullptr),
-        db_id_(record.db_id_),
-        checkpoint_snapshot_(record.checkpoint_snapshot_) {
-    assert(!record.auxiliary_group_ && !record.ordered_group_);
-  }
-  std::string_view key() const noexcept {
-    return indirect_key_ ? std::string_view(*indirect_key_)
-                         : std::string_view(key_);
-  }
-  RecoveryRecordView View() const noexcept {
-    return {.digest_ = digest_,
-            .key_ = key(),
-            .db_id_ = db_id_,
-            .txid_ = txid_,
-            .lsn_ = lsn_,
-            .replication_epoch_ = replication_epoch_,
-            .location_ = location_,
-            .extents_ = &extents_,
-            .grouped_root_ = grouped_root_.get(),
-            .checkpoint_snapshot_ = checkpoint_snapshot_};
-  }
-  Digest digest_{};
-  std::string key_;
-  std::shared_ptr<const std::string> indirect_key_;
-  std::uint64_t txid_ = 0;
-  std::uint64_t lsn_ = 0;
-  std::uint64_t replication_epoch_ = 1;
-  RecordLocation location_{};
-  ExtentManifest extents_;
-  std::unique_ptr<RecoveredGroupedRoot> grouped_root_;
-  std::uint8_t db_id_ = 0;
-  bool checkpoint_snapshot_ = false;
-};
-static_assert(sizeof(RecoveryPreparedRecord) <= 152);
 
 struct RecoveryBlock {
   ActiveBlock block_{};
@@ -2339,9 +2286,6 @@ class StorageEngine::Impl {
     // can map to a different worker after a topology change, so the later
     // live-reference routing charges the transaction block owner.
     RecoveryMap<const RecordIndex::Entry*, std::uint64_t> recovery_txids_;
-    // txid-tagged records parked by ApplyRecovery until the committed-txid set
-    // is complete (after the recovery barrier).
-    RecoveryVector<RecoveryPreparedRecord> recovery_tx_records_;
     // Group auxiliary versions repeatedly name the same user key. Intern
     // those names while cold recovery retains physical candidates; views
     // point into their shared values and are cleared after the candidates.
@@ -4465,8 +4409,7 @@ class StorageEngine::Impl {
   Task<absl::Status> ScanAssignedBlocks(
       WorkerStore& store, std::vector<RecoveryBatch>* batches,
       std::vector<std::uint64_t>* zero_blocks,
-      absl::flat_hash_set<std::uint64_t>* committed_txids,
-      bool indirect_key_pass = false);
+      absl::flat_hash_set<std::uint64_t>* prerequisite_decisions = nullptr);
   Task<absl::Status> ApplyRecoveryBatches(WorkerStore& store,
                                           std::vector<RecoveryBatch>* batches);
   Task<absl::Status> ApplyRecoveryLiveReferenceBatches(
@@ -5611,8 +5554,8 @@ class StorageEngine::Impl {
   std::atomic<std::uint64_t> tx_commit_retries_{0};
   std::atomic<bool> tx_commit_failed_{false};
   std::atomic<bool> shutdown_started_{false};
-  // Committed transactions seen during the block scans; merged by each
-  // worker before the recovery barrier, read only after it.
+  // Each scan worker merges its decisions before the prerequisite barrier.
+  // The data scan and grouped reconstruction share the resulting immutable set.
   std::mutex recovery_committed_mutex_;
   absl::flat_hash_set<std::uint64_t> recovery_committed_txids_;
   std::atomic<std::uint64_t> recovery_scanned_allocated_{0};
