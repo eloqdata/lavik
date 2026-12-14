@@ -28,8 +28,9 @@ void InitListCommandStorage(storage::StorageEngine* engine);
 // A supplied compact snapshot bypasses storage only for standalone read-only
 // commands. Its payload lease must outlive the returned task; replies own any
 // data retained after completion. A null snapshot uses ordinary owner storage.
+template <class Builder>
 Task<CommandReply> ExecuteSingleListCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     const storage::CompactReadResult* compact = nullptr);
 
 Task<CommandReply> ExecuteSingleListCommandLocked(const CommandRequest& request,
@@ -37,8 +38,9 @@ Task<CommandReply> ExecuteSingleListCommandLocked(const CommandRequest& request,
                                                   storage::TxShardWrites* tx,
                                                   ReplyBuilder& reply_builder);
 
+template <class Builder>
 Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
-                                       ReplyBuilder& reply_builder,
+                                       Builder& reply_builder,
                                        bool* unavailable = nullptr);
 
 Task<CommandReply> ExecuteBlockingListCommand(const CommandRequest& request,

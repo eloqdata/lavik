@@ -34,6 +34,7 @@
 #include <ranges>
 #include <stdexcept>
 
+#include "../embedded/reply_builder.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
 #include "blocking_wait.h"
@@ -217,6 +218,10 @@ std::string FormatDouble(double value) {
   return std::string(FormatDoubleTo(value, buffer));
 }
 
+void AppendScore(EmbeddedReplyWriter& builder, double score) {
+  builder.AppendDouble(score);
+}
+
 void AppendScore(ReplyBuilder& builder, double score) {
   std::array<char, kMaximumFormattedDoubleBytes> buffer;
   builder.AppendDoubleText(FormatDoubleTo(score, buffer));
@@ -226,8 +231,7 @@ void AppendScore(ReplyBuilder& builder, double score) {
 // Plain replies use exact batch sizing. Scored replies grow with their actual
 // encoded bytes; reserving the maximum score width overallocates for short
 // scores in large ranges.
-void AppendRangeMembers(ReplyBuilder& builder,
-                        const storage::SortedSetResult& result,
+void AppendRangeMembers(auto& builder, const storage::SortedSetResult& result,
                         bool with_scores) {
   const auto count = result.member_count();
   if (count == 0) {
@@ -266,8 +270,8 @@ void AppendRangeMembers(ReplyBuilder& builder,
   }
 }
 
-void AppendMemberScore(ReplyBuilder& builder, std::string_view member,
-                       double score, bool nested_in_resp3 = true) {
+void AppendMemberScore(auto& builder, std::string_view member, double score,
+                       bool nested_in_resp3 = true) {
   if (nested_in_resp3 && builder.version() == RespVersion::k3)
     builder.AppendArrayHeader(2);
   builder.AppendBulkString(member);
@@ -439,8 +443,8 @@ bool BelowMax(std::string_view value, LexBound bound) {
 
 storage::CompactValueUpdate NoChange() { return {}; }
 
-std::string_view StorageError(ReplyBuilder& builder,
-                              const absl::Status& status) {
+template <class Builder>
+std::string_view StorageError(Builder& builder, const absl::Status& status) {
   if (status.code() == absl::StatusCode::kResourceExhausted &&
       status.message().starts_with("OOM ")) {
     return builder.AppendError(CommandErrorReasonForStatus(status),
@@ -627,7 +631,7 @@ Task<absl::Status> SingleShardPopCallback(void* opaque,
   co_return absl::OkStatus();
 }
 
-void AppendMultiPopReply(ReplyBuilder& builder, std::string_view key,
+void AppendMultiPopReply(auto& builder, std::string_view key,
                          const storage::SortedSetResult& result,
                          bool flat_reply) {
   const auto& popped = result.members_;
@@ -648,8 +652,9 @@ void AppendMultiPopReply(ReplyBuilder& builder, std::string_view key,
   }
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
-                                              ReplyBuilder& builder,
+                                              Builder& builder,
                                               bool* empty = nullptr) {
   if (empty != nullptr) *empty = false;
   auto parsed = ParseMultiPopShape(request);
@@ -720,15 +725,16 @@ Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
     }
     if (context.popped_.members_.empty()) {
       if (empty != nullptr) *empty = true;
-      co_return Built(builder.AppendNullArray());
+      co_return Built(NullArrayReply(builder));
     }
     replication.SetCommandArgs(CanonicalSelectedZSetPop(
         request.args_[context.selected_arg_], shape.maximum_,
         context.popped_.members_.size()));
     replication.Commit();
-    AppendMultiPopReply(builder, request.args_[context.selected_arg_],
-                        context.popped_, shape.flat_reply_);
-    co_return Built(builder.View());
+    co_return Built(WriteReply(builder, [&](auto& out) {
+      AppendMultiPopReply(out, request.args_[context.selected_arg_],
+                          context.popped_, shape.flat_reply_);
+    }));
   }
   status = co_await transaction.Execute(&ZSetHoldCallback, nullptr, false);
   if (!status.ok()) {
@@ -768,13 +774,14 @@ Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
       replication.SetCommandArgs(CanonicalSelectedZSetPop(
           key, shape.maximum_, popped->members_.size()));
       replication.Commit();
-      AppendMultiPopReply(builder, key, *popped, shape.flat_reply_);
-      co_return Built(builder.View());
+      co_return Built(WriteReply(builder, [&](auto& out) {
+        AppendMultiPopReply(out, key, *popped, shape.flat_reply_);
+      }));
     }
   }
   (void)co_await transaction.Execute(&ZSetHoldCallback, nullptr, true);
   if (empty != nullptr) *empty = true;
-  co_return Built(builder.AppendNullArray());
+  co_return Built(NullArrayReply(builder));
 }
 
 std::uint64_t Interleave26(std::uint32_t lon, std::uint32_t lat) {
@@ -1092,9 +1099,10 @@ absl::Status ValidateZSetSyntax(const CommandRequest& request) {
   return absl::OkStatus();
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteImpl(
     const CommandRequest& request, const storage::Digest* digest,
-    storage::TxShardWrites* tx, ReplyBuilder& builder,
+    storage::TxShardWrites* tx, Builder& builder,
     const storage::CompactReadResult* compact = nullptr) {
   const auto& a = request.args_;
 
@@ -1242,13 +1250,13 @@ Task<CommandReply> ExecuteImpl(
     if (!result.ok()) co_return Built(StorageError(builder, result.status()));
     if (result->changed_ != 0) NotifyZSetBlockingKey(request, a[1]);
     if (incr) {
-      co_return Built(
-          result->incremented_.has_value()
-              ? builder.AppendDoubleText(FormatDouble(*result->incremented_))
-              : builder.AppendNull());
+      if (!result->incremented_) co_return Built(NullReply(builder));
+      co_return Built(WriteReply(builder, [&](auto& out) {
+        AppendScore(out, *result->incremented_);
+      }));
     }
     co_return Built(
-        builder.AppendInteger(ch ? result->changed_ : result->added_));
+        IntegerReply(builder, ch ? result->changed_ : result->added_));
   }
 
   if (request.kind_ == CommandKind::kGeoRadius ||
@@ -1459,29 +1467,30 @@ Task<CommandReply> ExecuteImpl(
           builder.AppendError("ERR could not decode requested zset member"));
     }
 
-    builder.AppendArrayHeader(results.size());
-    for (const auto& result : results) {
-      if (!result) {
-        builder.AppendNull();
-        continue;
-      }
-      if (!with_coord && !with_dist && !with_hash) {
-        builder.AppendBulkString(result->member_);
-      } else {
-        builder.AppendArrayHeader(1 + with_dist + with_hash + with_coord);
-        builder.AppendBulkString(result->member_);
-        if (with_dist)
-          builder.AppendBulkString(
-              FormatGeoDistance(result->distance_m_ / unit_meters));
-        if (with_hash) builder.AppendInteger(result->hash_);
-        if (with_coord) {
-          builder.AppendArrayHeader(2);
-          builder.AppendDoubleText(FormatGeoCoordinate(result->lon_));
-          builder.AppendDoubleText(FormatGeoCoordinate(result->lat_));
+    co_return Built(WriteReply(builder, [&](auto& out) {
+      out.AppendArrayHeader(results.size());
+      for (const auto& result : results) {
+        if (!result) {
+          out.AppendNull();
+          continue;
+        }
+        if (!with_coord && !with_dist && !with_hash) {
+          out.AppendBulkString(result->member_);
+        } else {
+          out.AppendArrayHeader(1 + with_dist + with_hash + with_coord);
+          out.AppendBulkString(result->member_);
+          if (with_dist)
+            out.AppendBulkString(
+                FormatGeoDistance(result->distance_m_ / unit_meters));
+          if (with_hash) out.AppendInteger(result->hash_);
+          if (with_coord) {
+            out.AppendArrayHeader(2);
+            out.AppendDoubleText(FormatGeoCoordinate(result->lon_));
+            out.AppendDoubleText(FormatGeoCoordinate(result->lat_));
+          }
         }
       }
-    }
-    co_return Built(builder.View());
+    }));
   }
 
   if (request.kind_ == CommandKind::kZCard ||
@@ -1525,9 +1534,9 @@ Task<CommandReply> ExecuteImpl(
     }
     if (!result.ok()) co_return Built(StorageError(builder, result.status()));
     if (request.kind_ == CommandKind::kZCard)
-      co_return Built(builder.AppendInteger(result->length_));
+      co_return Built(IntegerReply(builder, result->length_));
     if (request.kind_ == CommandKind::kZRem)
-      co_return Built(builder.AppendInteger(result->changed_));
+      co_return Built(IntegerReply(builder, result->changed_));
     if (request.kind_ == CommandKind::kGeoDist) {
       double unit_meters = 1;
       if (a.size() == 5) {
@@ -1541,44 +1550,47 @@ Task<CommandReply> ExecuteImpl(
       const auto second_hash = result->scores_[1]
                                    ? DecodeGeoScore(*result->scores_[1])
                                    : std::nullopt;
-      if (!first_hash || !second_hash) co_return Built(builder.AppendNull());
+      if (!first_hash || !second_hash) co_return Built(NullReply(builder));
       const auto [lon1, lat1] = GeoDecode(*first_hash);
       const auto [lon2, lat2] = GeoDecode(*second_hash);
-      co_return Built(builder.AppendBulkString(FormatGeoDistance(
-          GeoDistance(lon1, lat1, lon2, lat2) / unit_meters)));
+      co_return Built(BulkStringReply(
+          builder, FormatGeoDistance(GeoDistance(lon1, lat1, lon2, lat2) /
+                                     unit_meters)));
     }
     if (request.kind_ == CommandKind::kGeoPos ||
         request.kind_ == CommandKind::kGeoHash) {
-      builder.AppendArrayHeader(result->scores_.size());
+      co_return Built(WriteReply(builder, [&](auto& out) {
+        out.AppendArrayHeader(result->scores_.size());
+        for (const auto score : result->scores_) {
+          const auto hash = score ? DecodeGeoScore(*score) : std::nullopt;
+          if (!hash) {
+            if (request.kind_ == CommandKind::kGeoPos)
+              out.AppendNullArray();
+            else
+              out.AppendNull();
+            continue;
+          }
+          const auto [lon, lat] = GeoDecode(*hash);
+          if (request.kind_ == CommandKind::kGeoHash) {
+            out.AppendBulkString(GeoHashString(lon, lat));
+          } else {
+            out.AppendArrayHeader(2);
+            out.AppendDoubleText(FormatGeoCoordinate(lon));
+            out.AppendDoubleText(FormatGeoCoordinate(lat));
+          }
+        }
+      }));
+    }
+    co_return Built(WriteReply(builder, [&](auto& out) {
+      if (request.kind_ == CommandKind::kZMScore)
+        out.AppendArrayHeader(result->scores_.size());
       for (const auto score : result->scores_) {
-        const auto hash = score ? DecodeGeoScore(*score) : std::nullopt;
-        if (!hash) {
-          if (request.kind_ == CommandKind::kGeoPos)
-            builder.AppendNullArray();
-          else
-            builder.AppendNull();
-          continue;
-        }
-        const auto [lon, lat] = GeoDecode(*hash);
-        if (request.kind_ == CommandKind::kGeoHash) {
-          builder.AppendBulkString(GeoHashString(lon, lat));
-        } else {
-          builder.AppendArrayHeader(2);
-          builder.AppendDoubleText(FormatGeoCoordinate(lon));
-          builder.AppendDoubleText(FormatGeoCoordinate(lat));
-        }
+        if (score)
+          AppendScore(out, *score);
+        else
+          out.AppendNull();
       }
-      co_return Built(builder.View());
-    }
-    if (request.kind_ == CommandKind::kZMScore)
-      builder.AppendArrayHeader(result->scores_.size());
-    for (const auto score : result->scores_) {
-      if (score)
-        AppendScore(builder, *score);
-      else
-        builder.AppendNull();
-    }
-    co_return Built(builder.View());
+    }));
   }
 
   if (request.kind_ == CommandKind::kZPopMin ||
@@ -1624,22 +1636,23 @@ Task<CommandReply> ExecuteImpl(
     const bool scan = operation.kind_ == storage::SortedSetOperationKind::kScan;
     if (!scan && result->changed_ != 0 && result->length_ != 0)
       NotifyZSetBlockingKey(request, a[1]);
-    const bool nested =
-        !scan && builder.version() == RespVersion::k3 && a.size() == 3;
-    if (scan) {
-      builder.AppendArrayHeader(2);
-      builder.AppendBulkString(std::to_string(result->next_cursor_));
-    }
-    builder.AppendArrayHeader(result->members_.size() * (nested ? 1 : 2));
-    for (const auto& member : result->members_) {
-      if (nested) builder.AppendArrayHeader(2);
-      builder.AppendBulkString(member.member_);
-      if (scan)
-        builder.AppendBulkString(FormatDouble(member.score_));
-      else
-        AppendScore(builder, member.score_);
-    }
-    co_return Built(builder.View());
+    co_return Built(WriteReply(builder, [&](auto& out) {
+      const bool nested =
+          !scan && out.version() == RespVersion::k3 && a.size() == 3;
+      if (scan) {
+        out.AppendArrayHeader(2);
+        out.AppendBulkString(std::to_string(result->next_cursor_));
+      }
+      out.AppendArrayHeader(result->members_.size() * (nested ? 1 : 2));
+      for (const auto& member : result->members_) {
+        if (nested) out.AppendArrayHeader(2);
+        out.AppendBulkString(member.member_);
+        if (scan)
+          out.AppendBulkString(FormatDouble(member.score_));
+        else
+          AppendScore(out, member.score_);
+      }
+    }));
   }
 
   const bool range_remove = request.kind_ == CommandKind::kZRemRangeByRank ||
@@ -1693,23 +1706,25 @@ Task<CommandReply> ExecuteImpl(
       result = co_await run_sorted_set(operation);
     }
     if (!result.ok()) co_return Built(StorageError(builder, result.status()));
-    if (range_remove) co_return Built(builder.AppendInteger(result->changed_));
+    if (range_remove) co_return Built(IntegerReply(builder, result->changed_));
     if (operation.kind_ == storage::SortedSetOperationKind::kCount)
-      co_return Built(builder.AppendInteger(result->count_));
+      co_return Built(IntegerReply(builder, result->count_));
     if (operation.kind_ == storage::SortedSetOperationKind::kRank) {
       if (!result->rank_)
-        co_return Built(a.size() == 4 ? builder.AppendNullArray()
-                                      : builder.AppendNull());
+        co_return Built(a.size() == 4 ? NullArrayReply(builder)
+                                      : NullReply(builder));
       if (a.size() == 4) {
-        builder.AppendArrayHeader(2);
-        builder.AppendInteger(*result->rank_);
-        AppendScore(builder, *result->rank_score_);
-        co_return Built(builder.View());
+        co_return Built(WriteReply(builder, [&](auto& out) {
+          out.AppendArrayHeader(2);
+          out.AppendInteger(*result->rank_);
+          AppendScore(out, *result->rank_score_);
+        }));
       }
-      co_return Built(builder.AppendInteger(*result->rank_));
+      co_return Built(IntegerReply(builder, *result->rank_));
     }
-    AppendRangeMembers(builder, *result, with_scores);
-    co_return Built(builder.View());
+    co_return Built(WriteReply(builder, [&](auto& out) {
+      AppendRangeMembers(out, *result, with_scores);
+    }));
   }
 
   if (request.kind_ == CommandKind::kZRandMember) {
@@ -1729,11 +1744,12 @@ Task<CommandReply> ExecuteImpl(
     if (a.size() == 2)
       co_return Built(
           result->members_.empty()
-              ? builder.AppendNull()
-              : builder.AppendBulkString(result->members_.front().member_));
+              ? NullReply(builder)
+              : BulkStringReply(builder, result->members_.front().member_));
     const bool with_scores = a.size() == 4;
-    AppendRangeMembers(builder, *result, with_scores);
-    co_return Built(builder.View());
+    co_return Built(WriteReply(builder, [&](auto& out) {
+      AppendRangeMembers(out, *result, with_scores);
+    }));
   }
   co_return Built(builder.AppendError("ERR unsupported Sorted Set operation"));
 }
@@ -2561,8 +2577,9 @@ Task<absl::StatusOr<storage::HashResult>> ZSetRandomSnapshotLocked(
   co_return result;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteZSetCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     const storage::CompactReadResult* compact) {
   return ExecuteImpl(request, nullptr, nullptr, reply_builder, compact);
 }
@@ -2589,8 +2606,9 @@ Task<CommandReply> ExecuteZSetCommandLocked(const CommandRequest& request,
   return ExecuteImpl(request, &digest, tx, reply_builder);
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteZSetMultiKey(const CommandRequest& request,
-                                       ReplyBuilder& builder) {
+                                       Builder& builder) {
   if (request.kind_ == CommandKind::kZMPop) {
     co_return co_await ExecuteZSetMultiPopAttempt(request, builder);
   }
@@ -2808,24 +2826,24 @@ Task<CommandReply> ExecuteZSetMultiKey(const CommandRequest& request,
                                     : 1]);
     }
     if (!capacity) co_await g_storage->WaitForTxCommitCapacity();
-    co_return Built(builder.AppendInteger(context.output_.size()));
+    co_return Built(IntegerReply(builder, context.output_.size()));
   }
   if (request.kind_ == CommandKind::kZInterCard) {
     const std::uint64_t size = context.output_.size();
     co_return Built(
-        builder.AppendInteger(limit == 0 ? size : std::min(size, limit)));
+        IntegerReply(builder, limit == 0 ? size : std::min(size, limit)));
   }
-  builder.AppendArrayHeader(with_scores && builder.version() == RespVersion::k3
-                                ? context.output_.size()
-                                : context.output_.size() *
-                                      (with_scores ? 2 : 1));
-  for (const Element& element : context.output_) {
-    if (with_scores)
-      AppendMemberScore(builder, element.member_, element.score_);
-    else
-      builder.AppendBulkString(element.member_);
-  }
-  co_return Built(builder.View());
+  co_return Built(WriteReply(builder, [&](auto& out) {
+    out.AppendArrayHeader(with_scores && out.version() == RespVersion::k3
+                              ? context.output_.size()
+                              : context.output_.size() * (with_scores ? 2 : 1));
+    for (const Element& element : context.output_) {
+      if (with_scores)
+        AppendMemberScore(out, element.member_, element.score_);
+      else
+        out.AppendBulkString(element.member_);
+    }
+  }));
 }
 
 Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
@@ -3261,5 +3279,14 @@ Task<CommandReply> ExecuteBlockingZSetCommand(const CommandRequest& request,
       "blocking Sorted Set wait cancelled", std::move(attempt), timeout_reply,
       unblock_error_reply, status_reply);
 }
+
+template decltype(ExecuteZSetCommand<ReplyBuilder>)
+    ExecuteZSetCommand<ReplyBuilder>;
+template decltype(ExecuteZSetCommand<EmbeddedReplyBuilder>)
+    ExecuteZSetCommand<EmbeddedReplyBuilder>;
+template decltype(ExecuteZSetMultiKey<ReplyBuilder>)
+    ExecuteZSetMultiKey<ReplyBuilder>;
+template decltype(ExecuteZSetMultiKey<EmbeddedReplyBuilder>)
+    ExecuteZSetMultiKey<EmbeddedReplyBuilder>;
 
 }  // namespace lavik

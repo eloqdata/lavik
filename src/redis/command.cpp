@@ -46,6 +46,8 @@
 #include <utility>
 #include <vector>
 
+#include "../embedded/dispatch.h"
+#include "../embedded/reply_builder.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
@@ -150,7 +152,8 @@ std::array<std::vector<ClientConnectionRecord>, storage::kLogicalStorageShards>
     g_worker_clients;
 
 bool CmpCaseInsensitive(std::string_view a, std::string_view b);
-std::string_view AppendStorageError(ReplyBuilder& reply_builder,
+template <class Builder>
+std::string_view AppendStorageError(Builder& reply_builder,
                                     const absl::Status& status);
 void NotifyRenamedValue(const CommandRequest& request, std::uint8_t db_id,
                         std::string_view key, storage::ValueType type);
@@ -282,7 +285,8 @@ bool RejectForMemory(std::size_t additional_bytes) noexcept {
   return true;
 }
 
-std::string_view AppendOomError(ReplyBuilder& reply_builder) {
+template <class Builder>
+std::string_view AppendOomError(Builder& reply_builder) {
   return reply_builder.AppendError(
       CommandErrorReason::kOom,
       "OOM command not allowed when used memory > 'maxmemory'.");
@@ -369,17 +373,18 @@ absl::StatusOr<ReplicaOfRequest> ParseReplicaOfRequest(CommandArgsView args) {
 
 namespace {
 
+template <class Builder>
 CommandReply ExecuteSimpleLocalCommand(const CommandRequest& request,
-                                       ReplyBuilder& reply_builder) {
+                                       Builder& reply_builder) {
   CommandReply reply;
   const auto& args = request.args_;
 
   switch (request.kind_) {
     case CommandKind::kPing:
       if (args.size() == 1) {
-        reply.encoded_ = reply_builder.AppendSimpleString("PONG");
+        reply.encoded_ = SimpleStringReply(reply_builder, "PONG");
       } else if (args.size() == 2) {
-        reply.encoded_ = reply_builder.AppendBulkString(args[1]);
+        reply.encoded_ = BulkStringReply(reply_builder, args[1]);
       } else {
         reply.encoded_ = reply_builder.AppendError(
             CommandErrorReason::kArity,
@@ -393,7 +398,7 @@ CommandReply ExecuteSimpleLocalCommand(const CommandRequest& request,
             CommandErrorReason::kArity,
             "ERR wrong number of arguments for 'echo' command");
       } else {
-        reply.encoded_ = reply_builder.AppendBulkString(args[1]);
+        reply.encoded_ = BulkStringReply(reply_builder, args[1]);
       }
       return reply;
 
@@ -1168,8 +1173,9 @@ Task<CommandReply> ExecuteCommandIntrospection(const CommandRequest& request,
       "ERR unknown subcommand or wrong number of arguments for 'command'"));
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteDbSize(const CommandRequest& request,
-                                 ReplyBuilder& reply_builder) {
+                                 Builder& reply_builder) {
   if (request.args_.size() != 1) {
     co_return BuiltReply(reply_builder.AppendError(
         CommandErrorReason::kArity,
@@ -1192,11 +1198,12 @@ Task<CommandReply> ExecuteDbSize(const CommandRequest& request,
         reply_builder.AppendError("ERR db size exceeds RESP integer range"));
   }
   co_return BuiltReply(
-      reply_builder.AppendInteger(static_cast<long long>(total)));
+      IntegerReply(reply_builder, static_cast<long long>(total)));
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteRandomKey(const CommandRequest& request,
-                                    ReplyBuilder& reply_builder) {
+                                    Builder& reply_builder) {
   std::vector<std::uint64_t> populations(g_storage->worker_count());
   std::uint64_t total = 0;
   for (unsigned worker = 0; worker < g_storage->worker_count(); ++worker) {
@@ -1233,12 +1240,12 @@ Task<CommandReply> ExecuteRandomKey(const CommandRequest& request,
       co_return BuiltReply(AppendStorageError(reply_builder, key.status()));
     }
     if (key->has_value()) {
-      co_return BuiltReply(reply_builder.AppendBulkString(**key));
+      co_return BuiltReply(BulkStringReply(reply_builder, **key));
     }
     total -= populations[selected];
     populations[selected] = 0;
   }
-  co_return BuiltReply(reply_builder.AppendNull());
+  co_return BuiltReply(NullReply(reply_builder));
 }
 
 bool ParseUint64(std::string_view text, std::uint64_t* value) {
@@ -3045,8 +3052,9 @@ class MultiDbCloseGuard {
   std::size_t count_ = 0;
 };
 
+template <class Builder>
 Task<CommandReply> ExecuteFlush(const CommandRequest& request,
-                                ReplyBuilder& reply_builder) {
+                                Builder& reply_builder) {
   const std::string_view command_name =
       request.kind_ == CommandKind::kFlushAll ? "flushall" : "flushdb";
   bool wait_for_reclaim = true;
@@ -3214,7 +3222,7 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
           reply_builder.AppendError(CommandErrorReasonForStatus(paused),
                                     absl::StrCat("ERR ", paused.message())));
   });
-  co_return reclaimed.ok() ? BuiltReply(reply_builder.AppendSimpleString("OK"))
+  co_return reclaimed.ok() ? BuiltReply(SimpleStringReply(reply_builder, "OK"))
                            : BuiltReply(reply_builder.AppendError(
                                  CommandErrorReasonForStatus(reclaimed),
                                  absl::StrCat("ERR ", reclaimed.message())));
@@ -3291,8 +3299,21 @@ absl::StatusOr<ScanOptions> ParseScanOptions(CommandArgsView args) {
   return options;
 }
 
+// The cursor is a decimal bulk string even in a typed SCAN result.
+std::string_view EncodeScanReply(EmbeddedReplyBuilder& builder,
+                                 std::uint64_t cursor,
+                                 const std::vector<std::string>& keys) {
+  return WriteReply(builder, [&](auto& out) {
+    out.AppendArrayHeader(2);
+    out.AppendBulkString(std::to_string(cursor));
+    out.AppendArrayHeader(keys.size());
+    out.AppendBulkStrings(keys);
+  });
+}
+
+template <class Builder>
 Task<CommandReply> ExecuteScan(const CommandRequest& request,
-                               ReplyBuilder& reply_builder) {
+                               Builder& reply_builder) {
   auto parsed = ParseScanOptions(request.args_);
   if (!parsed.ok()) {
     co_return BuiltReply(reply_builder.AppendError(
@@ -3633,9 +3654,6 @@ absl::Status ValidateBlockingTimeout(std::string_view text) {
   return absl::OkStatus();
 }
 
-std::string_view AppendStorageError(ReplyBuilder& reply_builder,
-                                    const absl::Status& status);
-
 struct NegativeRandomStreamOptions {
   bool hash_ = false;
   bool zset_ = false;
@@ -3914,9 +3932,10 @@ bool RejectRandomStreamBuild(const CommandRequest& request,
 }
 #endif
 
+template <class Builder>
 Task<CommandReply> ExecuteNegativeRandomStream(
     const CommandRequest& request, NegativeRandomStreamOptions options,
-    ReplyBuilder& reply_builder) {
+    Builder& reply_builder) {
   const std::uint8_t db = request.db_id_;
   const unsigned owner = ShardForKey(request.args_[1]);
   const auto state_bytes =
@@ -3946,7 +3965,8 @@ Task<CommandReply> ExecuteNegativeRandomStream(
     co_return BuiltReply(AppendStorageError(reply_builder, length.status()));
   }
   if (*length == 0) {
-    co_return BuiltReply(reply_builder.AppendArrayHeader(0));
+    co_return BuiltReply(
+        WriteReply(reply_builder, [](auto& out) { out.AppendArrayHeader(0); }));
   }
   // The initial lookup is complete. Socket backpressure may retain the reply
   // for an arbitrary duration, so retain neither the DB gate nor the key
@@ -4059,7 +4079,8 @@ EncodedCommandReply EncodeStorageError(const absl::Status& status) {
                             CommandErrorReasonForStatus(status));
 }
 
-std::string_view AppendStorageError(ReplyBuilder& reply_builder,
+template <class Builder>
+std::string_view AppendStorageError(Builder& reply_builder,
                                     const absl::Status& status) {
   if (status.code() == absl::StatusCode::kResourceExhausted &&
       status.message().starts_with("OOM ")) {
@@ -4517,8 +4538,9 @@ auto SubmitCommandTo(unsigned owner, OnlineLatencyTrace* trace, Fn fn) {
   return CommandOwnerAwaiter<Fn>(owner, trace, std::move(fn));
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteStorageCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     bool recheck_after_dispatch = false,
     const storage::CompactReadResult* compact = nullptr) {
   // ExecuteCommandBody revalidates the population fence after acquiring the
@@ -4596,7 +4618,7 @@ Task<CommandReply> ExecuteStorageCommand(
               : std::nullopt);
       if (!value.ok()) {
         if (value.status().code() == absl::StatusCode::kNotFound) {
-          reply.encoded_ = reply_builder.AppendNull();
+          reply.encoded_ = NullReply(reply_builder);
         } else {
           reply.encoded_ = AppendStorageError(reply_builder, value.status());
         }
@@ -4614,7 +4636,8 @@ Task<CommandReply> ExecuteStorageCommand(
         co_return reply;
       }
       const auto& info = *metadata;
-      reply.encoded_ = reply_builder.AppendSimpleString(
+      reply.encoded_ = SimpleStringReply(
+          reply_builder,
           info.exists_ ? ValueTypeName(info.value_type_) : "none");
       co_return reply;
     }
@@ -4625,7 +4648,7 @@ Task<CommandReply> ExecuteStorageCommand(
       if (!prepared.ok()) {
         reply.encoded_ =
             absl::IsNotFound(prepared.status())
-                ? reply_builder.AppendNull()
+                ? NullReply(reply_builder)
                 : AppendStorageError(reply_builder, prepared.status());
         co_return reply;
       }
@@ -4682,7 +4705,7 @@ Task<CommandReply> ExecuteStorageCommand(
         if (restored->changed_ && !restored->deleted_) {
           NotifyRenamedValue(request, args[1], value->value_type_);
         }
-        reply.encoded_ = reply_builder.AppendSimpleString("OK");
+        reply.encoded_ = SimpleStringReply(reply_builder, "OK");
       }
       co_return reply;
     }
@@ -4731,15 +4754,24 @@ Task<CommandReply> ExecuteStorageCommand(
         if (result->old_value_.has_value()) {
           reply.disk_value_ = std::move(*result->old_value_);
         } else {
-          reply.encoded_ = reply_builder.AppendNull();
+          reply.encoded_ = NullReply(reply_builder);
         }
       } else {
         // A routed SET executes on the key owner, while ReplyBuilder belongs
         // to the connection worker. The successful response is identical in
         // RESP2 and RESP3, so use immutable process storage instead of writing
         // five bytes into a remote worker's connection-private buffer.
-        reply.encoded_ = result->applied_ ? std::string_view("+OK\r\n")
-                                          : reply_builder.AppendNull();
+        if constexpr (std::is_same_v<Builder, EmbeddedReplyBuilder>) {
+          reply_builder.Write([&](auto& out) {
+            if (result->applied_)
+              out.AppendSimpleString("OK");
+            else
+              out.AppendNull();
+          });
+        } else {
+          reply.encoded_ = result->applied_ ? std::string_view("+OK\r\n")
+                                            : reply_builder.AppendNull();
+        }
       }
       co_return reply;
     }
@@ -4877,7 +4909,7 @@ Task<CommandReply> ExecuteStorageCommand(
                                                      request.latency_trace_);
       if (!length.ok()) {
         if (length.status().code() == absl::StatusCode::kNotFound) {
-          reply.encoded_ = reply_builder.AppendInteger(0);
+          reply.encoded_ = IntegerReply(reply_builder, 0);
         } else {
           reply.encoded_ = AppendStorageError(reply_builder, length.status());
         }
@@ -4887,7 +4919,7 @@ Task<CommandReply> ExecuteStorageCommand(
             reply_builder.AppendError("ERR String length exceeds RESP range");
       } else {
         reply.encoded_ =
-            reply_builder.AppendInteger(static_cast<long long>(*length));
+            IntegerReply(reply_builder, static_cast<long long>(*length));
       }
       co_return reply;
     }
@@ -4914,9 +4946,9 @@ Task<CommandReply> ExecuteStorageCommand(
       }
       const auto& info = *metadata;
       if (!info.exists_) {
-        reply.encoded_ = reply_builder.AppendInteger(-2);
+        reply.encoded_ = IntegerReply(reply_builder, -2);
       } else if (info.expire_at_ms_ == 0) {
-        reply.encoded_ = reply_builder.AppendInteger(-1);
+        reply.encoded_ = IntegerReply(reply_builder, -1);
       } else {
         const std::uint64_t now_ms = RedisUnixTimeMillis();
         const std::uint64_t value =
@@ -4924,9 +4956,9 @@ Task<CommandReply> ExecuteStorageCommand(
                 ? info.expire_at_ms_
                 : (info.expire_at_ms_ > now_ms ? info.expire_at_ms_ - now_ms
                                                : 0);
-        reply.encoded_ = reply_builder.AppendInteger(
-            milliseconds ? static_cast<long long>(value)
-                         : ExpirationReplySeconds(value));
+        reply.encoded_ = IntegerReply(
+            reply_builder, milliseconds ? static_cast<long long>(value)
+                                        : ExpirationReplySeconds(value));
       }
       co_return reply;
     }
@@ -4963,7 +4995,7 @@ Task<CommandReply> ExecuteStorageCommand(
           replication ? &*replication : nullptr, &mutation_precondition,
           request.latency_trace_);
       reply.encoded_ =
-          updated.ok() ? reply_builder.AppendInteger(*updated ? 1 : 0)
+          updated.ok() ? IntegerReply(reply_builder, *updated ? 1 : 0)
                        : AppendStorageError(reply_builder, updated.status());
       co_return reply;
     }
@@ -4984,7 +5016,7 @@ Task<CommandReply> ExecuteStorageCommand(
           replication ? &*replication : nullptr, &mutation_precondition,
           request.latency_trace_);
       reply.encoded_ =
-          updated.ok() ? reply_builder.AppendInteger(*updated ? 1 : 0)
+          updated.ok() ? IntegerReply(reply_builder, *updated ? 1 : 0)
                        : AppendStorageError(reply_builder, updated.status());
       co_return reply;
     }
@@ -5946,8 +5978,9 @@ struct MultiKeyContext {
   // Single-key MSET/DEL use an untagged transaction callback, so they cannot
   // inherit the final authority check from a TxShardWrites receipt.
   storage::MutationPrecondition mutation_precondition_;
-  std::vector<std::optional<std::string>>
-      frames_;                      // MGET: encoded bulk per slot
+  // Embedded MGET retains raw owned values until the shard barrier. Network
+  // clients reuse the complete frames produced by the individual shards.
+  std::vector<std::optional<std::string>> frames_;
   std::atomic<long long> hits_{0};  // DEL / EXISTS
   // Multi-key atomic write: per-worker receipts, non-empty only for tagged
   // writes (MSET / multi-key DEL). Each shard touches only its own slot.
@@ -6205,8 +6238,9 @@ void NotifyRenamedValue(const CommandRequest& request, std::string_view key,
   NotifyRenamedValue(request, request.db_id_, key, type);
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteRename(const CommandRequest& request,
-                                 ReplyBuilder& reply_builder) {
+                                 Builder& reply_builder) {
   const auto& args = request.args_;
   const bool nx = request.kind_ == CommandKind::kRenameNx;
   if (args[1] == args[2]) {
@@ -6223,8 +6257,8 @@ Task<CommandReply> ExecuteRename(const CommandRequest& request,
     if (!info.exists_) {
       co_return BuiltReply(reply_builder.AppendError("ERR no such key"));
     }
-    co_return BuiltReply(nx ? reply_builder.AppendInteger(0)
-                            : reply_builder.AppendSimpleString("OK"));
+    co_return BuiltReply(nx ? IntegerReply(reply_builder, 0)
+                            : SimpleStringReply(reply_builder, "OK"));
   }
 
   tx::Transaction transaction(request.latency_trace_);
@@ -6263,7 +6297,7 @@ Task<CommandReply> ExecuteRename(const CommandRequest& request,
     co_return BuiltReply(AppendStorageError(reply_builder, status));
   }
   if (execution.skipped_) {
-    co_return BuiltReply(reply_builder.AppendInteger(0));
+    co_return BuiltReply(IntegerReply(reply_builder, 0));
   }
 
   replication.SetFinalExpirations(context.writes_);
@@ -6273,8 +6307,8 @@ Task<CommandReply> ExecuteRename(const CommandRequest& request,
     co_await g_storage->WaitForTxCommitCapacity(request.latency_trace_);
   }
   NotifyRenamedValue(request, args[2], context.source_.metadata_.value_type_);
-  co_return BuiltReply(nx ? reply_builder.AppendInteger(1)
-                          : reply_builder.AppendSimpleString("OK"));
+  co_return BuiltReply(nx ? IntegerReply(reply_builder, 1)
+                          : SimpleStringReply(reply_builder, "OK"));
 }
 
 struct CopyOptions {
@@ -6384,8 +6418,9 @@ Task<absl::Status> CopySingleShardCallback(void* opaque,
   co_return status.ok() ? finished : (finished.ok() ? status : finished);
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteCopy(const CommandRequest& request,
-                               ReplyBuilder& reply_builder) {
+                               Builder& reply_builder) {
   auto options = ParseCopyOptions(request);
   if (!options.ok()) {
     co_return BuiltReply(reply_builder.AppendError(
@@ -6463,7 +6498,7 @@ Task<CommandReply> ExecuteCopy(const CommandRequest& request,
     co_return BuiltReply(AppendStorageError(reply_builder, status));
   }
   if (execution.skipped_ || !context.copied_) {
-    co_return BuiltReply(reply_builder.AppendInteger(0));
+    co_return BuiltReply(IntegerReply(reply_builder, 0));
   }
 
   replication.SetFinalExpirations(context.writes_);
@@ -6474,7 +6509,7 @@ Task<CommandReply> ExecuteCopy(const CommandRequest& request,
   }
   NotifyRenamedValue(request, options->destination_db_, args[2],
                      context.source_->metadata_.value_type_);
-  co_return BuiltReply(reply_builder.AppendInteger(1));
+  co_return BuiltReply(IntegerReply(reply_builder, 1));
 }
 
 struct MSetNxContext {
@@ -6534,8 +6569,9 @@ Task<absl::Status> MSetNxSingleShardCallback(void* opaque,
   co_return written.ok() ? finished : (finished.ok() ? written : finished);
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteMSetNx(const CommandRequest& request,
-                                 ReplyBuilder& reply_builder) {
+                                 Builder& reply_builder) {
   const auto& args = request.args_;
   if (args.size() < 3 || args.size() % 2 == 0) {
     co_return BuiltReply(reply_builder.AppendError(
@@ -6584,7 +6620,7 @@ Task<CommandReply> ExecuteMSetNx(const CommandRequest& request,
     co_return BuiltReply(AppendStorageError(reply_builder, status));
   }
   if (execution.skipped_) {
-    co_return BuiltReply(reply_builder.AppendInteger(0));
+    co_return BuiltReply(IntegerReply(reply_builder, 0));
   }
   replication.SetFinalExpirations(context.writes_);
   replication.Commit();
@@ -6592,9 +6628,10 @@ Task<CommandReply> ExecuteMSetNx(const CommandRequest& request,
                                   std::move(context.writes_))) {
     co_await g_storage->WaitForTxCommitCapacity(request.latency_trace_);
   }
-  co_return BuiltReply(reply_builder.AppendInteger(1));
+  co_return BuiltReply(IntegerReply(reply_builder, 1));
 }
 
+template <class Builder>
 Task<absl::Status> MultiKeyShardCallback(void* context,
                                          const tx::ShardSlice& slice) {
   auto* ctx = static_cast<MultiKeyContext*>(context);
@@ -6614,7 +6651,10 @@ Task<absl::Status> MultiKeyShardCallback(void* context,
       if (!values[i].ok()) co_return values[i].status();
       if (values[i]->has_value()) {
         const std::size_t slot = slice.keys_[i].arg_index_ - 1;
-        ctx->frames_[slot] = EncodeBulkString(**values[i]);
+        if constexpr (std::is_same_v<Builder, EmbeddedReplyBuilder>)
+          ctx->frames_[slot] = std::move(**values[i]);
+        else
+          ctx->frames_[slot] = EncodeBulkString(**values[i]);
       }
     }
     co_return absl::OkStatus();
@@ -6701,8 +6741,9 @@ void ReleaseReplicationOrderAfterMarkers(void* context) noexcept {
   static_cast<ReplicationTransactionOrderGuard*>(context)->Release();
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteMultiKey(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     ReplicationTransactionOrderGuard* replication_order = nullptr) {
   const auto& args = request.args_;
   auto keys = DetermineKeys(*request.spec_, args);
@@ -6785,7 +6826,7 @@ Task<CommandReply> ExecuteMultiKey(
   const bool two_hop = write_txid != 0 && !txn.single_shard();
   ctx.finish_on_success_ = write_txid != 0 && txn.single_shard();
   absl::Status status =
-      co_await txn.Execute(&MultiKeyShardCallback, &ctx, !two_hop);
+      co_await txn.Execute(&MultiKeyShardCallback<Builder>, &ctx, !two_hop);
   if (two_hop) {
     // The finish hop settles the write hop's mutations; it must not be
     // fenced off by an authority change that the write hop already beat.
@@ -6828,27 +6869,35 @@ Task<CommandReply> ExecuteMultiKey(
 
   switch (request.kind_) {
     case CommandKind::kMSet:
-      co_return BuiltReply(reply_builder.AppendSimpleString("OK"));
+      co_return BuiltReply(SimpleStringReply(reply_builder, "OK"));
     case CommandKind::kMGet: {
-      CommandReply reply =
-          BuiltReply(reply_builder.AppendArrayHeader(ctx.frames_.size()));
-      std::vector<std::string> fragments;
-      fragments.reserve(ctx.frames_.size());
-      for (auto& frame : ctx.frames_) {
-        fragments.push_back(frame.has_value() ? std::move(*frame)
-                            : request.resp_version_ == RespVersion::k3
-                                ? "_\r\n"
-                                : "$-1\r\n");
+      if constexpr (std::is_same_v<Builder, EmbeddedReplyBuilder>) {
+        reply_builder.Write([&](auto& out) {
+          out.AppendArrayHeader(ctx.frames_.size());
+          out.AppendBulkStrings(ctx.frames_);
+        });
+        co_return CommandReply{};
+      } else {
+        CommandReply reply =
+            BuiltReply(reply_builder.AppendArrayHeader(ctx.frames_.size()));
+        std::vector<std::string> fragments;
+        fragments.reserve(ctx.frames_.size());
+        for (auto& frame : ctx.frames_) {
+          fragments.push_back(frame.has_value() ? std::move(*frame)
+                              : request.resp_version_ == RespVersion::k3
+                                  ? "_\r\n"
+                                  : "$-1\r\n");
+        }
+        // Shards already own complete bulk frames. Transfer their ownership
+        // instead of copying the entire result into the connection builder.
+        reply.continuation_ =
+            std::make_unique<ReplyContinuation>(std::move(fragments));
+        co_return reply;
       }
-      // Shards already own complete bulk frames. Transfer their ownership
-      // instead of copying the entire result into the connection builder.
-      reply.continuation_ =
-          std::make_unique<ReplyContinuation>(std::move(fragments));
-      co_return reply;
     }
     default:
-      co_return BuiltReply(reply_builder.AppendInteger(
-          ctx.hits_.load(std::memory_order_relaxed)));
+      co_return BuiltReply(IntegerReply(
+          reply_builder, ctx.hits_.load(std::memory_order_relaxed)));
   }
 }
 
@@ -13055,9 +13104,16 @@ const char* CommandServingGenerationError(
                "or blocked";
 }
 
+template <class Builder>
+Task<CommandReply> ExecuteWithBuilder(CommandRequest& request,
+                                      Builder& reply_builder,
+                                      std::uint64_t client_id,
+                                      ConnectionContext* connection);
+
+template <class Builder>
 Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
                                        CommandRequest& request,
-                                       ReplyBuilder& reply_builder,
+                                       Builder& reply_builder,
                                        CommandIdentity identity) {
   const CommandKind kind = request.kind_;
   if (request.spec_ != nullptr) {
@@ -13335,11 +13391,24 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
     default:
       break;
   }
-  co_return co_await ExecuteCommand(request, reply_builder, ctx.conn_id_, &ctx);
+  co_return co_await ExecuteWithBuilder(request, reply_builder, ctx.conn_id_,
+                                        &ctx);
 }
 
-Task<CommandReply> DispatchCommand(ConnectionContext& ctx,
-                                   CommandRequest& request) {
+namespace {
+
+ReplyBuilder& DispatchOutput(ConnectionContext& ctx) {
+  return ctx.reply_builder_;
+}
+
+EmbeddedReplyBuilder& DispatchOutput(EmbeddedCommandContext& ctx) {
+  return ctx.output_;
+}
+
+// Keep the two-argument coroutine frame for network sessions. The entry
+// points below only select a specialization and never suspend themselves.
+template <class Context>
+Task<CommandReply> DispatchForContext(Context& ctx, CommandRequest& request) {
   // FLUSH, KEYS, and RDB backup commands acquire or close database gates in
   // their handlers instead of using the ordinary shared-admission path. They
   // still need a dispatch-time token to reject an old-population request after
@@ -13359,11 +13428,11 @@ Task<CommandReply> DispatchCommand(ConnectionContext& ctx,
   if (!request.replication_origin_ && SynchronousRdbSaveActive()) {
     auto waited = co_await WaitForSynchronousRdbSave();
     if (!waited.ok()) {
-      const auto encoded = AppendStorageError(ctx.reply_builder_, waited);
+      const auto encoded = AppendStorageError(DispatchOutput(ctx), waited);
       RecordCommandResult(
           CommandResultId(request),
           {CommandResult::kRejected, CommandErrorReason::kShutdown,
-           ctx.reply_builder_.outcome().prefix_},
+           DispatchOutput(ctx).outcome().prefix_},
           0);
       co_return BuiltReply(encoded);
     }
@@ -13404,7 +13473,7 @@ Task<CommandReply> DispatchCommand(ConnectionContext& ctx,
       request.spec_ != nullptr && (request.spec_->flags_ & kCmdMayBlock) != 0;
   const std::uint64_t started = bycorf::ReadCycleCounter();
   CommandReply reply =
-      co_await DispatchCommandImpl(ctx, request, ctx.reply_builder_, identity);
+      co_await DispatchCommandImpl(ctx, request, DispatchOutput(ctx), identity);
   if (cascade.has_value() && !cascade->empty()) {
     (void)co_await DrainBlockingWakeCascade(*cascade);
   }
@@ -13416,12 +13485,12 @@ Task<CommandReply> DispatchCommand(ConnectionContext& ctx,
   const std::uint64_t elapsed_ticks = finished - started;
   RecordCommandMetric(kind, elapsed_ticks);
   if (!request.replication_origin_) {
-    auto outcome = ctx.reply_builder_.outcome();
+    auto outcome = DispatchOutput(ctx).outcome();
     if (result_id == static_cast<std::size_t>(CommandKind::kUnknown))
       outcome = {CommandResult::kRejected, CommandErrorReason::kUnknownCommand,
                  outcome.prefix_};
     const auto execution_ticks =
-        ctx.reply_builder_.ExecutionTicks(started, finished);
+        DispatchOutput(ctx).ExecutionTicks(started, finished);
     if (reply.continuation_ && reply.continuation_->source_) {
       reply.continuation_->source_ =
           ObserveCommandReplySource(std::move(reply.continuation_->source_),
@@ -13435,12 +13504,25 @@ Task<CommandReply> DispatchCommand(ConnectionContext& ctx,
   co_return reply;
 }
 
+}  // namespace
+
+Task<CommandReply> DispatchCommand(ConnectionContext& ctx,
+                                   CommandRequest& request) {
+  return DispatchForContext(ctx, request);
+}
+
+Task<CommandReply> DispatchCommand(EmbeddedCommandContext& ctx,
+                                   CommandRequest& request) {
+  return DispatchForContext(ctx, request);
+}
+
 Task<absl::Status> ReleaseConnectionWatches(ConnectionContext& ctx) {
   return DropWatches(ctx);
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteCommandBody(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     std::uint64_t client_id, ConnectionContext* connection,
     ReplicationTransactionOrderGuard* preacquired_order = nullptr,
     std::optional<bool> precomputed_spans_multiple_shards = std::nullopt) {
@@ -13921,7 +14003,7 @@ Task<CommandReply> ExecuteCommandBody(
               if (value.ok())
                 reply.disk_value_ = std::move(*value);
               else if (absl::IsNotFound(value.status()))
-                reply.encoded_ = reply_builder.AppendNull();
+                reply.encoded_ = NullReply(reply_builder);
               else
                 reply.encoded_ =
                     AppendStorageError(reply_builder, value.status());
@@ -14028,8 +14110,9 @@ std::optional<unsigned> SingleKeyWriteOwner(CommandRequest& request) {
 // Admission suspends on the publish-queue capacity of the worker it runs on,
 // and holding that same worker's DB gate across the wait would stall every
 // FLUSHDB and FULLSYNC_CUT drain waiting for the gate counts to reach zero.
+template <class Builder>
 Task<CommandReply> ExecuteAdmittedWriteCommand(CommandRequest& request,
-                                               ReplyBuilder& reply_builder,
+                                               Builder& reply_builder,
                                                std::uint64_t client_id,
                                                ConnectionContext* connection) {
   const std::size_t event_bytes = ReplicationEventAdmissionBytes(request);
@@ -14092,17 +14175,19 @@ Task<CommandReply> ExecuteAdmittedWriteCommand(CommandRequest& request,
                                          std::move(reply));
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteClusterFinalizedCommand(
-    CommandRequest& request, ReplyBuilder& reply_builder,
-    std::uint64_t client_id, ConnectionContext* connection) {
+    CommandRequest& request, Builder& reply_builder, std::uint64_t client_id,
+    ConnectionContext* connection) {
   CommandReply reply = co_await ExecuteCommandBody(request, reply_builder,
                                                    client_id, connection);
   co_return FinalizeClusterMutationReply(request, reply_builder,
                                          std::move(reply));
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
-                                          ReplyBuilder& reply_builder,
+                                          Builder& reply_builder,
                                           std::uint64_t client_id,
                                           ConnectionContext* connection) {
   const bool source_write =
@@ -14157,9 +14242,10 @@ bool CommandWriteAdmissionIsCurrent(const CommandRequest& request) noexcept {
 
 namespace {
 
+template <class Builder>
 Task<CommandReply> ExecuteCommandOnOwner(unsigned owner,
                                          CommandRequest& request,
-                                         ReplyBuilder& reply_builder,
+                                         Builder& reply_builder,
                                          std::uint64_t client_id,
                                          ConnectionContext* connection) {
   // SubmitTaskTo already owns the callback and awaits its returned task. The
@@ -14176,10 +14262,11 @@ Task<CommandReply> ExecuteCommandOnOwner(unsigned owner,
 
 }  // namespace
 
-Task<CommandReply> ExecuteCommand(CommandRequest& request,
-                                  ReplyBuilder& reply_builder,
-                                  std::uint64_t client_id,
-                                  ConnectionContext* connection) {
+template <class Builder>
+Task<CommandReply> ExecuteWithBuilder(CommandRequest& request,
+                                      Builder& reply_builder,
+                                      std::uint64_t client_id,
+                                      ConnectionContext* connection) {
   if (!request.replication_origin_ && request.spec_ != nullptr &&
       (request.spec_->flags_ & (kCmdWrite | kCmdDynamicWrite)) != 0 &&
       g_replication != nullptr) {
@@ -14200,6 +14287,13 @@ Task<CommandReply> ExecuteCommand(CommandRequest& request,
   // has no state that must survive suspension, while ExecuteCommandOnOwner
   // owns the cross-worker state for the uncommon routed-write path.
   return ExecuteAdmittedCommand(request, reply_builder, client_id, connection);
+}
+
+Task<CommandReply> ExecuteCommand(CommandRequest& request,
+                                  ReplyBuilder& reply_builder,
+                                  std::uint64_t client_id,
+                                  ConnectionContext* connection) {
+  return ExecuteWithBuilder(request, reply_builder, client_id, connection);
 }
 
 namespace {

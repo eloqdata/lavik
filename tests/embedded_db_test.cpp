@@ -25,6 +25,7 @@
 #include <thread>
 
 #include "../src/embedded/reply.h"
+#include "../src/embedded/reply_builder.h"
 #include "gtest/gtest.h"
 #include "lavik/db.h"
 #include "lavik/fault_injection.h"
@@ -70,6 +71,82 @@ TEST(EmbeddedReplyTest, AccessorsPreserveScalarTypes) {
   ASSERT_TRUE(reply.IsVerbatimString());
   EXPECT_EQ(reply.AsVerbatimString().format, "txt");
   EXPECT_EQ(reply.AsVerbatimString().text, "hello");
+}
+
+TEST(EmbeddedReplyTest, DirectOutputReusesNestedStorageWithoutWireBytes) {
+  DBReply reply;
+  EmbeddedReplyBuilder builder(reply);
+  auto write = [&](std::string_view payload) {
+    const auto encoded = WriteReply(builder, [&](auto& out) {
+      out.AppendMapHeader(2);
+      out.AppendBulkString("members");
+      out.AppendSetHeader(1);
+      out.AppendBulkString(payload);
+      out.AppendBulkString("values");
+      out.AppendArrayHeader(4);
+      out.AppendArrayHeader(0);
+      out.AppendNull();
+      out.AppendDouble(1.25);
+      out.AppendDoubleText("1e400");
+    });
+    EXPECT_TRUE(encoded.empty());
+    EXPECT_TRUE(builder.View().empty());
+    EXPECT_TRUE(builder.status().ok()) << builder.status();
+  };
+  const std::string large(256, '\0');
+  write(large);
+  ASSERT_EQ(reply.AsMap().size(), 2u);
+  const auto members = reply.AsMap()[0].second.AsSet();
+  ASSERT_EQ(members.size(), 1u);
+  EXPECT_EQ(members.front().AsString(), large);
+  const auto* buffer = members.front().AsString().data();
+  const auto values = reply.AsMap()[1].second.AsArray();
+  ASSERT_EQ(values.size(), 4u);
+  EXPECT_TRUE(values[0].AsArray().empty());
+  EXPECT_TRUE(values[1].IsNull());
+  EXPECT_EQ(values[2].AsDouble(), 1.25);
+  EXPECT_EQ(values[3].AsDecimal(), "1e400");
+  write("abc");
+  const auto reused = reply.AsMap()[0].second.AsSet().front().AsString();
+  EXPECT_EQ(reused, "abc");
+  EXPECT_EQ(reused.data(), buffer);
+}
+
+TEST(EmbeddedReplyTest, DirectOutputHandlesReplacementAndFailure) {
+  DBReply reply;
+  EmbeddedReplyBuilder builder(reply);
+  EXPECT_TRUE(IntegerReply(builder, 5).empty());
+  EXPECT_EQ(reply.AsInteger(), 5);
+  builder.ResetReply();
+  EXPECT_TRUE(
+      builder.AppendError(CommandErrorReason::kStorage, "ERR ", "failed")
+          .empty());
+  ASSERT_TRUE(builder.status().ok());
+  EXPECT_EQ(reply.AsError(), "ERR failed");
+  EXPECT_EQ(builder.outcome().result_, CommandResult::kFailed);
+  EXPECT_EQ(builder.outcome().reason_, CommandErrorReason::kStorage);
+  EXPECT_TRUE(builder.View().empty());
+
+  builder.ResetReply();
+  EXPECT_TRUE(builder
+                  .AppendRejectedError(CommandErrorReason::kArity,
+                                       "ERR wrong arguments")
+                  .empty());
+  EXPECT_EQ(reply.AsError(), "ERR wrong arguments");
+  EXPECT_EQ(builder.outcome().result_, CommandResult::kRejected);
+  EXPECT_EQ(builder.outcome().reason_, CommandErrorReason::kArity);
+  EXPECT_TRUE(builder.View().empty());
+
+  builder.Write([](auto& out) { out.AppendArrayHeader(1); });
+  EXPECT_TRUE(absl::IsInternal(builder.status()));
+  builder.Write([](auto& out) {
+    out.AppendSetHeader(2);
+    throw std::bad_alloc();
+  });
+  EXPECT_TRUE(absl::IsResourceExhausted(builder.status()));
+  builder.Write([](auto& out) { out.AppendNull(); });
+  EXPECT_TRUE(builder.status().ok());
+  EXPECT_TRUE(reply.IsNull());
 }
 
 TEST(EmbeddedReplyTest, ReusesNestedStorageAcrossDecodes) {
@@ -299,6 +376,25 @@ TEST_F(EmbeddedDBTest, GetReusesCallerStorage) {
   ASSERT_TRUE((*db)->Execute({"SET", key, ""}).ok());
   ASSERT_TRUE((*db)->Execute({"GET", key}, reply).ok());
   EXPECT_TRUE(std::get<std::string>(reply.value).empty());
+}
+
+TEST_F(EmbeddedDBTest, ReplacesProvisionalValueAndPreservesMultiGetOrder) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  DBReply reply;
+  const std::string binary("a\0b", 3);
+  ASSERT_TRUE((*db)->Execute({"MSET", "one", binary, "two", ""}, reply).ok());
+  ASSERT_TRUE(reply.IsSimpleString());
+  // GETEX reads the old value before validating the requested expiration.
+  ASSERT_TRUE((*db)->Execute({"GETEX", "one", "EX", "bad"}, reply).ok());
+  EXPECT_TRUE(reply.IsError());
+  ASSERT_TRUE(
+      (*db)->Execute({"MGET", "one", "missing", "two", "one"}, reply).ok());
+  ASSERT_EQ(reply.AsArray().size(), 4u);
+  EXPECT_EQ(reply.AsArray()[0].AsString(), binary);
+  EXPECT_TRUE(reply.AsArray()[1].IsNull());
+  EXPECT_TRUE(reply.AsArray()[2].AsString().empty());
+  EXPECT_EQ(reply.AsArray()[3].AsString(), binary);
 }
 
 TEST_F(EmbeddedDBTest, PerCallDatabase) {

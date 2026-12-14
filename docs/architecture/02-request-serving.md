@@ -216,7 +216,11 @@ racing closure is either rejected or remains visible to the drain.
    that preparation and immediately before invalidating WATCH or changing the
    staging buffer/index; rollback, background maintenance, and replica replay
    do not depend on client authority.
-7. The service writes a normal encoded reply, a direct storage-backed value,
+7. The dispatch context selects the reply builder at compile time. Network
+   handlers use the connection's RESP builder. The
+   [embedded host](17-embedded-host.md) instantiates the same handlers with
+   a typed destination. The network service writes a normal encoded reply,
+   a direct storage-backed value,
    owned composite fragments, or bounded chunks. Composite MGET and finite
    client EXEC replies retain independently encoded frames through bounded
    vectored writes. Small contiguous pipeline replies are coalesced up to 64 KiB.

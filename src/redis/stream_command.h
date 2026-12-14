@@ -40,8 +40,9 @@ struct StreamExecKey {
 // A supplied compact snapshot bypasses storage only for standalone read-only
 // commands. Its payload lease must outlive the returned task; replies own any
 // data retained after completion. A null snapshot uses ordinary owner storage.
+template <class Builder>
 Task<CommandReply> ExecuteStreamCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     std::uint64_t client_id = 0,
     const storage::CompactReadResult* compact = nullptr);
 Task<CommandReply> ExecuteStreamCommandLocked(const CommandRequest& request,

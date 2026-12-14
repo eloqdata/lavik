@@ -556,9 +556,10 @@ struct ReplyContinuation {
 };
 
 struct CommandReply {
-  // Points into the connection's ReplyBuilder and remains valid until the
-  // current socket write completes. DiskValue keeps the specialized
-  // direct-from-read-buffer GET path.
+  // Wire bytes remain valid until the current socket write completes.
+  // A complete embedded result is stored in the builder's caller-owned
+  // destination and leaves encoded_ empty. DiskValue keeps the specialized
+  // direct-from-read-buffer GET path for both hosts.
   std::string_view encoded_;
   // DiskValue's lease already has an exact empty state; wrapping it in
   // optional duplicates that state and enlarges every command result.

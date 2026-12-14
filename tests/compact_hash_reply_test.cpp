@@ -8,6 +8,7 @@
 #include <ranges>
 #include <string>
 
+#include "../src/embedded/reply_builder.h"
 #include "hash_command.h"
 #include "lavik/memory.h"
 #include "lavik/resp.h"
@@ -77,6 +78,33 @@ TEST_F(CompactHashReplyTest, MatchesOwnedProjectionAndOwnsReplyBytes) {
         EXPECT_EQ(reply->encoded_, expected.View());
         EXPECT_EQ(actual.View(), expected.View());
       }
+    }
+  }
+}
+
+TEST_F(CompactHashReplyTest, EmbeddedProjectionOwnsDataAndSkipsEncoding) {
+  DBReply result;
+  EmbeddedReplyBuilder builder(result);
+  for (const std::size_t count : {1, 17, 33}) {
+    storage::HashValue hash;
+    for (std::size_t i = 0; i < count; ++i) {
+      hash.entries_.push_back(
+          {.field_ = std::to_string(i), .value_ = std::string(i, '\0')});
+    }
+    auto encoded = storage::EncodeHashValue(hash);
+    ASSERT_TRUE(encoded.ok());
+    auto reply = TryExecuteCompactHashRead(CommandKind::kHGetAll,
+                                           View(*encoded, count), builder);
+    ASSERT_TRUE(reply);
+    ASSERT_TRUE(builder.status().ok()) << builder.status();
+    EXPECT_TRUE(reply->encoded_.empty());
+    EXPECT_TRUE(builder.View().empty());
+    encoded->assign(encoded->size(), 'x');
+    ASSERT_EQ(result.AsMap().size(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& [field, value] = result.AsMap()[i];
+      EXPECT_EQ(field.AsString(), hash.entries_[i].field_);
+      EXPECT_EQ(value.AsString(), hash.entries_[i].value_);
     }
   }
 }
