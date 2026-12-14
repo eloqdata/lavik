@@ -470,6 +470,10 @@ Task<absl::Status> StorageEngine::Impl::ResolveRecoveryKeyIdentities(
           break;
         }
       }
+      // A second canonical UUID proves this digest alone cannot identify
+      // the key. Equal aliases still pin their original physical UUIDs.
+      if (!store.recovery_key_aliases_.contains(ids[i]))
+        store.recovery_colliding_digests_.insert(digest);
     }
   }
   co_return absl::OkStatus();
@@ -1288,13 +1292,11 @@ absl::Status StorageEngine::Impl::ApplyRecoveredGroup(
   } else {
     // Relocated/recreated long keys may use different UUIDs. Only verified
     // aliases may match, even if two keys have the same digest and length.
-    const auto& id = store.RecoveryKeyId(indirect->id_);
     for (auto* found : index->FindIndirectCandidates(
              recovered.digest_, indirect->location_.logical_size_)) {
-      auto identity = store.recovery_external_keys_.find(found);
-      if (identity == store.recovery_external_keys_.end())
-        return absl::DataLossError("indirect winner has no recovery identity");
-      if (identity->second == id) {
+      auto match = store.MatchesRecoveryKey(found, *indirect);
+      if (!match.ok()) return match.status();
+      if (*match) {
         entry = found;
         break;
       }
@@ -1421,10 +1423,9 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       // key object. Let cold recovery resolve any ambiguous snapshot.
       if (!indirect)
         return absl::DataLossError("ambiguous indirect checkpoint key");
-      const auto external_key = store.recovery_external_keys_.find(candidate);
-      if (external_key == store.recovery_external_keys_.end())
-        return absl::DataLossError("indirect winner has no recovery identity");
-      if (external_key->second == store.RecoveryKeyId(indirect->id_)) {
+      auto match = store.MatchesRecoveryKey(candidate, *indirect);
+      if (!match.ok()) return match.status();
+      if (*match) {
         found = candidate;
         break;
       }
@@ -1541,11 +1542,10 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       } else if (found != nullptr || !recovered.checkpoint_snapshot_) {
         store.external_manifests_.erase(winner_entry);
       }
-      if (indirect) [[unlikely]] {
+      if (indirect &&
+          store.recovery_colliding_digests_.contains(recovered.digest_)) {
         store.recovery_external_keys_.insert_or_assign(
             winner_entry, store.RecoveryKeyId(indirect->id_));
-      } else if (found != nullptr || !recovered.checkpoint_snapshot_) {
-        store.recovery_external_keys_.erase(winner_entry);
       }
       if (was_live != is_live) {
         if (is_live) {

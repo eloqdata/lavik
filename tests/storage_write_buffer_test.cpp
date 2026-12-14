@@ -87,6 +87,7 @@ class WriteBufferTestPeer {
     kCheckpointAfterSubmit,
     kCheckpointMissingSlot,
     kRecoveryRead,
+    kRecoveryIdentities,
     kDeviceMetadata,
     kStartupCatalog,
     kResumeActiveStreams,
@@ -252,6 +253,49 @@ class WriteBufferTestPeer {
         WorkerMemoryAccountingBytes(store.worker_->id()) != retained)
       co_return absl::InternalError(
           "device metadata borrowed or grew ordinary pools");
+    co_return absl::OkStatus();
+  }
+
+  static Task<absl::Status> RunRecoveryIdentities(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    // Model the prerequisite pass with a forced same-length digest
+    // collision and an equal alias. Distinct sequences avoid physical I/O.
+    const Digest unique{1}, collision{2};
+    store.recovery_colliding_digests_.insert(collision);
+    store.recovery_key_aliases_.emplace(IndirectKeyId{0, 4},
+                                        IndirectKeyId{0, 2});
+    std::vector<RecoveryBatch> batches(1);
+    auto append = [&](Digest digest, std::uint64_t uuid,
+                      std::uint64_t sequence) {
+      auto handle = std::make_shared<IndirectKey>();
+      handle->id_ = {0, uuid};
+      handle->digest_ = digest;
+      handle->location_.logical_size_ = kInlineKeyMaxBytes + 1;
+      auto& record = batches.front().records_.emplace_back();
+      record.digest_ = digest;
+      record.indirect_key_ = std::move(handle);
+      record.location_ = RecordLocation(
+          1, sequence, 1, 0, 1,
+          RecordLocation::PackedMetadata::Encode(
+              kBlockHeaderBytes, 128, 0, false, false, true, false, false,
+              false, RecordKind::kValue, ValueType::kString));
+    };
+    append(unique, 1, 1);
+    append(unique, 1, 2);
+    append(collision, 2, 3);
+    append(collision, 3, 4);
+    append(collision, 4, 5);
+    auto result = co_await impl.ApplyRecoveryBatches(store, &batches);
+    if (!result.ok()) co_return result;
+    if (store.live_key_count_[0] != 3 ||
+        store.recovery_external_keys_.size() != 2)
+      co_return absl::InternalError("incorrect sparse UUID accounting");
+    for (const auto& [entry, id] : store.recovery_external_keys_) {
+      const auto expected = id[1] == 2 ? 5u : 4u;
+      if (entry->value_.mutation_sequence_ != expected)
+        co_return absl::InternalError("aliased winner crossed identities");
+    }
     co_return absl::OkStatus();
   }
 
@@ -1382,6 +1426,8 @@ class WriteBufferTestPeer {
     }
     if (scenario == Scenario::kDeviceMetadata)
       co_return co_await RunDeviceMetadata(storage);
+    if (scenario == Scenario::kRecoveryIdentities)
+      co_return co_await RunRecoveryIdentities(storage);
     if (scenario == Scenario::kRecoveryRead)
       co_return co_await RunRecoveryRead(storage);
     if (scenario == Scenario::kCheckpoint ||
@@ -1796,6 +1842,10 @@ TEST(StorageWriteBufferShutdownTest, GracefulShutdownPreservesFifoProgress) {
 
 class StorageCheckpointBufferTest
     : public testing::TestWithParam<WriteBufferTestPeer::Scenario> {};
+
+TEST(StorageRecoveryBufferTest, OnlyCollidingLongKeysNeedWinnerIdentities) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecoveryIdentities);
+}
 
 TEST(StorageRecoveryBufferTest, ScansWithoutOrdinarySlotsOrOverflow) {
 #if !LAVIK_FAULTS_ENABLED
