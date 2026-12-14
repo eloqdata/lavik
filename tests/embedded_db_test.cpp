@@ -427,6 +427,21 @@ TEST_F(EmbeddedDBTest, PerCallDatabase) {
 }
 
 #if LAVIK_FAULTS_ENABLED
+TEST_F(EmbeddedDBTest, WorkerExitCancelsQueuedCommandAndUnblocksClose) {
+  struct ResetFault {
+    ~ResetFault() { unsetenv("LAVIK_EMBEDDED_EXIT_WITH_PENDING"); }
+  } reset;
+  options_.workers = 1;
+  ASSERT_EQ(setenv("LAVIK_EMBEDDED_EXIT_WITH_PENDING", "1", 1), 0);
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  auto result = (*db)->Execute({"INCR", "counter"});
+  EXPECT_TRUE(absl::IsUnavailable(result.status())) << result.status();
+  EXPECT_EQ(result.status().message(), "data worker cancelled the request");
+  // No worker remains to perform a clean shutdown flush.
+  EXPECT_FALSE((*db)->Close().ok());
+}
+
 TEST_F(EmbeddedDBTest, CancelledDeliveryDoesNotPoisonNextCommand) {
   struct ResetFault {
     ~ResetFault() { unsetenv("LAVIK_EMBEDDED_DROP_REPLY"); }

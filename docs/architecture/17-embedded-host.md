@@ -36,9 +36,10 @@ Allocation failures on the calling thread may propagate as C++ exceptions.
 Each registered application thread has a reusable completion slot. Its caller
 gate admits one synchronous command at a time and lets close wait for that
 command. The worker publishes the status after its final access to the reply.
-The caller waits on a private futex and checks for worker exit on timeout.
-Dropping the last producer without a result signals cancellation. A rejected
-submission leaves the slot available for the next call.
+The caller waits on a private futex. When a worker exits, Bycorf destroys
+unconsumed notifications along with any suspended command frames. Dropping
+the last producer without a result signals cancellation and wakes the caller.
+A rejected submission leaves the slot available for the next call.
 
 The embedded dispatch context owns a typed builder for the duration of one
 call. Its static type follows the request through owner routing and selects

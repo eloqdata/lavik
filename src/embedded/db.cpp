@@ -81,23 +81,19 @@ class ReplySlot {
   // construction to the calling thread.
   void Cancel() noexcept { Signal(kCancelled); }
 
-  absl::Status Wait(const bycorf::Server& server) {
+  absl::Status Wait() {
     std::atomic_ref flag(ready);
-    // As with startup, periodically check for workers that exited without
-    // consuming the notification. A timeout alone never ends the borrow.
-    constexpr timespec timeout{0, 100'000'000};
-    while (!flag.load(std::memory_order_acquire)) {
-      if (syscall(SYS_futex, &ready, FUTEX_WAIT_PRIVATE, kPending, &timeout,
+    // The worker either completes the command or drops the last producer
+    // during teardown, including callbacks left in its foreign inbox.
+    std::uint32_t outcome;
+    while ((outcome = flag.load(std::memory_order_acquire)) == kPending) {
+      if (syscall(SYS_futex, &ready, FUTEX_WAIT_PRIVATE, kPending, nullptr,
                   nullptr, 0) == 0 ||
-          errno == EAGAIN)
+          errno == EAGAIN || errno == EINTR)
         continue;
-      // Never return a live worker's borrowed output on a wait error.
-      if (errno != ETIMEDOUT && errno != EINTR)
-        std::this_thread::sleep_for(1ms);
-      if (WorkersExited(server) && !flag.load(std::memory_order_acquire))
-        return absl::UnavailableError("data workers stopped");
+      // A syscall error cannot end the worker's borrow of the reply.
+      std::this_thread::sleep_for(1ms);
     }
-    const auto outcome = flag.load(std::memory_order_relaxed);
     flag.store(kPending, std::memory_order_relaxed);
     if (outcome == kCancelled)
       return absl::UnavailableError("data worker cancelled the request");
@@ -214,19 +210,33 @@ T Await(const bycorf::Server& server, std::future<T>& result) {
 }
 
 template <class Fn>
-absl::Status Submit(const bycorf::Server& server,
-                    bycorf::ForeignExecutor executor,
+absl::Status Submit(bycorf::ForeignExecutor executor,
                     const std::shared_ptr<ReplySlot>& slot, Fn fn) {
   auto done = std::make_shared<Delivery>(slot);
-  bool accepted =
-      executor.Notify([done, fn = std::move(fn)]() mutable noexcept {
-        try {
-          bycorf::ThisWorker().self_->Spawn(fn(done));
-        } catch (const std::bad_alloc&) {
-          // Spawn can fail after taking ownership of the frame.
-          done->Finish(absl::Status(absl::StatusCode::kResourceExhausted, ""));
-        }
-      });
+  auto dispatch = [done, fn = std::move(fn)]() mutable noexcept {
+    try {
+      bycorf::ThisWorker().self_->Spawn(fn(done));
+    } catch (const std::bad_alloc&) {
+      // Spawn can fail after taking ownership of the frame.
+      done->Finish(absl::Status(absl::StatusCode::kResourceExhausted, ""));
+    }
+  };
+#if LAVIK_FAULTS_ENABLED
+  // Force the real dispatch into a fresh batch, then exit this single-worker
+  // loop before the next poll can consume it.
+  const bool accepted =
+      LAVIK_FAULT_MATCHES("LAVIK_EMBEDDED_EXIT_WITH_PENDING", "1")
+          ? executor.Notify(
+                [executor, dispatch = std::move(dispatch)]() mutable noexcept {
+                  auto& worker = *bycorf::ThisWorker().self_;
+                  (void)executor.Notify(std::move(dispatch));
+                  worker.RequestStop();
+                  (void)worker.NotifyWake();
+                })
+          : executor.Notify(std::move(dispatch));
+#else
+  const bool accepted = executor.Notify(std::move(dispatch));
+#endif
   if (!accepted) {
     // No waiter will consume a cancellation for rejected work.
     done->slot.reset();
@@ -235,7 +245,7 @@ absl::Status Submit(const bycorf::Server& server,
   // Only producers may retain Delivery while the caller waits. Dropping the
   // last producer without Finish must wake this thread.
   done.reset();
-  return slot->Wait(server);
+  return slot->Wait();
 }
 
 class EmbeddedService final : public bycorf::Service {
@@ -421,7 +431,7 @@ absl::Status DB::Impl::Execute(std::span<const Arg> args, int db_id,
   const auto owner = spec && spec->first_key_ && spec->first_key_ < args.size()
                          ? active.storage.OwnerForKey(args[spec->first_key_])
                          : 0;
-  return Submit(service.server, service.executors[owner], caller->slot,
+  return Submit(service.executors[owner], caller->slot,
                 [args = CommandArgsHandle(args.begin(), args.end()), &out,
                  db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
                   return RunCommand(std::move(args), db_id, out,
