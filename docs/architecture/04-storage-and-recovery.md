@@ -558,9 +558,10 @@ Recovery proceeds as follows:
    during reconstruction retain separate deletion requests with UUIDs pinned
    before relocation begins. Workers scan the remaining indexes in bounded
    batches, pinning long-key UUIDs under the key owner's lock and reading
-   original keys individually. Expired versions participate in winner selection
-   first, then normally receive a durable tombstone so an older value cannot
-   reappear after a clock rollback.
+   original keys individually. After all batches, each worker waits for
+   outstanding writes in its records flush window. This makes both indexed
+   and detached winners' tombstones durable before readiness, so a crash
+   followed by clock rollback cannot expose a deleted value.
 8. Recovered blocks remain sealed. Each worker's next physical LSN and the
    global transaction ID counter are seeded above all durable values before
    periodic flush, active expiration, transaction cleaning, and optional Tomb

@@ -1271,7 +1271,6 @@ Task<absl::Status> StorageEngine::Impl::PinRecoveryExpiryKeys(
 Task<absl::Status> StorageEngine::Impl::RepairRecoveryExpirations(
     WorkerStore& store, std::span<RecoveryExpiredTombstone> batch,
     std::uint64_t recovery_now_ms) {
-  std::vector<RelocationDurabilityFence> detached_deletions;
   for (auto& expired : batch) {
     std::string key;
     if (auto* handle = std::get_if<IndirectKeyHandle>(&expired.key_)) {
@@ -1307,26 +1306,6 @@ Task<absl::Status> StorageEngine::Impl::RepairRecoveryExpirations(
         if (*current == nullptr ||
             (*current)->value_.kind() != RecordKind::kTombstone) {
           co_return absl::InternalError("recovery deletion lost its tombstone");
-        }
-        const auto location = MaterializeIndexLocation(**current);
-        const RelocationDurabilityFence fence{
-            .block_id_ = location.block_id(),
-            .allocation_epoch_ = location.allocation_epoch(),
-            .block_owner_ = location.block_owner(),
-            .committed_bytes_ = static_cast<std::uint32_t>(
-                location.record_offset() + location.total_disk_bytes())};
-        // Startup appends share a worker-local stream. Coalesce adjacent
-        // records into one fence per block rather than flushing each key.
-        if (!detached_deletions.empty() &&
-            detached_deletions.back().block_id_ == fence.block_id_ &&
-            detached_deletions.back().allocation_epoch_ ==
-                fence.allocation_epoch_ &&
-            detached_deletions.back().block_owner_ == fence.block_owner_) {
-          detached_deletions.back().committed_bytes_ =
-              std::max(detached_deletions.back().committed_bytes_,
-                       fence.committed_bytes_);
-        } else {
-          detached_deletions.push_back(fence);
         }
       }
     } else {
@@ -1396,17 +1375,6 @@ Task<absl::Status> StorageEngine::Impl::RepairRecoveryExpirations(
       }
     }
   }
-  // Detached roots no longer have recoverable predecessors. Complete their
-  // deletion before readiness, independently of background flush scheduling,
-  // so a subsequent crash and clock rollback cannot lose a successful repair.
-  for (const auto& fence : detached_deletions) {
-    auto status = co_await AwaitRelocationDurable(fence);
-    if (!status.ok()) {
-      co_return status;
-    }
-  }
-  if (!detached_deletions.empty())
-    LAVIK_MAYBE_CRASH_AT("recovery-expired-tombstones-complete");
   co_return absl::OkStatus();
 }
 
@@ -2269,6 +2237,7 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   // All surviving roots are charged and free blocks are available. Repair
   // detached winners first, then use the index itself as the pending work
   // list for ordinary winners, including complete grouped objects.
+  bool repaired_expirations = !detached_tombstones.empty();
   status = co_await RepairRecoveryExpirations(store, detached_tombstones,
                                               recovery_now_ms);
   if (!status.ok()) {
@@ -2317,7 +2286,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
             } while (cursor != 0 && batch.size() < kBatchSize);
             status = co_await PinRecoveryExpiryKeys(store, batch);
           }
-          if (status.ok()) {
+          if (status.ok() && !batch.empty()) {
+            repaired_expirations = true;
             status = co_await RepairRecoveryExpirations(store, batch,
                                                         recovery_now_ms);
           }
@@ -2328,6 +2298,43 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
         } while (repeat || cursor != 0);
       }
     }
+  }
+  if (repaired_expirations) {
+    // Both repair paths append nontransactional tombstones to this worker's
+    // records stream. Any newly needed indirect key is durable before its
+    // record can be appended. Sealed blocks leave the flush window only once
+    // durable, so this snapshot covers all batches with at most depth + 1
+    // fences, including a tail appended during an earlier partial flush.
+    std::vector<RelocationDurabilityFence> fences;
+    co_await store.store_state_mutex_.Lock();
+    {
+      UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
+      const auto& window = store.record_flush_window_;
+      for (std::size_t i = 0; i < window.size(); ++i) {
+        const auto& block = window[i];
+        const auto* state = FindBlockState(store, block.block_id_);
+        if (!state || state->allocation_epoch_ != block.allocation_epoch_)
+          continue;
+        const auto* slot = StagingFor(store, *state);
+        if (!slot || slot->durable_bytes_ >= state->committed_bytes_) continue;
+        fences.push_back({
+            .block_id_ = block.block_id_,
+            .allocation_epoch_ = block.allocation_epoch_,
+            .block_owner_ = static_cast<std::uint16_t>(worker.id()),
+            .committed_bytes_ = state->committed_bytes_,
+        });
+      }
+    }
+    // Periodic flush starts below. Wait for each captured prefix before
+    // serving reads so a crash and clock rollback cannot undo a deletion.
+    for (const auto& fence : fences) {
+      status = co_await AwaitRelocationDurableLocal(store, fence);
+      if (!status.ok()) {
+        Fail(status);
+        co_return status;
+      }
+    }
+    LAVIK_MAYBE_CRASH_AT("recovery-expired-tombstones-complete");
   }
   if (WouldExceedMemoryLimit(0)) {
     status = absl::ResourceExhaustedError(

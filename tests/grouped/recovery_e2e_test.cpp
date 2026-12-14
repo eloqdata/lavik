@@ -1367,34 +1367,47 @@ TEST(GroupedRecoveryE2e, ReclaimedExpiredGroupExtentsDoNotPreventStartup) {
   }
 }
 
-TEST(GroupedRecoveryE2e, DetachedExpirationIsDurableBeforeStartupCompletes) {
+TEST(GroupedRecoveryE2e, StartupExpirationsSurviveCrashAndClockRollback) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires recovery crash and clock fault hooks";
 #else
-  RecordImage image;
-  image.GroupPayload("keep", "v",
-                     RecordHeader{.value_type_ = ValueType::kString,
-                                  .logical_size_ = 1,
-                                  .mutation_sequence_ = 1});
-  image.Root("expired",
-             GroupedHashRoot{.incarnation_ = 17,
-                             .field_count_ = 1,
-                             .group_count_ = 1,
-                             .revision_ = 2},
-             2, 0, 1);
-  image.Finish();
-  {
-    // Exit before background flush or graceful shutdown can persist a staged
-    // deletion. The unrelated key keeps the expired root's block scannable.
-    ChildServer server(image, false, "recovery-expired-tombstones-complete");
-    EXPECT_EQ(server.Wait(), 86) << server.Log();
+  for (bool detached : {true, false}) {
+    SCOPED_TRACE(detached);
+    RecordImage image;
+    constexpr std::uint64_t expiry = 4102444800000ULL;
+    // Keep the source block scannable. The hash tag routes every deletion to
+    // the same worker as the optional root whose children are already gone.
+    image.InlineValue("keep", 1, 0);
+    if (detached) {
+      image.Root("expired",
+                 GroupedHashRoot{.incarnation_ = 17,
+                                 .field_count_ = 1,
+                                 .group_count_ = 1,
+                                 .revision_ = 2},
+                 2, 0, expiry);
+    }
+    // Cross multiple key batches while keeping the append below the normal
+    // flush threshold. The last batch must be durable even without a root.
+    for (unsigned i = 0; i < 257; ++i) {
+      image.InlineValue("{expired}" + std::to_string(i), i + 3, expiry);
+    }
+    image.Finish();
+    {
+      grouped_e2e::ScopedEnvironment clock("LAVIK_RECOVERY_NOW_MS",
+                                           "4102444800000");
+      ChildServer server(image, false, "recovery-expired-tombstones-complete");
+      ASSERT_EQ(server.Wait(), 86) << server.Log();
+    }
+    // Crash before periodic flush or graceful shutdown, then restore wall
+    // time so that any missing tombstone exposes a live value.
+    ChildServer recovered(image);
+    EXPECT_EQ(
+        recovered.Command({"EXISTS", "expired", "{expired}0", "{expired}256"}),
+        ":0");
+    EXPECT_EQ(recovered.Command({"GET", "keep"}), "v");
+    EXPECT_EQ(recovered.Command({"DBSIZE"}), ":1");
+    EXPECT_EQ(recovered.Wait(true), 0) << recovered.Log();
   }
-  grouped_e2e::ScopedEnvironment clock("LAVIK_RECOVERY_NOW_MS", "0");
-  ChildServer recovered(image);
-  EXPECT_EQ(recovered.Command({"EXISTS", "expired"}), ":0");
-  EXPECT_EQ(recovered.Command({"GET", "keep"}), "v");
-  EXPECT_EQ(recovered.Command({"DBSIZE"}), ":1");
-  EXPECT_EQ(recovered.Wait(true), 0) << recovered.Log();
 #endif
 }
 
