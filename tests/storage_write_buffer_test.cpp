@@ -286,8 +286,13 @@ class WriteBufferTestPeer {
     {
       std::vector<RecoveryBatch> batches(1);
       std::vector<std::uint64_t> zero_blocks;
-      status = co_await impl.ScanAssignedBlocks(store, &batches, &zero_blocks);
+      RecoveryVector<RecoveryGroupBlock> group_blocks;
+      status = co_await impl.ScanAssignedBlocks(
+          store, &batches, &zero_blocks, RecoveryPass::kRoots, group_blocks);
       if (!status.ok()) co_return status;
+      if (!group_blocks.empty())
+        co_return absl::DataLossError(
+            "string record scheduled an unnecessary group scan");
       if (batches[0].records_.size() != 1 ||
           batches[0].records_[0].key_ != "recovery-source")
         co_return absl::DataLossError(
