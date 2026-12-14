@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "../src/embedded/dispatch.h"
 #include "absl/strings/ascii.h"
 #include "lavik/command.h"
 #include "lavik/glob.h"
@@ -93,6 +94,41 @@ TEST(CommandTableTest, CanonicalIdentitiesPreserveAliasesAndUnknown) {
   EXPECT_EQ(CommandCanonicalName(FindCommand("slaveof")->kind_), "replicaof");
   EXPECT_EQ(CommandCanonicalName(CommandKind::kUnknown), "unknown");
   EXPECT_EQ(CommandCanonicalName(CommandKind::kCount), "unknown");
+}
+
+TEST(CommandTableTest, DispatchSelectsOutputIndependentlyOfRespVersion) {
+  // ECHO is synchronous and needs no storage. Both hosts negotiate RESP3,
+  // so only the static context type can distinguish their output paths.
+  const std::string payload("a\0b", 3);
+  auto dispatch = [&](auto& context, std::string_view expected) {
+    lavik::RespCommand command;
+    command.args_.push_back("ECHO");
+    command.args_.push_back(payload);
+    auto request = lavik::BuildCommandRequest(std::move(command), 0);
+    ASSERT_TRUE(request.ok()) << request.status();
+    auto task = lavik::DispatchCommand(context, *request);
+    auto handle = std::move(task).ReleaseHandle();
+    handle.resume();
+    EXPECT_TRUE(handle.done());
+    if (handle.done()) {
+      const auto& reply = handle.promise().value_;
+      EXPECT_EQ(reply.encoded_, expected);
+      EXPECT_FALSE(reply.continuation_);
+      EXPECT_FALSE(reply.disk_value_.valid());
+    }
+    handle.destroy();
+  };
+
+  lavik::ConnectionContext network;
+  network.SetRespVersion(lavik::RespVersion::k3);
+  dispatch(network, "$3\r\n" + payload + "\r\n");
+
+  lavik::DBReply reply;
+  lavik::EmbeddedCommandContext embedded(0, reply);
+  dispatch(embedded, {});
+  ASSERT_TRUE(embedded.output_.status().ok());
+  EXPECT_TRUE(embedded.output_.View().empty());
+  EXPECT_EQ(reply.AsString(), payload);
 }
 
 TEST(CommandTableTest, RequestHandoffPreservesHeapOwnedArgumentPayloads) {

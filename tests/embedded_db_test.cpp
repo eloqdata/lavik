@@ -75,9 +75,7 @@ TEST(EmbeddedReplyTest, AccessorsPreserveScalarTypes) {
 
 TEST(EmbeddedReplyTest, DirectOutputReusesNestedStorageWithoutWireBytes) {
   DBReply reply;
-  EmbeddedReplyBuilder output(reply);
-  ReplyBuilder builder(RespVersion::k3);
-  builder.SetEmbeddedOutput(output);
+  EmbeddedReplyBuilder builder(reply);
   auto write = [&](std::string_view payload) {
     const auto encoded = WriteReply(builder, [&](auto& out) {
       out.AppendMapHeader(2);
@@ -93,7 +91,7 @@ TEST(EmbeddedReplyTest, DirectOutputReusesNestedStorageWithoutWireBytes) {
     });
     EXPECT_TRUE(encoded.empty());
     EXPECT_TRUE(builder.View().empty());
-    EXPECT_TRUE(output.status().ok()) << output.status();
+    EXPECT_TRUE(builder.status().ok()) << builder.status();
   };
   const std::string large(256, '\0');
   write(large);
@@ -116,30 +114,38 @@ TEST(EmbeddedReplyTest, DirectOutputReusesNestedStorageWithoutWireBytes) {
 
 TEST(EmbeddedReplyTest, DirectOutputHandlesReplacementAndFailure) {
   DBReply reply;
-  EmbeddedReplyBuilder output(reply);
-  ReplyBuilder builder(RespVersion::k3);
-  builder.SetEmbeddedOutput(output);
+  EmbeddedReplyBuilder builder(reply);
   EXPECT_TRUE(IntegerReply(builder, 5).empty());
   EXPECT_EQ(reply.AsInteger(), 5);
   builder.ResetReply();
   EXPECT_TRUE(
       builder.AppendError(CommandErrorReason::kStorage, "ERR ", "failed")
           .empty());
-  ASSERT_TRUE(output.status().ok());
+  ASSERT_TRUE(builder.status().ok());
   EXPECT_EQ(reply.AsError(), "ERR failed");
   EXPECT_EQ(builder.outcome().result_, CommandResult::kFailed);
   EXPECT_EQ(builder.outcome().reason_, CommandErrorReason::kStorage);
   EXPECT_TRUE(builder.View().empty());
 
-  output.Write([](auto& out) { out.AppendArrayHeader(1); });
-  EXPECT_TRUE(absl::IsInternal(output.status()));
-  output.Write([](auto& out) {
+  builder.ResetReply();
+  EXPECT_TRUE(builder
+                  .AppendRejectedError(CommandErrorReason::kArity,
+                                       "ERR wrong arguments")
+                  .empty());
+  EXPECT_EQ(reply.AsError(), "ERR wrong arguments");
+  EXPECT_EQ(builder.outcome().result_, CommandResult::kRejected);
+  EXPECT_EQ(builder.outcome().reason_, CommandErrorReason::kArity);
+  EXPECT_TRUE(builder.View().empty());
+
+  builder.Write([](auto& out) { out.AppendArrayHeader(1); });
+  EXPECT_TRUE(absl::IsInternal(builder.status()));
+  builder.Write([](auto& out) {
     out.AppendSetHeader(2);
     throw std::bad_alloc();
   });
-  EXPECT_TRUE(absl::IsResourceExhausted(output.status()));
-  output.Write([](auto& out) { out.AppendNull(); });
-  EXPECT_TRUE(output.status().ok());
+  EXPECT_TRUE(absl::IsResourceExhausted(builder.status()));
+  builder.Write([](auto& out) { out.AppendNull(); });
+  EXPECT_TRUE(builder.status().ok());
   EXPECT_TRUE(reply.IsNull());
 }
 

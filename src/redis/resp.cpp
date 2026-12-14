@@ -25,7 +25,6 @@
 #include <stdexcept>
 #include <string_view>
 
-#include "../embedded/reply_builder.h"
 #include "absl/strings/str_cat.h"
 
 namespace lavik {
@@ -769,10 +768,6 @@ std::string_view ReplyBuilder::AppendError(std::string_view prefix,
                                            std::string_view message) {
   outcome_ = {CommandResult::kFailed, CommandErrorReason::kClientError,
               CommandErrorPrefixForReply(prefix.empty() ? message : prefix)};
-  if (embedded_ && buffer_.empty()) [[unlikely]] {
-    embedded_->Write([&](auto& out) { out.AppendError(prefix, message); });
-    return {};
-  }
   buffer_.push_back('-');
   buffer_.append(prefix);
   buffer_.append(message);
@@ -890,17 +885,15 @@ std::string_view EncodeScanReply(ReplyBuilder& builder, std::uint64_t cursor,
   const auto [cursor_end, error] = std::to_chars(
       cursor_digits, cursor_digits + sizeof(cursor_digits), cursor);
   assert(error == std::errc{});
-  return WriteReply(builder, [&](auto& out) {
-    if constexpr (std::is_same_v<decltype(out), ReplyBuilder&>)
-      out.Reserve(out.View().size() + 64 + keys.size() * 16);
-    out.AppendArrayHeader(2);
-    out.AppendBulkString(std::string_view(
-        cursor_digits, static_cast<std::size_t>(cursor_end - cursor_digits)));
-    out.AppendArrayHeader(keys.size());
-    for (const std::string& key : keys) {
-      out.AppendBulkString(key);
-    }
-  });
+  builder.Reserve(builder.View().size() + 64 + keys.size() * 16);
+  builder.AppendArrayHeader(2);
+  builder.AppendBulkString(std::string_view(
+      cursor_digits, static_cast<std::size_t>(cursor_end - cursor_digits)));
+  builder.AppendArrayHeader(keys.size());
+  for (const std::string& key : keys) {
+    builder.AppendBulkString(key);
+  }
+  return builder.View();
 }
 
 std::string EncodeScanReply(std::uint64_t cursor,

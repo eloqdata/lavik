@@ -52,8 +52,8 @@ CommandReply Built(std::string_view encoded) {
   return reply;
 }
 
-std::string_view StorageError(ReplyBuilder& builder,
-                              const absl::Status& status) {
+template <class Builder>
+std::string_view StorageError(Builder& builder, const absl::Status& status) {
   const auto reason = CommandErrorReasonForStatus(status);
   if ((absl::IsResourceExhausted(status) &&
        status.message().starts_with("OOM ")) ||
@@ -462,9 +462,10 @@ absl::StatusOr<bool> ParseBitmapUnit(std::string_view unit) {
   return SyntaxError("syntax error");
 }
 
+template <class Builder>
 bycorf::Task<std::string_view> RunBitmapLocked(
     const CommandRequest& request, const storage::Digest& digest,
-    storage::TxShardWrites* tx, ReplyBuilder& builder,
+    storage::TxShardWrites* tx, Builder& builder,
     const storage::MutationPrecondition* mutation_precondition) {
   auto replication =
       tx == nullptr ? PrepareReplicationCommand(request) : std::nullopt;
@@ -642,9 +643,9 @@ bycorf::Task<std::string_view> RunBitmapLocked(
     });
     // The output array is allocated before applying the first operation.
     // Never persist a partial update if destination allocation failed.
-    if (auto* output = builder.embedded_output();
-        output && !output->status().ok())
-      return storage::CompactValueUpdate{};
+    if constexpr (std::is_same_v<Builder, EmbeddedReplyBuilder>) {
+      if (!builder.status().ok()) return storage::CompactValueUpdate{};
+    }
     if (!bitfield->writes_ || (exists && next == old)) {
       return storage::CompactValueUpdate{};
     }
@@ -670,9 +671,10 @@ bycorf::Task<std::string_view> RunBitmapLocked(
   co_return StorageError(builder, status);
 }
 
+template <class Builder>
 bycorf::Task<std::string_view> RunStringLocked(
     const CommandRequest& request, const storage::Digest& digest,
-    storage::TxShardWrites* tx, ReplyBuilder& builder,
+    storage::TxShardWrites* tx, Builder& builder,
     const storage::MutationPrecondition* mutation_precondition) {
   switch (request.kind_) {
     case CommandKind::kSetEx:
@@ -1065,10 +1067,11 @@ struct LcsMatch {
   std::uint32_t length_ = 0;
 };
 
+template <class Builder>
 absl::StatusOr<std::string_view> BuildLcsReply(std::string_view a,
                                                std::string_view b,
                                                const LcsOptions& options,
-                                               ReplyBuilder& builder) {
+                                               Builder& builder) {
   if (a.size() >= UINT32_MAX - 1 || b.size() >= UINT32_MAX - 1) {
     return absl::OutOfRangeError("String too long for LCS");
   }
@@ -1409,8 +1412,9 @@ void InitStringCommandStorage(storage::StorageEngine* engine) {
   g_storage = engine;
 }
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteStringCommand(const CommandRequest& request,
-                                                ReplyBuilder& reply_builder) {
+                                                Builder& reply_builder) {
   const storage::Digest digest = storage::ComputeDigest(request.args_[1]);
   const bool read_only = request.kind_ == CommandKind::kGetRange ||
                          request.kind_ == CommandKind::kSubstr;
@@ -1426,9 +1430,10 @@ bycorf::Task<CommandReply> ExecuteStringCommand(const CommandRequest& request,
       request, digest, nullptr, reply_builder, &mutation_precondition);
 }
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteStringCommandLocked(
     const CommandRequest& request, const storage::Digest& digest,
-    storage::TxShardWrites* tx, ReplyBuilder& reply_builder,
+    storage::TxShardWrites* tx, Builder& reply_builder,
     const storage::MutationPrecondition* mutation_precondition) {
   if (request.kind_ == CommandKind::kGetRange ||
       request.kind_ == CommandKind::kSubstr) {
@@ -1456,8 +1461,9 @@ bycorf::Task<CommandReply> ExecuteStringCommandLocked(
                                            mutation_precondition));
 }
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteBitmapCommand(const CommandRequest& request,
-                                                ReplyBuilder& reply_builder) {
+                                                Builder& reply_builder) {
   const storage::Digest digest = storage::ComputeDigest(request.args_[1]);
   const bool read_only = request.kind_ != CommandKind::kSetBit &&
                          request.kind_ != CommandKind::kBitField;
@@ -1473,16 +1479,18 @@ bycorf::Task<CommandReply> ExecuteBitmapCommand(const CommandRequest& request,
       request, digest, nullptr, reply_builder, &mutation_precondition);
 }
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteBitmapCommandLocked(
     const CommandRequest& request, const storage::Digest& digest,
-    storage::TxShardWrites* tx, ReplyBuilder& reply_builder,
+    storage::TxShardWrites* tx, Builder& reply_builder,
     const storage::MutationPrecondition* mutation_precondition) {
   co_return Built(co_await RunBitmapLocked(request, digest, tx, reply_builder,
                                            mutation_precondition));
 }
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteBitOpCommand(const CommandRequest& request,
-                                               ReplyBuilder& reply_builder) {
+                                               Builder& reply_builder) {
   auto operation = ParseBitOp(request);
   if (!operation.ok()) {
     co_return Built(reply_builder.AppendError(
@@ -1632,8 +1640,9 @@ bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
   co_return EncodeInteger(context.output_.size());
 }
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteLcsCommand(const CommandRequest& request,
-                                             ReplyBuilder& reply_builder) {
+                                             Builder& reply_builder) {
   tx::Transaction transaction(request.latency_trace_);
   for (std::size_t argument = 1; argument <= 2; ++argument) {
     transaction.AddKey(
@@ -1719,5 +1728,30 @@ bycorf::Task<EncodedCommandReply> ExecuteLcsLocked(
       : EncodeCommandError(absl::StrCat("ERR ", result.status().message()),
                            CommandErrorReasonForStatus(result.status()));
 }
+
+template decltype(ExecuteStringCommand<ReplyBuilder>)
+    ExecuteStringCommand<ReplyBuilder>;
+template decltype(ExecuteStringCommand<EmbeddedReplyBuilder>)
+    ExecuteStringCommand<EmbeddedReplyBuilder>;
+template decltype(ExecuteStringCommandLocked<ReplyBuilder>)
+    ExecuteStringCommandLocked<ReplyBuilder>;
+template decltype(ExecuteStringCommandLocked<EmbeddedReplyBuilder>)
+    ExecuteStringCommandLocked<EmbeddedReplyBuilder>;
+template decltype(ExecuteBitmapCommand<ReplyBuilder>)
+    ExecuteBitmapCommand<ReplyBuilder>;
+template decltype(ExecuteBitmapCommand<EmbeddedReplyBuilder>)
+    ExecuteBitmapCommand<EmbeddedReplyBuilder>;
+template decltype(ExecuteBitmapCommandLocked<ReplyBuilder>)
+    ExecuteBitmapCommandLocked<ReplyBuilder>;
+template decltype(ExecuteBitmapCommandLocked<EmbeddedReplyBuilder>)
+    ExecuteBitmapCommandLocked<EmbeddedReplyBuilder>;
+template decltype(ExecuteBitOpCommand<ReplyBuilder>)
+    ExecuteBitOpCommand<ReplyBuilder>;
+template decltype(ExecuteBitOpCommand<EmbeddedReplyBuilder>)
+    ExecuteBitOpCommand<EmbeddedReplyBuilder>;
+template decltype(ExecuteLcsCommand<ReplyBuilder>)
+    ExecuteLcsCommand<ReplyBuilder>;
+template decltype(ExecuteLcsCommand<EmbeddedReplyBuilder>)
+    ExecuteLcsCommand<EmbeddedReplyBuilder>;
 
 }  // namespace lavik

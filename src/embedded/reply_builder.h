@@ -58,17 +58,15 @@ namespace lavik {
 // Consumes the same sequence of scalar and aggregate writes as a RESP3
 // builder. The destination belongs to the blocked caller. A handler must
 // finish the entire result synchronously while its source views are valid.
-class EmbeddedReplyBuilder {
+class EmbeddedReplyWriter {
  public:
-  explicit EmbeddedReplyBuilder(DBReply& out) : out_(out) {}
+  explicit EmbeddedReplyWriter(DBReply& out) : out_(out) {}
 
   // Bycorf terminates on exceptions escaping a coroutine. Catch allocation
   // failures here, before control returns to the handler. A write may have
   // committed already, so the caller receives a status without re-execution.
-  // Keep the typed projection and exception handling out of the network
-  // handler's stack frame, even for large inlined collection projections.
   template <class Emit>
-  [[gnu::noinline]] void Write(Emit emit) {
+  void Write(Emit emit) {
     frames_.clear();
     written_ = false;
     try {
@@ -170,37 +168,115 @@ class EmbeddedReplyBuilder {
   absl::Status status_ = absl::Status(absl::StatusCode::kInternal, "");
 };
 
-// Select once per complete reply. Both instantiations use concrete builders
-// throughout the projection, including loops over large collections.
-template <class Emit>
-std::string_view WriteReply(ReplyBuilder& builder, Emit emit) {
-  if (auto* output = builder.embedded_output()) [[unlikely]] {
-    output->Write(emit);
+// Only the embedded dispatch instantiates handlers with this builder. Its
+// base stores timing, outcome and wire fragments for stream producers. A
+// helper taking ReplyBuilder& deliberately selects the wire implementation.
+class EmbeddedReplyBuilder final : public ReplyBuilder {
+ public:
+  explicit EmbeddedReplyBuilder(DBReply& out)
+      : ReplyBuilder(RespVersion::k3), writer_(out) {}
+
+  const absl::Status& status() const { return writer_.status(); }
+
+  template <class Emit>
+  void Write(Emit emit) {
+    writer_.Write(emit);
+  }
+
+  std::string_view AppendError(std::string_view message) {
+    return AppendError(CommandErrorReason::kClientError, {}, message);
+  }
+  std::string_view AppendError(std::string_view prefix,
+                               std::string_view message) {
+    return AppendError(CommandErrorReason::kClientError, prefix, message);
+  }
+  std::string_view AppendError(CommandErrorReason reason,
+                               std::string_view message) {
+    return AppendError(reason, {}, message);
+  }
+  std::string_view AppendError(CommandErrorReason reason,
+                               std::string_view prefix,
+                               std::string_view message) {
+    // A prefix already on the wire belongs to a composite reply.
+    if (!View().empty())
+      return ReplyBuilder::AppendError(reason, prefix, message);
+    SetOutcome({CommandResult::kFailed, reason,
+                CommandErrorPrefixForReply(prefix.empty() ? message : prefix)});
+    Write([&](auto& out) { out.AppendError(prefix, message); });
     return {};
   }
+
+  std::string_view AppendRejectedError(std::string_view message) {
+    return AppendRejectedError(CommandErrorReason::kClientError, message);
+  }
+  std::string_view AppendRejectedError(CommandErrorReason reason,
+                                       std::string_view message) {
+    const auto encoded = AppendError(reason, message);
+    auto metadata = outcome();
+    metadata.result_ = reason == CommandErrorReason::kMoved ||
+                               reason == CommandErrorReason::kAsk
+                           ? CommandResult::kRedirected
+                           : CommandResult::kRejected;
+    SetOutcome(metadata);
+    return encoded;
+  }
+
+ private:
+  EmbeddedReplyWriter writer_;
+};
+
+// The builder's static type selects the projection, including inside loops.
+// Wire handlers carry no embedded destination or output-mode test.
+template <class Emit>
+std::string_view WriteReply(ReplyBuilder& builder, Emit emit) {
   emit(builder);
   return builder.View();
 }
 
-// Single-value replies use the same selection boundary as aggregates.
+template <class Emit>
+std::string_view WriteReply(EmbeddedReplyBuilder& builder, Emit emit) {
+  builder.Write(emit);
+  return {};
+}
+
+// Scalar wire appends already return the final view. Forward them directly
+// so they need neither a projection lambda nor a second buffer read.
 inline std::string_view IntegerReply(ReplyBuilder& builder, long long value) {
+  return builder.AppendInteger(value);
+}
+inline std::string_view IntegerReply(EmbeddedReplyBuilder& builder,
+                                     long long value) {
   return WriteReply(builder, [&](auto& out) { out.AppendInteger(value); });
 }
 
 inline std::string_view NullReply(ReplyBuilder& builder) {
+  return builder.AppendNull();
+}
+inline std::string_view NullReply(EmbeddedReplyBuilder& builder) {
   return WriteReply(builder, [](auto& out) { out.AppendNull(); });
 }
 
 inline std::string_view NullArrayReply(ReplyBuilder& builder) {
+  return builder.AppendNullArray();
+}
+inline std::string_view NullArrayReply(EmbeddedReplyBuilder& builder) {
   return WriteReply(builder, [](auto& out) { out.AppendNullArray(); });
 }
 
 inline std::string_view SimpleStringReply(ReplyBuilder& builder,
                                           std::string_view text) {
+  return builder.AppendSimpleString(text);
+}
+inline std::string_view SimpleStringReply(EmbeddedReplyBuilder& builder,
+                                          std::string_view text) {
   return WriteReply(builder, [&](auto& out) { out.AppendSimpleString(text); });
 }
 
 inline std::string_view BulkStringReply(ReplyBuilder& builder,
+                                        std::string_view text) {
+  return builder.AppendBulkString(text);
+}
+inline std::string_view BulkStringReply(EmbeddedReplyBuilder& builder,
                                         std::string_view text) {
   return WriteReply(builder, [&](auto& out) { out.AppendBulkString(text); });
 }

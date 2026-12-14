@@ -862,8 +862,8 @@ std::optional<std::uint64_t> GroupLag(const Stream& stream,
   return stream.entries_added_ - static_cast<std::uint64_t>(entries_read);
 }
 
-std::string_view StorageError(ReplyBuilder& builder,
-                              const absl::Status& status) {
+template <class Builder>
+std::string_view StorageError(Builder& builder, const absl::Status& status) {
   return status.message().starts_with("WRONGTYPE ") ||
                  status.message().starts_with("BUSYGROUP ") ||
                  status.message().starts_with("NOGROUP ")
@@ -1338,10 +1338,10 @@ PrepareStreamRangeReply(std::uint8_t db, std::string_view key,
   co_return state;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteStreamRangeReply(
     const CommandRequest& request, const storage::Digest* digest,
-    ReplyBuilder& builder,
-    const storage::CompactReadResult* compact = nullptr) {
+    Builder& builder, const storage::CompactReadResult* compact = nullptr) {
   const auto& a = request.args_;
   storage::StreamRangeAccess range;
   range.reverse_ = request.kind_ == CommandKind::kXRevRange;
@@ -2015,10 +2015,10 @@ Task<CommandReply> ExecuteRead(
   }
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteImpl(
     const CommandRequest& request, const storage::Digest* digest,
-    storage::TxShardWrites* tx, ReplyBuilder& builder,
-    std::uint64_t client_id = 0,
+    storage::TxShardWrites* tx, Builder& builder, std::uint64_t client_id = 0,
     const storage::CompactReadResult* compact = nullptr) {
   const auto& a = request.args_;
   if (request.kind_ == CommandKind::kXRange ||
@@ -3436,8 +3436,9 @@ void InitStreamCommandStorage(storage::StorageEngine* engine) {
   g_storage = engine;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteStreamCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     std::uint64_t client_id, const storage::CompactReadResult* compact) {
   return ExecuteImpl(request, nullptr, nullptr, reply_builder, client_id,
                      compact);
@@ -3530,5 +3531,10 @@ absl::StatusOr<std::vector<std::vector<std::string>>> RedisExportStreamGroup(
        "ENTRIESREAD", std::to_string(delta.upserts_.entries_read_)}));
   return result;
 }
+
+template decltype(ExecuteStreamCommand<ReplyBuilder>)
+    ExecuteStreamCommand<ReplyBuilder>;
+template decltype(ExecuteStreamCommand<EmbeddedReplyBuilder>)
+    ExecuteStreamCommand<EmbeddedReplyBuilder>;
 
 }  // namespace lavik

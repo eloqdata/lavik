@@ -49,15 +49,17 @@ Task<absl::StatusOr<std::vector<std::string>>> ZSetMembersSnapshotLocked(
 // A supplied compact snapshot bypasses storage only for standalone read-only
 // commands. Its payload lease must outlive the returned task; replies own any
 // data retained after completion. A null snapshot uses ordinary owner storage.
+template <class Builder>
 Task<CommandReply> ExecuteZSetCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     const storage::CompactReadResult* compact = nullptr);
 Task<CommandReply> ExecuteZSetCommandLocked(const CommandRequest& request,
                                             const storage::Digest& digest,
                                             storage::TxShardWrites* tx,
                                             ReplyBuilder& reply_builder);
+template <class Builder>
 Task<CommandReply> ExecuteZSetMultiKey(const CommandRequest& request,
-                                       ReplyBuilder& reply_builder);
+                                       Builder& reply_builder);
 Task<CommandReply> ExecuteBlockingZSetCommand(const CommandRequest& request,
                                               ReplyBuilder& reply_builder,
                                               std::uint64_t client_id = 0);

@@ -164,8 +164,8 @@ EncodedCommandReply EncodeSortError(const absl::Status& status) {
                             CommandErrorReasonForStatus(status));
 }
 
-std::string_view AppendSortError(ReplyBuilder& builder,
-                                 const absl::Status& status) {
+template <class Builder>
+std::string_view AppendSortError(Builder& builder, const absl::Status& status) {
   if (status.code() == absl::StatusCode::kResourceExhausted &&
       status.message().starts_with("OOM ")) {
     return builder.AppendError(CommandErrorReasonForStatus(status),
@@ -627,8 +627,9 @@ void InitSortCommandStorage(storage::StorageEngine* engine) {
   g_storage = engine;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
-                                      ReplyBuilder& reply_builder) {
+                                      Builder& reply_builder) {
   auto options = ParseSortOptions(request);
   if (!options.ok()) {
     co_return Built(AppendSortError(reply_builder, options.status()));
@@ -893,5 +894,10 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
   }
   co_return EncodeInteger(product->stored_values_.size());
 }
+
+template decltype(ExecuteSortCommand<ReplyBuilder>)
+    ExecuteSortCommand<ReplyBuilder>;
+template decltype(ExecuteSortCommand<EmbeddedReplyBuilder>)
+    ExecuteSortCommand<EmbeddedReplyBuilder>;
 
 }  // namespace lavik

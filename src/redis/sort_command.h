@@ -35,8 +35,9 @@ struct SortExecKey {
 
 void InitSortCommandStorage(storage::StorageEngine* engine);
 
+template <class Builder>
 Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
-                                      ReplyBuilder& reply_builder);
+                                      Builder& reply_builder);
 
 // Whether the parsed command can read keys derived from collection members.
 // Used before EXEC admission to select its exclusive database cut.

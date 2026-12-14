@@ -120,7 +120,8 @@ bool ParseRespBulk(std::string_view encoded, std::size_t* offset,
   return true;
 }
 
-std::string_view AppendStorageError(ReplyBuilder& reply_builder,
+template <class Builder>
+std::string_view AppendStorageError(Builder& reply_builder,
                                     const absl::Status& status) {
   if (status.code() == absl::StatusCode::kResourceExhausted &&
       status.message().starts_with("OOM ")) {
@@ -330,9 +331,10 @@ void InitListCommandStorage(storage::StorageEngine* engine) {
   g_storage = engine;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteSingleListCommandImpl(
     const CommandRequest& request, const storage::Digest* digest,
-    storage::TxShardWrites* tx, ReplyBuilder& reply_builder,
+    storage::TxShardWrites* tx, Builder& reply_builder,
     const storage::CompactReadResult* compact = nullptr) {
   const auto& args = request.args_;
   storage::ListOperation op;
@@ -579,8 +581,9 @@ Task<CommandReply> ExecuteSingleListCommandImpl(
   co_return BuiltReply(reply_builder.AppendError("ERR unreachable List reply"));
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteSingleListCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     const storage::CompactReadResult* compact) {
   return ExecuteSingleListCommandImpl(request, nullptr, nullptr, reply_builder,
                                       compact);
@@ -592,8 +595,9 @@ Task<CommandReply> ExecuteSingleListCommandLocked(const CommandRequest& request,
                                                   ReplyBuilder& reply_builder) {
   return ExecuteSingleListCommandImpl(request, &digest, tx, reply_builder);
 }
+template <class Builder>
 Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
-                                       ReplyBuilder& reply_builder,
+                                       Builder& reply_builder,
                                        bool* unavailable) {
   if (unavailable != nullptr) *unavailable = false;
   const auto& args = request.args_;
@@ -1134,5 +1138,14 @@ Task<CommandReply> ExecuteBlockingListCommand(const CommandRequest& request,
       request.kind_ == CommandKind::kBLMove ||
           request.kind_ == CommandKind::kBRPopLPush);
 }
+
+template decltype(ExecuteSingleListCommand<ReplyBuilder>)
+    ExecuteSingleListCommand<ReplyBuilder>;
+template decltype(ExecuteSingleListCommand<EmbeddedReplyBuilder>)
+    ExecuteSingleListCommand<EmbeddedReplyBuilder>;
+template decltype(ExecuteListMultiKey<ReplyBuilder>)
+    ExecuteListMultiKey<ReplyBuilder>;
+template decltype(ExecuteListMultiKey<EmbeddedReplyBuilder>)
+    ExecuteListMultiKey<EmbeddedReplyBuilder>;
 
 }  // namespace lavik

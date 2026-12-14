@@ -36,6 +36,7 @@
 #include "../redis/data_worker_startup.h"
 #include "bycorf/io/backend_options.h"
 #include "bycorf/net/server.h"
+#include "dispatch.h"
 #include "lavik/cluster/runtime.h"
 #include "lavik/command.h"
 #include "lavik/command_table.h"
@@ -73,11 +74,7 @@ Task<absl::Status> RunCommand(
         (request->spec_->flags_ & (kCmdMayBlock | kCmdRequiresServer)))
       co_return finish(
           absl::UnimplementedError("command unavailable in embedded mode"));
-    ConnectionContext connection;
-    connection.selected_db_ = db_id;
-    connection.SetRespVersion(RespVersion::k3);
-    EmbeddedReplyBuilder output(out);
-    connection.reply_builder_.SetEmbeddedOutput(output);
+    EmbeddedCommandContext connection(db_id, out);
     auto reply = co_await DispatchCommand(connection, *request);
     LAVIK_FAULT_INJECT(
         if (LAVIK_FAULT_MATCHES("LAVIK_EMBEDDED_REPLY_OOM",
@@ -93,7 +90,7 @@ Task<absl::Status> RunCommand(
     // A final wire reply (including a replacement error) takes precedence
     // over any earlier result. Stream producers can have an empty prefix.
     if (reply.encoded_.empty() && !reply.continuation_)
-      co_return finish(output.status());
+      co_return finish(connection.output_.status());
     std::string joined;
     std::string_view bytes = reply.encoded_;
     if (reply.continuation_) {

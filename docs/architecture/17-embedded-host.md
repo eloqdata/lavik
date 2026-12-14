@@ -33,9 +33,12 @@ dispatcher with a fresh context and exclusive access to the destination
 A rejected submission, runtime error or unsupported command returns a status.
 Allocation failures on the calling thread may propagate as C++ exceptions.
 
-Handlers can project a complete result directly into the destination using
-RESP3 types. The projection copies borrowed data while the storage lease is
-valid and reuses matching strings and aggregate elements recursively. For
+The embedded dispatch context owns a typed builder for the duration of one
+call. Its static type follows the request through owner routing and selects
+the embedded specialization of each shared handler. Handlers can project
+a complete result directly into the destination using RESP3 types. The
+projection copies borrowed data while the storage lease is valid and
+reuses matching strings and aggregate elements recursively. For
 `MGET`, shards collect owned values in argument order and the coordinator
 fills the array after the shard barrier. Direct disk values are copied from
 their read lease. Handlers that supply wire bytes or lazy chunks retain the
@@ -63,4 +66,5 @@ reply follows Lavik's asynchronous durability semantics.
 |---|---|
 | Public lifecycle, supported commands and result ownership | `include/lavik/db.h` |
 | Worker startup, submission and shutdown | `src/embedded/db.cpp`, `src/redis/data_worker_startup.cpp` |
+| Dispatch and typed reply construction | `src/embedded/dispatch.h`, `src/embedded/reply_builder.h` |
 | External caller, binary replies, concurrent close and reopen | `tests/embedded_db_test.cpp` |

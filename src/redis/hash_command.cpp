@@ -38,7 +38,8 @@ CommandReply BuiltReply(std::string_view encoded) {
   return reply;
 }
 
-std::string_view AppendStorageError(ReplyBuilder& builder,
+template <class Builder>
+std::string_view AppendStorageError(Builder& builder,
                                     const absl::Status& status) {
   // Storage-side admission can fail after the command-level preflight. Keep
   // its Redis error class; not every ResourceExhausted status is memory OOM
@@ -73,9 +74,10 @@ bool EqualsIgnoreCase(std::string_view left, std::string_view lower) {
   return true;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteHashCommandImpl(
     const CommandRequest& request, const storage::Digest* digest,
-    storage::TxShardWrites* tx, ReplyBuilder& reply_builder,
+    storage::TxShardWrites* tx, Builder& reply_builder,
     const storage::CompactReadResult* compact = nullptr) {
   if (compact != nullptr) {
     if (auto reply =
@@ -339,9 +341,10 @@ Task<CommandReply> ExecuteHashCommandImpl(
 
 }  // namespace
 
+template <class Builder>
 std::optional<CommandReply> TryExecuteCompactHashRead(
     CommandKind kind, const storage::CompactReadResult& compact,
-    ReplyBuilder& reply_builder) {
+    Builder& reply_builder) {
   storage::HashOperationKind projection;
   switch (kind) {
     case CommandKind::kHGetAll:
@@ -420,8 +423,9 @@ void InitHashCommandStorage(storage::StorageEngine* engine) {
   g_storage = engine;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteHashCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     const storage::CompactReadResult* compact) {
   return ExecuteHashCommandImpl(request, nullptr, nullptr, reply_builder,
                                 compact);
@@ -433,5 +437,14 @@ Task<CommandReply> ExecuteHashCommandLocked(const CommandRequest& request,
                                             ReplyBuilder& reply_builder) {
   return ExecuteHashCommandImpl(request, &digest, tx, reply_builder);
 }
+
+template decltype(TryExecuteCompactHashRead<ReplyBuilder>)
+    TryExecuteCompactHashRead<ReplyBuilder>;
+template decltype(TryExecuteCompactHashRead<EmbeddedReplyBuilder>)
+    TryExecuteCompactHashRead<EmbeddedReplyBuilder>;
+template decltype(ExecuteHashCommand<ReplyBuilder>)
+    ExecuteHashCommand<ReplyBuilder>;
+template decltype(ExecuteHashCommand<EmbeddedReplyBuilder>)
+    ExecuteHashCommand<EmbeddedReplyBuilder>;
 
 }  // namespace lavik

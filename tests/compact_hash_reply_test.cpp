@@ -84,9 +84,7 @@ TEST_F(CompactHashReplyTest, MatchesOwnedProjectionAndOwnsReplyBytes) {
 
 TEST_F(CompactHashReplyTest, EmbeddedProjectionOwnsDataAndSkipsEncoding) {
   DBReply result;
-  EmbeddedReplyBuilder output(result);
-  ReplyBuilder builder(RespVersion::k3);
-  builder.SetEmbeddedOutput(output);
+  EmbeddedReplyBuilder builder(result);
   for (const std::size_t count : {1, 17, 33}) {
     storage::HashValue hash;
     for (std::size_t i = 0; i < count; ++i) {
@@ -98,7 +96,7 @@ TEST_F(CompactHashReplyTest, EmbeddedProjectionOwnsDataAndSkipsEncoding) {
     auto reply = TryExecuteCompactHashRead(CommandKind::kHGetAll,
                                            View(*encoded, count), builder);
     ASSERT_TRUE(reply);
-    ASSERT_TRUE(output.status().ok()) << output.status();
+    ASSERT_TRUE(builder.status().ok()) << builder.status();
     EXPECT_TRUE(reply->encoded_.empty());
     EXPECT_TRUE(builder.View().empty());
     encoded->assign(encoded->size(), 'x');

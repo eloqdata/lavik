@@ -36,31 +36,37 @@ struct StringExecKey {
 
 void InitStringCommandStorage(storage::StorageEngine* engine);
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteStringCommand(const CommandRequest& request,
-                                                ReplyBuilder& reply_builder);
+                                                Builder& reply_builder);
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteStringCommandLocked(
     const CommandRequest& request, const storage::Digest& digest,
-    storage::TxShardWrites* tx, ReplyBuilder& reply_builder,
+    storage::TxShardWrites* tx, Builder& reply_builder,
     const storage::MutationPrecondition* mutation_precondition = nullptr);
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteBitmapCommand(const CommandRequest& request,
-                                                ReplyBuilder& reply_builder);
+                                                Builder& reply_builder);
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteBitmapCommandLocked(
     const CommandRequest& request, const storage::Digest& digest,
-    storage::TxShardWrites* tx, ReplyBuilder& reply_builder,
+    storage::TxShardWrites* tx, Builder& reply_builder,
     const storage::MutationPrecondition* mutation_precondition = nullptr);
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteBitOpCommand(const CommandRequest& request,
-                                               ReplyBuilder& reply_builder);
+                                               Builder& reply_builder);
 
 bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
     const CommandRequest& request, std::span<const StringExecKey> locked_keys,
     std::vector<storage::TxShardWrites>& tx_writes);
 
+template <class Builder>
 bycorf::Task<CommandReply> ExecuteLcsCommand(const CommandRequest& request,
-                                             ReplyBuilder& reply_builder);
+                                             Builder& reply_builder);
 
 bycorf::Task<EncodedCommandReply> ExecuteLcsLocked(
     const CommandRequest& request, std::span<const StringExecKey> locked_keys);

@@ -218,7 +218,7 @@ std::string FormatDouble(double value) {
   return std::string(FormatDoubleTo(value, buffer));
 }
 
-void AppendScore(EmbeddedReplyBuilder& builder, double score) {
+void AppendScore(EmbeddedReplyWriter& builder, double score) {
   builder.AppendDouble(score);
 }
 
@@ -443,8 +443,8 @@ bool BelowMax(std::string_view value, LexBound bound) {
 
 storage::CompactValueUpdate NoChange() { return {}; }
 
-std::string_view StorageError(ReplyBuilder& builder,
-                              const absl::Status& status) {
+template <class Builder>
+std::string_view StorageError(Builder& builder, const absl::Status& status) {
   if (status.code() == absl::StatusCode::kResourceExhausted &&
       status.message().starts_with("OOM ")) {
     return builder.AppendError(CommandErrorReasonForStatus(status),
@@ -652,8 +652,9 @@ void AppendMultiPopReply(auto& builder, std::string_view key,
   }
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
-                                              ReplyBuilder& builder,
+                                              Builder& builder,
                                               bool* empty = nullptr) {
   if (empty != nullptr) *empty = false;
   auto parsed = ParseMultiPopShape(request);
@@ -1098,9 +1099,10 @@ absl::Status ValidateZSetSyntax(const CommandRequest& request) {
   return absl::OkStatus();
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteImpl(
     const CommandRequest& request, const storage::Digest* digest,
-    storage::TxShardWrites* tx, ReplyBuilder& builder,
+    storage::TxShardWrites* tx, Builder& builder,
     const storage::CompactReadResult* compact = nullptr) {
   const auto& a = request.args_;
 
@@ -2575,8 +2577,9 @@ Task<absl::StatusOr<storage::HashResult>> ZSetRandomSnapshotLocked(
   co_return result;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteZSetCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     const storage::CompactReadResult* compact) {
   return ExecuteImpl(request, nullptr, nullptr, reply_builder, compact);
 }
@@ -2603,8 +2606,9 @@ Task<CommandReply> ExecuteZSetCommandLocked(const CommandRequest& request,
   return ExecuteImpl(request, &digest, tx, reply_builder);
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteZSetMultiKey(const CommandRequest& request,
-                                       ReplyBuilder& builder) {
+                                       Builder& builder) {
   if (request.kind_ == CommandKind::kZMPop) {
     co_return co_await ExecuteZSetMultiPopAttempt(request, builder);
   }
@@ -3275,5 +3279,14 @@ Task<CommandReply> ExecuteBlockingZSetCommand(const CommandRequest& request,
       "blocking Sorted Set wait cancelled", std::move(attempt), timeout_reply,
       unblock_error_reply, status_reply);
 }
+
+template decltype(ExecuteZSetCommand<ReplyBuilder>)
+    ExecuteZSetCommand<ReplyBuilder>;
+template decltype(ExecuteZSetCommand<EmbeddedReplyBuilder>)
+    ExecuteZSetCommand<EmbeddedReplyBuilder>;
+template decltype(ExecuteZSetMultiKey<ReplyBuilder>)
+    ExecuteZSetMultiKey<ReplyBuilder>;
+template decltype(ExecuteZSetMultiKey<EmbeddedReplyBuilder>)
+    ExecuteZSetMultiKey<EmbeddedReplyBuilder>;
 
 }  // namespace lavik

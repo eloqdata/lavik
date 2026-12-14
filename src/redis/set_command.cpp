@@ -57,7 +57,8 @@ CommandReply BuiltReply(std::string_view encoded) {
   return reply;
 }
 
-std::string_view AppendStorageError(ReplyBuilder& builder,
+template <class Builder>
+std::string_view AppendStorageError(Builder& builder,
                                     const absl::Status& status) {
   if (status.code() == absl::StatusCode::kResourceExhausted &&
       status.message().starts_with("OOM ")) {
@@ -95,9 +96,10 @@ void AppendBulkArray(auto& builder,
   builder.AppendBulkStrings(values);
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteSetCommandImpl(
     const CommandRequest& request, const storage::Digest* digest,
-    storage::TxShardWrites* tx, ReplyBuilder& reply_builder,
+    storage::TxShardWrites* tx, Builder& reply_builder,
     const storage::CompactReadResult* compact = nullptr) {
   const auto& args = request.args_;
   if (request.kind_ == CommandKind::kSPop) {
@@ -574,8 +576,9 @@ void InitSetCommandStorage(storage::StorageEngine* engine) {
   g_storage = engine;
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteSetCommand(
-    const CommandRequest& request, ReplyBuilder& reply_builder,
+    const CommandRequest& request, Builder& reply_builder,
     const storage::CompactReadResult* compact) {
   return ExecuteSetCommandImpl(request, nullptr, nullptr, reply_builder,
                                compact);
@@ -588,8 +591,9 @@ Task<CommandReply> ExecuteSetCommandLocked(const CommandRequest& request,
   return ExecuteSetCommandImpl(request, &digest, tx, reply_builder);
 }
 
+template <class Builder>
 Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
-                                      ReplyBuilder& reply_builder) {
+                                      Builder& reply_builder) {
   const auto& args = request.args_;
   auto key_view = DetermineKeys(*request.spec_, args);
   if (!key_view.ok()) {
@@ -855,5 +859,14 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
     co_return BuiltReply(AppendStorageError(reply_builder, SetMultiOom()));
   }
 }
+
+template decltype(ExecuteSetCommand<ReplyBuilder>)
+    ExecuteSetCommand<ReplyBuilder>;
+template decltype(ExecuteSetCommand<EmbeddedReplyBuilder>)
+    ExecuteSetCommand<EmbeddedReplyBuilder>;
+template decltype(ExecuteSetMultiKey<ReplyBuilder>)
+    ExecuteSetMultiKey<ReplyBuilder>;
+template decltype(ExecuteSetMultiKey<EmbeddedReplyBuilder>)
+    ExecuteSetMultiKey<EmbeddedReplyBuilder>;
 
 }  // namespace lavik
