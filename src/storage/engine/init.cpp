@@ -1143,6 +1143,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   indirect_key_identity_barrier_ =
       std::make_unique<CoroutineBarrier>(worker_count);
   recovery_barrier_ = std::make_unique<CoroutineBarrier>(worker_count);
+  recovery_group_counts_ = std::make_unique<std::atomic<std::uint64_t>[]>(
+      RecoveryGroupWindow::kBuckets);
   recovery_groups_barrier_ = std::make_unique<CoroutineBarrier>(worker_count);
   recovery_accounting_barrier_ =
       std::make_unique<CoroutineBarrier>(worker_count);
@@ -1666,24 +1668,29 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   status = co_await checkpoint_retired_barrier_->Wait(worker);
   if (!status.ok()) co_return status;
 
-  if (checkpoint_active_.load(std::memory_order_acquire)) {
-    // Complete directories are already restored; do not reconstruct them from
-    // the ordinary bodies this checkpoint permits us to skip.
-    store.recovery_grouped_roots_.clear();
-  } else {
+  // Successful checkpoints already own complete directories. On fallback,
+  // borrow validated inline metadata from the detached views one window at
+  // a time, without duplicating all root headers during checkpoint loading.
+  struct FallbackViews {
+    RecordIndex* index;
+    std::uint8_t db;
+    GroupedObjectIndex views;
+  };
+  std::vector<FallbackViews> fallback_views;
+  if (!checkpoint_active_.load(std::memory_order_acquire)) {
     checkpoint_load.indirect_references_.clear();
-    // Discard published directory prefixes before cold graph reconstruction.
-    // Validated inline roots retain recovery metadata for the winner merge.
     for (auto& partition : store.partitions_)
       for (std::uint8_t db = 0; db < options_.database_count_; ++db)
-        if (auto* grouped = partition.grouped_objects_.Get(db))
-          (void)grouped->Detach();
+        if (auto* grouped = partition.grouped_objects_.Get(db);
+            grouped && !grouped->empty())
+          fallback_views.push_back(
+              {partition.indexes_.Get(db), db, grouped->Detach()});
   }
 
   if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
     // A validated checkpoint prefix wins ties against relocated copies.
     // No recovered entry can refer to staging, so borrow the in-memory bit
-    // until the root barrier. Replacing a winner installs a disk location
+    // until its grouped window has merged. Replacement installs a disk location
     // and clears the marker automatically.
     for (auto& partition : store.partitions_) {
       for (std::uint8_t db_id = 0; db_id < options_.database_count_; ++db_id) {
@@ -1818,39 +1825,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
   store.next_lsn_ = recovered_max_lsn + 1 + worker.id();
 
-  // Every scanner has drained its root batches. Restore the disk-only
-  // invariant before any entry can be materialized for graph or expiry I/O.
-  if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
-    for (auto& partition : store.partitions_) {
-      for (std::uint8_t db = 0; db < options_.database_count_; ++db) {
-        if (auto* index = partition.indexes_.Get(db)) {
-          index->ForEach([](RecordIndex::Entry& entry) {
-            entry.value_.set_in_memory(false);
-          });
-        }
-      }
-    }
-  }
-  // A later root may invalidate even a committed high-revision child.
-  // All roots are stable now. Keep UUID aliases until every scanner has
-  // routed its groups, including on owners with no local blocks to reread.
-  if (!group_blocks.empty()) {
-    status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks,
-                                         RecoveryPass::kGroups, group_blocks);
-    if (status.ok()) status = co_await ApplyRecoveryBatches(store, &batches);
-    if (!status.ok()) {
-      Fail(status);
-      co_return status;
-    }
-    RecoveryVector<RecoveryGroupBlock>().swap(group_blocks);
-  }
-  status = co_await recovery_groups_barrier_->Wait(worker);
-  if (!status.ok()) co_return status;
-  // All root and child deliveries have drained. Graph reconstruction uses
-  // only adjudicated winners, so its allocations need not overlap the index.
-  if (worker.id() == 0) recovery_decisions_ = RecoveryDecisions{};
-  store.recovery_key_aliases_.clear();
-  store.recovery_key_aliases_.rehash(0);
   std::vector<RecoveryExpiredTombstone> detached_tombstones;
   std::uint64_t recovery_now_ms = UnixTimeMillis();
   LAVIK_FAULT_INJECT(
@@ -1874,13 +1848,119 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   // leaving only an expired root in a partly live records block.
   const bool expire_recovered =
       expiration_authority_.load(std::memory_order_acquire);
-  status = co_await RecoverGroupedObjects(
-      store, expire_recovered ? std::optional(recovery_now_ms) : std::nullopt,
-      detached_tombstones);
-  if (!status.ok()) {
-    Fail(status);
-    co_return status;
+  // Count physical versions as an upper estimate for candidate nodes.
+  // Never split a bucket, even if one large graph or a long version history
+  // alone exceeds the target. Every worker derives identical ranges from
+  // the frozen histogram, including workers with no local grouped blocks.
+  const auto limit = GetMemoryStats().max_bytes_;
+  const auto target_bytes =
+      limit == 0 ? kRecoveryProcessBatchTargetBytes
+                 : std::min<std::uint64_t>(kRecoveryProcessBatchTargetBytes,
+                                           limit / 32);
+  const auto target = std::max<std::uint64_t>(1, target_bytes / 512);
+  std::uint64_t phase = 0;
+  auto rendezvous = [&]() -> Task<absl::Status> {
+    // A worker cannot enter the next phase until every peer has arrived.
+    // The cumulative count avoids resetting a barrier under late waiters.
+    const auto goal = ++phase * worker_count_;
+    recovery_group_arrivals_.fetch_add(1, std::memory_order_acq_rel);
+    while (recovery_group_arrivals_.load(std::memory_order_acquire) < goal) {
+      if (recovery_group_failed_.load(std::memory_order_acquire))
+        co_return absl::AbortedError("group recovery failed on another worker");
+      auto waited =
+          co_await bycorf::SleepFor(worker, std::chrono::milliseconds(1));
+      if (!waited.ok()) co_return waited;
+    }
+    co_return absl::OkStatus();
+  };
+  RecoveryGroupWindow window;
+  while (window.begin_ < RecoveryGroupWindow::kBuckets) {
+    std::uint64_t count = 0;
+    while (window.end_ < RecoveryGroupWindow::kBuckets) {
+      const auto records =
+          recovery_group_counts_[window.end_].load(std::memory_order_relaxed);
+      if (count && records && count + records > target) break;
+      count += records;
+      ++window.end_;
+    }
+    if (count == 0 &&
+        !checkpoint_load_fell_back_.load(std::memory_order_acquire))
+      break;
+    if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
+      for (auto& snapshot : fallback_views) {
+        snapshot.views.ForEach([&](std::string_view key, const auto& object) {
+          if (key.size() > kInlineKeyMaxBytes) return;
+          const auto digest = ComputeDigest(key);
+          if (!window.Contains(digest)) return;
+          auto* entry = snapshot.index->Find(digest, key);
+          if (!entry || !entry->value_.in_memory() || !entry->value_.grouped())
+            return;
+          RecoveredGroupedRoot root =
+              object->is_ordered()
+                  ? RecoveredGroupedRoot(object->ordered_directory().root())
+                  : RecoveredGroupedRoot(object->directory().root());
+          store.recovery_grouped_roots_.emplace(
+              entry, RecoveryGroupRoot{.root_ = std::move(root),
+                                       .db_id_ = snapshot.db,
+                                       .error_ = {},
+                                       .groups_ = {}});
+        });
+      }
+      status = co_await rendezvous();
+      if (!status.ok()) {
+        Fail(status);
+        co_return status;
+      }
+    }
+    for (auto pass : {RecoveryPass::kGroupRoots, RecoveryPass::kGroups}) {
+      if (!group_blocks.empty()) {
+        status = co_await ScanAssignedBlocks(
+            store, &batches, &zero_blocks, pass, group_blocks, nullptr, window);
+        if (status.ok())
+          status = co_await ApplyRecoveryBatches(store, &batches);
+      }
+      if (status.ok()) status = co_await rendezvous();
+      if (!status.ok()) {
+        Fail(status);
+        co_return status;
+      }
+    }
+    for (auto& [entry, root] : store.recovery_grouped_roots_)
+      entry->value_.set_in_memory(false);
+    status = co_await RecoverGroupedObjects(
+        store, expire_recovered ? std::optional(recovery_now_ms) : std::nullopt,
+        detached_tombstones);
+    if (status.ok() && window.end_ < RecoveryGroupWindow::kBuckets)
+      status = co_await rendezvous();
+    if (!status.ok()) {
+      Fail(status);
+      co_return status;
+    }
+    window.begin_ = window.end_;
   }
+  fallback_views.clear();
+  RecoveryVector<RecoveryGroupBlock>().swap(group_blocks);
+  status = co_await recovery_groups_barrier_->Wait(worker);
+  if (!status.ok()) co_return status;
+  if (worker.id() == 0) {
+    recovery_decisions_ = RecoveryDecisions{};
+    recovery_group_counts_.reset();
+  }
+  // Every scanner has drained its root batches. Restore the disk-only
+  // invariant before any entry can be materialized for graph or expiry I/O.
+  if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
+    for (auto& partition : store.partitions_) {
+      for (std::uint8_t db = 0; db < options_.database_count_; ++db) {
+        if (auto* index = partition.indexes_.Get(db)) {
+          index->ForEach([](RecordIndex::Entry& entry) {
+            entry.value_.set_in_memory(false);
+          });
+        }
+      }
+    }
+  }
+  store.recovery_key_aliases_.clear();
+  store.recovery_key_aliases_.rehash(0);
   store.recovery_external_keys_.clear();
   store.recovery_external_keys_.rehash(0);
   // Discarded graphs have already left the index. Pin their UUIDs while
@@ -2612,6 +2692,7 @@ void StorageEngine::Impl::Fail(const absl::Status& status) {
   indirect_key_recovery_barrier_->Abort(status);
   indirect_key_identity_barrier_->Abort(status);
   recovery_barrier_->Abort(status);
+  recovery_group_failed_.store(true, std::memory_order_release);
   recovery_groups_barrier_->Abort(status);
   recovery_accounting_barrier_->Abort(status);
   free_list_barrier_->Abort(status);

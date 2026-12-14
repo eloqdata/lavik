@@ -2241,8 +2241,8 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
     if (!decoded.ok()) return decoded.status();
     auto& object = *decoded;
     auto& partition = PartitionFor(store, object.header.partition);
-    // Keep root metadata through global validation. On fallback the scan
-    // merges inline winners and rebuilds indirect entries with their UUIDs.
+    // The published view owns root metadata through global validation.
+    // Only a failed checkpoint needs it again during the cold merge.
     RecoveryRecordView recovered{
         .digest_ = object.header.digest,
         .key_ = object.key,
