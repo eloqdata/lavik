@@ -316,27 +316,30 @@ struct StorageEngine::Impl::RecoveryLsnWindow {
   }
 };
 
-Task<absl::Status> StorageEngine::Impl::ReadRecoveryLsnWindow(
-    WorkerStore& scanner, RecoveryLsnWindow& window) {
+Task<absl::StatusOr<std::span<const std::byte>>>
+StorageEngine::Impl::ReadRecoveryHeaders(WorkerStore& scanner,
+                                         std::uint64_t block_id,
+                                         std::size_t start, std::size_t bytes) {
   // Checkpoint prefetch has drained. Defrag holds the current scan image
   // and Tomb Raider may be decoding an extent. The Tx cleaner is idle until
-  // recovery ends. Two aligned pages cover even a straddling record header.
+  // recovery ends. Even delegated reads borrow the initiating scanner's
+  // workspace, so requests from other scanners cannot overwrite it.
   assert(scanner.checkpoint_reads_in_flight_.load(std::memory_order_acquire) ==
          0);
   auto io =
       scanner.buffers_.maintenance_read_buffer(MaintenanceReadKind::kTxCleaner);
-  io.size_ = std::min(kStorageBlockBytes - window.start_,
-                      kDirectIoAlignment + kMaxRecordHeaderBytes);
+  assert(bytes <= io.size_ && start + bytes <= kStorageBlockBytes);
+  io.size_ = bytes;
   // The physical owner may still have a pending block batch. Route by device
   // eligibility, independent of the not-yet-published BlockState.
   unsigned reader = scanner.worker_->id();
   if (bycorf::SpdkStorageEnabled()) {
-    const auto& owners = device_owners_[DeviceIndexForBlock(window.block_id_)];
+    const auto& owners = device_owners_[DeviceIndexForBlock(block_id)];
     if (!std::binary_search(owners.begin(), owners.end(), reader))
-      reader = owners[window.block_id_ % owners.size()];
+      reader = owners[block_id % owners.size()];
   }
-  const auto [file, base] = FileOffset(window.block_id_);
-  const auto offset = base + window.start_;
+  const auto [file, base] = FileOffset(block_id);
+  const auto offset = base + start;
   auto read = [this, reader, io, file,
                offset]() -> Task<absl::StatusOr<std::size_t>> {
     auto& store = *stores_[reader];
@@ -351,8 +354,50 @@ Task<absl::Status> StorageEngine::Impl::ReadRecoveryLsnWindow(
     result = co_await bycorf::SubmitTaskTo(reader, read);
   if (!result.ok()) co_return result.status();
   if (*result != io.size_)
-    co_return absl::DataLossError("short recovery LSN read");
-  window.bytes_ = {io.data_, io.size_};
+    co_return absl::DataLossError("short recovery header read");
+  co_return std::span<const std::byte>(io.data_, io.size_);
+}
+
+Task<absl::Status> StorageEngine::Impl::ResolveRecoveryTxids(
+    WorkerStore& scanner, std::span<RecoveryLiveReference> roots) {
+  // Index order scatters a batch across blocks. Group in place and read
+  // just the aligned range covering the winning headers in each block.
+  // Recovery has already checked their commit decisions and cannot recycle
+  // any of these allocations until all owners finish accounting.
+  std::sort(roots.begin(), roots.end(), [](const auto& a, const auto& b) {
+    if (a.block_id_ != b.block_id_) return a.block_id_ < b.block_id_;
+    return a.tagged_record_offset_ < b.tagged_record_offset_;
+  });
+  while (!roots.empty()) {
+    const auto block_id = roots.front().block_id_;
+    const auto next = std::find_if(
+        roots.begin(), roots.end(),
+        [block_id](const auto& ref) { return ref.block_id_ != block_id; });
+    const auto block = std::span(roots.begin(), next);
+    const std::size_t first = block.front().tagged_record_offset_;
+    const std::size_t start = first - first % kDirectIoAlignment;
+    const auto& last = block.back();
+    const auto end =
+        AlignDirect(last.tagged_record_offset_ +
+                    std::min<std::size_t>(last.bytes_, kMaxRecordHeaderBytes));
+    auto read =
+        co_await ReadRecoveryHeaders(scanner, block_id, start, end - start);
+    if (!read.ok()) co_return read.status();
+    for (auto& ref : block) {
+      RecordHeader header{};
+      std::string_view key;
+      if (!DecodeRecordHeader(read->subspan(ref.tagged_record_offset_ - start),
+                              &header, &key) ||
+          header.txid_ == 0 || header.kind_ == RecordKind::kTxCommit ||
+          header.auxiliary_group_ ||
+          header.allocation_epoch_ != ref.allocation_epoch_ ||
+          header.total_disk_bytes_ != ref.bytes_)
+        co_return absl::DataLossError(
+            "winner changed during recovery transaction ID read");
+      ref.txid_ = header.txid_;
+    }
+    roots = roots.subspan(block.size());
+  }
   co_return absl::OkStatus();
 }
 
@@ -375,8 +420,13 @@ Task<absl::Status> StorageEngine::Impl::ApplyRecoveryBatches(
           });
       if (!applied.ok()) co_return applied;
       if (!window.needs_read()) break;
-      auto read = co_await ReadRecoveryLsnWindow(store, window);
-      if (!read.ok()) co_return read;
+      // Two aligned pages cover even a straddling record header.
+      auto read = co_await ReadRecoveryHeaders(
+          store, window.block_id_, window.start_,
+          std::min(kStorageBlockBytes - window.start_,
+                   kDirectIoAlignment + kMaxRecordHeaderBytes));
+      if (!read.ok()) co_return read.status();
+      window.bytes_ = *read;
     }
   }
   co_return absl::OkStatus();
@@ -1326,7 +1376,6 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       .key_ = recovered.key_,
       .indirect_key_ = recovered.indirect_key_.get(),
       .db_id_ = recovered.db_id_,
-      .txid_ = recovered.txid_,
       .lsn_ = recovered.lsn_,
       .replication_epoch_ = recovered.replication_epoch_,
       .location_ = recovered.location_,
@@ -1459,7 +1508,6 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
               ExpireAt(*found) > std::max(recovered.location_.expire_at_ms_,
                                           UnixTimeMillis()))));
       }
-      winner.set_tx_tagged(recovered.txid_ != 0);
       RecordIndex::Entry* winner_entry = found;
       if (winner_entry != nullptr) {
         auto replaced = ReplaceIndexLocation(store, index, winner_entry,
@@ -1486,11 +1534,6 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
                                             .groups_ = {}});
       } else {
         store.recovery_grouped_roots_.erase(winner_entry);
-      }
-      if (recovered.txid_ != 0) {
-        store.recovery_txids_.insert_or_assign(winner_entry, recovered.txid_);
-      } else if (found != nullptr || !recovered.checkpoint_snapshot_) {
-        store.recovery_txids_.erase(winner_entry);
       }
       if (winner.external()) {
         store.external_manifests_.insert_or_assign(winner_entry,
@@ -1622,7 +1665,6 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       --partition.live_key_count_[root_db];
       --store.live_key_count_[root_db];
       --partition.expiring_key_count_[root_db];
-      store.recovery_txids_.erase(entry);
       store.external_manifests_.erase(entry);
       store.recovery_external_keys_.erase(entry);
       const auto key_bytes = entry->logical_key_size();

@@ -327,10 +327,11 @@ class RecordImage {
   }
 
   void InlineValue(std::string_view key, std::uint64_t sequence,
-                   std::uint64_t expiry) {
+                   std::uint64_t expiry, std::uint64_t txid = 0) {
     Append(key, "v",
            RecordHeader{.value_type_ = ValueType::kString,
                         .logical_size_ = 1,
+                        .txid_ = txid,
                         .mutation_sequence_ = sequence,
                         .expire_at_ms_ = expiry});
   }
@@ -625,8 +626,9 @@ class ChildServer {
     }
     return false;
   }
-  std::string Command(std::initializer_list<std::string_view> args) {
-    const auto until = std::chrono::steady_clock::now() + 20s;
+  std::string Command(std::initializer_list<std::string_view> args,
+                      std::chrono::seconds startup_timeout = 20s) {
+    const auto until = std::chrono::steady_clock::now() + startup_timeout;
     int fd = -1;
     while (std::chrono::steady_clock::now() < until) {
       fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -646,7 +648,8 @@ class ChildServer {
       }
       std::this_thread::sleep_for(10ms);
     }
-    Check(fd >= 0, "server did not become ready");
+    if (fd < 0)
+      throw std::runtime_error("server did not become ready: " + Log());
     timeval timeout{.tv_sec = 10};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     std::string command = "*" + std::to_string(args.size()) + "\r\n";
@@ -726,21 +729,37 @@ HashGroupSnapshot SingleGroup(std::size_t value_bytes = 128) {
   return group;
 }
 
-TEST(GroupedRecoveryE2e, UniqueInlineKeysFitWithoutPerKeyLsnStorage) {
-  // The final index fits the online budget. At this cardinality a separate
-  // pointer-to-LSN table would add 34 MiB during recovery even though no two
-  // records need an LSN comparison.
+void CheckUniqueInlineKeyBudget(bool tagged) {
+  // The final index fits the online budget. At this cardinality either a
+  // pointer-to-LSN or pointer-to-txid table would add 34 MiB during recovery.
   RecordImage image(32);
+  const auto kind = tagged ? BlockKind::kTransaction : BlockKind::kRecords;
   for (std::uint64_t i = 0; i < 1000000; ++i) {
-    image.InlineValue("k" + std::to_string(i), i + 1, 0);
-    if ((i + 1) % 80000 == 0) image.FinishBlock(BlockKind::kRecords);
+    image.InlineValue("k" + std::to_string(i), i + 1, 0,
+                      tagged ? i / 1000 + 1 : 0);
+    if ((i + 1) % 80000 == 0) image.FinishBlock(kind);
+  }
+  if (tagged) {
+    // Keep decisions in a separate block and vary the ID within each
+    // prepare block so the lookup must use individual record offsets.
+    image.FinishBlock(kind);
+    for (std::uint64_t id = 1; id <= 1000; ++id) image.Commit(id);
   }
   image.Finish();
   ChildServer server(image, false, {}, false, false, {}, {}, {}, {}, 0, "242M",
                      1);
-  EXPECT_EQ(server.Command({"DBSIZE"}), ":1000000");
+  // Allow slower debug workers to scan a million records before listening.
+  EXPECT_EQ(server.Command({"DBSIZE"}, 60s), ":1000000");
   EXPECT_EQ(server.Command({"GET", "k0"}), "v");
   EXPECT_EQ(server.Command({"GET", "k999999"}), "v");
+}
+
+TEST(GroupedRecoveryE2e, UniqueInlineKeysFitWithoutPerKeyLsnStorage) {
+  CheckUniqueInlineKeyBudget(false);
+}
+
+TEST(GroupedRecoveryE2e, TaggedWinnersFitWithoutPerKeyTxidStorage) {
+  CheckUniqueInlineKeyBudget(true);
 }
 
 TEST(GroupedRecoveryE2e, EqualSequenceUsesPhysicalLsnAcrossPagesAndScanners) {
@@ -917,7 +936,7 @@ TEST(GroupedRecoveryE2e, ExpiredIndirectWinnerShieldsOlderUuid) {
 }
 
 TEST(GroupedRecoveryE2e, ResolvesPreparesUsingAnotherScanWorkersDecision) {
-  RecordImage image;
+  RecordImage image(32);
   image.GroupPayload("key", "yes",
                      RecordHeader{.value_type_ = ValueType::kString,
                                   .logical_size_ = 3,
@@ -930,9 +949,20 @@ TEST(GroupedRecoveryE2e, ResolvesPreparesUsingAnotherScanWorkersDecision) {
                                   .mutation_sequence_ = 2});
   image.CommitInNextBlock(41);
   image.Finish();
-  ChildServer server(image);
-  EXPECT_EQ(server.Command({"GET", "key"}), "yes");
-  EXPECT_EQ(server.Command({"DBSIZE"}), ":1");
+  {
+    ChildServer server(image, true);
+    EXPECT_EQ(server.Command({"GET", "key"}), "yes");
+    EXPECT_EQ(server.Command({"DBSIZE"}), ":1");
+    // Checkpoint shutdown drains the cleaner. A missed live reference can
+    // pass the first GET but lose the prepare when its block is retired.
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+    ASSERT_NE(server.Log().find("published shutdown checkpoint generation="),
+              std::string::npos)
+        << server.Log();
+  }
+  ChildServer cold(image);
+  EXPECT_EQ(cold.Command({"GET", "key"}), "yes");
+  EXPECT_EQ(cold.Command({"DBSIZE"}), ":1");
 }
 
 TEST(GroupedRecoveryE2e, CombinesCommitMasksAcrossScannersWithoutFillingGaps) {

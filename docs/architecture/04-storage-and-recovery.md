@@ -553,16 +553,18 @@ Recovery proceeds as follows:
    batches. A barrier drains those deliveries before recovery releases
    the decision index and UUID aliases. During
    [graph reconstruction](09-grouped-collections.md#recovery-reclamation-and-snapshots),
-   workers apply the expired-root exception and retain the selected records'
-   transaction IDs for live-byte accounting.
+   workers apply the expired-root exception and retain the selected children's
+   transaction and command-batch IDs for live-byte accounting.
 6. A cross-worker accounting pass walks each in-memory winner index once and
    charges every surviving root and referenced extent exactly once to its
    physical block owner. A resumable stable cursor pauses at the worker's
    share of the 64 MiB target, applies the per-owner batches, and continues
-   at the next entry without rescanning storage or restarting the index
-   scan. One external value's manifest remains an
-   indivisible unit. The owner also verifies every live manifest against the
-   recovered extent headers before the batch is released.
+   at the next entry. For transaction-tagged roots only, the key owner groups
+   each batch by physical block and rereads the winning headers into a fixed
+   maintenance buffer. The physical owner uses the recovered transaction IDs
+   to protect commit decisions during cleaning. One external value's manifest
+   remains an indivisible unit. The owner also verifies every live manifest
+   against the recovered extent headers before the batch is released.
 7. Recovery reconstructs ready and cold-free allocator state, reclaims orphan
    extents before it needs new space, and repairs expired winners using the
    same clock and expiration authority as graph reconstruction. Roots discarded

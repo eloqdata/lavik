@@ -662,7 +662,6 @@ struct RecoveryRecordView {
   std::string_view key_;
   const IndirectKey* indirect_key_ = nullptr;
   std::uint8_t db_id_ = 0;
-  std::uint64_t txid_ = 0;
   std::uint64_t lsn_ = 0;
   std::uint64_t replication_epoch_ = 1;
   RecordLocation location_{};
@@ -707,6 +706,9 @@ struct RecoveryLiveReference {
   std::uint32_t extent_payload_bytes_ = 0;
   std::uint32_t extent_index_ = 0;
   std::uint32_t extent_payload_checksum_ = 0;
+  // Only tagged roots need their transaction ID resolved from disk. Zero
+  // cannot name a record because every block starts with header pages.
+  std::uint32_t tagged_record_offset_ = 0;
 };
 
 // Routing records and live-accounting references are held only until their
@@ -2278,10 +2280,6 @@ class StorageEngine::Impl {
       const auto alias = recovery_key_aliases_.find(id);
       return alias == recovery_key_aliases_.end() ? id : alias->second;
     }
-    // Recovery-only txid of the final winner in each entry. Physical blocks
-    // can map to a different worker after a topology change, so the later
-    // live-reference routing charges the transaction block owner.
-    RecoveryMap<const RecordIndex::Entry*, std::uint64_t> recovery_txids_;
     // Only the root pass changes index entry addresses. The group pass
     // uses the final entry as the exact identity across all scanner batches.
     RecoveryMap<RecordIndex::Entry*, RecoveryGroupRoot> recovery_grouped_roots_;
@@ -4396,8 +4394,12 @@ class StorageEngine::Impl {
   struct RecoveryLsnWindow;
   absl::Status ApplyRecovery(unsigned target, RecoveryBatch& batch,
                              std::size_t& next, RecoveryLsnWindow& window);
-  Task<absl::Status> ReadRecoveryLsnWindow(WorkerStore& scanner,
-                                           RecoveryLsnWindow& window);
+  // The returned bytes are borrowed until the scanner's next header read.
+  Task<absl::StatusOr<std::span<const std::byte>>> ReadRecoveryHeaders(
+      WorkerStore& scanner, std::uint64_t block_id, std::size_t start,
+      std::size_t bytes);
+  Task<absl::Status> ResolveRecoveryTxids(
+      WorkerStore& scanner, std::span<RecoveryLiveReference> roots);
   absl::Status ApplyRecoveredGroup(WorkerStore& store,
                                    RecoveryRecord& recovered);
 
