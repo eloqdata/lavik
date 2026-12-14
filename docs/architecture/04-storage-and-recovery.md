@@ -524,11 +524,11 @@ Recovery proceeds as follows:
    epochs, topology, keys, and checksums are validated. Recovery computes each winning key's
    runtime digest from the recovered complete key instead of loading one from
    disk.
-   Recovered records are routed to key owners in byte-targeted batches. The
-   process-wide target is 64 MiB divided across active scan workers, rather
-   than an item limit repeated independently by every worker; one indivisible
-   record may exceed its worker target and is flushed before another record is
-   retained.
+   Scanners route records to key owners in batches. They divide a 64 MiB
+   process-wide target across workers and reduce each batch to leave room
+   in the scanner's remaining memory share for index construction. The
+   target accounts for allocated capacity and temporary overlap during
+   growth. A record that exceeds the target forms its own batch.
 4. Records from obsolete database or partition replication epochs are ignored.
    Commit decisions are collected independently of those keyed-record filters.
    The prerequisite scan reads transaction blocks to collect commit decisions
@@ -543,10 +543,10 @@ Recovery proceeds as follows:
    including its expired-root exception, before live-byte accounting.
 6. A second cross-worker pass walks each in-memory winner index once and
    charges every surviving root and referenced extent exactly once to its
-   physical block owner. A resumable stable cursor pauses at the same
-   process-wide byte target divided across workers, applies the per-owner
-   batches, and then continues at the next entry; it neither rescans storage
-   nor restarts an index scan. One external value's manifest remains an
+   physical block owner. A resumable stable cursor pauses at the worker's
+   share of the 64 MiB target, applies the per-owner batches, and continues
+   at the next entry without rescanning storage or restarting the index
+   scan. One external value's manifest remains an
    indivisible unit. The owner also verifies every live manifest against the
    recovered extent headers before the batch is released.
 7. Recovery reconstructs ready and cold-free allocator state, reclaims orphan

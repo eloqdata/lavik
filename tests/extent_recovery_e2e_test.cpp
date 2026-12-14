@@ -30,6 +30,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -84,6 +85,23 @@ class RespClient {
     return ReadLine();
   }
 
+  // Pipeline small SETs so filling several recovery batches does not require
+  // a network round trip per record. Check every acknowledgement.
+  void WriteShortKeys(unsigned count) {
+    operation_ = "short-key SET";
+    for (unsigned first = 0; first < count; first += 256) {
+      const unsigned end = std::min(first + 256, count);
+      std::string wire;
+      for (unsigned i = first; i < end; ++i)
+        AppendCommand(wire, {"SET", "k" + std::to_string(i), "v"});
+      SendAll(wire);
+      for (unsigned i = first; i < end; ++i) {
+        const auto reply = ReadLine();
+        if (reply != "+OK") Fail("key " + std::to_string(i) + ": " + reply);
+      }
+    }
+  }
+
   // Reads a bulk reply in full, returning only its length so multi-megabyte
   // values do not have to be held twice.
   std::int64_t CommandBulkLength(const std::vector<std::string_view>& args,
@@ -134,13 +152,19 @@ class RespClient {
     if (args.size() > 1) {
       operation_ += " key_bytes=" + std::to_string(args[1].size());
     }
-    std::string request = "*" + std::to_string(args.size()) + "\r\n";
+    std::string request;
+    AppendCommand(request, args);
+    SendAll(request);
+  }
+
+  static void AppendCommand(std::string& request,
+                            const std::vector<std::string_view>& args) {
+    request += "*" + std::to_string(args.size()) + "\r\n";
     for (std::string_view arg : args) {
       request += "$" + std::to_string(arg.size()) + "\r\n";
       request.append(arg);
       request += "\r\n";
     }
-    SendAll(request);
   }
 
   void SendAll(std::string_view bytes) {
@@ -447,6 +471,28 @@ int main(int argc, char** argv) {
     const std::string data_path = prefix + ".data";
     const std::string log_path = prefix + ".log";
     const std::uint16_t port = FindFreePort();
+    (void)::unlink(data_path.c_str());
+    (void)::unlink(log_path.c_str());
+
+    // The online index fits this budget. A cold scan that fills a routing
+    // vector by logical record size alone can exhaust it before DB0's first
+    // index allocation. The final overwrite must win across batch boundaries.
+    CreateDataFile(data_path, 256ULL * 1024 * 1024);
+    for (int boot = 0; boot < 2; ++boot) {
+      ServerProcess server(argv[1], port, data_path, log_path, 1,
+                           {"--max-memory=256M"});
+      RespClient client = ConnectReady(port);
+      if (boot == 0) {
+        client.WriteShortKeys(200000);
+        Expect(client.Command({"SET", "k0", "z"}), "+OK",
+               "overwrite first key");
+      }
+      Expect(client.Command({"DBSIZE"}), ":200000", "short-key count");
+      if (client.CommandBulkLength({"GET", "k0"}, 'z') != 1 ||
+          client.CommandBulkLength({"GET", "k199999"}, 'v') != 1)
+        Fail("short-key recovery lost a batch or selected a stale value");
+      server.Stop();
+    }
     (void)::unlink(data_path.c_str());
     (void)::unlink(log_path.c_str());
 
