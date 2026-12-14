@@ -361,7 +361,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
     WorkerStore& store, std::vector<RecoveryBatch>* batches,
     std::vector<std::uint64_t>* zero_blocks, RecoveryPass pass,
     RecoveryVector<RecoveryGroupBlock>& group_blocks,
-    absl::flat_hash_set<std::uint64_t>* prerequisite_decisions) {
+    RecoveryDecisions* prerequisite_decisions) {
   const bool prerequisite_pass = pass == RecoveryPass::kPrerequisites;
   const bool groups_only = pass == RecoveryPass::kGroups;
   assert(prerequisite_pass == (prerequisite_decisions != nullptr));
@@ -653,7 +653,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         }
         if (decisions_only) {
           if (record.kind_ == RecordKind::kTxCommit)
-            prerequisite_decisions->insert(record.txid_);
+            prerequisite_decisions->Record(record.txid_);
           record_offset += record.total_disk_bytes_;
           ++records;
           continue;
@@ -1115,8 +1115,7 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
       if (!applied.ok()) return applied;
       continue;
     }
-    if (recovered.txid_ != 0 &&
-        !recovery_committed_txids_.contains(recovered.txid_))
+    if (recovered.txid_ != 0 && !recovery_decisions_.Contains(recovered.txid_))
       continue;
     absl::Status applied = ApplyRecoveredRecord(store, recovered);
     if (!applied.ok()) return applied;
@@ -1150,10 +1149,9 @@ absl::Status StorageEngine::Impl::ApplyRecoveredGroup(
     WorkerStore& store, RecoveryRecord& recovered) {
   const auto& candidate = *recovered.auxiliary_group_;
   // The outer EXEC can commit after an inner grouped command aborts.
-  if ((candidate.txid_ &&
-       !recovery_committed_txids_.contains(candidate.txid_)) ||
+  if ((candidate.txid_ && !recovery_decisions_.Contains(candidate.txid_)) ||
       (candidate.batch_txid_ &&
-       !recovery_committed_txids_.contains(candidate.batch_txid_)))
+       !recovery_decisions_.Contains(candidate.batch_txid_)))
     return absl::OkStatus();
 
   const auto& indirect = recovered.indirect_key_;
@@ -1228,7 +1226,7 @@ absl::Status StorageEngine::Impl::ApplyRecoveredGroup(
   // parents from their children. LSN orders only copies of one revision.
   auto [it, inserted] = state.groups_.try_emplace(candidate.id_, recovered);
   if (inserted) return absl::OkStatus();
-  const auto previous = it->second.AuxiliaryGroup();
+  const auto previous = it->second.AdjudicatedGroup();
   if (candidate.sequence_ == previous.sequence_ &&
       (candidate.field_count_ != previous.field_count_ ||
        candidate.encoded_bytes_ != previous.encoded_bytes_ ||
@@ -1575,13 +1573,13 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     RecoveryVector<RecoveredGroupedRecord> candidates;
     candidates.reserve(records.size());
     for (const auto* physical : records) {
-      auto candidate = physical->AuxiliaryGroup();
+      auto candidate = physical->AdjudicatedGroup();
       candidate.record_token_ = candidates.size();
       candidates.push_back(candidate);
     }
     auto directory = HashGroupDirectory::Recover(
         std::get<GroupedHashRoot>(*root), location.mutation_sequence_,
-        candidates, recovery_committed_txids_);
+        candidates, {});
     if (!directory.ok()) {
       if (!discard_expired_graph(directory.status()))
         co_return directory.status();
@@ -1639,27 +1637,24 @@ StorageEngine::Impl::RecoverOrderedObject(
   candidates.reserve(std::min<std::size_t>(records.size(), root.group_count_));
   for (std::size_t token = 0; token < records.size(); ++token) {
     auto& physical = *records[token];
-    auto header = physical.AuxiliaryGroup();
+    auto header = physical.AdjudicatedGroup();
     if (!IsOrderedPageId(header.id_)) {
       header.record_token_ = token;
       member_candidates.push_back(header);
       continue;
     }
     const auto id = header.id_.prefix_;
-    RecoveredOrderedGroup candidate{
-        {
-            .incarnation_ = header.incarnation_,
-            .id_ = id,
-            .sequence_ = header.sequence_,
-            .lsn_ = header.lsn_,
-            .item_count_ = header.field_count_,
-            .encoded_bytes_ = header.encoded_bytes_,
-            // The standalone ordered codec reserves zero as an invalid token.
-            .record_token_ = token + 1,
-            .retired_ = header.retired_,
-        },
-        header.txid_,
-        header.batch_txid_};
+    RecoveredOrderedGroup candidate{{
+        .incarnation_ = header.incarnation_,
+        .id_ = id,
+        .sequence_ = header.sequence_,
+        .lsn_ = header.lsn_,
+        .item_count_ = header.field_count_,
+        .encoded_bytes_ = header.encoded_bytes_,
+        // The standalone ordered codec reserves zero as an invalid token.
+        .record_token_ = token + 1,
+        .retired_ = header.retired_,
+    }};
     if (physical.location_.external()) {
       const ExtentManifest& extents = physical.extents_;
       if (extents == nullptr) {
@@ -1712,13 +1707,13 @@ StorageEngine::Impl::RecoverOrderedObject(
   if (root.member_index_) {
     auto recovered = HashGroupDirectory::Recover(
         *root.member_index_, version.root_.mutation_sequence_,
-        member_candidates, recovery_committed_txids_);
+        member_candidates, {});
     if (!recovered.ok()) co_return recovered.status();
     members = std::move(*recovered);
   }
   auto directory = OrderedGroupDirectory::Recover(
-      root, revision, candidates, recovery_committed_txids_,
-      version.root_.mutation_sequence_, std::move(members));
+      root, revision, candidates, {}, version.root_.mutation_sequence_,
+      std::move(members));
   if (!directory.ok()) co_return directory.status();
   RecoveryVector<GroupedRecordLocation> locations;
   locations.reserve(candidates.size());
@@ -1762,7 +1757,7 @@ Task<absl::Status> StorageEngine::Impl::ValidateRecoveredGroup(
        record.location_.value_type() == ValueType::kList ||
        record.location_.value_type() == ValueType::kSortedSet ||
        record.location_.value_type() == ValueType::kStream) &&
-      IsOrderedPageId(record.AuxiliaryGroup().id_))
+      IsOrderedPageId(record.AdjudicatedGroup().id_))
     co_return absl::OkStatus();
   const ExtentManifest& extents = record.extents_;
   if (extents == nullptr) {
@@ -1785,7 +1780,7 @@ Task<absl::Status> StorageEngine::Impl::ValidateRecoveredGroup(
   if (!prefix.ok()) co_return prefix.status();
   auto decoded = DecodeHashGroupMetadata(*prefix, encoded_bytes);
   if (!decoded.ok()) co_return decoded.status();
-  const auto expected = record.AuxiliaryGroup();
+  const auto expected = record.AdjudicatedGroup();
   if (decoded->incarnation_ != expected.incarnation_ ||
       decoded->id_ != expected.id_ ||
       decoded->field_count_ != expected.field_count_ ||

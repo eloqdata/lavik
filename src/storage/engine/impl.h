@@ -41,7 +41,6 @@
 #include <deque>
 #include <limits>
 #include <map>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
@@ -78,6 +77,7 @@
 #include "lavik/storage/scan_hash_map.h"
 #include "lavik/tx/tx_shard.h"
 #include "recovery_allocator.h"
+#include "recovery_decisions.h"
 #include "spdlog/spdlog.h"
 
 namespace lavik::storage {
@@ -603,13 +603,14 @@ struct RecoveryAuxiliaryRecord {
   bool retired_ = false;
   bool grouped_reachable_ = false;
 
-  RecoveredGroupedRecord AuxiliaryGroup() const noexcept {
+  // ApplyRecoveredGroup already verified both decisions before retaining
+  // this winner. Directory construction sees adjudicated records, while the
+  // physical tags above still travel to the block owner for cleaner accounting.
+  RecoveredGroupedRecord AdjudicatedGroup() const noexcept {
     return {.incarnation_ = incarnation_,
             .id_ = {.prefix_ = prefix_, .bits_ = prefix_bits_},
             .sequence_ = location_.mutation_sequence_,
             .lsn_ = lsn_,
-            .txid_ = txid_,
-            .batch_txid_ = batch_txid_,
             .field_count_ = location_.logical_size_,
             .encoded_bytes_ = encoded_bytes_,
             .retired_ = retired_};
@@ -4395,7 +4396,7 @@ class StorageEngine::Impl {
       WorkerStore& store, std::vector<RecoveryBatch>* batches,
       std::vector<std::uint64_t>* zero_blocks, RecoveryPass pass,
       RecoveryVector<RecoveryGroupBlock>& group_blocks,
-      absl::flat_hash_set<std::uint64_t>* prerequisite_decisions = nullptr);
+      RecoveryDecisions* prerequisite_decisions = nullptr);
   Task<absl::Status> ApplyRecoveryBatches(WorkerStore& store,
                                           std::vector<RecoveryBatch>* batches);
   Task<absl::Status> ApplyRecoveryLiveReferenceBatches(
@@ -5557,10 +5558,10 @@ class StorageEngine::Impl {
   std::atomic<std::uint64_t> tx_commit_retries_{0};
   std::atomic<bool> tx_commit_failed_{false};
   std::atomic<bool> shutdown_started_{false};
-  // Each scan worker merges its decisions before the prerequisite barrier.
-  // The data scan and grouped reconstruction share the resulting immutable set.
-  std::mutex recovery_committed_mutex_;
-  absl::flat_hash_set<std::uint64_t> recovery_committed_txids_;
+  // Each scanner owns one slot until the prerequisite barrier. Worker 0
+  // merges them before the identity barrier publishes the read-only index.
+  std::vector<RecoveryDecisions> scanner_decisions_;
+  RecoveryDecisions recovery_decisions_;
   std::atomic<std::uint64_t> recovery_scanned_allocated_{0};
   // Blocks the loaded scan bitmaps mark as allocated, summed over all devices
   // in Prepare. This is the recovery scan's real workload.

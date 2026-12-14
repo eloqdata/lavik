@@ -1137,6 +1137,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   metadata_barrier_ = std::make_unique<CoroutineBarrier>(worker_count);
   checkpoint_retired_barrier_ =
       std::make_unique<CoroutineBarrier>(worker_count);
+  scanner_decisions_.resize(worker_count);
   indirect_key_recovery_barrier_ =
       std::make_unique<CoroutineBarrier>(worker_count);
   indirect_key_identity_barrier_ =
@@ -1714,27 +1715,25 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
 
   RecoveryVector<RecoveryGroupBlock> group_blocks;
-  absl::flat_hash_set<std::uint64_t> committed_txids;
   // Publish UUIDs, extent owners and all durable commit decisions before
   // any worker routes data records. A decision may live on another device.
-  status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks,
-                                       RecoveryPass::kPrerequisites,
-                                       group_blocks, &committed_txids);
+  status = co_await ScanAssignedBlocks(
+      store, &batches, &zero_blocks, RecoveryPass::kPrerequisites, group_blocks,
+      &scanner_decisions_[worker.id()]);
   if (status.ok()) status = co_await ApplyRecoveryBatches(store, &batches);
   if (!status.ok()) {
     Fail(status);
     co_return status;
   }
-  if (!committed_txids.empty()) {
-    std::lock_guard<std::mutex> lock(recovery_committed_mutex_);
-    recovery_committed_txids_.merge(committed_txids);
-  }
-  // merge leaves the source allocation (and duplicate decisions) behind.
-  // Only the global set is consulted after the scan barrier.
-  absl::flat_hash_set<std::uint64_t>{}.swap(committed_txids);
-
   status = co_await indirect_key_recovery_barrier_->Wait(worker);
   if (!status.ok()) co_return status;
+  // No scanner can still be appending. UUID resolution needs no decisions,
+  // and the identity barrier below keeps root readers out until publication.
+  if (worker.id() == 0) {
+    for (auto& decisions : scanner_decisions_)
+      recovery_decisions_.Merge(std::move(decisions));
+    std::vector<RecoveryDecisions>().swap(scanner_decisions_);
+  }
   // Every physical key and extent can now be read through its final owner.
   // Resolve exact identities before remote scans can submit a winner merge.
   status = co_await ResolveRecoveryKeyIdentities(store);
@@ -1831,6 +1830,9 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
   status = co_await recovery_groups_barrier_->Wait(worker);
   if (!status.ok()) co_return status;
+  // All root and child deliveries have drained. Graph reconstruction uses
+  // only adjudicated winners, so its allocations need not overlap the index.
+  if (worker.id() == 0) recovery_decisions_ = RecoveryDecisions{};
   store.recovery_key_aliases_.clear();
   store.recovery_key_aliases_.rehash(0);
   std::vector<RecoveryExpiredTombstone> detached_tombstones;
@@ -2161,11 +2163,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     [[maybe_unused]] const auto old =
         state.pins_.fetch_sub(1, std::memory_order_release);
     assert(old == 1);
-  }
-  // Every worker has finished transaction adjudication and grouped recovery.
-  // The shared decisions have no runtime readers; only worker 0 destroys them.
-  if (worker.id() == 0) {
-    absl::flat_hash_set<std::uint64_t>{}.swap(recovery_committed_txids_);
   }
   // Every worker's live-reference pass has run, so no manifest still needs
   // to be matched against a recovered extent header.
