@@ -267,6 +267,27 @@ void StorageEngine::Impl::ReportRecoveryProgress(std::uint64_t records,
       scanned_records, block_rate, record_rate / 1000000.0, eta_seconds);
 }
 
+namespace {
+
+// One scanner owns the allocations for every destination until the batches
+// drain. Spend at most a tenth of the remaining share on routing so lazy
+// database indexes and winner maps can grow while the batch is still live.
+// Recompute after each drain. Cross-worker deliveries can change the balance
+// in between, so index admission and batch-end checks remain authoritative.
+std::size_t ScanBatchTarget(unsigned workers, unsigned worker_id) {
+  const auto ceiling = RecoveryWorkerBatchTargetBytes(workers);
+  const auto stats = GetWorkerMemoryStats(worker_id);
+  if (stats.retained_limit_bytes_ == 0) return ceiling;
+  auto available = stats.retained_limit_bytes_;
+  for (const auto used : {stats.retained_bytes_, stats.admission_pending_bytes_,
+                          stats.fullsync_reserved_bytes_}) {
+    available -= std::min(available, used);
+  }
+  return std::min<std::uint64_t>(ceiling, available / 10);
+}
+
+}  // namespace
+
 Task<absl::Status> StorageEngine::Impl::ApplyRecoveryBatches(
     WorkerStore& store, std::vector<RecoveryBatch>* batches) {
   for (unsigned target = 0; target < worker_count_; ++target) {
@@ -307,13 +328,34 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       store.buffers_.maintenance_read_buffer(MaintenanceReadKind::kDefrag);
   FixedBuffer header_buffer = recovery;
   header_buffer.size_ = kBlockHeaderBytes;
-  // Merge recovered entries incrementally. The byte target is divided across
-  // scan workers, so adding recovery concurrency cannot multiply temporary
-  // routing memory without bound. One maximum-size key may overshoot its
-  // worker target, but it is flushed before another record is retained.
-  const std::size_t batch_target_bytes =
-      RecoveryWorkerBatchTargetBytes(worker_count_);
+  std::size_t batch_target_bytes = 0;
   std::size_t buffered_bytes = 0;
+  // Check growth before moving the item. During reserve both allocations
+  // coexist, and even unused slots count against the scanner's memory share.
+  // Always allow one indivisible item in an empty batch to guarantee progress.
+  auto try_append = [&]<typename T>(RecoveryVector<T>& items, T& item,
+                                    std::size_t payload_bytes = 0) {
+    if (buffered_bytes == 0) {
+      batch_target_bytes = ScanBatchTarget(worker_count_, store.worker_->id());
+    }
+    const bool grow = items.size() == items.capacity();
+    const auto next = std::max<std::size_t>(1, items.capacity() * 2);
+    const auto allocation =
+        grow ? AllocatorUsableSizeForRequest(next * sizeof(T)) : 0;
+    if (buffered_bytes != 0 &&
+        (buffered_bytes + payload_bytes > batch_target_bytes ||
+         allocation > batch_target_bytes - buffered_bytes - payload_bytes)) {
+      return false;
+    }
+    if (grow) {
+      if (items.capacity() != 0) buffered_bytes -= mi_usable_size(items.data());
+      items.reserve(next);
+      buffered_bytes += mi_usable_size(items.data());
+    }
+    buffered_bytes += payload_bytes;
+    items.push_back(std::move(item));
+    return true;
+  };
   std::vector<bool> cleared_header_files(store.files_.size(), false);
 
   // Preserve the global striped ownership of physical blocks, but visit one
@@ -471,42 +513,29 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       if (!decisions_only && prerequisite_pass != key_or_extent) continue;
       const std::uint16_t block_owner = RecoveredBlockOwner(block, block_id);
       if (!decisions_only) {
-        batches->at(block_owner)
-            .blocks_.push_back(RecoveryBlock{ActiveBlock{
-                .block_id_ = block_id,
-                .writer_id_ = block.writer_id_,
-                .layout_worker_count_ = block.layout_worker_count_,
-                .allocation_epoch_ = block.allocation_epoch_,
-                .committed_bytes_ = block.committed_bytes_,
-                .record_count_ = block.record_count_,
-                .max_lsn_ = block.max_lsn_,
-                .kind_ = block.kind_,
-                .extent_index_ = block.extent_index_,
-                .extent_payload_checksum_ = block.extent_payload_checksum_,
-            }});
-        buffered_bytes += sizeof(RecoveryBlock);
-      }
-
-      if (block.kind_ == BlockKind::kPayloadExtent) {
-        ReportRecoveryProgress(0, /*allocated=*/true);
-        if (buffered_bytes >= batch_target_bytes) {
-          absl::Status applied = co_await ApplyRecoveryBatches(store, batches);
-          if (!applied.ok()) {
-            co_return applied;
-          }
-          buffered_bytes = 0;
-        }
-        continue;
-      }
-
-      if (block.kind_ == BlockKind::kRecords &&
-          checkpoint_active_.load(std::memory_order_acquire)) {
-        if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
-        if (buffered_bytes >= batch_target_bytes) {
-          absl::Status applied = co_await ApplyRecoveryBatches(store, batches);
+        RecoveryBlock recovered{ActiveBlock{
+            .block_id_ = block_id,
+            .writer_id_ = block.writer_id_,
+            .layout_worker_count_ = block.layout_worker_count_,
+            .allocation_epoch_ = block.allocation_epoch_,
+            .committed_bytes_ = block.committed_bytes_,
+            .record_count_ = block.record_count_,
+            .max_lsn_ = block.max_lsn_,
+            .kind_ = block.kind_,
+            .extent_index_ = block.extent_index_,
+            .extent_payload_checksum_ = block.extent_payload_checksum_,
+        }};
+        while (!try_append(batches->at(block_owner).blocks_, recovered)) {
+          auto applied = co_await ApplyRecoveryBatches(store, batches);
           if (!applied.ok()) co_return applied;
           buffered_bytes = 0;
         }
+      }
+
+      if (block.kind_ == BlockKind::kPayloadExtent ||
+          (block.kind_ == BlockKind::kRecords &&
+           checkpoint_active_.load(std::memory_order_acquire))) {
+        ReportRecoveryProgress(0, /*allocated=*/true);
         continue;
       }
 
@@ -580,23 +609,19 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           // epoch filters below — the transaction it commits may span
           // databases and partitions whose epochs are unrelated to this
           // record's own header fields.
-          batches->at(block_owner)
-              .commit_records_.push_back(RecoveryBatch::CommitRecord{
-                  .block_id_ = block_id,
-                  .txid_ = record.txid_,
-                  .bytes_ = record.total_disk_bytes_,
-              });
-          buffered_bytes += sizeof(RecoveryBatch::CommitRecord);
-          record_offset += record.total_disk_bytes_;
-          ++records;
-          if (buffered_bytes >= batch_target_bytes) {
-            absl::Status applied =
-                co_await ApplyRecoveryBatches(store, batches);
-            if (!applied.ok()) {
-              co_return applied;
-            }
+          RecoveryBatch::CommitRecord commit{
+              .block_id_ = block_id,
+              .txid_ = record.txid_,
+              .bytes_ = record.total_disk_bytes_,
+          };
+          while (
+              !try_append(batches->at(block_owner).commit_records_, commit)) {
+            auto applied = co_await ApplyRecoveryBatches(store, batches);
+            if (!applied.ok()) co_return applied;
             buffered_bytes = 0;
           }
+          record_offset += record.total_disk_bytes_;
+          ++records;
           continue;
         }
         const std::byte* payload =
@@ -925,21 +950,19 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
             .auxiliary_group_ = auxiliary_group,
             .ordered_group_ = ordered_group,
             .grouped_root_ = grouped_root};
-        buffered_bytes += sizeof(RecoveryRecord) + recovered.key_.capacity();
+        std::size_t payload_bytes = recovered.key_.capacity();
         if (recovered.extents_ != nullptr) {
-          buffered_bytes += recovered.extents_->capacity() * sizeof(ExtentRef);
+          payload_bytes += recovered.extents_->capacity() * sizeof(ExtentRef);
         }
         const unsigned key_owner = partition_id % worker_count_;
-        batches->at(key_owner).records_.push_back(std::move(recovered));
-        record_offset += record.total_disk_bytes_;
-        ++records;
-        if (buffered_bytes >= batch_target_bytes) {
-          absl::Status applied = co_await ApplyRecoveryBatches(store, batches);
-          if (!applied.ok()) {
-            co_return applied;
-          }
+        while (!try_append(batches->at(key_owner).records_, recovered,
+                           payload_bytes)) {
+          auto applied = co_await ApplyRecoveryBatches(store, batches);
+          if (!applied.ok()) co_return applied;
           buffered_bytes = 0;
         }
+        record_offset += record.total_disk_bytes_;
+        ++records;
       }
       if (record_offset != block.committed_bytes_ ||
           records != block.record_count_) {
@@ -948,13 +971,6 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
             "block committed boundary does not match records");
       }
       if (!decisions_only) ReportRecoveryProgress(records, /*allocated=*/true);
-      if (buffered_bytes >= batch_target_bytes) {
-        absl::Status applied = co_await ApplyRecoveryBatches(store, batches);
-        if (!applied.ok()) {
-          co_return applied;
-        }
-        buffered_bytes = 0;
-      }
     }
     if (!scanned_block) break;
   }
