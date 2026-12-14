@@ -427,6 +427,21 @@ TEST_F(EmbeddedDBTest, PerCallDatabase) {
 }
 
 #if LAVIK_FAULTS_ENABLED
+TEST_F(EmbeddedDBTest, CancelledDeliveryDoesNotPoisonNextCommand) {
+  struct ResetFault {
+    ~ResetFault() { unsetenv("LAVIK_EMBEDDED_DROP_REPLY"); }
+  } reset;
+  ASSERT_EQ(setenv("LAVIK_EMBEDDED_DROP_REPLY", "INCR", 1), 0);
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  EXPECT_TRUE(
+      absl::IsUnavailable((*db)->Execute({"INCR", "counter"}).status()));
+  auto next = (*db)->Execute({"INCRBY", "counter", "7"});
+  ASSERT_TRUE(next.ok()) << next.status();
+  ASSERT_TRUE(next->IsInteger());
+  EXPECT_EQ(next->AsInteger(), 7);
+}
+
 TEST_F(EmbeddedDBTest, ReplyAllocationFailureAfterWrite) {
   struct ResetFault {
     ~ResetFault() { unsetenv("LAVIK_EMBEDDED_REPLY_OOM"); }
@@ -441,6 +456,27 @@ TEST_F(EmbeddedDBTest, ReplyAllocationFailureAfterWrite) {
   EXPECT_EQ(std::get<std::string>(value->value), "1");
 }
 #endif
+
+TEST_F(EmbeddedDBTest, ConcurrentCallersReuseReplySlots) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  std::array<std::thread, 8> callers;
+  std::latch start(callers.size());
+  for (unsigned i = 0; i < callers.size(); ++i) {
+    callers[i] = std::thread([&, i] {
+      start.arrive_and_wait();
+      const auto key = std::to_string(i);
+      for (int n = 1; n <= 256; ++n) {
+        auto result = (*db)->Execute({"INCR", key});
+        ASSERT_TRUE(result.ok()) << result.status();
+        ASSERT_TRUE(result->IsInteger());
+        EXPECT_EQ(result->AsInteger(), n);
+      }
+    });
+  }
+  for (auto& caller : callers) caller.join();
+  EXPECT_TRUE((*db)->Close().ok());
+}
 
 TEST_F(EmbeddedDBTest, CloseRacesFirstUseOnNewThreads) {
   auto db = DB::Open(options_);

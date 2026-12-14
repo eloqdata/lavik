@@ -17,9 +17,11 @@
 #include "lavik/db.h"
 
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <mimalloc.h>
 #include <poll.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -31,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "../redis/data_worker_startup.h"
@@ -58,13 +61,86 @@ absl::Status BadReply() {
   return absl::InternalError("malformed embedded command reply");
 }
 
-Task<absl::Status> RunCommand(
-    CommandArgsHandle args, std::uint8_t db_id, DBReply& out,
-    std::shared_ptr<std::promise<absl::Status>> done) {
+bool WorkersExited(const bycorf::Server& server) {
+  pollfd fd{server.completion_fd(), POLLIN, 0};
+  return poll(&fd, 1, 0) > 0;
+}
+
+// Each registered caller admits only one command at a time under its gate.
+// Keep the wait word alive through the wake syscall, even if the caller has
+// already observed the result and exited. A late wake is harmless because
+// the waiter always rechecks the word.
+class ReplySlot {
+ public:
+  void Publish(absl::Status status) noexcept {
+    result = std::move(status);
+    Signal(kComplete);
+  }
+
+  // A discarded frame can be unwinding an allocation failure. Leave status
+  // construction to the calling thread.
+  void Cancel() noexcept { Signal(kCancelled); }
+
+  absl::Status Wait(const bycorf::Server& server) {
+    std::atomic_ref flag(ready);
+    // As with startup, periodically check for workers that exited without
+    // consuming the notification. A timeout alone never ends the borrow.
+    constexpr timespec timeout{0, 100'000'000};
+    while (!flag.load(std::memory_order_acquire)) {
+      if (syscall(SYS_futex, &ready, FUTEX_WAIT_PRIVATE, kPending, &timeout,
+                  nullptr, 0) == 0 ||
+          errno == EAGAIN)
+        continue;
+      // Never return a live worker's borrowed output on a wait error.
+      if (errno != ETIMEDOUT && errno != EINTR)
+        std::this_thread::sleep_for(1ms);
+      if (WorkersExited(server) && !flag.load(std::memory_order_acquire))
+        return absl::UnavailableError("data workers stopped");
+    }
+    const auto outcome = flag.load(std::memory_order_relaxed);
+    flag.store(kPending, std::memory_order_relaxed);
+    if (outcome == kCancelled)
+      return absl::UnavailableError("data worker cancelled the request");
+    return std::move(result);
+  }
+
+ private:
+  enum : std::uint32_t { kPending, kComplete, kCancelled };
+
+  void Signal(std::uint32_t outcome) noexcept {
+    // The release pairs with Wait's acquire for both result and DBReply.
+    // FUTEX_WAIT checks kPending atomically with going to sleep.
+    std::atomic_ref(ready).store(outcome, std::memory_order_release);
+    syscall(SYS_futex, &ready, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  }
+
+  static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
+  alignas(std::atomic_ref<std::uint32_t>::required_alignment)
+      std::uint32_t ready = kPending;
+  absl::Status result;
+};
+
+// If a queued callback or detached frame is discarded during shutdown,
+// the last producer releases the waiter just like a broken promise.
+struct Delivery {
+  explicit Delivery(std::shared_ptr<ReplySlot> target)
+      : slot(std::move(target)) {}
+  ~Delivery() {
+    if (slot) slot->Cancel();
+  }
+  void Finish(absl::Status status) noexcept {
+    auto target = std::move(slot);
+    target->Publish(std::move(status));
+  }
+  std::shared_ptr<ReplySlot> slot;
+};
+
+Task<absl::Status> RunCommand(CommandArgsHandle args, std::uint8_t db_id,
+                              DBReply& out, std::shared_ptr<Delivery> done) {
   // The command outcome belongs to the application. The detached task
   // completes successfully once it has delivered that outcome.
   auto finish = [&](absl::Status result) {
-    done->set_value(std::move(result));
+    done->Finish(std::move(result));
     return absl::OkStatus();
   };
   try {
@@ -74,6 +150,9 @@ Task<absl::Status> RunCommand(
         (request->spec_->flags_ & (kCmdMayBlock | kCmdRequiresServer)))
       co_return finish(
           absl::UnimplementedError("command unavailable in embedded mode"));
+    LAVIK_FAULT_INJECT(if (LAVIK_FAULT_MATCHES(
+                               "LAVIK_EMBEDDED_DROP_REPLY",
+                               request->args_[0])) co_return absl::OkStatus(););
     EmbeddedCommandContext connection(db_id, out);
     auto reply = co_await DispatchCommand(connection, *request);
     LAVIK_FAULT_INJECT(
@@ -116,11 +195,6 @@ Task<absl::Status> RunCommand(
   }
 }
 
-bool WorkersExited(const bycorf::Server& server) {
-  pollfd fd{server.completion_fd(), POLLIN, 0};
-  return poll(&fd, 1, 0) > 0;
-}
-
 template <class T>
 T Await(const bycorf::Server& server, std::future<T>& result) {
   // A failed backend may stop a worker before it runs an accepted callback.
@@ -139,25 +213,29 @@ T Await(const bycorf::Server& server, std::future<T>& result) {
   }
 }
 
-template <class T, class Fn>
-T Submit(const bycorf::Server& server, bycorf::ForeignExecutor executor,
-         Fn fn) {
-  auto done = std::make_shared<std::promise<T>>();
-  auto future = done->get_future();
-  bool accepted = executor.Notify(
-      [done = std::move(done), fn = std::move(fn)]() mutable noexcept {
+template <class Fn>
+absl::Status Submit(const bycorf::Server& server,
+                    bycorf::ForeignExecutor executor,
+                    const std::shared_ptr<ReplySlot>& slot, Fn fn) {
+  auto done = std::make_shared<Delivery>(slot);
+  bool accepted =
+      executor.Notify([done, fn = std::move(fn)]() mutable noexcept {
         try {
           bycorf::ThisWorker().self_->Spawn(fn(done));
         } catch (const std::bad_alloc&) {
-          // Spawn can fail after taking ownership of the frame. Keep the
-          // producer alive here so the application thread still wakes.
-          done->set_value(
-              T(absl::Status(absl::StatusCode::kResourceExhausted, "")));
+          // Spawn can fail after taking ownership of the frame.
+          done->Finish(absl::Status(absl::StatusCode::kResourceExhausted, ""));
         }
       });
-  if (!accepted)
-    return T(absl::UnavailableError("data worker rejected submission"));
-  return Await(server, future);
+  if (!accepted) {
+    // No waiter will consume a cancellation for rejected work.
+    done->slot.reset();
+    return absl::UnavailableError("data worker rejected submission");
+  }
+  // Only producers may retain Delivery while the caller waits. Dropping the
+  // last producer without Finish must wake this thread.
+  done.reset();
+  return slot->Wait(server);
 }
 
 class EmbeddedService final : public bycorf::Service {
@@ -264,6 +342,7 @@ struct DB::Impl {
   // adjacent callers' lock words on separate cache lines.
   struct alignas(64) Caller {
     std::mutex gate;
+    std::shared_ptr<ReplySlot> slot = std::make_shared<ReplySlot>();
   };
 
   // A thread can outlive a DB and its address can be reused after reopening.
@@ -342,12 +421,12 @@ absl::Status DB::Impl::Execute(std::span<const Arg> args, int db_id,
   const auto owner = spec && spec->first_key_ && spec->first_key_ < args.size()
                          ? active.storage.OwnerForKey(args[spec->first_key_])
                          : 0;
-  return Submit<absl::Status>(
-      service.server, service.executors[owner],
-      [args = CommandArgsHandle(args.begin(), args.end()), &out,
-       db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
-        return RunCommand(std::move(args), db_id, out, std::move(done));
-      });
+  return Submit(service.server, service.executors[owner], caller->slot,
+                [args = CommandArgsHandle(args.begin(), args.end()), &out,
+                 db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
+                  return RunCommand(std::move(args), db_id, out,
+                                    std::move(done));
+                });
 }
 
 absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
