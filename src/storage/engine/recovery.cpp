@@ -697,8 +697,6 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
             .record_count_ = block.record_count_,
             .max_lsn_ = block.max_lsn_,
             .kind_ = block.kind_,
-            .extent_index_ = block.extent_index_,
-            .extent_payload_checksum_ = block.extent_payload_checksum_,
         }};
         while (!try_append(batches->at(block_owner).blocks_, recovered)) {
           auto applied = co_await ApplyRecoveryBatches(store, batches);
@@ -1218,13 +1216,6 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
                            });
       NoteTxBlockSealedLocal(store, block.block_id_);
     }
-    if (block.kind_ == BlockKind::kPayloadExtent) {
-      store.recovered_extents_[block.block_id_] = ExtentIdentity{
-          .extent_index_ = block.extent_index_,
-          .payload_checksum_ = block.extent_payload_checksum_,
-      };
-    }
-
     // Recovered blocks have no staging buffer. Keep partial blocks sealed;
     // appending to one would otherwise dereference an absent in-memory copy.
   }

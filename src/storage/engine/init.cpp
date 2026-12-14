@@ -1192,6 +1192,32 @@ Task<absl::Status> StorageEngine::Impl::ApplyRecoveryLiveReferenceBatches(
           store, std::span(tagged, references.end()));
       if (!resolved.ok()) co_return resolved;
     }
+    // Every extent was routed through BlockOwner, and the accounting
+    // barrier prevents reuse. Validate only referenced headers, sharing a
+    // single aligned read across all references to a block in this batch.
+    const auto extents =
+        std::partition(references.begin(), tagged,
+                       [](const auto& ref) { return !ref.extent_; });
+    std::sort(extents, tagged, [](const auto& a, const auto& b) {
+      return a.block_id_ < b.block_id_;
+    });
+    BlockHeader header{};
+    for (auto it = extents; it != tagged; ++it) {
+      if (it == extents || it->block_id_ != (it - 1)->block_id_) {
+        auto read = co_await ReadRecoveryHeaders(store, it->block_id_, 0,
+                                                 kBlockHeaderBytes);
+        if (!read.ok()) co_return read.status();
+        if (!DecodeBlockHeaderPages(read->first<kBlockHeaderBytes>(), &header))
+          co_return absl::DataLossError("invalid live extent header");
+      }
+      if (header.kind_ != BlockKind::kPayloadExtent ||
+          header.allocation_epoch_ != it->allocation_epoch_ ||
+          header.extent_payload_bytes_ != it->extent_payload_bytes_ ||
+          header.extent_index_ != it->extent_index_ ||
+          header.extent_payload_checksum_ != it->extent_payload_checksum_)
+        co_return absl::DataLossError(
+            "live extent header does not match manifest");
+    }
     auto apply_live = [this, owner,
                        references = std::move(references)]() mutable {
       WorkerStore& owner_store = *stores_[owner];
@@ -1203,16 +1229,10 @@ Task<absl::Status> StorageEngine::Impl::ApplyRecoveryLiveReferenceBatches(
                               "recovery live reference has no owning block");
         }
         if (reference.extent_) {
-          const auto found =
-              owner_store.recovered_extents_.find(reference.block_id_);
           if (state->kind_ != BlockKind::kPayloadExtent ||
               reference.extent_payload_bytes_ == 0 ||
               state->committed_bytes_ !=
-                  kBlockHeaderBytes + reference.extent_payload_bytes_ ||
-              found == owner_store.recovered_extents_.end() ||
-              found->second.extent_index_ != reference.extent_index_ ||
-              found->second.payload_checksum_ !=
-                  reference.extent_payload_checksum_) {
+                  kBlockHeaderBytes + reference.extent_payload_bytes_) {
             return absl::Status(absl::StatusCode::kInternal,
                                 "live extent header does not match manifest");
           }
@@ -2179,11 +2199,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
         state.pins_.fetch_sub(1, std::memory_order_release);
     assert(old == 1);
   }
-  // Every worker's live-reference pass has run, so no manifest still needs
-  // to be matched against a recovered extent header.
-  store.recovered_extents_.clear();
-  store.recovered_extents_.rehash(0);
-
   std::vector<std::vector<std::uint64_t>> free_by_device(devices_.size());
   for (std::uint64_t block_id : zero_blocks) {
     const std::size_t device_index = DeviceIndexForBlock(block_id);
