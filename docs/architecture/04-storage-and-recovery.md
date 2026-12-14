@@ -536,15 +536,20 @@ Recovery proceeds as follows:
    Commit decisions are collected independently of those keyed-record filters.
    The prerequisite scan reads transaction blocks to collect commit decisions
    alongside indirect keys and extent identities. After all workers publish
-   these decisions, the data scan rereads the transaction blocks and merges
-   committed tagged winners within the same bounded batches as ordinary keys.
-5. Each key owner chooses the highest mutation sequence. Equal sequences are
-   physical relocation copies of one logical version, so the higher physical
-   LSN wins. Recovery also rebuilds whether the winner shields an older,
-   potentially live value. Grouped winners then undergo
+   these decisions, the root scan merges committed tagged records in the
+   same bounded batches as ordinary keys. Each scanner marks blocks containing
+   grouped children. Each physical UUID dependency is registered once,
+   in the pass that consumes its record.
+5. Each key owner chooses the highest mutation sequence. For grouped roots
+   with the same sequence, the higher local revision wins. Physical LSN
+   breaks ties between copies of one logical version. Recovery also rebuilds
+   whether the winner shields an older, potentially live value. Once all
+   roots are final, scanners reread only the marked blocks. Key owners keep
+   one eligible version per group identity across batches. A barrier drains
+   those deliveries before UUID aliases are released and workers perform
    [graph reconstruction](09-grouped-collections.md#recovery-reclamation-and-snapshots),
    including its expired-root exception, before live-byte accounting.
-6. A second cross-worker pass walks each in-memory winner index once and
+6. A cross-worker accounting pass walks each in-memory winner index once and
    charges every surviving root and referenced extent exactly once to its
    physical block owner. A resumable stable cursor pauses at the worker's
    share of the 64 MiB target, applies the per-owner batches, and continues

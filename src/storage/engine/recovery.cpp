@@ -359,9 +359,13 @@ Task<absl::Status> StorageEngine::Impl::ResolveRecoveryKeyIdentities(
 
 Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
     WorkerStore& store, std::vector<RecoveryBatch>* batches,
-    std::vector<std::uint64_t>* zero_blocks,
+    std::vector<std::uint64_t>* zero_blocks, RecoveryPass pass,
+    RecoveryVector<RecoveryGroupBlock>& group_blocks,
     absl::flat_hash_set<std::uint64_t>* prerequisite_decisions) {
-  const bool prerequisite_pass = prerequisite_decisions != nullptr;
+  const bool prerequisite_pass = pass == RecoveryPass::kPrerequisites;
+  const bool groups_only = pass == RecoveryPass::kGroups;
+  assert(prerequisite_pass == (prerequisite_decisions != nullptr));
+  std::size_t next_group_block = 0;
   // Startup drains checkpoint prefetch before this phase. All scan/grouped
   // recovery passes finish before maintenance can use these images; nested
   // extent validation borrows the separate Tomb Raider workspace.
@@ -445,37 +449,49 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       const std::uint32_t local_block =
           static_cast<std::uint32_t>(device.data_block_begin_ + device_offset);
       const std::uint64_t block_id = MakeBlockId(device.id_, local_block);
+      // The stripe order is stable across passes. A scanner only revisits
+      // its own marked blocks, preserving device affinity and read order.
+      if (groups_only) {
+        if (next_group_block == group_blocks.size()) co_return absl::OkStatus();
+        if (group_blocks[next_group_block].block_id_ != block_id) continue;
+      }
       const DeviceAllocator& allocator = *device_allocators_[device_index];
       const std::size_t bitmap_byte = local_block / 8;
       const unsigned bitmap_bit = local_block % 8;
       if ((std::to_integer<unsigned>(allocator.scan_bitmap_[bitmap_byte]) &
            (1U << bitmap_bit)) == 0) {
+        if (groups_only)
+          co_return absl::DataLossError("group block lost its allocation");
         if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/false);
         continue;
       }
       const std::uint32_t file_id = device.file_index_;
       const std::uint64_t block_offset =
           static_cast<std::uint64_t>(local_block) * kStorageBlockBytes;
+      const auto image = groups_only ? recovery : header_buffer;
       auto read = co_await ReadStorageBuffer(
-          *store.worker_, store.files_[file_id], header_buffer,
-          store.buffers_.workspace_registered(header_buffer), block_offset);
+          *store.worker_, store.files_[file_id], image,
+          store.buffers_.workspace_registered(image), block_offset);
       if (!read.ok()) {
         co_return read.status();
       }
-      if (*read != kBlockHeaderBytes) {
+      if (*read != image.size_) {
         co_return absl::Status(absl::StatusCode::kInternal,
                                "short read while scanning block header");
       }
       std::span<const std::byte, kBlockHeaderBytes> block_bytes(
           header_buffer.data_, kBlockHeaderBytes);
-      if (IsZero(block_bytes)) {
-        if (!prerequisite_pass) zero_blocks->push_back(block_id);
-        if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
-        continue;
-      }
-
       BlockHeader block{};
-      if (!DecodeBlockHeaderPages(block_bytes, &block)) {
+      if (groups_only) {
+        const auto& expected = group_blocks[next_group_block++];
+        if (!DecodeBlockHeaderPages(block_bytes, &block) ||
+            block.allocation_epoch_ != expected.allocation_epoch_ ||
+            block.committed_bytes_ != expected.committed_bytes_ ||
+            (block.kind_ != BlockKind::kRecords &&
+             block.kind_ != BlockKind::kTransaction))
+          co_return absl::DataLossError("group block changed during recovery");
+      } else if (IsZero(block_bytes) ||
+                 !DecodeBlockHeaderPages(block_bytes, &block)) {
         // Activation can precede the first flush. A slot with no valid header
         // is reusable.
         if (!prerequisite_pass) zero_blocks->push_back(block_id);
@@ -497,8 +513,8 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       if (block.kind_ == BlockKind::kRedisExportBacklog) {
         // Redis export history has no recovery identity. A restarted source
         // must start a new FULLRESYNC, so no command in this block is replayed.
-        // Recovery scans every allocated block twice: release and count this
-        // runtime-only block only in the final pass.
+        // Both initial passes see this header. Release and count this
+        // runtime-only block only during the root pass.
         if (!prerequisite_pass) zero_blocks->push_back(block_id);
         if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
         continue;
@@ -546,16 +562,14 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
 
       const bool key_or_extent = block.kind_ == BlockKind::kIndirectKeys ||
                                  block.kind_ == BlockKind::kPayloadExtent;
-      // Each allocated block reports progress in the pass that consumes it.
-      // Free or unused blocks are counted only in the second pass above.
       // Transaction decisions are independent of key ownership and epochs.
-      // Read transaction blocks in both passes so the ordinary scan can
-      // resolve each prepare within its routing batch.
+      // Discover them before the root pass resolves prepares. The group
+      // reread neither registers physical blocks nor reports them twice.
       const bool decisions_only =
           prerequisite_pass && block.kind_ == BlockKind::kTransaction;
       if (!decisions_only && prerequisite_pass != key_or_extent) continue;
       const std::uint16_t block_owner = RecoveredBlockOwner(block, block_id);
-      if (!decisions_only) {
+      if (!decisions_only && !groups_only) {
         RecoveryBlock recovered{ActiveBlock{
             .block_id_ = block_id,
             .writer_id_ = block.writer_id_,
@@ -582,17 +596,18 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         continue;
       }
 
-      read = co_await ReadStorageBuffer(
-          *store.worker_, store.files_[file_id], recovery,
-          store.buffers_.workspace_registered(recovery), block_offset);
-      if (!read.ok()) {
-        co_return read.status();
+      if (!groups_only) {
+        read = co_await ReadStorageBuffer(
+            *store.worker_, store.files_[file_id], recovery,
+            store.buffers_.workspace_registered(recovery), block_offset);
+        if (!read.ok()) {
+          co_return read.status();
+        }
+        if (*read != kStorageBlockBytes) {
+          co_return absl::Status(absl::StatusCode::kInternal,
+                                 "short read while scanning committed block");
+        }
       }
-      if (*read != kStorageBlockBytes) {
-        co_return absl::Status(absl::StatusCode::kInternal,
-                               "short read while scanning committed block");
-      }
-
       std::uint32_t record_offset = kBlockHeaderBytes;
       std::uint32_t records = 0;
       while (record_offset < block.committed_bytes_) {
@@ -627,6 +642,14 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           co_return absl::Status(
               absl::StatusCode::kInternal,
               "TxCommit appears outside a transaction block");
+        }
+        // Block ownership, commit records and physical UUID dependencies
+        // are registered only once, even for mixed root/auxiliary blocks.
+        if (groups_only && (!record.auxiliary_group_ ||
+                            record.kind_ == RecordKind::kTxCommit)) {
+          record_offset += record.total_disk_bytes_;
+          ++records;
+          continue;
         }
         if (decisions_only) {
           if (record.kind_ == RecordKind::kTxCommit)
@@ -663,6 +686,17 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
             if (!applied.ok()) co_return applied;
             buffered_bytes = 0;
           }
+          record_offset += record.total_disk_bytes_;
+          ++records;
+          continue;
+        }
+        if (pass == RecoveryPass::kRoots && record.auxiliary_group_) {
+          // The counter floors above must include every prepare. Defer the
+          // payload check, manifest decode and real UUID pin to the group
+          // pass, which visits even obsolete children before epoch filtering.
+          if (group_blocks.empty() || group_blocks.back().block_id_ != block_id)
+            group_blocks.push_back(
+                {block_id, block.allocation_epoch_, block.committed_bytes_});
           record_offset += record.total_disk_bytes_;
           ++records;
           continue;
@@ -1018,10 +1052,13 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
             absl::StatusCode::kInternal,
             "block committed boundary does not match records");
       }
-      if (!decisions_only) ReportRecoveryProgress(records, /*allocated=*/true);
+      if (!decisions_only && !groups_only)
+        ReportRecoveryProgress(records, /*allocated=*/true);
     }
     if (!scanned_block) break;
   }
+  if (groups_only && next_group_block != group_blocks.size())
+    co_return absl::DataLossError("incomplete grouped recovery scan");
   // Do not let the caller make any cleared slot reusable unless every write
   // is durable. A failed sync aborts recovery before allocator publication;
   // a later cold boot must not resurrect a header from a published free slot.
@@ -1074,39 +1111,8 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
 
   for (RecoveryRecord& recovered : batch.records_) {
     if (recovered.auxiliary_group_.has_value()) {
-      // Auxiliaries are not user-key versions. Keep committed and prepared
-      // candidates separate from the root index until the global decision
-      // barrier can adjudicate the entire graph together.
-      const auto identity = recovered.indirect_key_
-                                ? IndirectKeyIdBytes(store.RecoveryKeyId(
-                                      recovered.indirect_key_->id_))
-                                : std::string_view(recovered.key_);
-      const auto found = store.recovery_aux_keys_.find(identity);
-      const std::string* key = nullptr;
-      if (found == store.recovery_aux_keys_.end()) {
-        std::shared_ptr<const std::string> owned =
-            recovered.indirect_key_
-                ? std::make_shared<const std::string>(identity)
-                : std::make_shared<const std::string>(
-                      std::move(recovered.key_));
-        key = owned.get();
-        store.recovery_aux_keys_.emplace(std::string_view(*key),
-                                         std::move(owned));
-      } else {
-        key = found->second.get();
-      }
-      std::uint32_t extent_token = 0;
-      if (recovered.extents_) {
-        if (store.recovery_aux_extents_.size() >=
-            std::numeric_limits<std::uint32_t>::max()) {
-          return absl::ResourceExhaustedError(
-              "too many external grouped recovery candidates");
-        }
-        store.recovery_aux_extents_.push_back(std::move(recovered.extents_));
-        extent_token =
-            static_cast<std::uint32_t>(store.recovery_aux_extents_.size());
-      }
-      store.recovery_hash_groups_.emplace_back(key, recovered, extent_token);
+      auto applied = ApplyRecoveredGroup(store, recovered);
+      if (!applied.ok()) return applied;
       continue;
     }
     if (recovered.txid_ != 0 &&
@@ -1137,6 +1143,103 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
     return absl::ResourceExhaustedError(
         "recovery batch exceeds maxmemory including candidate metadata");
   }
+  return absl::OkStatus();
+}
+
+absl::Status StorageEngine::Impl::ApplyRecoveredGroup(
+    WorkerStore& store, RecoveryRecord& recovered) {
+  const auto& candidate = *recovered.auxiliary_group_;
+  // The outer EXEC can commit after an inner grouped command aborts.
+  if ((candidate.txid_ &&
+       !recovery_committed_txids_.contains(candidate.txid_)) ||
+      (candidate.batch_txid_ &&
+       !recovery_committed_txids_.contains(candidate.batch_txid_)))
+    return absl::OkStatus();
+
+  const auto& indirect = recovered.indirect_key_;
+  auto& partition = indirect ? PartitionFor(store, indirect->id_[0] & 0x3fff)
+                             : PartitionForKey(store, recovered.key_);
+  auto* index = partition.indexes_.Get(recovered.db_id_);
+  if (!index) return absl::OkStatus();
+  RecordIndex::Entry* entry = nullptr;
+  if (!indirect) {
+    entry = index->Find(recovered.digest_, recovered.key_);
+  } else {
+    // Relocated/recreated long keys may use different UUIDs. Only verified
+    // aliases may match, even if two keys have the same digest and length.
+    const auto& id = store.RecoveryKeyId(indirect->id_);
+    for (auto* found : index->FindIndirectCandidates(
+             recovered.digest_, indirect->location_.logical_size_)) {
+      auto identity = store.recovery_external_keys_.find(found);
+      if (identity == store.recovery_external_keys_.end())
+        return absl::DataLossError("indirect winner has no recovery identity");
+      if (identity->second == id) {
+        entry = found;
+        break;
+      }
+    }
+  }
+  if (!entry || !entry->value_.grouped()) return absl::OkStatus();
+  auto found = store.recovery_grouped_roots_.find(entry);
+  if (found == store.recovery_grouped_roots_.end())
+    return absl::DataLossError("missing grouped recovery root");
+  auto& state = found->second;
+  if (!state.error_.ok()) return absl::OkStatus();
+
+  // Filter against the final incarnation and its independent revision
+  // before choosing a winner. A newer prepare can be beyond the root.
+  const auto* ordered = std::get_if<OrderedCollectionRoot>(&state.root_);
+  const auto* hash = std::get_if<GroupedHashRoot>(&state.root_);
+  if (ordered) {
+    const auto revision = ordered->revision_ == 0
+                              ? entry->value_.mutation_sequence_
+                              : ordered->revision_;
+    if (candidate.incarnation_ != ordered->incarnation_ ||
+        candidate.sequence_ > revision)
+      return absl::OkStatus();
+    if (recovered.location_.value_type() != entry->value_.value_type()) {
+      state.error_ =
+          absl::DataLossError("ordered candidate has a different type");
+      return absl::OkStatus();
+    }
+    if (!IsOrderedPageId(candidate.id_)) {
+      if (!candidate.id_.IsHashPrefix()) {
+        state.error_ = absl::DataLossError("invalid member group identity");
+        return absl::OkStatus();
+      }
+      // A Sorted Set's member directory can lag its ordered pages.
+      if (!ordered->member_index_) return absl::OkStatus();
+      hash = &*ordered->member_index_;
+    }
+  }
+  if (hash) {
+    if (candidate.incarnation_ != hash->incarnation_ ||
+        candidate.sequence_ > hash->revision_)
+      return absl::OkStatus();
+    if (!candidate.id_.IsHashPrefix() || candidate.sequence_ == 0 ||
+        (candidate.retired_ && candidate.field_count_ != 0)) {
+      state.error_ =
+          absl::DataLossError("invalid recovered Hash group metadata");
+      return absl::OkStatus();
+    }
+  }
+
+  // The full prefix (including bit length) distinguishes retired split
+  // parents from their children. LSN orders only copies of one revision.
+  auto [it, inserted] = state.groups_.try_emplace(candidate.id_, recovered);
+  if (inserted) return absl::OkStatus();
+  const auto previous = it->second.AuxiliaryGroup();
+  if (candidate.sequence_ == previous.sequence_ &&
+      (candidate.field_count_ != previous.field_count_ ||
+       candidate.encoded_bytes_ != previous.encoded_bytes_ ||
+       candidate.retired_ != previous.retired_)) {
+    state.error_ = absl::DataLossError("conflicting grouped recovery copies");
+    return absl::OkStatus();
+  }
+  if (candidate.sequence_ > previous.sequence_ ||
+      (candidate.sequence_ == previous.sequence_ &&
+       candidate.lsn_ > previous.lsn_))
+    it->second = RecoveryAuxiliaryRecord(recovered);
   return absl::OkStatus();
 }
 
@@ -1237,7 +1340,8 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       const auto revision = [](const auto& root) { return root.revision_; };
       const auto incoming_revision =
           std::visit(revision, *recovered.grouped_root_);
-      const auto current_revision = std::visit(revision, current_root->second);
+      const auto current_revision =
+          std::visit(revision, current_root->second.root_);
       if (incoming_revision != current_revision) {
         equal_command_newer = incoming_revision > current_revision;
       }
@@ -1295,7 +1399,10 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       }
       if (recovered.grouped_root_ != nullptr) {
         store.recovery_grouped_roots_.insert_or_assign(
-            winner_entry, *recovered.grouped_root_);
+            winner_entry, RecoveryGroupRoot{.root_ = *recovered.grouped_root_,
+                                            .db_id_ = recovered.db_id_,
+                                            .error_ = {},
+                                            .groups_ = {}});
       } else {
         store.recovery_grouped_roots_.erase(winner_entry);
       }
@@ -1363,149 +1470,49 @@ StorageEngine::Impl::ExpiredWinner(const RecordIndex::Entry& entry,
 Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     WorkerStore& store, std::optional<std::uint64_t> expiration_now_ms,
     std::vector<RecoveryExpiredTombstone>& expired_tombstones) {
-  auto& records = store.recovery_hash_groups_;
-  // Group candidates by logical key once. Recovery memory is proportional to
-  // scanned auxiliary metadata, never to retained field/value bodies; a root
-  // examines only its own candidates rather than rescanning all large keys.
-  std::sort(records.begin(), records.end(),
-            [](const RecoveryAuxiliaryRecord& left,
-               const RecoveryAuxiliaryRecord& right) {
-              return left.Identity() < right.Identity();
-            });
-  struct RootToRecover {
-    RecordIndex::Entry* entry_;
-    const RecoveredGroupedRoot* root_;
-    std::string_view identity_;
-    std::uint8_t db_id_;
-    auto Identity() const {
-      return std::tuple(db_id_, !entry_->key_complete(), identity_);
-    }
-  };
-  RecoveryVector<RootToRecover> roots;
-  roots.reserve(store.recovery_grouped_roots_.size());
-  for (const auto& [entry, root] : store.recovery_grouped_roots_) {
-    const RecordLocation location = MaterializeIndexLocation(*entry);
-    if (!location.grouped()) {
-      co_return absl::DataLossError(
-          "grouped recovery metadata names a compact root");
-    }
-    std::string_view identity;
-    std::uint16_t slot;
-    if (entry->key_complete()) {
-      identity = entry->key();
-      slot = RedisSlot(identity);
-    } else {
-      const auto found = store.recovery_external_keys_.find(entry);
-      if (found == store.recovery_external_keys_.end()) {
-        co_return absl::DataLossError("grouped recovery root has no UUID");
-      }
-      identity = IndirectKeyIdBytes(found->second);
-      slot = found->second[0] & 0x3fff;
-    }
-    auto& partition = PartitionFor(store, slot);
-    std::optional<std::uint8_t> root_db;
-    RecordIndex::Entry* root_entry = nullptr;
-    // The transient metadata key is an entry address, not a persisted DB.
-    // Resolve it against the small, owner-local index array exactly once per
-    // grouped key. Physical identity disambiguates a reused name across DBs.
-    const Digest digest = entry->key_complete() ? ComputeDigest(identity)
-                                                : entry->external_key_digest();
-    for (std::uint8_t db = 0; db < options_.database_count_; ++db) {
-      if (!partition.indexes_.Get(db)) continue;
-      auto& index = partition.indexes_[db];
-      const auto candidates =
-          entry->key_complete()
-              ? index.FindCandidates(digest, identity)
-              : index.FindIndirectCandidates(digest, entry->logical_key_size());
-      for (auto* candidate : candidates) {
-        if (candidate == entry) {
-          root_db = db;
-          root_entry = candidate;
-          break;
-        }
-      }
-      if (root_db.has_value()) break;
-    }
-    if (!root_db.has_value()) {
-      co_return absl::DataLossError(
-          "grouped recovery root is not a key winner");
-    }
-    roots.push_back({root_entry, &root, identity, *root_db});
-  }
-  std::sort(roots.begin(), roots.end(),
-            [](const RootToRecover& left, const RootToRecover& right) {
-              return left.Identity() < right.Identity();
-            });
-  // The sorted roots let us release every superseded physical version as
-  // soon as its logical key has been rebuilt. The old full-history deque must
-  // not coexist with the complete in-memory grouped-object graph.
+  auto& roots = store.recovery_grouped_roots_;
   std::size_t released_since_collect = 0;
-  auto collect_released = [&] {
-    // A deque frees 512-byte blocks here, but mimalloc can keep the vacant
-    // pages committed while later graph allocations use other size classes.
-    // Purge them on this worker periodically so cold recovery's resident peak
-    // reflects live metadata rather than the entire prior candidate table.
-    if (released_since_collect >= 250'000) {
-      mi_collect(true);
-      released_since_collect = 0;
-    }
-  };
-  for (const RootToRecover& selected_root : roots) {
-    const auto [entry, root, identity, root_db] = selected_root;
-    while (!records.empty() &&
-           records.front().Identity() < selected_root.Identity()) {
-      if (records.front().extent_token_ != 0) {
-        store.recovery_aux_extents_[records.front().extent_token_ - 1].reset();
-      }
-      records.pop_front();
-      ++released_since_collect;
-      collect_released();
-    }
-    const auto lower = records.begin();
-    auto end = lower;
-    while (end != records.end() && end->Identity() == selected_root.Identity())
-      ++end;
-    const std::size_t candidate_count = end - lower;
+  for (auto it = roots.begin(); it != roots.end();) {
+    // Detach this root's scratch before any failure path can erase the
+    // index entry. The directory borrows winners only until publication.
+    auto* entry = it->first;
+    auto state = std::move(it->second);
+    roots.erase(it++);
+    const auto* root = &state.root_;
+    const auto root_db = state.db_id_;
+    RecoveryAuxiliaryRecords records;
+    records.reserve(state.groups_.size());
+    for (auto& [id, physical] : state.groups_) records.push_back(&physical);
     auto validate_selected = [&]() -> Task<absl::Status> {
-      // Validate the complete graph before publishing it or consuming any
-      // candidates. A late missing extent must not leave an earlier child
-      // charged as live, or leave a side view for a discarded root.
-      for (auto it = lower; it != end; ++it) {
-        if (!it->grouped_reachable_) continue;
-        auto checked = co_await ValidateRecoveredGroup(store, *it);
+      // An incomplete graph must not publish a side view or charge even
+      // the children that passed validation before the missing child.
+      for (const auto* physical : records) {
+        if (!physical->grouped_reachable_) continue;
+        auto checked = co_await ValidateRecoveredGroup(store, *physical);
         if (!checked.ok()) co_return checked;
       }
       co_return absl::OkStatus();
     };
     auto retain_selected = [&] {
-      for (std::size_t i = 0; i < candidate_count; ++i) {
-        RecoveryAuxiliaryRecord& physical = records.front();
-        if (physical.grouped_reachable_) {
-          ExtentManifest extents;
-          if (physical.extent_token_ != 0) {
-            extents = std::move(
-                store.recovery_aux_extents_.at(physical.extent_token_ - 1));
-          }
-          store.recovery_live_groups_.push_back(RecoveryLiveGroup{
-              .location_ = physical.location_,
-              .extents_ = std::move(extents),
-              .txid_ = physical.txid_,
-              .batch_txid_ = physical.batch_txid_,
-          });
-        }
-        if (physical.extent_token_ != 0) {
-          // The selected manifest moved to its compact accounting record;
-          // unselected manifests have no owner and can be freed now.
-          store.recovery_aux_extents_[physical.extent_token_ - 1].reset();
-        }
-        records.pop_front();
+      for (auto* physical : records) {
+        if (!physical->grouped_reachable_) continue;
+        store.recovery_live_groups_.push_back(RecoveryLiveGroup{
+            .location_ = physical->location_,
+            .extents_ = std::move(physical->extents_),
+            .txid_ = physical->txid_,
+            .batch_txid_ = physical->batch_txid_,
+        });
       }
-      released_since_collect += candidate_count;
-      collect_released();
+      released_since_collect += records.size();
+      if (released_since_collect >= 250'000) {
+        state.groups_.clear();
+        mi_collect(true);
+        released_since_collect = 0;
+      }
     };
     const RecordLocation location = MaterializeIndexLocation(*entry);
     std::string original;
-    std::string_view key = identity;
+    std::string_view key = entry->key();
     if (!entry->key_complete()) {
       auto loaded = co_await LoadOutOfIndexKey(store, location,
                                                entry->logical_key_size());
@@ -1531,12 +1538,10 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       // Never apply this escape valve to live or shielding winners, or to an
       // admission/I/O failure. Queue a fresh deletion before serving requests.
       expired_tombstones.push_back(ExpiredWinner(*entry, root_db, true));
-      for (auto it = lower; it != end; ++it) it->grouped_reachable_ = false;
       --partition.live_key_count_[root_db];
       --store.live_key_count_[root_db];
       --partition.expiring_key_count_[root_db];
       store.recovery_txids_.erase(entry);
-      store.recovery_grouped_roots_.erase(entry);
       store.external_manifests_.erase(entry);
       store.recovery_external_keys_.erase(entry);
       const auto key_bytes = entry->logical_key_size();
@@ -1545,18 +1550,20 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       if (erased) RemoveFullSyncCoverageEntry(partition, root_db, key_bytes);
       return true;
     };
+    if (!state.error_.ok()) {
+      if (!discard_expired_graph(state.error_)) co_return state.error_;
+      continue;
+    }
     if (const auto* ordered = std::get_if<OrderedCollectionRoot>(root)) {
       auto object =
-          co_await RecoverOrderedObject(store, *ordered, version, lower, end);
+          co_await RecoverOrderedObject(store, *ordered, version, records);
       if (!object.ok()) {
         if (!discard_expired_graph(object.status())) co_return object.status();
-        retain_selected();
         continue;
       }
       auto checked = co_await validate_selected();
       if (!checked.ok()) {
         if (!discard_expired_graph(checked)) co_return checked;
-        retain_selected();
         continue;
       }
       auto published = partition.grouped_objects_[root_db].Publish(
@@ -1566,10 +1573,10 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       continue;
     }
     RecoveryVector<RecoveredGroupedRecord> candidates;
-    for (auto it = lower; it != end; ++it) {
-      auto candidate = it->AuxiliaryGroup();
-      candidate.record_token_ =
-          static_cast<std::uint64_t>(it - records.begin());
+    candidates.reserve(records.size());
+    for (const auto* physical : records) {
+      auto candidate = physical->AuxiliaryGroup();
+      candidate.record_token_ = candidates.size();
       candidates.push_back(candidate);
     }
     auto directory = HashGroupDirectory::Recover(
@@ -1578,19 +1585,18 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     if (!directory.ok()) {
       if (!discard_expired_graph(directory.status()))
         co_return directory.status();
-      retain_selected();
       continue;
     }
     RecoveryVector<GroupedRecordLocation> locations;
     locations.reserve(directory->groups().size() +
                       directory->retired_groups().size());
     auto append_location = [&](const RecoveredGroupedRecord& selected) {
-      RecoveryAuxiliaryRecord& physical = records.at(selected.record_token_);
+      RecoveryAuxiliaryRecord& physical = *records.at(selected.record_token_);
       physical.grouped_reachable_ = true;
       locations.push_back(GroupedRecordLocation{
           .id_ = selected.id_,
           .location_ = physical.location_,
-          .extents_ = store.AuxiliaryExtents(physical),
+          .extents_ = physical.extents_,
           .retired_ = selected.retired_,
       });
     };
@@ -1606,7 +1612,6 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     auto checked = co_await validate_selected();
     if (!checked.ok()) {
       if (!discard_expired_graph(checked)) co_return checked;
-      retain_selected();
       continue;
     }
     auto object =
@@ -1618,70 +1623,29 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     if (!published.ok()) co_return published;
     retain_selected();
   }
-  // pop_front releases element blocks but leaves the deque's peak-sized map.
-  // Destroy that map before returning to normal request handling as well.
-  RecoveryAuxiliaryRecords{}.swap(records);
-  store.recovery_aux_keys_.clear();
-  store.recovery_aux_keys_.rehash(0);
-  store.recovery_aux_extents_.clear();
-  store.recovery_aux_extents_.shrink_to_fit();
+  roots.rehash(0);
   mi_collect(true);
-  store.recovery_grouped_roots_.clear();
-  store.recovery_grouped_roots_.rehash(0);
   co_return absl::OkStatus();
 }
 
 Task<absl::StatusOr<GroupedObject::Handle>>
 StorageEngine::Impl::RecoverOrderedObject(
     WorkerStore& store, const OrderedCollectionRoot& root,
-    GroupedObjectVersion version, RecoveryAuxiliaryRecords::iterator first,
-    RecoveryAuxiliaryRecords::iterator last) {
+    GroupedObjectVersion version, const RecoveryAuxiliaryRecords& records) {
   const auto revision =
       root.revision_ == 0 ? version.root_.mutation_sequence_ : root.revision_;
-  std::map<std::uint64_t, std::size_t, std::less<std::uint64_t>,
-           RecoveryAllocator<std::pair<const std::uint64_t, std::size_t>>>
-      winners;
   RecoveryVector<RecoveredGroupedRecord> member_candidates;
-  for (std::size_t i = 0; i < static_cast<std::size_t>(last - first); ++i) {
-    const auto candidate = first[i].AuxiliaryGroup();
-    if (candidate.incarnation_ != root.incarnation_ ||
-        candidate.sequence_ > revision ||
-        (candidate.txid_ != 0 &&
-         !recovery_committed_txids_.contains(candidate.txid_)) ||
-        (candidate.batch_txid_ != 0 &&
-         !recovery_committed_txids_.contains(candidate.batch_txid_)))
-      continue;
-    if (first[i].location_.value_type() != version.root_.value_type()) {
-      co_return absl::DataLossError("ordered candidate has a different type");
-    }
-    if (!IsOrderedPageId(candidate.id_)) {
-      if (!candidate.id_.IsHashPrefix())
-        co_return absl::DataLossError("invalid member group identity");
-      auto member = candidate;
-      member.record_token_ = i;
-      member_candidates.push_back(member);
-      continue;
-    }
-    auto [position, inserted] = winners.emplace(candidate.id_.prefix_, i);
-    if (inserted) continue;
-    const auto previous = first[position->second].AuxiliaryGroup();
-    if (candidate.sequence_ == previous.sequence_ &&
-        (candidate.field_count_ != previous.field_count_ ||
-         candidate.encoded_bytes_ != previous.encoded_bytes_ ||
-         candidate.retired_ != previous.retired_)) {
-      co_return absl::DataLossError("conflicting ordered page header copies");
-    }
-    if (candidate.sequence_ > previous.sequence_ ||
-        (candidate.sequence_ == previous.sequence_ &&
-         candidate.lsn_ > previous.lsn_)) {
-      position->second = i;
-    }
-  }
   RecoveryVector<RecoveredOrderedGroup> candidates;
-  candidates.reserve(winners.size());
-  for (const auto& [id, token] : winners) {
-    auto& physical = first[token];
-    const auto header = physical.AuxiliaryGroup();
+  candidates.reserve(std::min<std::size_t>(records.size(), root.group_count_));
+  for (std::size_t token = 0; token < records.size(); ++token) {
+    auto& physical = *records[token];
+    auto header = physical.AuxiliaryGroup();
+    if (!IsOrderedPageId(header.id_)) {
+      header.record_token_ = token;
+      member_candidates.push_back(header);
+      continue;
+    }
+    const auto id = header.id_.prefix_;
     RecoveredOrderedGroup candidate{
         {
             .incarnation_ = header.incarnation_,
@@ -1697,7 +1661,7 @@ StorageEngine::Impl::RecoverOrderedObject(
         header.txid_,
         header.batch_txid_};
     if (physical.location_.external()) {
-      const ExtentManifest& extents = store.AuxiliaryExtents(physical);
+      const ExtentManifest& extents = physical.extents_;
       if (extents == nullptr) {
         co_return absl::DataLossError("ordered page has no extent manifest");
       }
@@ -1759,12 +1723,12 @@ StorageEngine::Impl::RecoverOrderedObject(
   RecoveryVector<GroupedRecordLocation> locations;
   locations.reserve(candidates.size());
   const auto append = [&](const OrderedGroupEntry& candidate) {
-    auto& physical = first[candidate.record_token_ - 1];
+    auto& physical = *records[candidate.record_token_ - 1];
     physical.grouped_reachable_ = true;
     locations.push_back(GroupedRecordLocation{
         .id_ = {.prefix_ = candidate.id_, .bits_ = 0},
         .location_ = physical.location_,
-        .extents_ = store.AuxiliaryExtents(physical),
+        .extents_ = physical.extents_,
         .retired_ = candidate.retired_,
     });
   };
@@ -1772,11 +1736,11 @@ StorageEngine::Impl::RecoverOrderedObject(
   for (const auto& candidate : directory->retired_groups()) append(candidate);
   if (const auto* member_directory = directory->member_directory()) {
     auto append_member = [&](const RecoveredGroupedRecord& candidate) {
-      auto& physical = first[candidate.record_token_];
+      auto& physical = *records[candidate.record_token_];
       physical.grouped_reachable_ = true;
       locations.push_back({.id_ = candidate.id_,
                            .location_ = physical.location_,
-                           .extents_ = store.AuxiliaryExtents(physical),
+                           .extents_ = physical.extents_,
                            .retired_ = candidate.retired_});
     };
     for (const auto& [prefix, member] : member_directory->groups())
@@ -1800,7 +1764,7 @@ Task<absl::Status> StorageEngine::Impl::ValidateRecoveredGroup(
        record.location_.value_type() == ValueType::kStream) &&
       IsOrderedPageId(record.AuxiliaryGroup().id_))
     co_return absl::OkStatus();
-  const ExtentManifest& extents = store.AuxiliaryExtents(record);
+  const ExtentManifest& extents = record.extents_;
   if (extents == nullptr) {
     co_return absl::DataLossError(
         "live recovered group has no extent manifest");
