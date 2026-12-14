@@ -314,6 +314,49 @@ Task<absl::Status> StorageEngine::Impl::ApplyRecoveryBatches(
   co_return absl::OkStatus();
 }
 
+Task<absl::Status> StorageEngine::Impl::ResolveRecoveryKeyIdentities(
+    WorkerStore& store) {
+  // All KeyRecord and extent blocks now have owners. A relocated copy must
+  // contain exactly the same key, even when its checksum was disabled.
+  for (const auto& copy : store.recovery_key_copies_) {
+    auto current = co_await FindIndirectKey(copy->id_);
+    if (!current.ok()) co_return current.status();
+    auto original = co_await LoadIndirectKey(**current);
+    if (!original.ok()) co_return original.status();
+    auto other = co_await LoadIndirectKey(*copy);
+    if (!other.ok()) co_return other.status();
+    if (*original != *other)
+      co_return absl::DataLossError("inconsistent copies of indirect key");
+  }
+  RecoveryVector<IndirectKeyHandle>{}.swap(store.recovery_key_copies_);
+
+  // A digest is only a filter. Distinct UUIDs may name the same bytes after
+  // deletion and reinsertion, or genuinely different colliding keys. Compare
+  // one pair at a time and point equal names at the first exact match.
+  for (const auto& [digest, ids] : store.indirect_key_candidates_) {
+    if (ids.size() < 2) continue;
+    for (std::size_t i = 1; i < ids.size(); ++i) {
+      auto current = co_await FindIndirectKey(ids[i]);
+      if (!current.ok()) co_return current.status();
+      auto original = co_await LoadIndirectKey(**current);
+      if (!original.ok()) co_return original.status();
+      for (std::size_t j = 0; j < i; ++j) {
+        if (store.recovery_key_aliases_.contains(ids[j])) continue;
+        auto candidate = co_await FindIndirectKey(ids[j]);
+        if (!candidate.ok()) co_return candidate.status();
+        if ((*candidate)->location_.logical_size_ != original->size()) continue;
+        auto other = co_await LoadIndirectKey(**candidate);
+        if (!other.ok()) co_return other.status();
+        if (*original == *other) {
+          store.recovery_key_aliases_.emplace(ids[i], ids[j]);
+          break;
+        }
+      }
+    }
+  }
+  co_return absl::OkStatus();
+}
+
 Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
     WorkerStore& store, std::vector<RecoveryBatch>* batches,
     std::vector<std::uint64_t>* zero_blocks,
@@ -657,26 +700,29 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
             co_return absl::DataLossError("invalid indirect key record");
           IndirectKeyId id;
           std::memcpy(id.data(), key.data(), sizeof(id));
-          std::string original;
+          // Hash inline KeyRecords directly in the pinned scan image. The
+          // original bytes are needed again only for ambiguity or a consumer
+          // that requires a complete key, such as grouped publication.
+          std::string assembled;
+          std::string_view original;
           if (record.external_) {
             auto loaded = co_await LoadExternalKeyForRecovery(
                 store, extents, record.logical_size_);
             if (!loaded.ok()) co_return loaded.status();
-            original = std::move(*loaded);
+            assembled = std::move(*loaded);
+            original = assembled;
           } else {
             if (record.payload_bytes_ != record.logical_size_)
               co_return absl::DataLossError(
                   "indirect key payload length mismatch");
-            original.assign(reinterpret_cast<const char*>(payload),
-                            record.payload_bytes_);
+            original = std::string_view(reinterpret_cast<const char*>(payload),
+                                        record.payload_bytes_);
           }
           if ((id[0] & 0x3fff) != RedisSlot(original))
             co_return absl::DataLossError("indirect key UUID slot mismatch");
           auto handle = std::make_shared<IndirectKey>();
           handle->id_ = id;
           handle->digest_ = ComputeDigest(original);
-          handle->recovery_key_ =
-              std::make_shared<const std::string>(std::move(original));
           handle->extents_ = extents;
           handle->lsn_ = record.lsn_;
           handle->physical_copies_ = 1;
@@ -703,13 +749,18 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
               target.indirect_key_gc_queue_->push_back(handle->id_);
             } else {
               auto& existing = entry->value_;
-              if (*existing->recovery_key_ != *handle->recovery_key_ ||
+              if (existing->digest_ != handle->digest_ ||
                   existing->location_.logical_size_ !=
                       handle->location_.logical_size_)
                 return absl::DataLossError(
                     "inconsistent copies of indirect key");
               const auto copies = existing->physical_copies_ + 1;
-              if (existing->lsn_ < handle->lsn_) existing = handle;
+              if (existing->lsn_ < handle->lsn_) {
+                target.recovery_key_copies_.push_back(std::move(existing));
+                existing = handle;
+              } else {
+                target.recovery_key_copies_.push_back(handle);
+              }
               existing->physical_copies_ = copies;
             }
             return absl::OkStatus();
@@ -735,16 +786,13 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           ++records;
           continue;
         }
-        std::shared_ptr<const std::string> loaded_key;
-        Digest indirect_digest{};
+        IndirectKeyHandle indirect_key;
         if (record.key_indirect_) [[unlikely]] {
           auto handle = co_await FindIndirectKey(record.key_id_);
           if (!handle.ok()) co_return handle.status();
-          loaded_key = (*handle)->recovery_key_;
-          indirect_digest = (*handle)->digest_;
-          if (loaded_key == nullptr || loaded_key->size() != record.key_bytes_)
+          indirect_key = *handle;
+          if (indirect_key->location_.logical_size_ != record.key_bytes_)
             co_return absl::DataLossError("indirect key length mismatch");
-          key = *loaded_key;
           auto retain = [this, block_owner, block_id,
                          epoch = block.allocation_epoch_, record_offset,
                          ref = *handle] {
@@ -773,7 +821,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
                                  "invalid or corrupt committed record header");
         }
         const Digest digest =
-            record.key_indirect_ ? indirect_digest : ComputeDigest(key);
+            indirect_key ? indirect_key->digest_ : ComputeDigest(key);
         if (record.replication_epoch_ !=
             epoch_values_[kLogicalDatabaseCount + partition_id]) {
           record_offset += record.total_disk_bytes_;
@@ -932,7 +980,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         RecoveryRecord recovered{
             .digest_ = digest,
             .key_ = record.key_indirect_ ? std::string{} : std::string(key),
-            .indirect_key_ = std::move(loaded_key),
+            .indirect_key_ = std::move(indirect_key),
             .db_id_ = record.db_id_,
             .txid_ = record.txid_,
             .lsn_ = record.lsn_,
@@ -999,6 +1047,11 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
     state.committed_bytes_ = block.committed_bytes_;
     state.allocated_ = true;
     state.kind_ = block.kind_;
+    // Each nonempty KeyRecord block gets one directory entry and one
+    // recovery pin. Ordinary read completions must not schedule defrag
+    // while the live-byte count is still zero.
+    if (block.kind_ == BlockKind::kIndirectKeys && block.record_count_ != 0)
+      state.PinLocal();
     if (block.kind_ == BlockKind::kTransaction) {
       store.tx_blocks_.insert_or_assign(
           block.block_id_, WorkerStore::TxBlockRuntime{
@@ -1024,13 +1077,18 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
       // Auxiliaries are not user-key versions. Keep committed and prepared
       // candidates separate from the root index until the global decision
       // barrier can adjudicate the entire graph together.
-      const auto found = store.recovery_aux_keys_.find(recovered.key());
+      const auto identity = recovered.indirect_key_
+                                ? IndirectKeyIdBytes(store.RecoveryKeyId(
+                                      recovered.indirect_key_->id_))
+                                : std::string_view(recovered.key_);
+      const auto found = store.recovery_aux_keys_.find(identity);
       const std::string* key = nullptr;
       if (found == store.recovery_aux_keys_.end()) {
         std::shared_ptr<const std::string> owned =
-            recovered.indirect_key_ ? std::move(recovered.indirect_key_)
-                                    : std::make_shared<const std::string>(
-                                          std::move(recovered.key_));
+            recovered.indirect_key_
+                ? std::make_shared<const std::string>(identity)
+                : std::make_shared<const std::string>(
+                      std::move(recovered.key_));
         key = owned.get();
         store.recovery_aux_keys_.emplace(std::string_view(*key),
                                          std::move(owned));
@@ -1084,10 +1142,14 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
 
 absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
     WorkerStore& store, const RecoveryRecord& recovered) {
-  auto& partition = PartitionForKey(store, recovered.key());
+  auto& partition =
+      recovered.indirect_key_
+          ? PartitionFor(store, recovered.indirect_key_->id_[0] & 0x3fff)
+          : PartitionForKey(store, recovered.key_);
   const RecoveryRecordView view{
       .digest_ = recovered.digest_,
-      .key_ = recovered.key(),
+      .key_ = recovered.key_,
+      .indirect_key_ = recovered.indirect_key_.get(),
       .db_id_ = recovered.db_id_,
       .txid_ = recovered.txid_,
       .lsn_ = recovered.lsn_,
@@ -1120,15 +1182,25 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         partition.mutation_sequence_, recovered.location_.mutation_sequence_);
     auto& index = partition.indexes_[recovered.db_id_];
     RecordIndex::Entry* found = nullptr;
-    for (RecordIndex::Entry* candidate :
-         index.FindCandidates(recovered.digest_, recovered.key_)) {
+    const auto* indirect = recovered.indirect_key_;
+    const auto key_bytes =
+        indirect ? indirect->location_.logical_size_ : recovered.key_.size();
+    const auto candidates =
+        indirect ? index.FindIndirectCandidates(recovered.digest_, key_bytes)
+                 : index.FindCandidates(recovered.digest_, recovered.key_);
+    for (RecordIndex::Entry* candidate : candidates) {
       if (candidate->key_complete()) {
         found = candidate;
         break;
       }
+      // A frozen checkpoint has only one winner per key, but no UUID in its
+      // key object. Let cold recovery resolve any ambiguous snapshot.
+      if (!indirect)
+        return absl::DataLossError("ambiguous indirect checkpoint key");
       const auto external_key = store.recovery_external_keys_.find(candidate);
-      if (external_key != store.recovery_external_keys_.end() &&
-          external_key->second == recovered.key_) {
+      if (external_key == store.recovery_external_keys_.end())
+        return absl::DataLossError("indirect winner has no recovery identity");
+      if (external_key->second == store.RecoveryKeyId(indirect->id_)) {
         found = candidate;
         break;
       }
@@ -1207,14 +1279,16 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         if (!replaced.ok()) return replaced.status();
         winner_entry = *replaced;
       } else {
-        winner_entry = index.InsertNew(recovered.digest_, recovered.key_,
-                                       winner, !winner.key_indirect());
+        winner_entry =
+            indirect
+                ? index.InsertNewIndirect(recovered.digest_, key_bytes, winner)
+                : index.InsertNew(recovered.digest_, recovered.key_, winner,
+                                  !winner.key_indirect());
         if (winner_entry == nullptr) {
           return absl::ResourceExhaustedError(
               "recovery index entry capacity exhausted");
         }
-        AddFullSyncCoverageEntry(partition, recovered.db_id_,
-                                 recovered.key_.size());
+        AddFullSyncCoverageEntry(partition, recovered.db_id_, key_bytes);
       }
       if (!recovered.checkpoint_snapshot_) {
         store.recovery_lsns_.insert_or_assign(winner_entry, recovered.lsn_);
@@ -1236,9 +1310,9 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       } else if (found != nullptr || !recovered.checkpoint_snapshot_) {
         store.external_manifests_.erase(winner_entry);
       }
-      if (winner.key_indirect()) [[unlikely]] {
-        store.recovery_external_keys_.insert_or_assign(winner_entry,
-                                                       recovered.key_);
+      if (indirect) [[unlikely]] {
+        store.recovery_external_keys_.insert_or_assign(
+            winner_entry, store.RecoveryKeyId(indirect->id_));
       } else if (found != nullptr || !recovered.checkpoint_snapshot_) {
         store.recovery_external_keys_.erase(winner_entry);
       }
@@ -1270,6 +1344,22 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
   return absl::OkStatus();
 }
 
+StorageEngine::Impl::RecoveryExpiredTombstone
+StorageEngine::Impl::ExpiredWinner(const RecordIndex::Entry& entry,
+                                   std::uint8_t db_id, bool detached) const {
+  RecoveryExpiredTombstone expired;
+  if (entry.key_complete()) {
+    expired.key_ = std::string(entry.key());
+  } else {
+    expired.key_ = MaterializeIndexLocation(entry);
+  }
+  expired.key_bytes_ = entry.logical_key_size();
+  expired.db_id_ = db_id;
+  expired.shielding_ = entry.value_.shielding();
+  expired.detached_ = detached;
+  return expired;
+}
+
 Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     WorkerStore& store, std::optional<std::uint64_t> expiration_now_ms,
     std::vector<RecoveryExpiredTombstone>& expired_tombstones) {
@@ -1280,16 +1370,16 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
   std::sort(records.begin(), records.end(),
             [](const RecoveryAuxiliaryRecord& left,
                const RecoveryAuxiliaryRecord& right) {
-              if (left.db_id_ != right.db_id_)
-                return left.db_id_ < right.db_id_;
-              if (left.key_ == right.key_) return false;
-              return left.key() < right.key();
+              return left.Identity() < right.Identity();
             });
   struct RootToRecover {
     RecordIndex::Entry* entry_;
     const RecoveredGroupedRoot* root_;
-    std::string_view key_;
+    std::string_view identity_;
     std::uint8_t db_id_;
+    auto Identity() const {
+      return std::tuple(db_id_, !entry_->key_complete(), identity_);
+    }
   };
   RecoveryVector<RootToRecover> roots;
   roots.reserve(store.recovery_grouped_roots_.size());
@@ -1299,28 +1389,35 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       co_return absl::DataLossError(
           "grouped recovery metadata names a compact root");
     }
-    std::string_view key;
+    std::string_view identity;
+    std::uint16_t slot;
     if (entry->key_complete()) {
-      key = entry->key();
+      identity = entry->key();
+      slot = RedisSlot(identity);
     } else {
       const auto found = store.recovery_external_keys_.find(entry);
       if (found == store.recovery_external_keys_.end()) {
-        co_return absl::DataLossError(
-            "grouped recovery root has no complete key");
+        co_return absl::DataLossError("grouped recovery root has no UUID");
       }
-      key = found->second;
+      identity = IndirectKeyIdBytes(found->second);
+      slot = found->second[0] & 0x3fff;
     }
-    auto& partition = PartitionForKey(store, key);
+    auto& partition = PartitionFor(store, slot);
     std::optional<std::uint8_t> root_db;
     RecordIndex::Entry* root_entry = nullptr;
     // The transient metadata key is an entry address, not a persisted DB.
     // Resolve it against the small, owner-local index array exactly once per
     // grouped key. Physical identity disambiguates a reused name across DBs.
-    const Digest digest = ComputeDigest(key);
+    const Digest digest = entry->key_complete() ? ComputeDigest(identity)
+                                                : entry->external_key_digest();
     for (std::uint8_t db = 0; db < options_.database_count_; ++db) {
       if (!partition.indexes_.Get(db)) continue;
-      for (auto* candidate :
-           partition.indexes_[db].FindCandidates(digest, key)) {
+      auto& index = partition.indexes_[db];
+      const auto candidates =
+          entry->key_complete()
+              ? index.FindCandidates(digest, identity)
+              : index.FindIndirectCandidates(digest, entry->logical_key_size());
+      for (auto* candidate : candidates) {
         if (candidate == entry) {
           root_db = db;
           root_entry = candidate;
@@ -1333,12 +1430,11 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       co_return absl::DataLossError(
           "grouped recovery root is not a key winner");
     }
-    roots.push_back({root_entry, &root, key, *root_db});
+    roots.push_back({root_entry, &root, identity, *root_db});
   }
   std::sort(roots.begin(), roots.end(),
             [](const RootToRecover& left, const RootToRecover& right) {
-              return std::pair(left.db_id_, left.key_) <
-                     std::pair(right.db_id_, right.key_);
+              return left.Identity() < right.Identity();
             });
   // The sorted roots let us release every superseded physical version as
   // soon as its logical key has been rebuilt. The old full-history deque must
@@ -1355,10 +1451,9 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     }
   };
   for (const RootToRecover& selected_root : roots) {
-    const auto [entry, root, key, root_db] = selected_root;
+    const auto [entry, root, identity, root_db] = selected_root;
     while (!records.empty() &&
-           std::pair(records.front().db_id_, records.front().key()) <
-               std::pair(root_db, key)) {
+           records.front().Identity() < selected_root.Identity()) {
       if (records.front().extent_token_ != 0) {
         store.recovery_aux_extents_[records.front().extent_token_ - 1].reset();
       }
@@ -1368,7 +1463,7 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     }
     const auto lower = records.begin();
     auto end = lower;
-    while (end != records.end() && end->db_id_ == root_db && end->key() == key)
+    while (end != records.end() && end->Identity() == selected_root.Identity())
       ++end;
     const std::size_t candidate_count = end - lower;
     auto validate_selected = [&]() -> Task<absl::Status> {
@@ -1408,8 +1503,17 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       released_since_collect += candidate_count;
       collect_released();
     };
-    auto& partition = PartitionForKey(store, key);
     const RecordLocation location = MaterializeIndexLocation(*entry);
+    std::string original;
+    std::string_view key = identity;
+    if (!entry->key_complete()) {
+      auto loaded = co_await LoadOutOfIndexKey(store, location,
+                                               entry->logical_key_size());
+      if (!loaded.ok()) co_return loaded.status();
+      original = std::move(*loaded);
+      key = original;
+    }
+    auto& partition = PartitionForKey(store, key);
     const GroupedObjectVersion version{
         .root_ = location,
         .db_epoch_ = DbEpoch(root_db),
@@ -1426,11 +1530,7 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       // but reconstructing its now-incomplete graph would prevent startup.
       // Never apply this escape valve to live or shielding winners, or to an
       // admission/I/O failure. Queue a fresh deletion before serving requests.
-      expired_tombstones.push_back(
-          RecoveryExpiredTombstone{.digest_ = ComputeDigest(key),
-                                   .key_ = std::string(key),
-                                   .db_id_ = root_db,
-                                   .detached_ = true});
+      expired_tombstones.push_back(ExpiredWinner(*entry, root_db, true));
       for (auto it = lower; it != end; ++it) it->grouped_reachable_ = false;
       --partition.live_key_count_[root_db];
       --store.live_key_count_[root_db];

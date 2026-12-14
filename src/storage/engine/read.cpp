@@ -1814,6 +1814,23 @@ Task<absl::Status> StorageEngine::Impl::ReadExtentAwaitable::ReadInChunks() {
   co_return absl::OkStatus();
 }
 
+absl::StatusOr<LocalIndirectKeyHandle> StorageEngine::Impl::PinRecordKey(
+    WorkerStore& store, const RecordLocation& location) {
+  assert(location.block_owner() == store.worker_->id());
+  auto* state = FindBlockState(store, location.block_id());
+  if (state == nullptr || !state->allocated_ || state->freeing_ ||
+      state->allocation_epoch_ != location.allocation_epoch())
+    return absl::AbortedError("indirect key record moved");
+  auto block = store.indirect_key_references_.find(
+      {location.block_id(), location.allocation_epoch()});
+  if (block == store.indirect_key_references_.end())
+    return absl::DataLossError("indirect key block has no references");
+  auto entry = block->second.find(location.record_offset());
+  if (entry == block->second.end())
+    return absl::DataLossError("indirect key record has no UUID");
+  return entry->second;
+}
+
 Task<absl::StatusOr<std::string>> StorageEngine::Impl::LoadOutOfIndexKey(
     WorkerStore& store, const RecordLocation& location, std::size_t key_bytes) {
   const unsigned owner = location.block_owner();
@@ -1825,21 +1842,11 @@ Task<absl::StatusOr<std::string>> StorageEngine::Impl::LoadOutOfIndexKey(
           return LoadOutOfIndexKey(*stores_[owner], location, key_bytes);
         });
   }
-  auto* state = FindBlockState(store, location.block_id());
-  if (state == nullptr || !state->allocated_ || state->freeing_ ||
-      state->allocation_epoch_ != location.allocation_epoch())
-    co_return absl::AbortedError("indirect key record moved");
-  auto block = store.indirect_key_references_.find(
-      {location.block_id(), location.allocation_epoch()});
-  if (block == store.indirect_key_references_.end())
-    co_return absl::DataLossError("indirect key block has no references");
-  auto entry = block->second.find(location.record_offset());
-  if (entry == block->second.end())
-    co_return absl::DataLossError("indirect key record has no UUID");
-  // Block retirement can erase entry during I/O. Keep the local pin in this
-  // physical owner's frame until the logical owner finishes loading the key.
-  auto pin = entry->second;
-  auto key = co_await LoadIndirectKey(*pin->key_);
+  // Block retirement can erase the reference during I/O. Keep the local
+  // pin until the logical owner finishes loading the key.
+  auto pin = PinRecordKey(store, location);
+  if (!pin.ok()) co_return pin.status();
+  auto key = co_await LoadIndirectKey(*(*pin)->key_);
   if (key.ok() && key->size() != key_bytes)
     co_return absl::DataLossError("indirect key length mismatch");
   co_return key;

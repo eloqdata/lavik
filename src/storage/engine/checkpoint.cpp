@@ -2241,8 +2241,8 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
     if (!decoded.ok()) return decoded.status();
     auto& object = *decoded;
     auto& partition = PartitionFor(store, object.header.partition);
-    // Keep root metadata until the global validation barrier: on fallback
-    // the ordinary scan needs it to merge an equal-version grouped winner.
+    // Keep root metadata through global validation. On fallback the scan
+    // merges inline winners and rebuilds indirect entries with their UUIDs.
     RecoveryRecordView recovered{
         .digest_ = object.header.digest,
         .key_ = object.key,
@@ -2521,11 +2521,6 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
         if (location.external()) {
           store.external_manifests_.insert_or_assign(installed,
                                                      std::move(extents));
-        }
-        if (location.key_indirect()) [[unlikely]] {
-          // The complete key is needed through expiry and any fallback merge;
-          // steady-state external-key reads use the durable record.
-          store.recovery_external_keys_.insert_or_assign(installed, key);
         }
         if (location.kind() == RecordKind::kValue) {
           ++partition.live_key_count_[db_id];

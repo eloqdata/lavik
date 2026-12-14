@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <latch>
@@ -201,6 +202,25 @@ TEST(ScanHashMapTest, CandidatePredicateOnlySeesMatchingKeys) {
                                 [](const auto&) { return false; }),
             nullptr);
   EXPECT_EQ(map.Find(ComputeDigest("present"), "present"), entry);
+}
+
+TEST(ScanHashMapTest, IndirectRecoveryPreservesCollisionCandidates) {
+  ScanHashMap<std::uint64_t> map;
+  const std::string key(64, 'k');
+  const Digest digest = ComputeDigest(key);
+  auto* first = map.InsertNewIndirect(digest, key.size(), 1);
+  auto* second = map.InsertNewIndirect(digest, key.size(), 2);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(map.InsertNewIndirect(digest, key.size() + 1, 3), nullptr);
+  ASSERT_NE(map.InsertNew(digest, key, 4), nullptr);
+  const auto candidates = map.FindIndirectCandidates(digest, key.size());
+  ASSERT_EQ(candidates.size(), 2);
+  EXPECT_NE(std::find(candidates.begin(), candidates.end(), first),
+            candidates.end());
+  EXPECT_NE(std::find(candidates.begin(), candidates.end(), second),
+            candidates.end());
+  EXPECT_EQ(map.FindCandidates(digest, key).size(), 3);
 }
 
 TEST(ScanHashMapTest, CandidatePredicateFiltersExternalIdentityAndStopsEarly) {

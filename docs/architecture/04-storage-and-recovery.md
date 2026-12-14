@@ -383,12 +383,18 @@ each other's KeyRecords live.
 KeyRecord cleaning has a separate relocation routine and shares device permits,
 allocation reserves and durability fences with other storage maintenance. It
 updates one UUID-to-location entry after the new copy is durable. Ordinary
-record defrag never interprets KeyRecords as user entries. Recovery first
-rebuilds the UUID registry and extent owners, then scans user records and
-reconstructs block dependencies before reclaiming orphans. A shutdown checkpoint
-retains the complete keys and physical UUID dependencies so startup can skip
-user-record bodies; the KeyRecord pass still rebuilds the UUID registry and
-its physical copies before those dependencies are attached.
+record defrag never interprets KeyRecords as user entries.
+
+Recovery hashes each original key while rebuilding the UUID registry. The
+registry keeps its digest, length and storage location. Once all physical
+owners are known, recovery verifies that copies of a UUID have identical
+bytes. For distinct UUIDs with matching digests and lengths, it compares
+originals one pair at a time. Only byte-equal keys share a recovery identity.
+The user-record scan merges versions by this identity while each physical
+record pins its own UUID. Each nonempty KeyRecord block holds a recovery
+pin until all workers finish live-byte accounting. This prevents read
+completions from triggering premature defrag. The subsequent block sweep
+checks eligibility once the allocators are ready.
 
 User String writes of at least 8 KiB use fixed 8 KiB group records, regardless
 of key length. Existing larger compact Strings remain readable and can promote
@@ -449,21 +455,17 @@ and installation without a cross-worker decoded batch. After validating the
 body checksum, each individually validated inline-key entry is installed
 directly from its pinned I/O buffer. The entry carries its validated logical partition and
 runtime digest, so key bytes have no intermediate owning copy and recovery
-does not recalculate Redis slots or key digests. A later invalid entry sends
-the installed valid prefix
-through the ordinary cold-scan merge. io_uring
+does not recalculate Redis slots or key digests. io_uring
 owners can open every configured path; under SPDK the unchanged worker
 topology must also give the shard owner a qpair for the block's controller.
 This removes incremental index rehashing, cross-worker installation, decoded
 entry batches, and per-key routing hashes from inline-key checkpoint recovery while
 retaining worker-bounded temporary I/O memory. Grouped roots and indirect keys
 use sequenced metadata fragments, with admitted scratch for one complete key
-and directory. Grouped views are restored without reading collection values;
-UUID dependencies are reattached after the KeyRecord pass. On fallback, those
-views and dependencies are discarded and rebuilt by the ordinary scan.
-Barriers reduce
-per-worker block, entry, capacity, and shard totals and verify each loaded
-index against its declared size. The root's expected counts make missing
+and directory. Recovery restores grouped views without reading collection
+values and reattaches UUID dependencies after the KeyRecord pass.
+Barriers reduce per-worker block, entry, capacity, and shard totals and
+verify each loaded index against its declared size. The root's expected counts make missing
 bitmap bits disable the fast path; stale bits are ignored unless their block
 header names the
 selected generation. Once the complete checkpoint is resident, its discovery
@@ -471,9 +473,10 @@ bitmap is zeroed, each scanner returns its validated blocks through the
 cold-free lifecycle, and another barrier precedes ordinary recovery. A missing
 block, generation or topology mismatch, invalid bound, checksum failure, or
 capacity mismatch disables ordinary-body skipping and retains the full record
-scan. Entries from an already installed valid checkpoint prefix merge with
-that scan rather than requiring an unbounded rollback buffer. Startup also
-zeroes stale checkpoint bitmap state when no checkpoint is usable.
+scan. Validated inline keys merge with that scan. Recovery discards indirect
+winners, grouped views and UUID dependencies and reconstructs them from
+durable records. Startup also zeroes stale checkpoint bitmap state when no
+checkpoint is usable.
 
 ### Per-worker initialization and teardown
 
@@ -521,9 +524,9 @@ Recovery proceeds as follows:
    activation remnants and are reclaimed without merging their records.
    Without a checkpoint, transaction blocks are read through their committed
    boundary. Zero page padding is skipped, while record bounds, allocation
-   epochs, topology, keys, and checksums are validated. Recovery computes each winning key's
-   runtime digest from the recovered complete key instead of loading one from
-   disk.
+   epochs, topology, keys, and checksums are validated. Recovery computes
+   runtime digests from inline keys or reuses the digest computed during
+   the KeyRecord pass.
    Scanners route records to key owners in batches. They divide a 64 MiB
    process-wide target across workers and reduce each batch to leave room
    in the scanner's remaining memory share for index construction. The
@@ -550,9 +553,11 @@ Recovery proceeds as follows:
    indivisible unit. The owner also verifies every live manifest against the
    recovered extent headers before the batch is released.
 7. Recovery reconstructs ready and cold-free allocator state, reclaims orphan
-   extents before it needs new space, and handles expired winners. Expired
-   versions participate in winner selection first, then normally receive a
-   durable tombstone so an older value cannot reappear after a clock rollback.
+   extents before it needs new space, and handles expired winners. Pending
+   long-key deletions pin their UUIDs before relocation can begin and read
+   key bytes individually during repair. Expired versions participate in
+   winner selection first, then normally receive a durable tombstone so an
+   older value cannot reappear after a clock rollback.
 8. Recovered blocks remain sealed. Each worker's next physical LSN and the
    global transaction ID counter are seeded above all durable values before
    periodic flush, active expiration, transaction cleaning, and optional Tomb

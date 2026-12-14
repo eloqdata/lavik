@@ -755,10 +755,12 @@ restricts writes to changed pages and structural neighbours.
 
 ## Recovery, reclamation and snapshots
 
-Cold scanning gathers roots and auxiliary candidates separately. After
-transaction adjudication and root selection, recovery reconstructs each
-winning incarnation, including retained parent markers, and checks routing
-coverage and aggregate counts. Under the
+Cold scanning gathers roots and auxiliary candidates separately. They match
+by database and either inline key bytes or a verified long-key UUID identity.
+After transaction adjudication and root selection, recovery reads the
+original long key for each winning grouped root. It rebuilds each winning
+incarnation, including retained parent markers, and checks routing coverage
+and aggregate counts. Under the
 [full-device expiration policy](04-storage-and-recovery.md#expiry-and-tombstones),
 a graph reconstruction data-loss result may discard only an expired,
 unshielded winner, and only with startup expiration authority. Recovery never
