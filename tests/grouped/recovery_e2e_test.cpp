@@ -886,6 +886,41 @@ TEST(GroupedRecoveryE2e, ResolvesPreparesUsingAnotherScanWorkersDecision) {
   EXPECT_EQ(server.Command({"DBSIZE"}), ":1");
 }
 
+TEST(GroupedRecoveryE2e, CombinesCommitMasksAcrossScannersWithoutFillingGaps) {
+  RecordImage image;
+  constexpr std::uint64_t sparse = (std::uint64_t{1} << 50) + 17;
+  auto prepare = [&](std::string_view key, std::uint64_t txid) {
+    image.GroupPayload(key, "v",
+                       RecordHeader{.value_type_ = ValueType::kString,
+                                    .logical_size_ = 1,
+                                    .txid_ = txid,
+                                    .mutation_sequence_ = txid});
+  };
+  prepare("first", 1);
+  prepare("gap", 2);
+  prepare("other", 3);
+  prepare("isolated", 5);
+  prepare("last", 63);
+  prepare("next", 64);
+  prepare("far", sparse);
+  prepare("missing", sparse + 1);
+  // Both scanners contribute to the first word. The second also revisits
+  // that word after a large jump, with one isolated decision.
+  image.Commit(63);
+  image.Commit(1);
+  image.CommitInNextBlock(3);
+  image.Commit(4);
+  image.Commit(3);
+  image.Commit(64);
+  image.Commit(sparse);
+  image.Commit(5);
+  image.Finish();
+  ChildServer server(image);
+  for (const auto* key : {"first", "other", "isolated", "last", "next", "far"})
+    EXPECT_EQ(server.Command({"GET", key}), "v") << key;
+  EXPECT_EQ(server.Command({"DBSIZE"}), ":6");
+}
+
 TEST(GroupedRecoveryE2e, RestoresRootAndAuxiliaryWithoutExposingExtraKeys) {
   RecordImage image;
   auto group = SingleGroup();
