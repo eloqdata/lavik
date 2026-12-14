@@ -1857,7 +1857,13 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       limit == 0 ? kRecoveryProcessBatchTargetBytes
                  : std::min<std::uint64_t>(kRecoveryProcessBatchTargetBytes,
                                            limit / 32);
-  const auto target = std::max<std::uint64_t>(1, target_bytes / 512);
+  // Allow two hash slots per root plus a tree node for a child. This
+  // sizing hint includes historical versions. Admission still checks
+  // actual allocations, including variable-length extent manifests.
+  constexpr auto estimate =
+      2 * (sizeof(RecoveryGroupRoot) + sizeof(RecordIndex::Entry*)) +
+      sizeof(RecoveryAuxiliaryRecord);
+  const auto target = std::max<std::uint64_t>(1, target_bytes / estimate);
   std::uint64_t phase = 0;
   auto rendezvous = [&]() -> Task<absl::Status> {
     // A worker cannot enter the next phase until every peer has arrived.
@@ -1888,10 +1894,15 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       break;
     if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
       for (auto& snapshot : fallback_views) {
+        // Release the old directories before allocating replacements.
+        // Erasing during iteration could move bucket chains. The detached
+        // index keeps each borrowed key stable until its own erasure.
+        RecoveryVector<std::string_view> consumed;
         snapshot.views.ForEach([&](std::string_view key, const auto& object) {
-          if (key.size() > kInlineKeyMaxBytes) return;
           const auto digest = ComputeDigest(key);
           if (!window.Contains(digest)) return;
+          consumed.push_back(key);
+          if (key.size() > kInlineKeyMaxBytes) return;
           auto* entry = snapshot.index->Find(digest, key);
           if (!entry || !entry->value_.in_memory() || !entry->value_.grouped())
             return;
@@ -1905,6 +1916,14 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
                                        .error_ = {},
                                        .groups_ = {}});
         });
+        for (auto key : consumed) {
+          status =
+              snapshot.views.Erase(key, snapshot.views.CurrentForMutation(key));
+          if (!status.ok()) {
+            Fail(status);
+            co_return status;
+          }
+        }
       }
       status = co_await rendezvous();
       if (!status.ok()) {

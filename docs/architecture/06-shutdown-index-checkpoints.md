@@ -251,8 +251,9 @@ capacity, index, and accounting chunks represented, and each installed index
 size must equal its capacity declaration. The published total block count makes a missing chunk
 detectable without adding another root field. If a block or the final
 completeness check fails, startup disables ordinary-body skipping and performs
-the full record scan. Validated inline entries and their root metadata
-participate in the normal winner merge. When the command sequence and any
+the full record scan. Validated inline entries participate in the normal
+winner merge. Each digest range takes its inline root metadata from the
+detached checkpoint directories and releases those views before rebuilding. When the command sequence and any
 grouped revision tie, the validated checkpoint location takes precedence
 over physical relocation copies. Indirect checkpoint entries carry
 complete keys before the UUID registry is available. Startup releases those

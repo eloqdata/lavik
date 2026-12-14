@@ -1193,28 +1193,30 @@ TEST(GroupedRecoveryE2e, LegacyCompactWorkspaceRemainsBoundedUnderOom) {
 }
 
 TEST(GroupedRecoveryE2e, ManyGroupedRootsInOneSlotRecoverInWindows) {
-  // Put all roots on the same logical owner, distribute their children
-  // across scanners and keep old versions on a separate physical stripe.
+  // Slot ranges alone cannot split this population. The final directories
+  // fit at 350 MiB, but keeping all root candidates through publication
+  // exceeds the budget. Old inline versions compete with the grouped roots.
   RecordImage image(64);
-  constexpr unsigned count = 32000;
+  constexpr unsigned count = 120000;
   const auto group = SingleGroup(4);
   const GroupedHashRoot root{
       .incarnation_ = 17, .field_count_ = 1, .group_count_ = 1};
   for (unsigned i = 0; i < count; ++i) {
     const auto key = "h{window}" + std::to_string(i);
     image.Group(key, group, 2);
-    if ((i + 1) % 16000 == 0) image.FinishBlock(BlockKind::kRecords);
+    if ((i + 1) % 15000 == 0) image.FinishBlock(BlockKind::kRecords);
   }
   for (unsigned i = 0; i < count; ++i) {
     const auto key = "h{window}" + std::to_string(i);
     image.Root(key, root, 2);
     image.InlineValue(key, 1, 0);
-    if ((i + 1) % 16000 == 0) image.FinishBlock(BlockKind::kRecords);
+    if ((i + 1) % 15000 == 0) image.FinishBlock(BlockKind::kRecords);
   }
   image.Finish();
-  ChildServer server(image, false, {}, false, false, {}, {}, {}, {}, 0, "304M");
+  ChildServer server(image, false, {}, false, false, {}, {}, {}, {}, 0, "350M",
+                     1);
   ASSERT_EQ(server.Command({"DBSIZE"}, 60s), ":" + std::to_string(count));
-  for (const auto* key : {"h{window}0", "h{window}16000", "h{window}31999"})
+  for (const auto* key : {"h{window}0", "h{window}15000", "h{window}119999"})
     EXPECT_EQ(server.Command({"HGET", key, "field"}), "vvvv");
 }
 
