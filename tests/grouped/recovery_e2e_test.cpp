@@ -469,7 +469,8 @@ class RecordImage {
     record.total_disk_bytes_ =
         AlignRecord(record.header_bytes_ + payload.size());
     record.allocation_epoch_ = block.header_.allocation_epoch_;
-    record.lsn_ = ++lsn_;
+    if (record.lsn_ == 0) record.lsn_ = ++lsn_;
+    lsn_ = std::max(lsn_, record.lsn_);
     record.payload_checksum_ = Crc32c(std::as_bytes(std::span(payload)));
     const auto offset = block.payload_.size();
     Check(offset + record.total_disk_bytes_ <= kExtentPayloadBytes,
@@ -484,7 +485,7 @@ class RecordImage {
     }
     block.header_.committed_bytes_ += record.total_disk_bytes_;
     ++block.header_.record_count_;
-    block.header_.max_lsn_ = record.lsn_;
+    block.header_.max_lsn_ = std::max(block.header_.max_lsn_, record.lsn_);
   }
   const std::uint64_t kBlocks;
   int fd_ = -1;
@@ -503,7 +504,8 @@ class ChildServer {
                        std::string_view fail_transaction_write = {},
                        std::string_view pause_record_write = {},
                        std::string_view pause_root_pin = {},
-                       rlim_t stack_bytes = 0, std::string max_memory = "1G") {
+                       rlim_t stack_bytes = 0, std::string max_memory = "1G",
+                       unsigned workers = 2) {
     const int listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     Check(listener >= 0, "port socket failed");
     sockaddr_in address{.sin_family = AF_INET,
@@ -562,7 +564,7 @@ class ChildServer {
                                     "--port",
                                     std::to_string(port_),
                                     "--threads",
-                                    "2",
+                                    std::to_string(workers),
                                     "--recv-buffers-per-worker",
                                     "8",
                                     "--max-memory",
@@ -724,6 +726,52 @@ HashGroupSnapshot SingleGroup(std::size_t value_bytes = 128) {
   return group;
 }
 
+TEST(GroupedRecoveryE2e, UniqueInlineKeysFitWithoutPerKeyLsnStorage) {
+  // The final index fits the online budget. At this cardinality a separate
+  // pointer-to-LSN table would add 34 MiB during recovery even though no two
+  // records need an LSN comparison.
+  RecordImage image(32);
+  for (std::uint64_t i = 0; i < 1000000; ++i) {
+    image.InlineValue("k" + std::to_string(i), i + 1, 0);
+    if ((i + 1) % 80000 == 0) image.FinishBlock(BlockKind::kRecords);
+  }
+  image.Finish();
+  ChildServer server(image, false, {}, false, false, {}, {}, {}, {}, 0, "242M",
+                     1);
+  EXPECT_EQ(server.Command({"DBSIZE"}), ":1000000");
+  EXPECT_EQ(server.Command({"GET", "k0"}), "v");
+  EXPECT_EQ(server.Command({"GET", "k999999"}), "v");
+}
+
+TEST(GroupedRecoveryE2e, EqualSequenceUsesPhysicalLsnAcrossPagesAndScanners) {
+  RecordImage image;
+  // Place the first winner's header across a direct I/O boundary. Distinct
+  // payloads expose which physical copy won, independent of scanner order.
+  const std::string key(256, 'k');
+  auto put = [&](std::string_view name, std::string value, std::uint64_t lsn) {
+    const auto bytes = static_cast<std::uint32_t>(value.size());
+    image.GroupPayload(name, std::move(value),
+                       RecordHeader{.value_type_ = ValueType::kString,
+                                    .logical_size_ = bytes,
+                                    .mutation_sequence_ = 7,
+                                    .lsn_ = lsn});
+  };
+  put("pad", std::string(kDirectIoAlignment - RecordHeaderBytes(3) - 32, 'p'),
+      1);
+  put(key, "first", 10);
+  put(key, "newest", 30);
+  put(key, "older", 20);
+  put("other", "old", 40);
+  image.FinishBlock(BlockKind::kRecords);
+  put("other", "latest", 60);
+  put(key, "stale", 15);
+  image.Finish();
+  ChildServer server(image);
+  EXPECT_EQ(server.Command({"GET", key}), "newest");
+  EXPECT_EQ(server.Command({"GET", "other"}), "latest");
+  EXPECT_EQ(server.Command({"DBSIZE"}), ":3");
+}
+
 TEST(GroupedRecoveryE2e, IndirectStartupMemoryDoesNotScaleWithKeyPayloads) {
   // Keep UUID count, user records and physical blocks fixed across boots.
   // The large image adds 118 MiB of key bytes. Even one retained copy
@@ -802,6 +850,7 @@ TEST(GroupedRecoveryE2e, MergesEqualIndirectKeysAcrossUuidsAndCopies) {
   image.KeyRecord(second, key);
   image.KeyRecord(first, key);
   // Physical order must not override the logical mutation sequence.
+  image.IndirectValue(first, key, "relocated", 2);
   image.IndirectValue(second, key, "latest", 2);
   image.IndirectValue(first, key, "old", 1);
   image.Finish();

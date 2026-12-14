@@ -543,13 +543,16 @@ Recovery proceeds as follows:
    Each physical UUID dependency is registered once, in the pass that
    consumes its record.
 5. Each key owner chooses the highest mutation sequence. For grouped roots
-   with the same sequence, the higher local revision wins. Physical LSN
-   breaks ties between copies of one logical version. Recovery also rebuilds
-   whether the winner shields an older, potentially live value. Once all
-   roots are final, scanners reread only the marked blocks. Key owners keep
-   one eligible version per group identity across batches. A barrier drains
-   those deliveries before recovery releases the decision index and UUID
-   aliases. During [graph reconstruction](09-grouped-collections.md#recovery-reclamation-and-snapshots),
+   with the same sequence, the higher local revision wins. To break a tie
+   between physical copies, the scanner reads the current winner's LSN
+   into a fixed maintenance buffer on demand. The key owner repeats the
+   lookup because another batch may have replaced the winner during I/O.
+   Recovery also rebuilds whether the winner shields an older, potentially
+   live value. Once all roots are final, scanners reread only the marked
+   blocks. Key owners keep one eligible version per group identity across
+   batches. A barrier drains those deliveries before recovery releases
+   the decision index and UUID aliases. During
+   [graph reconstruction](09-grouped-collections.md#recovery-reclamation-and-snapshots),
    workers apply the expired-root exception and retain the selected records'
    transaction IDs for live-byte accounting.
 6. A cross-worker accounting pass walks each in-memory winner index once and

@@ -1673,11 +1673,10 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
 
   if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
-    // Checkpoint chunks become visible only after their CRC and structure
-    // validate, but a later chunk can still invalidate the whole snapshot.
-    // Mark installed inline keys as newer than equal-sequence disk
-    // copies before the cold scan merges them. The successful path avoids
-    // this O(keys) auxiliary hash table entirely.
+    // A validated checkpoint prefix wins ties against relocated copies.
+    // No recovered entry can refer to staging, so borrow the in-memory bit
+    // until the root barrier. Replacing a winner installs a disk location
+    // and clears the marker automatically.
     for (auto& partition : store.partitions_) {
       for (std::uint8_t db_id = 0; db_id < options_.database_count_; ++db_id) {
         if (!partition.indexes_.Get(db_id)) continue;
@@ -1691,8 +1690,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
             indirect.push_back(&entry);
             return;
           }
-          store.recovery_lsns_.insert_or_assign(
-              &entry, std::numeric_limits<std::uint64_t>::max());
+          assert(!entry.value_.in_memory());
+          entry.value_.set_in_memory(true);
         });
         for (auto* entry : indirect) {
           if (entry->value_.kind() == RecordKind::kValue) {
@@ -1811,10 +1810,19 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
   store.next_lsn_ = recovered_max_lsn + 1 + worker.id();
 
-  // Top-level winners are final. Drop their physical-copy tie-breakers before
-  // allocating grouped directories; auxiliary candidates carry their own LSN.
-  store.recovery_lsns_.clear();
-  store.recovery_lsns_.rehash(0);
+  // Every scanner has drained its root batches. Restore the disk-only
+  // invariant before any entry can be materialized for graph or expiry I/O.
+  if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
+    for (auto& partition : store.partitions_) {
+      for (std::uint8_t db = 0; db < options_.database_count_; ++db) {
+        if (auto* index = partition.indexes_.Get(db)) {
+          index->ForEach([](RecordIndex::Entry& entry) {
+            entry.value_.set_in_memory(false);
+          });
+        }
+      }
+    }
+  }
   // A later root may invalidate even a committed high-revision child.
   // All roots are stable now. Keep UUID aliases until every scanner has
   // routed its groups, including on owners with no local blocks to reread.
