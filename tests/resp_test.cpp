@@ -1216,8 +1216,9 @@ TEST(ClusterErrorTest, MovedErrorCarriesSlotAndConcreteEndpoint) {
   EXPECT_EQ(AppendMovedError(builder, 3998, "10.0.0.2", 6380),
             "-MOVED 3998 10.0.0.2:6380\r\n");
   builder.Reset();
-  EXPECT_EQ(AppendMovedError(builder, 0, "192.168.1.1", 0),
-            "-MOVED 0 192.168.1.1:0\r\n");
+  EXPECT_EQ(
+      AppendMovedError(builder, 0, "192.168.1.1", 0),
+      "-CLUSTERDOWN No reachable primary endpoint for this connection\r\n");
 }
 
 TEST(ClusterErrorTest, CrossSlotErrorIsVerbatim) {

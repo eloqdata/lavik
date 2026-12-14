@@ -854,6 +854,11 @@ std::string ClusterTryAgainMessage(std::string_view message) {
 
 std::string_view AppendMovedError(ReplyBuilder& builder, std::uint16_t slot,
                                   std::string_view host, std::uint16_t port) {
+  if (port == 0) {
+    return builder.AppendRejectedError(
+        CommandErrorReason::kClusterDown,
+        "CLUSTERDOWN No reachable primary endpoint for this connection");
+  }
   return builder.AppendRejectedError(CommandErrorReason::kMoved,
                                      ClusterMovedMessage(slot, host, port));
 }

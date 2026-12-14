@@ -2489,6 +2489,7 @@ int RunServer(ServerOptions options) {
                      options.requirepass_, options.max_clients_,
                      options.client_query_buffer_limit_bytes_,
                      options.resp_buffer_cache_limit_);
+  redis.SetUnixSocket(options.unix_socket_path_);
   InitClientLimit(&redis);
   if (tls_server_context != nullptr) {
     redis.AddTlsEndpoint(options.tls_port_, std::move(tls_server_context));

@@ -136,6 +136,7 @@ constexpr ConfigOption ScalarOption(std::string_view name,
 // entries so diagnostics use the spelling supplied by the caller.
 constexpr ConfigOption kScalarOptions[] = {
     ScalarOption<&ServerOptions::port_>("port", true),
+    ScalarOption<&ServerOptions::unix_socket_path_>("unixsocket"),
     ScalarOption<&ServerOptions::tls_port_>("tls-port", true),
     ScalarOption<&ServerOptions::logging_, &LoggingOptions::log_to_stderr_>(
         "logtostderr"),

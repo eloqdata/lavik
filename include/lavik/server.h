@@ -60,6 +60,7 @@ struct ServerOptions {
   LoggingOptions logging_;
   std::vector<std::string> bind_addresses_{"127.0.0.1"};
   std::uint16_t port_ = 6379;
+  std::string unix_socket_path_;
   std::uint16_t tls_port_ = 0;
   std::uint16_t metrics_port_ = 0;
   std::string tls_cert_file_;
