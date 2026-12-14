@@ -179,9 +179,6 @@ void StorageEngine::Impl::UnpinRemoteBlock(BlockState& state, unsigned owner,
 
 void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
                                            std::uint64_t block_id) {
-  // Unpinning an indirect-key read during startup is not evidence that
-  // its block is dead. Initialization revisits every block after accounting.
-  if (!store.recovery_accounted_) return;
   BlockState* state = FindBlockState(store, block_id);
   if (state == nullptr || !state->allocated_ || state->defrag_queued_ ||
       state->defragging_ || state->freeing_ || state->release_pending_)

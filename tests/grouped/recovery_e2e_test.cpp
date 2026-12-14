@@ -756,6 +756,29 @@ TEST(GroupedRecoveryE2e, MergesEqualIndirectKeysAcrossUuidsAndCopies) {
   EXPECT_EQ(server.Command({"GET", key}), "latest");
 }
 
+TEST(GroupedRecoveryE2e, ReleasesKeyRecordPinsAfterLiveAccounting) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires the defrag retirement crash point";
+#else
+  RecordImage image(32);
+  const std::string key(32768, 'k');
+  const IndirectKeyId id{RedisSlot(key), 1};
+  // Only the KeyRecord block qualifies for defrag. Recovery must compare
+  // all three copies before reclaiming the source, then allow relocation
+  // of the one live copy once the allocator is ready.
+  for (int copy = 0; copy < 3; ++copy) image.KeyRecord(id, key);
+  image.IndirectValue(id, key, "value", 1);
+  image.Finish();
+  {
+    ChildServer server(image, false, "defrag-source-retired", true);
+    ASSERT_EQ(server.Wait(), 86) << server.Log();
+  }
+  ChildServer recovered(image);
+  EXPECT_EQ(recovered.Command({"GET", key}), "value");
+  EXPECT_EQ(recovered.Command({"DBSIZE"}), ":1");
+#endif
+}
+
 TEST(GroupedRecoveryE2e, RejectsDifferentKeysForOneUuid) {
   RecordImage image;
   const std::string key = "{same-slot}" + std::string(4096, 'x');

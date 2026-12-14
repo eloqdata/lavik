@@ -2037,6 +2037,18 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   if (!status.ok()) {
     co_return status;
   }
+  // Recovery reads have drained and maintenance cannot start until the
+  // free-list barrier. Drop the sole pin from ApplyRecovery without waking
+  // defrag early. The ordinary block sweep below checks eligibility once
+  // all workers have published their allocators.
+  for (const auto& [identity, records] : store.indirect_key_records_) {
+    auto& state = BlockStateAt(identity.first);
+    assert(!records.empty() && state.kind_ == BlockKind::kIndirectKeys &&
+           state.allocation_epoch_ == identity.second);
+    [[maybe_unused]] const auto old =
+        state.pins_.fetch_sub(1, std::memory_order_release);
+    assert(old == 1);
+  }
   // Every worker has finished transaction adjudication and grouped recovery.
   // The shared decisions have no runtime readers; only worker 0 destroys them.
   if (worker.id() == 0) {
@@ -2097,7 +2109,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   if (!status.ok()) {
     co_return status;
   }
-  store.recovery_accounted_ = true;
   // Reclaim orphan extents before writing recovery tombstones. On a full
   // device these may be the only reusable blocks, so deferring this pass
   // until after DeleteLocked makes every restart fail at the same point.

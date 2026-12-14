@@ -1257,20 +1257,23 @@ class ScanHashMap {
     static Allocation Create(ScanHashMapEntryArena& arena, const Digest& digest,
                              std::string_view key, const Value& value,
                              bool key_complete = true) {
-      return CreateSized(arena, digest, key, key.size(), value, key_complete);
+      return CreateImpl(arena, digest, key, value, key_complete);
     }
 
-    // Only incomplete entries may omit the bytes of a nonempty key.
-    static Allocation CreateSized(ScanHashMapEntryArena& arena,
-                                  const Digest& digest, std::string_view key,
-                                  std::size_t key_bytes, const Value& value,
-                                  bool key_complete);
     static Allocation CreateReplacement(ScanHashMapEntryArena& arena,
                                         const Entry& source,
                                         const Value& value);
 
    private:
     friend struct ExtendedEntry;
+    friend class ScanHashMap;
+
+    // Online inserts supply a view whose size is authoritative. Recovery
+    // can supply just a length for an already verified indirect identity.
+    template <typename Key>
+    static Allocation CreateImpl(ScanHashMapEntryArena& arena,
+                                 const Digest& digest, Key input,
+                                 const Value& value, bool key_complete);
 
     struct KeyMetadata {
       std::uint32_t logical_size_ = 0;
@@ -1782,27 +1785,27 @@ class ScanHashMap {
 
   Entry* InsertNew(const Digest& digest, std::string_view key,
                    const Value& value, bool key_complete = true) {
-    return InsertNewImpl(digest, key, key.size(), value, key_complete);
+    return InsertNewImpl(digest, key, value, key_complete);
   }
 
   // Insert a previously verified indirect identity without materializing
   // key_bytes bytes just to populate the index's length field.
   Entry* InsertNewIndirect(const Digest& digest, std::size_t key_bytes,
                            const Value& value) {
-    return InsertNewImpl(digest, {}, key_bytes, value, false);
+    return InsertNewImpl(digest, key_bytes, value, false);
   }
 
  private:
-  Entry* InsertNewImpl(const Digest& digest, std::string_view key,
-                       std::size_t key_bytes, const Value& value,
+  template <typename Key>
+  Entry* InsertNewImpl(const Digest& digest, Key key, const Value& value,
                        bool key_complete) {
     auto write = CloseForWrite(digest);
     RequireDrained(write);
     EnsureArena();
     EnsureTable();
     MaybeStartExpansion();
-    typename Entry::Allocation allocation = Entry::CreateSized(
-        EnsureArena(), digest, key, key_bytes, value, key_complete);
+    typename Entry::Allocation allocation =
+        Entry::CreateImpl(EnsureArena(), digest, key, value, key_complete);
     if (allocation.entry_ == nullptr) return nullptr;
     try {
       if (!AddToTable(Rehashing() ? tables_[1] : tables_[0], allocation.handle_,
@@ -3268,18 +3271,25 @@ std::size_t ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
 
 template <typename Value, unsigned MaxBucketExponent, typename EntryPolicy,
           std::size_t ReadStripeCount>
+template <typename Key>
 typename ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
                      ReadStripeCount>::Entry::Allocation
 ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
-            ReadStripeCount>::Entry::CreateSized(ScanHashMapEntryArena& arena,
-                                                 const Digest& digest,
-                                                 std::string_view key,
-                                                 std::size_t key_bytes,
-                                                 const Value& value,
-                                                 bool key_complete) {
-  if (key_bytes > kMaxLogicalKeySize ||
-      (key_complete && key.size() != key_bytes))
-    return {};
+            ReadStripeCount>::Entry::CreateImpl(ScanHashMapEntryArena& arena,
+                                                const Digest& digest, Key input,
+                                                const Value& value,
+                                                bool key_complete) {
+  std::string_view key;
+  std::size_t key_bytes;
+  if constexpr (std::is_same_v<Key, std::string_view>) {
+    key = input;
+    key_bytes = key.size();
+  } else {
+    static_assert(std::is_same_v<Key, std::size_t>);
+    key_bytes = input;
+    key_complete = false;
+  }
+  if (key_bytes > kMaxLogicalKeySize) return {};
   const std::uint32_t logical_size = static_cast<std::uint32_t>(key_bytes);
   const std::uint32_t encoded_metadata =
       (logical_size << 1) | static_cast<std::uint32_t>(!key_complete);

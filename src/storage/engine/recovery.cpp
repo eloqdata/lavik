@@ -1047,6 +1047,11 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
     state.committed_bytes_ = block.committed_bytes_;
     state.allocated_ = true;
     state.kind_ = block.kind_;
+    // Each nonempty KeyRecord block gets one directory entry and one
+    // recovery pin. Ordinary read completions must not schedule defrag
+    // while the live-byte count is still zero.
+    if (block.kind_ == BlockKind::kIndirectKeys && block.record_count_ != 0)
+      state.PinLocal();
     if (block.kind_ == BlockKind::kTransaction) {
       store.tx_blocks_.insert_or_assign(
           block.block_id_, WorkerStore::TxBlockRuntime{

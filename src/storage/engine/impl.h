@@ -2393,8 +2393,6 @@ class StorageEngine::Impl {
     // The front includes the in-flight DELETE. A single task drains the queue.
     std::deque<std::uint64_t> archive_marker_deletes_;
     AsyncNotification archive_marker_deleted_;
-    // Read completions can unpin KeyRecords before live bytes are known.
-    bool recovery_accounted_ = false;
     std::deque<std::uint64_t> defrag_queue_;
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;

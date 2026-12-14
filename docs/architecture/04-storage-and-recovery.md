@@ -391,8 +391,10 @@ owners are known, recovery verifies that copies of a UUID have identical
 bytes. For distinct UUIDs with matching digests and lengths, it compares
 originals one pair at a time. Only byte-equal keys share a recovery identity.
 The user-record scan merges versions by this identity while each physical
-record pins its own UUID. Defrag eligibility waits for live-byte accounting,
-including when a recovery read releases the last I/O pin on a block.
+record pins its own UUID. Each nonempty KeyRecord block holds a recovery
+pin until all workers finish live-byte accounting. This prevents read
+completions from triggering premature defrag. The subsequent block sweep
+checks eligibility once the allocators are ready.
 
 User String writes of at least 8 KiB use fixed 8 KiB group records, regardless
 of key length. Existing larger compact Strings remain readable and can promote
