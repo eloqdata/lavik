@@ -15,8 +15,6 @@
  */
 
 #include <iostream>
-#include <string>
-#include <variant>
 
 #include "lavik/db.h"
 
@@ -36,8 +34,8 @@ int main(int argc, char** argv) {
     std::cerr << set << '\n';
     return 1;
   }
-  if (auto* error = std::get_if<lavik::DBReply::Error>(&reply.value)) {
-    std::cerr << error->text << '\n';
+  if (reply.IsError()) {
+    std::cerr << reply.AsError() << '\n';
     return 1;
   }
   auto get = (*db)->Execute({"GET", "greeting"}, reply, 3);
@@ -45,12 +43,15 @@ int main(int argc, char** argv) {
     std::cerr << get << '\n';
     return 1;
   }
-  auto* value = std::get_if<std::string>(&reply.value);
-  if (!value) {
+  if (reply.IsError()) {
+    std::cerr << reply.AsError() << '\n';
+    return 1;
+  }
+  if (!reply.IsString()) {
     std::cerr << "GET did not return a string\n";
     return 1;
   }
-  std::cout << *value << '\n';
+  std::cout << reply.AsString() << '\n';
   auto status = (*db)->Close();
   if (!status.ok()) {
     std::cerr << status << '\n';
