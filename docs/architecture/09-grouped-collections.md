@@ -755,11 +755,14 @@ restricts writes to changed pages and structural neighbours.
 
 ## Recovery, reclamation and snapshots
 
-Cold recovery selects roots before routing auxiliary records. Rereading
-blocks containing children trades startup I/O for memory proportional to
-distinct groups of surviving roots, independent of their update history.
-The key owner matches each child by database and either inline key bytes or
-a verified long-key UUID identity. Both the outer transaction and any
+Cold recovery selects roots before routing auxiliary records. Each scanner
+retains one descriptor per block containing children, including blocks with
+only obsolete revisions, until it finishes rereading those blocks. The key
+owner retains at most one candidate per distinct group of a winning root,
+regardless of how many revisions of that group are on disk.
+
+Children match roots by database and either inline key bytes or a verified
+long-key UUID identity. Both the outer transaction and any
 command-local batch must have committed. Within the winning incarnation,
 the highest revision allowed by the root wins for each complete prefix or
 ordered page ID. A Sorted Set's member index has its own revision ceiling,
