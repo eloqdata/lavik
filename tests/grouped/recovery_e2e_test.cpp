@@ -321,9 +321,18 @@ class RecordImage {
            BlockKind::kIndirectKeys);
   }
 
-  void FinishKeyBlock() {
+  void FinishBlock(BlockKind kind) {
     Finish();
-    records_.erase(BlockKind::kIndirectKeys);
+    records_.erase(kind);
+  }
+
+  void InlineValue(std::string_view key, std::uint64_t sequence,
+                   std::uint64_t expiry) {
+    Append(key, "v",
+           RecordHeader{.value_type_ = ValueType::kString,
+                        .logical_size_ = 1,
+                        .mutation_sequence_ = sequence,
+                        .expire_at_ms_ = expiry});
   }
 
   void IndirectValue(const IndirectKeyId& id, std::string_view key,
@@ -728,7 +737,7 @@ TEST(GroupedRecoveryE2e, IndirectStartupMemoryDoesNotScaleWithKeyPayloads) {
       const IndirectKeyId id{RedisSlot(key), i};
       image.KeyRecord(id, key);
       image.IndirectValue(id, key, "value", i);
-      if (i % 30 == 0) image.FinishKeyBlock();
+      if (i % 30 == 0) image.FinishBlock(BlockKind::kIndirectKeys);
     }
     ChildServer server(image);
     EXPECT_EQ(server.Command({"DBSIZE"}), ":480");
@@ -738,6 +747,51 @@ TEST(GroupedRecoveryE2e, IndirectStartupMemoryDoesNotScaleWithKeyPayloads) {
   const auto small = peak(4096);
   const auto large = peak(256 * 1024);
   EXPECT_LT(large, small + 80 * 1024);
+}
+
+TEST(GroupedRecoveryE2e, BoundedStartupExpiryWithinOneSlot) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires the recovery clock hook";
+#else
+  // Compare two cold starts of the same image. Copying all expired inline
+  // keys, even just for one partition, would retain another 86 MiB. Leave
+  // headroom for write buffers and variation in startup allocations.
+  RecordImage image(64);
+  constexpr std::uint64_t expiry = 4102444800000ULL;
+  image.InlineValue("{ttl}persistent", 1, 0);
+  image.InlineValue("{ttl}future", 2, expiry + 1);
+  const std::string indirect = "{ttl}" + std::string(4096, 'i');
+  const IndirectKeyId id{RedisSlot(indirect), 1};
+  image.KeyRecord(id, indirect);
+  image.IndirectValue(id, indirect, "expired", 3, expiry);
+  for (std::uint64_t i = 1; i <= 50000; ++i) {
+    std::string key = "{ttl}" + std::to_string(i);
+    key.resize(1800, 'k');
+    image.InlineValue(key, i + 3, expiry);
+    if (i % 3125 == 0) image.FinishBlock(BlockKind::kRecords);
+  }
+  std::uint64_t control_peak;
+  {
+    ChildServer server(image);
+    ASSERT_EQ(server.Command({"DBSIZE"}), ":50003");
+    control_peak = server.PeakResidentKiB();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  {
+    grouped_e2e::ScopedEnvironment clock("LAVIK_RECOVERY_NOW_MS",
+                                         "4102444800000");
+    ChildServer server(image);
+    EXPECT_EQ(server.Command({"DBSIZE"}), ":2");
+    EXPECT_LT(server.PeakResidentKiB(), control_peak + 48 * 1024);
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  // Wall time is back before the TTL. A missed winner would now be live.
+  ChildServer recovered(image);
+  EXPECT_EQ(recovered.Command({"DBSIZE"}), ":2");
+  EXPECT_EQ(recovered.Command({"GET", "{ttl}persistent"}), "v");
+  EXPECT_EQ(recovered.Command({"GET", "{ttl}future"}), "v");
+  EXPECT_EQ(recovered.Command({"EXISTS", indirect}), ":0");
+#endif
 }
 
 TEST(GroupedRecoveryE2e, MergesEqualIndirectKeysAcrossUuidsAndCopies) {
