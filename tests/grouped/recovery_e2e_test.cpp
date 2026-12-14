@@ -1192,6 +1192,32 @@ TEST(GroupedRecoveryE2e, LegacyCompactWorkspaceRemainsBoundedUnderOom) {
   EXPECT_EQ(recovered.Command({"EXISTS", kStreamKey}), ":0");
 }
 
+TEST(GroupedRecoveryE2e, ManyGroupedRootsInOneSlotRecoverInWindows) {
+  // Put all roots on the same logical owner, distribute their children
+  // across scanners and keep old versions on a separate physical stripe.
+  RecordImage image(64);
+  constexpr unsigned count = 32000;
+  const auto group = SingleGroup(4);
+  const GroupedHashRoot root{
+      .incarnation_ = 17, .field_count_ = 1, .group_count_ = 1};
+  for (unsigned i = 0; i < count; ++i) {
+    const auto key = "h{window}" + std::to_string(i);
+    image.Group(key, group, 2);
+    if ((i + 1) % 16000 == 0) image.FinishBlock(BlockKind::kRecords);
+  }
+  for (unsigned i = 0; i < count; ++i) {
+    const auto key = "h{window}" + std::to_string(i);
+    image.Root(key, root, 2);
+    image.InlineValue(key, 1, 0);
+    if ((i + 1) % 16000 == 0) image.FinishBlock(BlockKind::kRecords);
+  }
+  image.Finish();
+  ChildServer server(image, false, {}, false, false, {}, {}, {}, {}, 0, "304M");
+  ASSERT_EQ(server.Command({"DBSIZE"}, 60s), ":" + std::to_string(count));
+  for (const auto* key : {"h{window}0", "h{window}16000", "h{window}31999"})
+    EXPECT_EQ(server.Command({"HGET", key, "field"}), "vvvv");
+}
+
 TEST(GroupedRecoveryE2e, OneHashGroupWithManyRevisionsFitsAtRestart) {
   // One worker owns the key, but both scanners encounter its history. The
   // live graph fits comfortably. Retaining every revision would add over
