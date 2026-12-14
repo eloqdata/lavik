@@ -32,6 +32,46 @@
 namespace lavik {
 namespace {
 
+TEST(EmbeddedReplyTest, AccessorsPreserveScalarTypes) {
+  DBReply reply;
+  EXPECT_TRUE(reply.IsNull());
+  EXPECT_FALSE(reply.IsString());
+  EXPECT_THROW(reply.AsString(), std::bad_variant_access);
+
+  reply.value = std::string("a\0b", 3);
+  ASSERT_TRUE(reply.IsString());
+  EXPECT_FALSE(reply.IsSimpleString());
+  EXPECT_EQ(reply.AsString(), std::string_view("a\0b", 3));
+  EXPECT_EQ(reply.AsString().data(), std::get<std::string>(reply.value).data());
+
+  reply.value = DBReply::SimpleString{"OK"};
+  ASSERT_TRUE(reply.IsSimpleString());
+  EXPECT_FALSE(reply.IsString());
+  EXPECT_EQ(reply.AsSimpleString(), "OK");
+  reply.value = DBReply::Error{"WRONGTYPE"};
+  ASSERT_TRUE(reply.IsError());
+  EXPECT_EQ(reply.AsError(), "WRONGTYPE");
+
+  reply.value = true;
+  ASSERT_TRUE(reply.IsBool());
+  EXPECT_TRUE(reply.AsBool());
+  reply.value = 1.25;
+  ASSERT_TRUE(reply.IsDouble());
+  EXPECT_EQ(reply.AsDouble(), 1.25);
+  reply.value = DBReply::Decimal{"1e400"};
+  ASSERT_TRUE(reply.IsDecimal());
+  EXPECT_FALSE(reply.IsDouble());
+  EXPECT_EQ(reply.AsDecimal(), "1e400");
+  reply.value = DBReply::BigNumber{"9223372036854775808"};
+  ASSERT_TRUE(reply.IsBigNumber());
+  EXPECT_EQ(reply.AsBigNumber(), "9223372036854775808");
+
+  reply.value = DBReply::VerbatimString{"txt", "hello"};
+  ASSERT_TRUE(reply.IsVerbatimString());
+  EXPECT_EQ(reply.AsVerbatimString().format, "txt");
+  EXPECT_EQ(reply.AsVerbatimString().text, "hello");
+}
+
 TEST(EmbeddedReplyTest, ReusesNestedStorageAcrossDecodes) {
   DBReply reply;
   const std::string nested =
@@ -41,23 +81,34 @@ TEST(EmbeddedReplyTest, ReusesNestedStorageAcrossDecodes) {
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_TRUE(frame.empty());
   };
-  decode(nested);
-  auto buffers = [&](std::string_view expected) {
-    auto& entries = std::get<DBReply::Map>(reply.value).entries;
-    auto& array = std::get<DBReply::Array>(entries.at(0).second.value);
-    auto& members = std::get<DBReply::Set>(array.at(0).value).members;
-    auto& text = std::get<std::string>(members.at(0).value);
+  using Buffers = std::array<const void*, 4>;
+  auto check = [&](std::string_view expected, Buffers& buffers) {
+    ASSERT_TRUE(reply.IsMap());
+    const auto entries = reply.AsMap();
+    ASSERT_EQ(entries.size(), 1u);
+    const auto& [key, value] = entries.front();
+    EXPECT_TRUE(key.IsSimpleString());
+    ASSERT_TRUE(value.IsArray());
+    const auto array = value.AsArray();
+    ASSERT_EQ(array.size(), 1u);
+    ASSERT_TRUE(array.front().IsSet());
+    const auto members = array.front().AsSet();
+    ASSERT_EQ(members.size(), 1u);
+    const auto text = members.front().AsString();
     EXPECT_EQ(text, expected);
-    return std::array<const void*, 4>{entries.data(), array.data(),
-                                      members.data(), text.data()};
+    buffers = {entries.data(), array.data(), members.data(), text.data()};
   };
-  auto before = buffers(std::string(64, 'x'));
+  Buffers before{}, after{};
+  decode(nested);
+  check(std::string(64, 'x'), before);
   decode("%1\r\n+new\r\n*1\r\n~1\r\n$3\r\naaa\r\n");
-  EXPECT_EQ(buffers("aaa"), before);
+  check("aaa", after);
+  EXPECT_EQ(after, before);
   decode("%0\r\n");
-  EXPECT_TRUE(std::get<DBReply::Map>(reply.value).entries.empty());
+  EXPECT_TRUE(reply.AsMap().empty());
   decode(":17\r\n");
-  EXPECT_EQ(std::get<std::int64_t>(reply.value), 17);
+  ASSERT_TRUE(reply.IsInteger());
+  EXPECT_EQ(reply.AsInteger(), 17);
 }
 
 class EmbeddedDBTest : public ::testing::Test {

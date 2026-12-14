@@ -69,7 +69,58 @@ struct DBReply {
                Array, bool, double, Set, Map, BigNumber, VerbatimString,
                Decimal>
       value;
+
+  // Each predicate tests one reply type. String means a binary bulk string
+  // (e.g. GET), while SimpleString carries a status such as SET's "OK".
+  bool IsNull() const { return std::holds_alternative<std::monostate>(value); }
+  bool IsSimpleString() const {
+    return std::holds_alternative<SimpleString>(value);
+  }
+  bool IsError() const { return std::holds_alternative<Error>(value); }
+  bool IsInteger() const { return std::holds_alternative<std::int64_t>(value); }
+  bool IsString() const { return std::holds_alternative<std::string>(value); }
+  bool IsArray() const { return std::holds_alternative<Array>(value); }
+  bool IsBool() const { return std::holds_alternative<bool>(value); }
+  bool IsDouble() const { return std::holds_alternative<double>(value); }
+  bool IsSet() const { return std::holds_alternative<Set>(value); }
+  bool IsMap() const { return std::holds_alternative<Map>(value); }
+  bool IsBigNumber() const { return std::holds_alternative<BigNumber>(value); }
+  bool IsVerbatimString() const {
+    return std::holds_alternative<VerbatimString>(value);
+  }
+  bool IsDecimal() const { return std::holds_alternative<Decimal>(value); }
+
+  // As* throws std::bad_variant_access on a type mismatch. Views and
+  // references borrow this reply's storage. Finish using them before
+  // modifying, moving, destroying, or reusing the reply in Execute.
+  std::string_view AsSimpleString() const {
+    return std::get<SimpleString>(value).text;
+  }
+  std::string_view AsError() const { return std::get<Error>(value).text; }
+  std::int64_t AsInteger() const { return std::get<std::int64_t>(value); }
+  std::string_view AsString() const { return std::get<std::string>(value); }
+  std::span<const DBReply> AsArray() const { return std::get<Array>(value); }
+  bool AsBool() const { return std::get<bool>(value); }
+  double AsDouble() const { return std::get<double>(value); }
+  std::span<const DBReply> AsSet() const {
+    return std::get<Set>(value).members;
+  }
+  std::span<const std::pair<DBReply, DBReply>> AsMap() const;
+  std::string_view AsBigNumber() const {
+    return std::get<BigNumber>(value).digits;
+  }
+  const VerbatimString& AsVerbatimString() const {
+    return std::get<VerbatimString>(value);
+  }
+  std::string_view AsDecimal() const { return std::get<Decimal>(value).text; }
 };
+
+// Instantiate the default reply before the span's iterator constraints ask
+// Clang with libstdc++ to check the recursive pair's constructors.
+static_assert(noexcept(DBReply{}));
+inline std::span<const std::pair<DBReply, DBReply>> DBReply::AsMap() const {
+  return std::get<Map>(value).entries;
+}
 
 // Single-process, single-instance host using dedicated io_uring workers.
 // Open, Execute and Close are synchronous calls for ordinary application
