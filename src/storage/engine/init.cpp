@@ -1243,6 +1243,141 @@ Task<absl::Status> StorageEngine::Impl::ApplyRecoveryLiveReferenceBatches(
   co_return absl::OkStatus();
 }
 
+Task<absl::Status> StorageEngine::Impl::PinRecoveryExpiryKeys(
+    WorkerStore& store, std::span<RecoveryExpiredTombstone> batch) {
+  for (auto& expired : batch) {
+    const auto* location = std::get_if<RecordLocation>(&expired.key_);
+    if (!location) continue;
+    const auto owner = location->block_owner();
+    auto pin = [this, owner,
+                record = *location]() -> absl::StatusOr<IndirectKeyHandle> {
+      auto local = PinRecordKey(*stores_[owner], record);
+      if (!local.ok()) return local.status();
+      return (*local)->key_;
+    };
+    absl::StatusOr<IndirectKeyHandle> handle;
+    if (owner == store.worker_->id())
+      handle = pin();
+    else
+      handle = co_await bycorf::SubmitTo(owner, std::move(pin));
+    if (!handle.ok()) {
+      co_return handle.status();
+    }
+    expired.key_ = std::move(*handle);
+  }
+  co_return absl::OkStatus();
+}
+
+Task<absl::Status> StorageEngine::Impl::RepairRecoveryExpirations(
+    WorkerStore& store, std::span<RecoveryExpiredTombstone> batch,
+    std::uint64_t recovery_now_ms) {
+  for (auto& expired : batch) {
+    std::string key;
+    if (auto* handle = std::get_if<IndirectKeyHandle>(&expired.key_)) {
+      auto loaded = co_await LoadIndirectKey(**handle);
+      if (loaded.ok() && loaded->size() != expired.key_bytes_)
+        loaded = absl::DataLossError("expired indirect key length mismatch");
+      if (!loaded.ok()) {
+        co_return loaded.status();
+      }
+      key = std::move(*loaded);
+    } else {
+      key = std::move(std::get<std::string>(expired.key_));
+    }
+    const Digest digest = ComputeDigest(key);
+    absl::Status deleted;
+    if (expired.detached_) {
+      // DeleteLocked treats an absent index entry as a no-op. This root was
+      // discarded only after winning recovery, so append its tombstone even
+      // though its already-incomplete graph could not be published.
+      co_await store.store_state_mutex_.Lock();
+      UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
+      deleted = co_await AppendLocked(
+          store, PartitionForKey(store, key), expired.db_id_, key, digest, {},
+          RecordKind::kTombstone, ValueType::kNone, 0, nullptr, 0, nullptr,
+          nullptr, nullptr, true);
+      if (deleted.ok()) {
+        auto current = co_await FindVerifiedEntry(
+            store, PartitionForKey(store, key).indexes_[expired.db_id_], digest,
+            key);
+        if (!current.ok()) {
+          co_return current.status();
+        }
+        if (*current == nullptr ||
+            (*current)->value_.kind() != RecordKind::kTombstone) {
+          co_return absl::InternalError("recovery deletion lost its tombstone");
+        }
+      }
+    } else {
+      auto result = co_await DeleteLocked(expired.db_id_, key, digest);
+      deleted = result.status();
+    }
+    if (!deleted.ok()) {
+      if (deleted.code() != absl::StatusCode::kResourceExhausted ||
+          expired.shielding_ ||
+          (expired.detached_ &&
+           !deleted.GetPayload(kDiskSpaceExhaustionTypeUrl).has_value())) {
+        // A detached winner cannot retain a predecessor on append failure.
+        // Only confirmed disk exhaustion permits the full-device exception;
+        // index or memory admission failures must not silently skip repair.
+        co_return deleted;
+      }
+
+      // The same full-device escape valve used by active expiration is safe
+      // for an unshielded recovered winner: no older version can become
+      // visible, and this record remains expired on disk. A shielding winner
+      // must still publish a tombstone before it can be forgotten.
+      auto& partition = PartitionForKey(store, key);
+      std::optional<RetiredRecord> retired;
+      ExtentManifest value_extents;
+      co_await store.store_state_mutex_.Lock();
+      {
+        UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
+        auto index_write = co_await AwaitIndexWrite(
+            partition.indexes_[expired.db_id_], digest);
+        auto resolved = co_await FindVerifiedEntry(
+            store, partition.indexes_[expired.db_id_], digest, key);
+        if (!resolved.ok()) {
+          co_return resolved.status();
+        }
+        RecordIndex::Entry* current = *resolved;
+        if (current == nullptr ||
+            current->value_.kind() != RecordKind::kValue ||
+            !IsExpired(*current, recovery_now_ms)) {
+          continue;
+        }
+        if (current->value_.shielding()) {
+          co_return deleted;
+        }
+        const RecordLocation dropped = MaterializeIndexLocation(*current);
+        value_extents = ExtentsFor(store, current);
+        retired = RetiredRecordOf(dropped, ExtentManifest{});
+        --partition.live_key_count_[expired.db_id_];
+        --store.live_key_count_[expired.db_id_];
+        --partition.expiring_key_count_[expired.db_id_];
+        store.external_manifests_.erase(current);
+        const std::size_t logical_key_bytes = current->logical_key_size();
+        const bool erased = partition.indexes_[expired.db_id_].Erase(current);
+        assert(erased);
+        if (erased) {
+          RemoveFullSyncCoverageEntry(partition, expired.db_id_,
+                                      logical_key_bytes);
+        }
+        if (!dropped.external()) {
+          value_extents.reset();
+        }
+      }
+      if (value_extents != nullptr) SpawnExtentReclaim(store, value_extents);
+      absl::Status dead = co_await MarkRecordDead(*retired);
+      if (!dead.ok()) {
+        LatchRuntimeFailure(store);
+        co_return dead;
+      }
+    }
+  }
+  co_return absl::OkStatus();
+}
+
 Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   WorkerStore& store = *stores_[worker.id()];
   store.worker_ = &worker;
@@ -1679,7 +1814,7 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   store.recovery_lsns_.rehash(0);
   store.recovery_key_aliases_.clear();
   store.recovery_key_aliases_.rehash(0);
-  std::vector<RecoveryExpiredTombstone> expired_tombstones;
+  std::vector<RecoveryExpiredTombstone> detached_tombstones;
   std::uint64_t recovery_now_ms = UnixTimeMillis();
   LAVIK_FAULT_INJECT(
       // Deterministically emulate a wall-clock rollback in recovery tests. This
@@ -1704,59 +1839,19 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       expiration_authority_.load(std::memory_order_acquire);
   status = co_await RecoverGroupedObjects(
       store, expire_recovered ? std::optional(recovery_now_ms) : std::nullopt,
-      expired_tombstones);
+      detached_tombstones);
   if (!status.ok()) {
     Fail(status);
     co_return status;
   }
   store.recovery_external_keys_.clear();
   store.recovery_external_keys_.rehash(0);
-  // Winner selection includes expired versions before any graph is discarded,
-  // so an older live value cannot replace an expired winning root. Without
-  // authority all roots still require their ordinary complete side views.
-  if (expire_recovered) {
-    for (auto& partition : store.partitions_) {
-      for (std::uint8_t db_id = 0; db_id < options_.database_count_; ++db_id) {
-        // Recovery rebuilds this count alongside every winning index entry.
-        // A zero count proves that no value in this index carries an expiry,
-        // so scanning all buckets cannot discover work. This matters
-        // especially for large persistent datasets without TTLs, while
-        // preserving the durable-tombstone treatment below for every index
-        // that can expire.
-        if (partition.expiring_key_count_[db_id] == 0) continue;
-        if (!partition.indexes_.Get(db_id)) continue;
-        auto& index = partition.indexes_[db_id];
-        index.ForEach([&](RecordIndex::Entry& entry) {
-          if (entry.value_.kind() == RecordKind::kValue &&
-              IsExpired(entry, recovery_now_ms)) {
-            expired_tombstones.push_back(ExpiredWinner(entry, db_id, false));
-          }
-        });
-      }
-    }
-  }
-  // The accounting barrier still protects the physical record map, including
-  // detached roots. Pin the UUID before defrag can retire the source block.
-  for (auto& expired : expired_tombstones) {
-    const auto* location = std::get_if<RecordLocation>(&expired.key_);
-    if (!location) continue;
-    const auto owner = location->block_owner();
-    auto pin = [this, owner,
-                record = *location]() -> absl::StatusOr<IndirectKeyHandle> {
-      auto local = PinRecordKey(*stores_[owner], record);
-      if (!local.ok()) return local.status();
-      return (*local)->key_;
-    };
-    absl::StatusOr<IndirectKeyHandle> handle;
-    if (owner == worker.id())
-      handle = pin();
-    else
-      handle = co_await bycorf::SubmitTo(owner, std::move(pin));
-    if (!handle.ok()) {
-      Fail(handle.status());
-      co_return handle.status();
-    }
-    expired.key_ = std::move(*handle);
+  // Discarded graphs have already left the index. Pin their UUIDs while
+  // the accounting barrier still protects their physical records.
+  status = co_await PinRecoveryExpiryKeys(store, detached_tombstones);
+  if (!status.ok()) {
+    Fail(status);
+    co_return status;
   }
   if (worker.id() == 0) {
     // Seed the transaction-id counter above everything on disk so a new
@@ -2139,156 +2234,108 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   if (!status.ok()) {
     co_return status;
   }
-  // The recovered roots above have now been charged exactly once and free
-  // blocks are available. Normal AppendLocked accounting can therefore
-  // replace every expired winner with a tombstone without either
-  // double-charging the new record or exposing a side-state-less collection
-  // to clients.
-  std::vector<RelocationDurabilityFence> detached_deletions;
-  for (auto& expired : expired_tombstones) {
-    std::string key;
-    if (auto* handle = std::get_if<IndirectKeyHandle>(&expired.key_)) {
-      auto loaded = co_await LoadIndirectKey(**handle);
-      if (loaded.ok() && loaded->size() != expired.key_bytes_)
-        loaded = absl::DataLossError("expired indirect key length mismatch");
-      if (!loaded.ok()) {
-        Fail(loaded.status());
-        co_return loaded.status();
+  // All surviving roots are charged and free blocks are available. Repair
+  // detached winners first, then use the index itself as the pending work
+  // list for ordinary winners, including complete grouped objects.
+  bool repaired_expirations = !detached_tombstones.empty();
+  status = co_await RepairRecoveryExpirations(store, detached_tombstones,
+                                              recovery_now_ms);
+  if (!status.ok()) {
+    Fail(status);
+    co_return status;
+  }
+  std::vector<RecoveryExpiredTombstone>().swap(detached_tombstones);
+  if (expire_recovered) {
+    // Bound copied inline keys to 256 KiB per worker, even when a single
+    // hash slot expires together. Indirect keys only retain UUID handles.
+    constexpr std::size_t kBatchSize = 128;
+    std::vector<RecoveryExpiredTombstone> batch;
+    for (auto& partition : store.partitions_) {
+      for (std::uint8_t db_id = 0; db_id < options_.database_count_; ++db_id) {
+        if (partition.expiring_key_count_[db_id] == 0) continue;
+        if (!partition.indexes_.Get(db_id)) continue;
+        auto& index = partition.indexes_[db_id];
+        std::uint64_t cursor = 0;
+        bool repeat;
+        do {
+          batch.clear();
+          repeat = false;
+          // Relocation can now run. Hold the logical owner's existing lock
+          // until each physical location has yielded a stable UUID pin. The
+          // remote pin lookup takes no store lock. Release before deletion.
+          co_await store.store_state_mutex_.Lock();
+          {
+            UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
+            do {
+              const auto next =
+                  index.Scan(cursor, [&](RecordIndex::Entry& entry) {
+                    if (entry.value_.kind() != RecordKind::kValue ||
+                        !IsExpired(entry, recovery_now_ms))
+                      return;
+                    if (batch.size() == kBatchSize) {
+                      repeat = true;
+                      return;
+                    }
+                    batch.push_back(ExpiredWinner(entry, db_id, false));
+                  });
+              // Scan tolerates erasure and rehash between calls. A bucket
+              // chain can exceed the cap, so revisit its cursor (even zero)
+              // after repair. Processed winners are gone or tombstones.
+              if (repeat) break;
+              cursor = next;
+            } while (cursor != 0 && batch.size() < kBatchSize);
+            status = co_await PinRecoveryExpiryKeys(store, batch);
+          }
+          if (status.ok() && !batch.empty()) {
+            repaired_expirations = true;
+            status = co_await RepairRecoveryExpirations(store, batch,
+                                                        recovery_now_ms);
+          }
+          if (!status.ok()) {
+            Fail(status);
+            co_return status;
+          }
+        } while (repeat || cursor != 0);
       }
-      key = std::move(*loaded);
-    } else {
-      key = std::move(std::get<std::string>(expired.key_));
     }
-    const Digest digest = ComputeDigest(key);
-    absl::Status deleted;
-    if (expired.detached_) {
-      // DeleteLocked treats an absent index entry as a no-op. This root was
-      // discarded only after winning recovery, so append its tombstone even
-      // though its already-incomplete graph could not be published.
-      co_await store.store_state_mutex_.Lock();
+  }
+  if (repaired_expirations) {
+    // Both repair paths append nontransactional tombstones to this worker's
+    // records stream. Any newly needed indirect key is durable before its
+    // record can be appended. Sealed blocks leave the flush window only once
+    // durable, so this snapshot covers all batches with at most depth + 1
+    // fences, including a tail appended during an earlier partial flush.
+    std::vector<RelocationDurabilityFence> fences;
+    co_await store.store_state_mutex_.Lock();
+    {
       UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
-      deleted = co_await AppendLocked(
-          store, PartitionForKey(store, key), expired.db_id_, key, digest, {},
-          RecordKind::kTombstone, ValueType::kNone, 0, nullptr, 0, nullptr,
-          nullptr, nullptr, true);
-      if (deleted.ok()) {
-        auto current = co_await FindVerifiedEntry(
-            store, PartitionForKey(store, key).indexes_[expired.db_id_], digest,
-            key);
-        if (!current.ok()) {
-          Fail(current.status());
-          co_return current.status();
-        }
-        if (*current == nullptr ||
-            (*current)->value_.kind() != RecordKind::kTombstone) {
-          status = absl::InternalError("recovery deletion lost its tombstone");
-          Fail(status);
-          co_return status;
-        }
-        const auto location = MaterializeIndexLocation(**current);
-        const RelocationDurabilityFence fence{
-            .block_id_ = location.block_id(),
-            .allocation_epoch_ = location.allocation_epoch(),
-            .block_owner_ = location.block_owner(),
-            .committed_bytes_ = static_cast<std::uint32_t>(
-                location.record_offset() + location.total_disk_bytes())};
-        // Startup appends share a worker-local stream. Coalesce adjacent
-        // records into one fence per block rather than flushing each key.
-        if (!detached_deletions.empty() &&
-            detached_deletions.back().block_id_ == fence.block_id_ &&
-            detached_deletions.back().allocation_epoch_ ==
-                fence.allocation_epoch_ &&
-            detached_deletions.back().block_owner_ == fence.block_owner_) {
-          detached_deletions.back().committed_bytes_ =
-              std::max(detached_deletions.back().committed_bytes_,
-                       fence.committed_bytes_);
-        } else {
-          detached_deletions.push_back(fence);
-        }
-      }
-    } else {
-      auto result = co_await DeleteLocked(expired.db_id_, key, digest);
-      deleted = result.status();
-    }
-    if (!deleted.ok()) {
-      if (deleted.code() != absl::StatusCode::kResourceExhausted ||
-          expired.shielding_ ||
-          (expired.detached_ &&
-           !deleted.GetPayload(kDiskSpaceExhaustionTypeUrl).has_value())) {
-        // A detached winner cannot retain a predecessor on append failure.
-        // Only confirmed disk exhaustion permits the full-device exception;
-        // index or memory admission failures must not silently skip repair.
-        Fail(deleted);
-        co_return deleted;
-      }
-
-      // The same full-device escape valve used by active expiration is safe
-      // for an unshielded recovered winner: no older version can become
-      // visible, and this record remains expired on disk. A shielding winner
-      // must still publish a tombstone before it can be forgotten.
-      auto& partition = PartitionForKey(store, key);
-      std::optional<RetiredRecord> retired;
-      ExtentManifest value_extents;
-      co_await store.store_state_mutex_.Lock();
-      {
-        UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
-        auto index_write = co_await AwaitIndexWrite(
-            partition.indexes_[expired.db_id_], digest);
-        auto resolved = co_await FindVerifiedEntry(
-            store, partition.indexes_[expired.db_id_], digest, key);
-        if (!resolved.ok()) {
-          Fail(resolved.status());
-          co_return resolved.status();
-        }
-        RecordIndex::Entry* current = *resolved;
-        if (current == nullptr ||
-            current->value_.kind() != RecordKind::kValue ||
-            !IsExpired(*current, recovery_now_ms)) {
+      const auto& window = store.record_flush_window_;
+      for (std::size_t i = 0; i < window.size(); ++i) {
+        const auto& block = window[i];
+        const auto* state = FindBlockState(store, block.block_id_);
+        if (!state || state->allocation_epoch_ != block.allocation_epoch_)
           continue;
-        }
-        if (current->value_.shielding()) {
-          Fail(deleted);
-          co_return deleted;
-        }
-        const RecordLocation dropped = MaterializeIndexLocation(*current);
-        value_extents = ExtentsFor(store, current);
-        retired = RetiredRecordOf(dropped, ExtentManifest{});
-        --partition.live_key_count_[expired.db_id_];
-        --store.live_key_count_[expired.db_id_];
-        --partition.expiring_key_count_[expired.db_id_];
-        store.external_manifests_.erase(current);
-        const std::size_t logical_key_bytes = current->logical_key_size();
-        const bool erased = partition.indexes_[expired.db_id_].Erase(current);
-        assert(erased);
-        if (erased) {
-          RemoveFullSyncCoverageEntry(partition, expired.db_id_,
-                                      logical_key_bytes);
-        }
-        if (!dropped.external()) {
-          value_extents.reset();
-        }
-      }
-      if (value_extents != nullptr) SpawnExtentReclaim(store, value_extents);
-      absl::Status dead = co_await MarkRecordDead(*retired);
-      if (!dead.ok()) {
-        LatchRuntimeFailure(store);
-        Fail(dead);
-        co_return dead;
+        const auto* slot = StagingFor(store, *state);
+        if (!slot || slot->durable_bytes_ >= state->committed_bytes_) continue;
+        fences.push_back({
+            .block_id_ = block.block_id_,
+            .allocation_epoch_ = block.allocation_epoch_,
+            .block_owner_ = static_cast<std::uint16_t>(worker.id()),
+            .committed_bytes_ = state->committed_bytes_,
+        });
       }
     }
-  }
-  // Detached roots no longer have recoverable predecessors. Complete their
-  // deletion before readiness, independently of background flush scheduling,
-  // so a subsequent crash and clock rollback cannot lose a successful repair.
-  for (const auto& fence : detached_deletions) {
-    status = co_await AwaitRelocationDurable(fence);
-    if (!status.ok()) {
-      Fail(status);
-      co_return status;
+    // Periodic flush starts below. Wait for each captured prefix before
+    // serving reads so a crash and clock rollback cannot undo a deletion.
+    for (const auto& fence : fences) {
+      status = co_await AwaitRelocationDurableLocal(store, fence);
+      if (!status.ok()) {
+        Fail(status);
+        co_return status;
+      }
     }
-  }
-  if (!detached_deletions.empty())
     LAVIK_MAYBE_CRASH_AT("recovery-expired-tombstones-complete");
+  }
   if (WouldExceedMemoryLimit(0)) {
     status = absl::ResourceExhaustedError(
         "recovery exceeds maxmemory including temporary metadata");

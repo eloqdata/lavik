@@ -553,11 +553,19 @@ Recovery proceeds as follows:
    indivisible unit. The owner also verifies every live manifest against the
    recovered extent headers before the batch is released.
 7. Recovery reconstructs ready and cold-free allocator state, reclaims orphan
-   extents before it needs new space, and handles expired winners. Pending
-   long-key deletions pin their UUIDs before relocation can begin and read
-   key bytes individually during repair. Expired versions participate in
-   winner selection first, then normally receive a durable tombstone so an
-   older value cannot reappear after a clock rollback.
+   extents before it needs new space, and repairs expired winners using the
+   same clock and expiration authority as graph reconstruction. Roots discarded
+   during reconstruction retain separate deletion requests with UUIDs pinned
+   before relocation begins. Workers scan the remaining indexes in bounded
+   batches, pinning long-key UUIDs under the key owner's lock and reading
+   original keys individually. After all batches, each worker waits for
+   outstanding writes in its records flush window. This makes all tombstones
+   appended for indexed and detached winners durable before readiness.
+   If resource exhaustion prevents an append, recovery may remove an
+   unshielded indexed winner [without a tombstone](#expiry-and-tombstones).
+   The flush cannot persist that removal. After a crash, the same value can
+   reappear if its record survives and the clock rolls back before its expiry.
+   Only confirmed disk exhaustion permits skipping a detached root's repair.
 8. Recovered blocks remain sealed. Each worker's next physical LSN and the
    global transaction ID counter are seeded above all durable values before
    periodic flush, active expiration, transaction cleaning, and optional Tomb

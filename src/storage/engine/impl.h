@@ -4447,6 +4447,11 @@ class StorageEngine::Impl {
   RecoveryExpiredTombstone ExpiredWinner(const RecordIndex::Entry& entry,
                                          std::uint8_t db_id,
                                          bool detached) const;
+  Task<absl::Status> PinRecoveryExpiryKeys(
+      WorkerStore& store, std::span<RecoveryExpiredTombstone> batch);
+  Task<absl::Status> RepairRecoveryExpirations(
+      WorkerStore& store, std::span<RecoveryExpiredTombstone> batch,
+      std::uint64_t recovery_now_ms);
   Task<absl::Status> RecoverGroupedObjects(
       WorkerStore& store, std::optional<std::uint64_t> expiration_now_ms,
       std::vector<RecoveryExpiredTombstone>& expired_tombstones);
