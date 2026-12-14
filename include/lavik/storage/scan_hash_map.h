@@ -1256,7 +1256,15 @@ class ScanHashMap {
 
     static Allocation Create(ScanHashMapEntryArena& arena, const Digest& digest,
                              std::string_view key, const Value& value,
-                             bool key_complete = true);
+                             bool key_complete = true) {
+      return CreateSized(arena, digest, key, key.size(), value, key_complete);
+    }
+
+    // Only incomplete entries may omit the bytes of a nonempty key.
+    static Allocation CreateSized(ScanHashMapEntryArena& arena,
+                                  const Digest& digest, std::string_view key,
+                                  std::size_t key_bytes, const Value& value,
+                                  bool key_complete);
     static Allocation CreateReplacement(ScanHashMapEntryArena& arena,
                                         const Entry& source,
                                         const Value& value);
@@ -1604,14 +1612,19 @@ class ScanHashMap {
 
   std::vector<Entry*> FindCandidates(const Digest& digest,
                                      std::string_view key) {
-    AdvanceRehashIfNeeded();
-    std::vector<Entry*> result;
-    const std::uint64_t hash = Hash(digest);
-    AppendCandidates(tables_[0], digest, key, hash, &result);
-    if (Rehashing()) {
-      AppendCandidates(tables_[1], digest, key, hash, &result);
-    }
-    return result;
+    return CollectCandidates(digest, [&](const Entry& entry) {
+      return KeyEquals(entry, digest, key);
+    });
+  }
+
+  // Recovery knows the UUID and length before loading the original bytes.
+  // These are only candidates. The owner must still verify exact identity.
+  std::vector<Entry*> FindIndirectCandidates(const Digest& digest,
+                                             std::size_t key_bytes) {
+    return CollectCandidates(digest, [&](const Entry& entry) {
+      return !entry.key_complete() && entry.logical_key_size() == key_bytes &&
+             entry.external_key_digest() == digest;
+    });
   }
 
   // Returns the first key candidate accepted by a synchronous predicate, in
@@ -1769,13 +1782,27 @@ class ScanHashMap {
 
   Entry* InsertNew(const Digest& digest, std::string_view key,
                    const Value& value, bool key_complete = true) {
+    return InsertNewImpl(digest, key, key.size(), value, key_complete);
+  }
+
+  // Insert a previously verified indirect identity without materializing
+  // key_bytes bytes just to populate the index's length field.
+  Entry* InsertNewIndirect(const Digest& digest, std::size_t key_bytes,
+                           const Value& value) {
+    return InsertNewImpl(digest, {}, key_bytes, value, false);
+  }
+
+ private:
+  Entry* InsertNewImpl(const Digest& digest, std::string_view key,
+                       std::size_t key_bytes, const Value& value,
+                       bool key_complete) {
     auto write = CloseForWrite(digest);
     RequireDrained(write);
     EnsureArena();
     EnsureTable();
     MaybeStartExpansion();
-    typename Entry::Allocation allocation =
-        Entry::Create(EnsureArena(), digest, key, value, key_complete);
+    typename Entry::Allocation allocation = Entry::CreateSized(
+        EnsureArena(), digest, key, key_bytes, value, key_complete);
     if (allocation.entry_ == nullptr) return nullptr;
     try {
       if (!AddToTable(Rehashing() ? tables_[1] : tables_[0], allocation.handle_,
@@ -1790,6 +1817,7 @@ class ScanHashMap {
     return allocation.entry_;
   }
 
+ public:
   // Deletes the matching entry, compacting its bucket chain the way Valkey's
   // hashtablePop does so chains stay dense and emptied child buckets are
   // freed. Compaction moves entries only within their own chain, and Scan
@@ -2856,8 +2884,18 @@ class ScanHashMap {
     return nullptr;
   }
 
-  void AppendCandidates(Table& table, const Digest& digest,
-                        std::string_view key, std::uint64_t hash,
+  template <typename Matches>
+  std::vector<Entry*> CollectCandidates(const Digest& digest, Matches matches) {
+    AdvanceRehashIfNeeded();
+    std::vector<Entry*> result;
+    const std::uint64_t hash = Hash(digest);
+    AppendCandidates(tables_[0], hash, matches, &result);
+    if (Rehashing()) AppendCandidates(tables_[1], hash, matches, &result);
+    return result;
+  }
+
+  template <typename Matches>
+  void AppendCandidates(Table& table, std::uint64_t hash, Matches& accept,
                         std::vector<Entry*>* result) {
     if (!table.buckets_) {
       return;
@@ -2870,7 +2908,7 @@ class ScanHashMap {
         const std::size_t slot = std::countr_zero(matches);
         if (Occupied(*bucket, slot)) {
           Entry* entry = Resolve(bucket->entries_[slot]);
-          if (KeyEquals(*entry, digest, key)) result->push_back(entry);
+          if (accept(*entry)) result->push_back(entry);
         }
       }
       bucket = Chained(*bucket) ? Child(table, bucket) : nullptr;
@@ -3233,19 +3271,20 @@ template <typename Value, unsigned MaxBucketExponent, typename EntryPolicy,
 typename ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
                      ReadStripeCount>::Entry::Allocation
 ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
-            ReadStripeCount>::Entry::Create(ScanHashMapEntryArena& arena,
-                                            const Digest& digest,
-                                            std::string_view key,
-                                            const Value& value,
-                                            bool key_complete) {
-  if (key.size() > kMaxLogicalKeySize) {
+            ReadStripeCount>::Entry::CreateSized(ScanHashMapEntryArena& arena,
+                                                 const Digest& digest,
+                                                 std::string_view key,
+                                                 std::size_t key_bytes,
+                                                 const Value& value,
+                                                 bool key_complete) {
+  if (key_bytes > kMaxLogicalKeySize ||
+      (key_complete && key.size() != key_bytes))
     return {};
-  }
-  const std::uint32_t logical_size = static_cast<std::uint32_t>(key.size());
+  const std::uint32_t logical_size = static_cast<std::uint32_t>(key_bytes);
   const std::uint32_t encoded_metadata =
       (logical_size << 1) | static_cast<std::uint32_t>(!key_complete);
   const std::size_t metadata_bytes = EncodedKeyMetadataBytes(encoded_metadata);
-  const std::size_t payload_bytes = key_complete ? key.size() : sizeof(digest);
+  const std::size_t payload_bytes = key_complete ? key_bytes : sizeof(digest);
   const std::size_t tail_bytes = metadata_bytes + payload_bytes;
   const bool extended = EntryPolicy::HasExtraValue(value);
   const std::size_t header_bytes =

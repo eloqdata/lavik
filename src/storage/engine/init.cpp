@@ -1139,6 +1139,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
       std::make_unique<CoroutineBarrier>(worker_count);
   indirect_key_recovery_barrier_ =
       std::make_unique<CoroutineBarrier>(worker_count);
+  indirect_key_identity_barrier_ =
+      std::make_unique<CoroutineBarrier>(worker_count);
   recovery_barrier_ = std::make_unique<CoroutineBarrier>(worker_count);
   recovery_accounting_barrier_ =
       std::make_unique<CoroutineBarrier>(worker_count);
@@ -1526,7 +1528,7 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   } else {
     checkpoint_load.indirect_references_.clear();
     // Discard published directory prefixes before cold graph reconstruction.
-    // Validated root entries retain recovery metadata for the winner merge.
+    // Validated inline roots retain recovery metadata for the winner merge.
     for (auto& partition : store.partitions_)
       for (std::uint8_t db = 0; db < options_.database_count_; ++db)
         if (auto* grouped = partition.grouped_objects_.Get(db))
@@ -1536,16 +1538,41 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
     // Checkpoint chunks become visible only after their CRC and structure
     // validate, but a later chunk can still invalidate the whole snapshot.
-    // Mark the already-installed prefix as newer than equal-sequence disk
+    // Mark installed inline keys as newer than equal-sequence disk
     // copies before the cold scan merges them. The successful path avoids
     // this O(keys) auxiliary hash table entirely.
     for (auto& partition : store.partitions_) {
       for (std::uint8_t db_id = 0; db_id < options_.database_count_; ++db_id) {
         if (!partition.indexes_.Get(db_id)) continue;
-        partition.indexes_[db_id].ForEach([&](RecordIndex::Entry& entry) {
+        // Checkpoint keys precede UUID discovery and carry no UUID of their
+        // own. Rebuild indirect entries from authoritative records on fallback
+        // instead of retaining all original bytes in case a later chunk fails.
+        auto& index = partition.indexes_[db_id];
+        RecoveryVector<RecordIndex::Entry*> indirect;
+        index.ForEach([&](RecordIndex::Entry& entry) {
+          if (!entry.key_complete()) {
+            indirect.push_back(&entry);
+            return;
+          }
           store.recovery_lsns_.insert_or_assign(
               &entry, std::numeric_limits<std::uint64_t>::max());
         });
+        for (auto* entry : indirect) {
+          if (entry->value_.kind() == RecordKind::kValue) {
+            --partition.live_key_count_[db_id];
+            --store.live_key_count_[db_id];
+            if (ExpireAt(*entry) != 0) --partition.expiring_key_count_[db_id];
+          }
+          RemoveFullSyncCoverageEntry(partition, db_id,
+                                      entry->logical_key_size());
+          store.recovery_grouped_roots_.erase(entry);
+          store.external_manifests_.erase(entry);
+          if (!index.Erase(entry)) {
+            status = absl::InternalError("lost indirect checkpoint entry");
+            Fail(status);
+            co_return status;
+          }
+        }
       }
     }
   }
@@ -1569,6 +1596,15 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   absl::flat_hash_set<std::uint64_t>{}.swap(committed_txids);
 
   status = co_await indirect_key_recovery_barrier_->Wait(worker);
+  if (!status.ok()) co_return status;
+  // Every physical key and extent can now be read through its final owner.
+  // Resolve exact identities before remote scans can submit a winner merge.
+  status = co_await ResolveRecoveryKeyIdentities(store);
+  if (!status.ok()) {
+    Fail(status);
+    co_return status;
+  }
+  status = co_await indirect_key_identity_barrier_->Wait(worker);
   if (!status.ok()) co_return status;
   // KeyRecord recovery restores every durable UUID copy, including obsolete
   // copies and extent ownership. Reattach the checkpoint's physical user-record
@@ -1641,6 +1677,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   // allocating grouped directories; auxiliary candidates carry their own LSN.
   store.recovery_lsns_.clear();
   store.recovery_lsns_.rehash(0);
+  store.recovery_key_aliases_.clear();
+  store.recovery_key_aliases_.rehash(0);
   std::vector<RecoveryExpiredTombstone> expired_tombstones;
   std::uint64_t recovery_now_ms = UnixTimeMillis();
   LAVIK_FAULT_INJECT(
@@ -1671,6 +1709,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     Fail(status);
     co_return status;
   }
+  store.recovery_external_keys_.clear();
+  store.recovery_external_keys_.rehash(0);
   // Winner selection includes expired versions before any graph is discarded,
   // so an older live value cannot replace an expired winning root. Without
   // authority all roots still require their ordinary complete side views.
@@ -1689,36 +1729,34 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
         index.ForEach([&](RecordIndex::Entry& entry) {
           if (entry.value_.kind() == RecordKind::kValue &&
               IsExpired(entry, recovery_now_ms)) {
-            std::string key;
-            Digest digest;
-            if (entry.key_complete()) {
-              key = std::string(entry.key());
-              digest = ComputeDigest(key);
-            } else {
-              const auto recovered_key =
-                  store.recovery_external_keys_.find(&entry);
-              if (recovered_key == store.recovery_external_keys_.end()) {
-                status = absl::InternalError(
-                    "expired recovered winner has no complete key");
-                return;
-              }
-              key = recovered_key->second;
-              digest = entry.external_key_digest();
-            }
-            expired_tombstones.push_back(RecoveryExpiredTombstone{
-                .digest_ = digest,
-                .key_ = std::move(key),
-                .db_id_ = db_id,
-                .shielding_ = entry.value_.shielding(),
-            });
+            expired_tombstones.push_back(ExpiredWinner(entry, db_id, false));
           }
         });
-        if (!status.ok()) {
-          Fail(status);
-          co_return status;
-        }
       }
     }
+  }
+  // The accounting barrier still protects the physical record map, including
+  // detached roots. Pin the UUID before defrag can retire the source block.
+  for (auto& expired : expired_tombstones) {
+    const auto* location = std::get_if<RecordLocation>(&expired.key_);
+    if (!location) continue;
+    const auto owner = location->block_owner();
+    auto pin = [this, owner,
+                record = *location]() -> absl::StatusOr<IndirectKeyHandle> {
+      auto local = PinRecordKey(*stores_[owner], record);
+      if (!local.ok()) return local.status();
+      return (*local)->key_;
+    };
+    absl::StatusOr<IndirectKeyHandle> handle;
+    if (owner == worker.id())
+      handle = pin();
+    else
+      handle = co_await bycorf::SubmitTo(owner, std::move(pin));
+    if (!handle.ok()) {
+      Fail(handle.status());
+      co_return handle.status();
+    }
+    expired.key_ = std::move(*handle);
   }
   if (worker.id() == 0) {
     // Seed the transaction-id counter above everything on disk so a new
@@ -2059,6 +2097,7 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   if (!status.ok()) {
     co_return status;
   }
+  store.recovery_accounted_ = true;
   // Reclaim orphan extents before writing recovery tombstones. On a full
   // device these may be the only reusable blocks, so deferring this pass
   // until after DeleteLocked makes every restart fail at the same point.
@@ -2095,7 +2134,21 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   // double-charging the new record or exposing a side-state-less collection
   // to clients.
   std::vector<RelocationDurabilityFence> detached_deletions;
-  for (const RecoveryExpiredTombstone& expired : expired_tombstones) {
+  for (auto& expired : expired_tombstones) {
+    std::string key;
+    if (auto* handle = std::get_if<IndirectKeyHandle>(&expired.key_)) {
+      auto loaded = co_await LoadIndirectKey(**handle);
+      if (loaded.ok() && loaded->size() != expired.key_bytes_)
+        loaded = absl::DataLossError("expired indirect key length mismatch");
+      if (!loaded.ok()) {
+        Fail(loaded.status());
+        co_return loaded.status();
+      }
+      key = std::move(*loaded);
+    } else {
+      key = std::move(std::get<std::string>(expired.key_));
+    }
+    const Digest digest = ComputeDigest(key);
     absl::Status deleted;
     if (expired.detached_) {
       // DeleteLocked treats an absent index entry as a no-op. This root was
@@ -2104,14 +2157,13 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       co_await store.store_state_mutex_.Lock();
       UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
       deleted = co_await AppendLocked(
-          store, PartitionForKey(store, expired.key_), expired.db_id_,
-          expired.key_, expired.digest_, {}, RecordKind::kTombstone,
-          ValueType::kNone, 0, nullptr, 0, nullptr, nullptr, nullptr, true);
+          store, PartitionForKey(store, key), expired.db_id_, key, digest, {},
+          RecordKind::kTombstone, ValueType::kNone, 0, nullptr, 0, nullptr,
+          nullptr, nullptr, true);
       if (deleted.ok()) {
         auto current = co_await FindVerifiedEntry(
-            store,
-            PartitionForKey(store, expired.key_).indexes_[expired.db_id_],
-            expired.digest_, expired.key_);
+            store, PartitionForKey(store, key).indexes_[expired.db_id_], digest,
+            key);
         if (!current.ok()) {
           Fail(current.status());
           co_return current.status();
@@ -2144,8 +2196,7 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
         }
       }
     } else {
-      auto result =
-          co_await DeleteLocked(expired.db_id_, expired.key_, expired.digest_);
+      auto result = co_await DeleteLocked(expired.db_id_, key, digest);
       deleted = result.status();
     }
     if (!deleted.ok()) {
@@ -2164,17 +2215,16 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       // for an unshielded recovered winner: no older version can become
       // visible, and this record remains expired on disk. A shielding winner
       // must still publish a tombstone before it can be forgotten.
-      auto& partition = PartitionForKey(store, expired.key_);
+      auto& partition = PartitionForKey(store, key);
       std::optional<RetiredRecord> retired;
       ExtentManifest value_extents;
       co_await store.store_state_mutex_.Lock();
       {
         UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
         auto index_write = co_await AwaitIndexWrite(
-            partition.indexes_[expired.db_id_], expired.digest_);
+            partition.indexes_[expired.db_id_], digest);
         auto resolved = co_await FindVerifiedEntry(
-            store, partition.indexes_[expired.db_id_], expired.digest_,
-            expired.key_);
+            store, partition.indexes_[expired.db_id_], digest, key);
         if (!resolved.ok()) {
           Fail(resolved.status());
           co_return resolved.status();
@@ -2196,7 +2246,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
         --store.live_key_count_[expired.db_id_];
         --partition.expiring_key_count_[expired.db_id_];
         store.external_manifests_.erase(current);
-        store.recovery_external_keys_.erase(current);
         const std::size_t logical_key_bytes = current->logical_key_size();
         const bool erased = partition.indexes_[expired.db_id_].Erase(current);
         assert(erased);
@@ -2229,10 +2278,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
   if (!detached_deletions.empty())
     LAVIK_MAYBE_CRASH_AT("recovery-expired-tombstones-complete");
-  store.recovery_external_keys_.clear();
-  store.recovery_external_keys_.rehash(0);
-  store.indirect_keys_.ForEach(
-      [](auto& entry) { entry.value_->recovery_key_.reset(); });
   if (WouldExceedMemoryLimit(0)) {
     status = absl::ResourceExhaustedError(
         "recovery exceeds maxmemory including temporary metadata");
@@ -2479,6 +2524,7 @@ void StorageEngine::Impl::Fail(const absl::Status& status) {
   metadata_barrier_->Abort(status);
   checkpoint_retired_barrier_->Abort(status);
   indirect_key_recovery_barrier_->Abort(status);
+  indirect_key_identity_barrier_->Abort(status);
   recovery_barrier_->Abort(status);
   recovery_accounting_barrier_->Abort(status);
   free_list_barrier_->Abort(status);

@@ -236,12 +236,9 @@ its stored partition is checked against the chunk shard, and it is installed
 directly from the pinned I/O buffer. Key bytes are copied only into their final
 index nodes; there is neither an owning decoded batch, a Redis-slot
 recalculation, nor a second chunk pass. Because the frozen checkpoint contains
-exactly one
-final winner per logical key, successful loading inserts those entries without
-the multi-version arbitration used by the ordinary record scan. If a later
-entry is invalid, the already installed valid prefix is marked as a checkpoint
-winner and participates in the same authoritative cold-scan merge as prefixes
-from earlier blocks. Each owner borrows two fixed maintenance read buffers.
+exactly one final winner per logical key, successful loading inserts those
+entries without the multi-version arbitration used by the ordinary record
+scan. Each owner borrows two fixed maintenance read buffers.
 Startup drains all prefetch I/O, including abandoned and delegated reads, before
 another checkpoint phase, cold scan, or maintenance can reuse those images.
 Complex-object encoding also uses a bounded stream buffer; encoding and decoding reserve
@@ -254,12 +251,12 @@ capacity, index, and accounting chunks represented, and each installed index
 size must equal its capacity declaration. The published total block count makes a missing chunk
 detectable without adding another root field. If a block or the final
 completeness check fails, startup disables ordinary-body skipping and performs
-the full record scan. Entries
-from already validated checkpoint blocks remain installed and participate in
-the normal winner merge; the full scan supplies every missing key. Restored
-grouped views and UUID dependency chunks are discarded on fallback so the
-ordinary scan reconstructs complete graphs and physical dependencies. Validated
-root metadata remains available for the winner merge.
+the full record scan. Validated inline entries and their root metadata
+participate in the normal winner merge. Indirect checkpoint entries carry
+complete keys before the UUID registry is available. Startup releases those
+bytes after installation and discards the indirect entries on fallback.
+The ordinary scan rebuilds them with verified UUID identities, along with
+grouped views and physical UUID dependencies.
 
 After the one load attempt, startup writes an all-zero checkpoint bitmap before
 the parallel storage scan. On success, every matching index block is already

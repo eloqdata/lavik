@@ -45,6 +45,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -186,10 +187,6 @@ struct IndirectKey {
   RecordLocation location_{};
   ExtentManifest extents_;
   std::uint64_t lsn_ = 0;
-  // Startup only, immutable through the scan/accounting barriers. Auxiliary
-  // candidates share these bytes instead of amplifying one huge parent key
-  // by the number of segments. Cleared before serving requests.
-  std::shared_ptr<const std::string> recovery_key_;
   std::size_t physical_copies_ = 0;
   bool retired_ = false;
 };
@@ -539,11 +536,9 @@ static_assert(sizeof(RecoveryOrderedMetadata) <= 40);
 struct RecoveryRecord {
   Digest digest_{};
   std::string key_;
-  std::shared_ptr<const std::string> indirect_key_;
-  std::string_view key() const noexcept {
-    return indirect_key_ ? std::string_view(*indirect_key_)
-                         : std::string_view(key_);
-  }
+  // The prerequisite pass validates bytes once. Every physical reference
+  // still pins its real UUID, even when two UUIDs name the same logical key.
+  IndirectKeyHandle indirect_key_;
   std::uint8_t db_id_ = 0;
   // Nonzero for records that require a durable multi-key commit decision.
   std::uint64_t txid_ = 0;
@@ -604,11 +599,15 @@ struct RecoveryAuxiliaryRecord {
     assert(recovered.auxiliary_group_->record_token_ == 0);
   }
 
-  // WorkerStore's recovery_aux_keys_ owns this string until all candidates
-  // have been consumed. Identity and location each have a single owner here;
-  // expand the public recovery header only while selecting one key's graph.
+  // Interned inline name or canonical UUID bytes, owned by recovery_aux_keys_
+  // until all candidates have been consumed.
   const std::string* key_ = nullptr;
-  std::string_view key() const noexcept { return *key_; }
+  // UUID bytes and inline names are separate namespaces, even if the bytes
+  // happen to match. Both roots and candidates use this ordering.
+  auto Identity() const noexcept {
+    return std::tuple(db_id_, location_.key_indirect(),
+                      std::string_view(*key_));
+  }
   RecordLocation location_{};
   std::uint64_t incarnation_ = 0;
   std::uint64_t prefix_ = 0;
@@ -667,7 +666,10 @@ using RecoveryLiveGroups =
 // need before the I/O buffer can be reused.
 struct RecoveryRecordView {
   Digest digest_{};
+  // Checkpoints supply the complete key. Cold scans supply either inline
+  // bytes or an immutable registry entry after the prerequisite barrier.
   std::string_view key_;
+  const IndirectKey* indirect_key_ = nullptr;
   std::uint8_t db_id_ = 0;
   std::uint64_t txid_ = 0;
   std::uint64_t lsn_ = 0;
@@ -2275,10 +2277,16 @@ class StorageEngine::Impl {
     // passes, so they meet here instead of in every BlockState. Cleared once
     // the live-reference pass has run.
     RecoveryMap<std::uint64_t, ExtentIdentity> recovered_extents_;
-    // Recovery-only exact identities for indirect-key entries. Runtime index
-    // entries deliberately omit the full key, but recovery already had to
-    // materialize it for routing, so retain it until every version is merged.
-    RecoveryMap<const RecordIndex::Entry*, std::string> recovery_external_keys_;
+    // Keep only fixed-size identities across the cold scan. Different UUIDs
+    // can represent equal bytes. Only ambiguous digest buckets need aliases.
+    RecoveryMap<const RecordIndex::Entry*, IndirectKeyId>
+        recovery_external_keys_;
+    RecoveryMap<IndirectKeyId, IndirectKeyId> recovery_key_aliases_;
+    RecoveryVector<IndirectKeyHandle> recovery_key_copies_;
+    const IndirectKeyId& RecoveryKeyId(const IndirectKeyId& id) const {
+      const auto alias = recovery_key_aliases_.find(id);
+      return alias == recovery_key_aliases_.end() ? id : alias->second;
+    }
     // Recovery-only physical LSN of the candidate installed in each index
     // entry. Cleared after all versions have been merged.
     RecoveryMap<const RecordIndex::Entry*, std::uint64_t> recovery_lsns_;
@@ -2385,6 +2393,8 @@ class StorageEngine::Impl {
     // The front includes the in-flight DELETE. A single task drains the queue.
     std::deque<std::uint64_t> archive_marker_deletes_;
     AsyncNotification archive_marker_deleted_;
+    // Read completions can unpin KeyRecords before live bytes are known.
+    bool recovery_accounted_ = false;
     std::deque<std::uint64_t> defrag_queue_;
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
@@ -4406,6 +4416,7 @@ class StorageEngine::Impl {
   // are computed over allocated blocks; the capacity-wide sweep count only
   // detects completion.
   void ReportRecoveryProgress(std::uint64_t records, bool allocated);
+  Task<absl::Status> ResolveRecoveryKeyIdentities(WorkerStore& store);
   Task<absl::Status> ScanAssignedBlocks(
       WorkerStore& store, std::vector<RecoveryBatch>* batches,
       std::vector<std::uint64_t>* zero_blocks,
@@ -4424,8 +4435,10 @@ class StorageEngine::Impl {
                                     WorkerStore::PartitionStore& partition,
                                     const RecoveryRecordView& record);
   struct RecoveryExpiredTombstone {
-    Digest digest_{};
-    std::string key_;
+    // Resolve physical locations to UUID pins before defrag can move a
+    // record. Only expiry repair needs to read the original bytes.
+    std::variant<std::string, RecordLocation, IndirectKeyHandle> key_;
+    std::uint32_t key_bytes_ = 0;
     std::uint8_t db_id_ = 0;
     bool shielding_ = false;
     // An unshielded, expired root whose graph was already reclaimed has no
@@ -4433,6 +4446,9 @@ class StorageEngine::Impl {
     // permits, even after the dead winner leaves the recovery index.
     bool detached_ = false;
   };
+  RecoveryExpiredTombstone ExpiredWinner(const RecordIndex::Entry& entry,
+                                         std::uint8_t db_id,
+                                         bool detached) const;
   Task<absl::Status> RecoverGroupedObjects(
       WorkerStore& store, std::optional<std::uint64_t> expiration_now_ms,
       std::vector<RecoveryExpiredTombstone>& expired_tombstones);
@@ -4455,6 +4471,10 @@ class StorageEngine::Impl {
                                                     : found->second;
   }
 
+  // The local pin must stay on the physical owner. Its shared UUID handle
+  // may cross workers and remains valid after record relocation.
+  absl::StatusOr<LocalIndirectKeyHandle> PinRecordKey(
+      WorkerStore& store, const RecordLocation& location);
   Task<absl::StatusOr<std::string>> LoadOutOfIndexKey(
       WorkerStore& store, const RecordLocation& location,
       std::size_t key_bytes);
@@ -5520,6 +5540,7 @@ class StorageEngine::Impl {
   std::unique_ptr<CoroutineBarrier> metadata_barrier_;
   std::unique_ptr<CoroutineBarrier> checkpoint_retired_barrier_;
   std::unique_ptr<CoroutineBarrier> indirect_key_recovery_barrier_;
+  std::unique_ptr<CoroutineBarrier> indirect_key_identity_barrier_;
   std::unique_ptr<CoroutineBarrier> recovery_barrier_;
   std::unique_ptr<CoroutineBarrier> recovery_accounting_barrier_;
   std::unique_ptr<CoroutineBarrier> free_list_barrier_;

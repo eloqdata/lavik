@@ -313,6 +313,32 @@ class RecordImage {
     return extents;
   }
 
+  void KeyRecord(const IndirectKeyId& id, std::string_view key) {
+    Append(IndirectKeyIdBytes(id), key,
+           RecordHeader{.value_type_ = ValueType::kString,
+                        .logical_size_ = static_cast<std::uint32_t>(key.size()),
+                        .mutation_sequence_ = 1},
+           BlockKind::kIndirectKeys);
+  }
+
+  void FinishKeyBlock() {
+    Finish();
+    records_.erase(BlockKind::kIndirectKeys);
+  }
+
+  void IndirectValue(const IndirectKeyId& id, std::string_view key,
+                     std::string_view value, std::uint64_t sequence,
+                     std::uint64_t expiry = 0) {
+    Append(
+        key, value,
+        RecordHeader{.value_type_ = ValueType::kString,
+                     .key_indirect_ = true,
+                     .key_id_ = id,
+                     .logical_size_ = static_cast<std::uint32_t>(value.size()),
+                     .mutation_sequence_ = sequence,
+                     .expire_at_ms_ = expiry});
+  }
+
   void Commit(std::uint64_t txid) {
     Append({}, {}, RecordHeader{.kind_ = RecordKind::kTxCommit, .txid_ = txid});
   }
@@ -321,7 +347,7 @@ class RecordImage {
     // Persist the prepare block, then put the decision on the next physical
     // stripe so the two-worker cold scan reads it on a different worker.
     Finish();
-    records_.erase(true);
+    records_.erase(BlockKind::kTransaction);
     Commit(txid);
   }
 
@@ -329,11 +355,11 @@ class RecordImage {
   // bytes behind. In this image the retired transaction is above every live
   // block, so a restarted allocator cannot infer its history from the bitmap.
   void RetireTransactionBlock() {
-    std::erase(allocated_, records_.at(true).block_id_);
+    std::erase(allocated_, records_.at(BlockKind::kTransaction).block_id_);
   }
 
   void RestoreLegacyTransactionHeader() {
-    const auto& block = records_.at(true);
+    const auto& block = records_.at(BlockKind::kTransaction);
     std::array<std::byte, kBlockHeaderBytes> header{};
     Check(::pread(fd_, header.data(), header.size(),
                   LocalBlockOffset(block.block_id_)) ==
@@ -410,9 +436,10 @@ class RecordImage {
     return id;
   }
   void Append(std::string_view key, std::string_view payload,
-              RecordHeader record) {
+              RecordHeader record, BlockKind kind = BlockKind::kRecords) {
     const bool tagged = record.txid_ != 0;
-    auto [position, inserted] = records_.try_emplace(tagged);
+    if (tagged) kind = BlockKind::kTransaction;
+    auto [position, inserted] = records_.try_emplace(kind);
     auto& block = position->second;
     if (inserted) {
       const auto id = Allocate();
@@ -422,13 +449,13 @@ class RecordImage {
           .committed_bytes_ = kBlockHeaderBytes,
           .header_sequence_ = 1,
           .layout_worker_count_ = 1,
-          .kind_ = tagged ? BlockKind::kTransaction : BlockKind::kRecords,
+          .kind_ = kind,
       };
     }
     record.key_bytes_ = key.size();
     record.header_bytes_ =
-        RecordHeaderBytes(key.size(), false, tagged, record.expire_at_ms_ != 0,
-                          record.auxiliary_group_);
+        RecordHeaderBytes(key.size(), record.key_indirect_, tagged,
+                          record.expire_at_ms_ != 0, record.auxiliary_group_);
     record.payload_bytes_ = payload.size();
     record.total_disk_bytes_ =
         AlignRecord(record.header_bytes_ + payload.size());
@@ -455,7 +482,7 @@ class RecordImage {
   std::string path_;
   std::uint64_t lsn_ = 0;
   std::vector<std::uint64_t> allocated_;
-  std::map<bool, RecordsBlock> records_;
+  std::map<BlockKind, RecordsBlock> records_;
 };
 
 class ChildServer {
@@ -560,6 +587,12 @@ class ChildServer {
     }
     ::unlink(log_.c_str());
     ::unlink(dump_.c_str());
+  }
+  std::uint64_t PeakResidentKiB() const {
+    std::ifstream status("/proc/" + std::to_string(pid_) + "/status");
+    for (std::string line; std::getline(status, line);)
+      if (line.starts_with("VmHWM:")) return std::stoull(line.substr(6));
+    throw std::runtime_error("missing child VmHWM");
   }
   const std::string& DumpPath() const { return dump_; }
   std::uint16_t port() const { return port_; }
@@ -680,6 +713,81 @@ HashGroupSnapshot SingleGroup(std::size_t value_bytes = 128) {
                 .field_ = "field",
                 .value_ = std::string(value_bytes, 'v')});
   return group;
+}
+
+TEST(GroupedRecoveryE2e, IndirectStartupMemoryDoesNotScaleWithKeyPayloads) {
+  // Keep UUID count, user records and physical blocks fixed across boots.
+  // The large image adds 118 MiB of key bytes. Even one retained copy
+  // exceeds the allowance for allocator and worker startup variation.
+  auto peak = [](std::size_t bytes) {
+    RecordImage image(64);
+    std::string key;
+    for (std::uint64_t i = 1; i <= 480; ++i) {
+      key = std::to_string(i);
+      key.resize(bytes, 'k');
+      const IndirectKeyId id{RedisSlot(key), i};
+      image.KeyRecord(id, key);
+      image.IndirectValue(id, key, "value", i);
+      if (i % 30 == 0) image.FinishKeyBlock();
+    }
+    ChildServer server(image);
+    EXPECT_EQ(server.Command({"DBSIZE"}), ":480");
+    EXPECT_EQ(server.Command({"GET", key}), "value");
+    return server.PeakResidentKiB();
+  };
+  const auto small = peak(4096);
+  const auto large = peak(256 * 1024);
+  EXPECT_LT(large, small + 80 * 1024);
+}
+
+TEST(GroupedRecoveryE2e, MergesEqualIndirectKeysAcrossUuidsAndCopies) {
+  RecordImage image;
+  const std::string key(32768, 'k');
+  const IndirectKeyId first{RedisSlot(key), 1}, second{RedisSlot(key), 2};
+  image.KeyRecord(first, key);
+  image.KeyRecord(second, key);
+  image.KeyRecord(first, key);
+  // Physical order must not override the logical mutation sequence.
+  image.IndirectValue(second, key, "latest", 2);
+  image.IndirectValue(first, key, "old", 1);
+  image.Finish();
+  ChildServer server(image);
+  EXPECT_EQ(server.Command({"DBSIZE"}), ":1");
+  EXPECT_EQ(server.Command({"GET", key}), "latest");
+}
+
+TEST(GroupedRecoveryE2e, RejectsDifferentKeysForOneUuid) {
+  RecordImage image;
+  const std::string key = "{same-slot}" + std::string(4096, 'x');
+  const IndirectKeyId id{RedisSlot(key), 1};
+  image.KeyRecord(id, key);
+  image.KeyRecord(id, "{same-slot}" + std::string(4096, 'y'));
+  image.Finish();
+  ChildServer server(image);
+  EXPECT_NE(server.Wait(), 0) << server.Log();
+  EXPECT_NE(server.Log().find("inconsistent copies of indirect key"),
+            std::string::npos)
+      << server.Log();
+}
+
+TEST(GroupedRecoveryE2e, ExpiredIndirectWinnerShieldsOlderUuid) {
+  RecordImage image;
+  const std::string key(4096, 'e');
+  const IndirectKeyId first{RedisSlot(key), 1}, second{RedisSlot(key), 2};
+  image.KeyRecord(first, key);
+  image.KeyRecord(second, key);
+  image.IndirectValue(first, key, "old", 1);
+  image.IndirectValue(second, key, "expired", 2, 1);
+  image.Finish();
+  {
+    ChildServer server(image);
+    EXPECT_EQ(server.Command({"DBSIZE"}), ":0");
+    EXPECT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  grouped_e2e::ScopedEnvironment clock("LAVIK_RECOVERY_NOW_MS", "0");
+  ChildServer recovered(image);
+  EXPECT_EQ(recovered.Command({"EXISTS", key}), ":0");
+  EXPECT_EQ(recovered.Command({"DBSIZE"}), ":0");
 }
 
 TEST(GroupedRecoveryE2e, ResolvesPreparesUsingAnotherScanWorkersDecision) {
@@ -1575,6 +1683,7 @@ TEST(GroupedRecoveryE2e,
       << recovered.Log();
   EXPECT_EQ(recovered.Command({"HGET", key, "field"}), value);
   EXPECT_EQ(recovered.Command({"GET", huge_key}), "large-key");
+  EXPECT_EQ(recovered.Command({"DBSIZE"}), ":3");
   EXPECT_EQ(recovered.Command({"EXISTS", key + "deleted"}), ":0");
 }
 
