@@ -559,9 +559,13 @@ Recovery proceeds as follows:
    before relocation begins. Workers scan the remaining indexes in bounded
    batches, pinning long-key UUIDs under the key owner's lock and reading
    original keys individually. After all batches, each worker waits for
-   outstanding writes in its records flush window. This makes both indexed
-   and detached winners' tombstones durable before readiness, so a crash
-   followed by clock rollback cannot expose a deleted value.
+   outstanding writes in its records flush window. This makes all tombstones
+   appended for indexed and detached winners durable before readiness.
+   If resource exhaustion prevents an append, recovery may remove an
+   unshielded indexed winner [without a tombstone](#expiry-and-tombstones).
+   The flush cannot persist that removal. After a crash, the same value can
+   reappear if its record survives and the clock rolls back before its expiry.
+   Only confirmed disk exhaustion permits skipping a detached root's repair.
 8. Recovered blocks remain sealed. Each worker's next physical LSN and the
    global transaction ID counter are seeded above all durable values before
    periodic flush, active expiration, transaction cleaning, and optional Tomb
