@@ -553,8 +553,10 @@ Recovery proceeds as follows:
    batches. A barrier drains those deliveries before recovery releases
    the decision index and UUID aliases. During
    [graph reconstruction](09-grouped-collections.md#recovery-reclamation-and-snapshots),
-   workers apply the expired-root exception and retain the selected children's
-   transaction and command-batch IDs for live-byte accounting.
+   workers apply the expired-root exception. Only after a complete graph is
+   validated and published do workers route its reachable children and their
+   extents to physical owners in bounded batches. Each child's transaction
+   and command-batch IDs accompany its live bytes.
 6. A cross-worker accounting pass walks each in-memory winner index once and
    charges every surviving root and referenced extent exactly once to its
    physical block owner. A resumable stable cursor pauses at the worker's

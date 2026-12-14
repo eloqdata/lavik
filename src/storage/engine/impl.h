@@ -635,22 +635,6 @@ struct RecoveryGroupBlock {
   std::uint32_t committed_bytes_;
 };
 
-// A selected group has already been checked against its physical payload.
-// Only its location, manifest, and transaction identity survive until the
-// bounded live-byte pass; the full candidate header would duplicate the
-// published grouped directory for every live page.
-struct RecoveryLiveGroup {
-  RecordLocation location_{};
-  ExtentManifest extents_;
-  std::uint64_t txid_ = 0;
-  std::uint64_t batch_txid_ = 0;
-};
-// Retain both transaction identities: batch decisions keep transaction blocks
-// live independently of the logical group transaction.
-static_assert(sizeof(RecoveryLiveGroup) <= 72);
-using RecoveryLiveGroups =
-    std::deque<RecoveryLiveGroup, RecoveryAllocator<RecoveryLiveGroup>>;
-
 // Non-owning counterpart used while a validated checkpoint buffer remains
 // pinned. The caller owns both key bytes and the manifest for the duration of
 // ApplyRecoveredRecord; the final index and manifest map take the copies they
@@ -2283,10 +2267,6 @@ class StorageEngine::Impl {
     // Only the root pass changes index entry addresses. The group pass
     // uses the final entry as the exact identity across all scanner batches.
     RecoveryMap<RecordIndex::Entry*, RecoveryGroupRoot> recovery_grouped_roots_;
-    // Once a grouped root has selected and validated its physical winners,
-    // discard its candidate headers. Keep only compact physical-accounting
-    // records until the later live-byte pass.
-    RecoveryLiveGroups recovery_live_groups_;
     // Undo journals of in-flight multi-key writes on this shard, keyed by
     // txid; written and consumed under store_state_mutex.
     absl::flat_hash_map<std::uint64_t, TxUndoLog> tx_undo_;

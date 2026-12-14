@@ -1413,6 +1413,34 @@ TEST(GroupedRecoveryE2e, ReclaimedExpiredGraphsDoNotPreventStartup) {
   }
 }
 
+TEST(GroupedRecoveryE2e, AccountsForTaggedChildrenAcrossLiveBatches) {
+  // All keys share one logical owner. Multiple batches, including the final
+  // partial one, must protect their prepares until promotion is durable.
+  RecordImage image(48);
+  const auto group = SingleGroup(8);
+  for (unsigned i = 0; i < 3000; ++i) {
+    const auto key = "h{bar}" + std::to_string(i);
+    image.Group(key, group, 1, 41, false, 42);
+    image.Root(key, {.incarnation_ = 17, .field_count_ = 1, .group_count_ = 1},
+               1, 41);
+  }
+  image.CommitInNextBlock(41);
+  image.Commit(42);
+  image.Finish();
+  {
+    ChildServer server(image, true);
+    ASSERT_EQ(server.Command({"DBSIZE"}), ":3000");
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+    ASSERT_NE(server.Log().find("published shutdown checkpoint generation="),
+              std::string::npos)
+        << server.Log();
+  }
+  ChildServer cold(image);
+  EXPECT_EQ(cold.Command({"DBSIZE"}), ":3000");
+  for (const auto* key : {"h{bar}0", "h{bar}1500", "h{bar}2999"})
+    EXPECT_EQ(cold.Command({"HGET", key, "field"}), "vvvvvvvv");
+}
+
 TEST(GroupedRecoveryE2e, ReclaimedExpiredGroupExtentsDoNotPreventStartup) {
   for (const bool ordered : {false, true}) {
     // Exercise both reconstruction and the later Hash payload validation.
