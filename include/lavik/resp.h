@@ -39,6 +39,8 @@
 
 namespace lavik {
 
+class EmbeddedReplyBuilder;
+
 inline constexpr std::size_t kDefaultClientQueryBufferLimit =
     1ULL * 1024 * 1024 * 1024;
 inline constexpr std::size_t kMinimumClientQueryBufferLimit =
@@ -180,6 +182,12 @@ class ReplyBuilder {
  public:
   explicit ReplyBuilder(RespVersion version = RespVersion::k2)
       : version_(version) {}
+
+  // A synchronous embedded call lends its destination for one dispatch.
+  // Only complete replies may select it. Fragment producers and temporary
+  // builders for nested commands always build wire bytes.
+  void SetEmbeddedOutput(EmbeddedReplyBuilder& output) { embedded_ = &output; }
+  EmbeddedReplyBuilder* embedded_output() const { return embedded_; }
 
   // Metadata follows reply construction independently of its wire encoding.
   // Aggregators must deliberately preserve or isolate child outcomes.
@@ -375,6 +383,7 @@ class ReplyBuilder {
   CommandOutcome outcome_;
   std::uint64_t execution_started_ = 0;
   std::uint64_t excluded_execution_ticks_ = 0;
+  EmbeddedReplyBuilder* embedded_ = nullptr;
 };
 
 std::string EncodeSimpleString(std::string_view value);

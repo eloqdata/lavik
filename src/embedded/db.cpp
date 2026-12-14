@@ -46,6 +46,7 @@
 #include "lavik/storage/format.h"
 #include "lavik/tx/tx_shard.h"
 #include "reply.h"
+#include "reply_builder.h"
 
 namespace lavik {
 namespace {
@@ -75,6 +76,8 @@ Task<absl::Status> RunCommand(
     ConnectionContext connection;
     connection.selected_db_ = db_id;
     connection.SetRespVersion(RespVersion::k3);
+    EmbeddedReplyBuilder output(out);
+    connection.reply_builder_.SetEmbeddedOutput(output);
     auto reply = co_await DispatchCommand(connection, *request);
     LAVIK_FAULT_INJECT(
         if (LAVIK_FAULT_MATCHES("LAVIK_EMBEDDED_REPLY_OOM",
@@ -84,11 +87,13 @@ Task<absl::Status> RunCommand(
       const std::string_view bytes(reinterpret_cast<const char*>(value.data()),
                                    value.size());
 
-      auto* value_out = std::get_if<std::string>(&out.value);
-      if (!value_out) value_out = &out.value.emplace<std::string>();
-      value_out->assign(bytes);
+      embedded::Reuse<std::string>(out).assign(bytes);
       co_return finish(absl::OkStatus());
     }
+    // A final wire reply (including a replacement error) takes precedence
+    // over any earlier result. Stream producers can have an empty prefix.
+    if (reply.encoded_.empty() && !reply.continuation_)
+      co_return finish(output.status());
     std::string joined;
     std::string_view bytes = reply.encoded_;
     if (reply.continuation_) {

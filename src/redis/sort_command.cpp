@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "../embedded/reply_builder.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -605,7 +606,7 @@ std::vector<std::string> SortReplicationEffects(
   return EncodeReplicationCommandEffects(std::move(effects));
 }
 
-void AppendSortArray(ReplyBuilder& builder,
+void AppendSortArray(auto& builder,
                      std::span<const std::optional<std::string>> values) {
   builder.AppendArrayHeader(values.size());
   for (const auto& value : values) {
@@ -699,8 +700,9 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
       if (!status.ok()) {
         co_return Built(AppendSortError(reply_builder, status));
       }
-      AppendSortArray(reply_builder, product->reply_values_);
-      co_return Built(reply_builder.View());
+      co_return Built(WriteReply(reply_builder, [&](auto& out) {
+        AppendSortArray(out, product->reply_values_);
+      }));
     }
 
     // SORT STORE's mutation runs inside ReplaceDestinationLocked's owner hop.
@@ -770,7 +772,7 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
       NotifyListBlockingKey(request, destination_name);
     }
     co_return Built(
-        reply_builder.AppendInteger(product->stored_values_.size()));
+        IntegerReply(reply_builder, product->stored_values_.size()));
   }
 }
 

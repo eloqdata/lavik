@@ -21,6 +21,7 @@
 #include <limits>
 #include <ranges>
 
+#include "../embedded/reply_builder.h"
 #include "cluster_gate.h"
 #include "lavik/resp.h"
 #include "lavik/storage/detail/hash_codec.h"
@@ -250,7 +251,7 @@ Task<CommandReply> ExecuteHashCommandImpl(
     // A failed existence condition is a successful no-op, not an effect to
     // replay later when another command may have created the key.
     MarkReplicationCommandHandled(request);
-    co_return BuiltReply(reply_builder.AppendNull());
+    co_return BuiltReply(NullReply(reply_builder));
   }
   if (request.replication_capture_ != nullptr &&
       request.kind_ == CommandKind::kHIncrBy) {
@@ -266,66 +267,70 @@ Task<CommandReply> ExecuteHashCommandImpl(
     case CommandKind::kHSet:
     case CommandKind::kHSetNx:
     case CommandKind::kHDel:
-      co_return BuiltReply(reply_builder.AppendInteger(result->integer_));
+      co_return BuiltReply(IntegerReply(reply_builder, result->integer_));
     case CommandKind::kHMSet:
     case CommandKind::kHReplace:
-      co_return BuiltReply(reply_builder.AppendSimpleString("OK"));
+      co_return BuiltReply(SimpleStringReply(reply_builder, "OK"));
     case CommandKind::kHLen:
-      co_return BuiltReply(reply_builder.AppendInteger(result->length_));
+      co_return BuiltReply(IntegerReply(reply_builder, result->length_));
     case CommandKind::kHExists:
     case CommandKind::kHStrlen:
-      co_return BuiltReply(reply_builder.AppendInteger(result->integer_));
+      co_return BuiltReply(IntegerReply(reply_builder, result->integer_));
     case CommandKind::kHIncrBy:
       co_return BuiltReply(
-          reply_builder.AppendInteger(result->signed_integer_));
+          IntegerReply(reply_builder, result->signed_integer_));
     case CommandKind::kHIncrByFloat:
       // RESP3 has a native double; RESP2 keeps Redis' bulk-string shape.
-      co_return BuiltReply(reply_builder.AppendDoubleText(result->scalar_));
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        out.AppendDoubleText(result->scalar_);
+      }));
     case CommandKind::kHGet:
       co_return BuiltReply(
           result->values_.empty() || !result->values_.front().has_value()
-              ? reply_builder.AppendNull()
-              : reply_builder.AppendBulkString(*result->values_.front()));
+              ? NullReply(reply_builder)
+              : BulkStringReply(reply_builder, *result->values_.front()));
     case CommandKind::kHMGet:
     case CommandKind::kHKeys:
     case CommandKind::kHVals:
-      reply_builder.AppendArrayHeader(result->value_count());
-      reply_builder.AppendBulkStrings(
-          std::views::iota(std::size_t{0}, result->value_count()),
-          [&result](std::size_t i) noexcept { return result->value_view(i); });
-      co_return BuiltReply(reply_builder.View());
     case CommandKind::kHGetAll:
-      reply_builder.AppendMapHeader(result->value_count() / 2);
-      reply_builder.AppendBulkStrings(
-          std::views::iota(std::size_t{0}, result->value_count()),
-          [&result](std::size_t i) noexcept { return result->value_view(i); });
-      co_return BuiltReply(reply_builder.View());
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        if (request.kind_ == CommandKind::kHGetAll)
+          out.AppendMapHeader(result->value_count() / 2);
+        else
+          out.AppendArrayHeader(result->value_count());
+        out.AppendBulkStrings(
+            std::views::iota(std::size_t{0}, result->value_count()),
+            [&result](std::size_t i) noexcept {
+              return result->value_view(i);
+            });
+      }));
     case CommandKind::kHRandField:
       if (!operation.count_provided_) {
         co_return BuiltReply(
             result->values_.empty() || !result->values_.front().has_value()
-                ? reply_builder.AppendNull()
-                : reply_builder.AppendBulkString(*result->values_.front()));
+                ? NullReply(reply_builder)
+                : BulkStringReply(reply_builder, *result->values_.front()));
       }
-      if (operation.with_values_ &&
-          reply_builder.version() == RespVersion::k3) {
-        reply_builder.AppendArrayHeader(result->values_.size() / 2);
-        for (std::size_t i = 0; i < result->values_.size(); i += 2) {
-          reply_builder.AppendArrayHeader(2);
-          reply_builder.AppendBulkString(*result->values_[i]);
-          reply_builder.AppendBulkString(*result->values_[i + 1]);
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        if (operation.with_values_ && out.version() == RespVersion::k3) {
+          out.AppendArrayHeader(result->values_.size() / 2);
+          for (std::size_t i = 0; i < result->values_.size(); i += 2) {
+            out.AppendArrayHeader(2);
+            out.AppendBulkString(*result->values_[i]);
+            out.AppendBulkString(*result->values_[i + 1]);
+          }
+        } else {
+          out.AppendArrayHeader(result->values_.size());
+          out.AppendBulkStrings(result->values_);
         }
-      } else {
-        reply_builder.AppendArrayHeader(result->values_.size());
-        reply_builder.AppendBulkStrings(result->values_);
-      }
-      co_return BuiltReply(reply_builder.View());
+      }));
     case CommandKind::kHScan:
-      reply_builder.AppendArrayHeader(2);
-      reply_builder.AppendBulkString(std::to_string(result->cursor_));
-      reply_builder.AppendArrayHeader(result->values_.size());
-      reply_builder.AppendBulkStrings(result->values_);
-      co_return BuiltReply(reply_builder.View());
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        out.AppendArrayHeader(2);
+        out.AppendBulkString(std::to_string(result->cursor_));
+        out.AppendArrayHeader(result->values_.size());
+        out.AppendBulkStrings(result->values_);
+      }));
     default:
       break;
   }
@@ -353,23 +358,23 @@ std::optional<CommandReply> TryExecuteCompactHashRead(
   }
   if (!compact.ok())
     return BuiltReply(AppendStorageError(reply_builder, compact.status()));
-  const auto header = [&](std::size_t count) {
-    if (kind == CommandKind::kHGetAll)
-      reply_builder.AppendMapHeader(count);
-    else
-      reply_builder.AppendArrayHeader(count);
+  const auto project = [&](std::size_t count, auto&& append) {
+    return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+      if (kind == CommandKind::kHGetAll)
+        out.AppendMapHeader(count);
+      else
+        out.AppendArrayHeader(count);
+      append(out);
+    }));
   };
-  if (!*compact) {
-    header(0);
-    return BuiltReply(reply_builder.View());
-  }
+  if (!*compact) return project(0, [](auto&) {});
 
   // This synchronous stack workspace never enlarges a coroutine frame. Small
-  // projections borrow the physical read lease until RESP encoding completes,
-  // avoiding the owned snapshot, its two vectors and its payload copy. Larger
-  // projections keep the existing admitted output path rather than growing
-  // unaccounted scratch. Validate the entire image before emitting a header,
-  // so malformed tails cannot leave a partial successful reply.
+  // projections borrow the physical read lease until reply construction
+  // completes, avoiding the owned snapshot, its two vectors and its payload
+  // copy. Larger projections keep the existing admitted output path rather than
+  // growing unaccounted scratch. Validate the entire image before emitting a
+  // header, so malformed tails cannot leave a partial successful reply.
   constexpr std::size_t kInlineComponents = 32;
   const std::size_t width = kind == CommandKind::kHGetAll ? 2 : 1;
   const auto& value = **compact;
@@ -391,9 +396,10 @@ std::optional<CommandReply> TryExecuteCompactHashRead(
       if (kind != CommandKind::kHVals) components[count++] = entry->field_;
       if (kind != CommandKind::kHKeys) components[count++] = entry->value_;
     }
-    header(reader->size());
-    reply_builder.AppendBulkStrings(
-        std::span<const std::string_view>(components.data(), count));
+    return project(reader->size(), [&](auto& out) {
+      out.AppendBulkStrings(
+          std::span<const std::string_view>(components.data(), count));
+    });
   } else {
     storage::HashOperation operation;
     operation.kind_ = projection;
@@ -402,12 +408,12 @@ std::optional<CommandReply> TryExecuteCompactHashRead(
         storage::ReadCompactHash(compact, operation, storage::ValueType::kHash);
     if (!result.ok())
       return BuiltReply(AppendStorageError(reply_builder, result.status()));
-    header(result->length_);
-    reply_builder.AppendBulkStrings(
-        std::views::iota(std::size_t{0}, result->value_count()),
-        [&result](std::size_t i) noexcept { return result->value_view(i); });
+    return project(result->length_, [&](auto& out) {
+      out.AppendBulkStrings(
+          std::views::iota(std::size_t{0}, result->value_count()),
+          [&result](std::size_t i) noexcept { return result->value_view(i); });
+    });
   }
-  return BuiltReply(reply_builder.View());
 }
 
 void InitHashCommandStorage(storage::StorageEngine* engine) {

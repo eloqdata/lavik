@@ -16,20 +16,12 @@
 
 #include "reply.h"
 
-#include <charconv>
+#include "reply_builder.h"
 
 namespace lavik::embedded {
 namespace {
 absl::Status BadReply() {
   return absl::InternalError("malformed embedded command reply");
-}
-
-// Keep the active alternative when possible: emplacing it unconditionally
-// would discard the capacity the application reserved for the next call.
-template <class T>
-T& Reuse(DBReply& reply) {
-  if (auto* value = std::get_if<T>(&reply.value)) return *value;
-  return reply.value.emplace<T>();
 }
 
 }  // namespace
@@ -58,19 +50,8 @@ absl::Status Decode(std::string_view& bytes, DBReply& out) {
     case '(':
       Reuse<DBReply::BigNumber>(out).digits.assign(field);
       return absl::OkStatus();
-    case ',': {
-      double value;
-      auto [ptr, error] =
-          std::from_chars(field.data(), field.data() + field.size(), value);
-      if (ptr != field.data() + field.size()) return BadReply();
-      if (error == std::errc::result_out_of_range)
-        Reuse<DBReply::Decimal>(out).text.assign(field);
-      else if (error == std::errc{})
-        out.value = value;
-      else
-        return BadReply();
-      return absl::OkStatus();
-    }
+    case ',':
+      return AssignDoubleText(out, field) ? absl::OkStatus() : BadReply();
   }
   std::int64_t n;
   const auto [ptr, ec] =

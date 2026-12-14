@@ -26,6 +26,7 @@
 #include <optional>
 #include <span>
 
+#include "../embedded/reply_builder.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
 #include "blocking_wait.h"
@@ -1116,7 +1117,7 @@ Task<absl::Status> RunCompact(
       callback, tx, 0, replication, nullptr, std::move(access));
 }
 
-void AppendEntry(ReplyBuilder& builder, const Entry& entry) {
+void AppendEntry(auto& builder, const Entry& entry) {
   builder.AppendArrayHeader(2);
   builder.AppendBulkString(FormatId(entry.id_));
   builder.AppendArrayHeader(entry.fields_.size());
@@ -1369,21 +1370,24 @@ Task<CommandReply> ExecuteStreamRangeReply(
     if (a.size() != 6 || !EqualCi(a[4], "count") || !ParseInt(a[5], &count))
       co_return Built(
           builder.AppendError(CommandErrorReason::kSyntax, "ERR syntax error"));
-    if (count <= 0) co_return Built(builder.AppendNullArray());
+    if (count <= 0) co_return Built(NullArrayReply(builder));
     range.count_ = count;
   }
   auto state = co_await PrepareStreamRangeReply(
       request.db_id_, a[1], digest, range, request.resp_version_, compact,
       request.latency_trace_);
   if (!state.ok()) {
-    if (state.status().code() == absl::StatusCode::kNotFound)
-      co_return Built(builder.AppendArrayHeader(0));
+    if (absl::IsNotFound(state.status()))
+      co_return Built(
+          WriteReply(builder, [](auto& out) { out.AppendArrayHeader(0); }));
     co_return Built(StorageError(builder, state.status()));
   }
+  if ((*state)->remaining_ == 0)
+    co_return Built(
+        WriteReply(builder, [](auto& out) { out.AppendArrayHeader(0); }));
   auto reply = Built(builder.AppendArrayHeader((*state)->remaining_));
-  if ((*state)->remaining_ != 0)
-    reply.continuation_ = std::make_unique<ReplyContinuation>(
-        [state = std::move(*state)] { return state->Next(); });
+  reply.continuation_ = std::make_unique<ReplyContinuation>(
+      [state = std::move(*state)] { return state->Next(); });
   co_return reply;
 }
 
@@ -2126,15 +2130,17 @@ Task<CommandReply> ExecuteImpl(
         request.kind_ == CommandKind::kXGroup
             ? std::span<const std::string_view>(kXGroupHelp)
             : std::span<const std::string_view>(kXInfoHelp);
-    builder.AppendArrayHeader(help.size() + 3);
-    builder.AppendSimpleString(
-        request.kind_ == CommandKind::kXGroup
-            ? "XGROUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"
-            : "XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:");
-    for (std::string_view line : help) builder.AppendSimpleString(line);
-    builder.AppendSimpleString("HELP");
-    builder.AppendSimpleString("    Print this help.");
-    co_return Built(builder.View());
+    co_return Built(WriteReply(builder, [&](auto& out) {
+      out.AppendArrayHeader(help.size() + 3);
+      out.AppendSimpleString(request.kind_ == CommandKind::kXGroup
+                                 ? "XGROUP <subcommand> [<arg> [value] [opt] "
+                                   "...]. Subcommands are:"
+                                 : "XINFO <subcommand> [<arg> [value] [opt] "
+                                   "...]. Subcommands are:");
+      for (std::string_view line : help) out.AppendSimpleString(line);
+      out.AppendSimpleString("HELP");
+      out.AppendSimpleString("    Print this help.");
+    }));
   }
   if (request.kind_ == CommandKind::kXRead ||
       request.kind_ == CommandKind::kXReadGroup) {
@@ -3115,95 +3121,98 @@ Task<CommandReply> ExecuteImpl(
   }
   switch (request.kind_) {
     case CommandKind::kXAdd:
-      co_return Built(nil ? builder.AppendNull()
-                          : builder.AppendBulkString(simple));
+      co_return Built(nil ? NullReply(builder)
+                          : BulkStringReply(builder, simple));
     case CommandKind::kXSetId:
-      co_return Built(builder.AppendSimpleString(simple));
+      co_return Built(SimpleStringReply(builder, simple));
     case CommandKind::kXDel:
     case CommandKind::kXLen:
     case CommandKind::kXTrim:
     case CommandKind::kXAck:
-      co_return Built(builder.AppendInteger(integer));
+      co_return Built(IntegerReply(builder, integer));
     case CommandKind::kXGroup:
-      if (!simple.empty()) co_return Built(builder.AppendSimpleString(simple));
-      co_return Built(builder.AppendInteger(integer));
+      if (!simple.empty()) co_return Built(SimpleStringReply(builder, simple));
+      co_return Built(IntegerReply(builder, integer));
     case CommandKind::kXRange:
     case CommandKind::kXRevRange:
     case CommandKind::kXClaim:
-      if (null_range) co_return Built(builder.AppendNullArray());
-      builder.AppendArrayHeader(entries.size());
-      for (const Entry& entry : entries) {
-        if (claim_justid)
-          builder.AppendBulkString(FormatId(entry.id_));
-        else
-          AppendEntry(builder, entry);
-      }
-      co_return Built(builder.View());
+      if (null_range) co_return Built(NullArrayReply(builder));
+      co_return Built(WriteReply(builder, [&](auto& out) {
+        out.AppendArrayHeader(entries.size());
+        for (const Entry& entry : entries) {
+          if (claim_justid)
+            out.AppendBulkString(FormatId(entry.id_));
+          else
+            AppendEntry(out, entry);
+        }
+      }));
     case CommandKind::kXAutoClaim:
-      builder.AppendArrayHeader(3);
-      builder.AppendBulkString(FormatId(next_id));
-      builder.AppendArrayHeader(entries.size());
-      for (const Entry& entry : entries) {
-        if (claim_justid)
-          builder.AppendBulkString(FormatId(entry.id_));
-        else
-          AppendEntry(builder, entry);
-      }
-      builder.AppendArrayHeader(deleted_claim_ids.size());
-      for (Id id : deleted_claim_ids) builder.AppendBulkString(FormatId(id));
-      co_return Built(builder.View());
+      co_return Built(WriteReply(builder, [&](auto& out) {
+        out.AppendArrayHeader(3);
+        out.AppendBulkString(FormatId(next_id));
+        out.AppendArrayHeader(entries.size());
+        for (const Entry& entry : entries) {
+          if (claim_justid)
+            out.AppendBulkString(FormatId(entry.id_));
+          else
+            AppendEntry(out, entry);
+        }
+        out.AppendArrayHeader(deleted_claim_ids.size());
+        for (Id id : deleted_claim_ids) out.AppendBulkString(FormatId(id));
+      }));
     case CommandKind::kXPending:
-      if (a.size() == 3) {
-        builder.AppendArrayHeader(4);
-        builder.AppendInteger(GroupPendingCount(info_group));
-        if (GroupPendingCount(info_group) == 0) {
-          builder.AppendNull();
-          builder.AppendNull();
-        } else if (info_group.summary_) {
-          const auto& summary = *info_group.summary_;
-          builder.AppendBulkString(FormatId(
-              Id{(*summary.first_pending_)[0], (*summary.first_pending_)[1]}));
-          builder.AppendBulkString(FormatId(
-              Id{(*summary.last_pending_)[0], (*summary.last_pending_)[1]}));
-        } else {
-          builder.AppendBulkString(FormatId(info_group.pending_.front().id_));
-          builder.AppendBulkString(FormatId(info_group.pending_.back().id_));
-        }
-        std::vector<std::pair<std::string, std::uint64_t>> counts;
-        if (info_group.summary_)
-          for (const auto& item : info_group.summary_->consumer_pending_)
-            if (item.second != 0) counts.push_back(item);
-        if (!info_group.summary_)
-          for (const Pending& p : info_group.pending_) {
-            auto it = std::find_if(
-                counts.begin(), counts.end(),
-                [&](const auto& x) { return x.first == p.consumer_; });
-            if (it == counts.end())
-              counts.emplace_back(p.consumer_, 1);
-            else
-              ++it->second;
+      co_return Built(WriteReply(builder, [&](auto& out) {
+        if (a.size() == 3) {
+          out.AppendArrayHeader(4);
+          out.AppendInteger(GroupPendingCount(info_group));
+          if (GroupPendingCount(info_group) == 0) {
+            out.AppendNull();
+            out.AppendNull();
+          } else if (info_group.summary_) {
+            const auto& summary = *info_group.summary_;
+            out.AppendBulkString(FormatId(Id{(*summary.first_pending_)[0],
+                                             (*summary.first_pending_)[1]}));
+            out.AppendBulkString(FormatId(
+                Id{(*summary.last_pending_)[0], (*summary.last_pending_)[1]}));
+          } else {
+            out.AppendBulkString(FormatId(info_group.pending_.front().id_));
+            out.AppendBulkString(FormatId(info_group.pending_.back().id_));
           }
-        if (counts.empty()) {
-          builder.AppendNullArray();
+          std::vector<std::pair<std::string, std::uint64_t>> counts;
+          if (info_group.summary_)
+            for (const auto& item : info_group.summary_->consumer_pending_)
+              if (item.second != 0) counts.push_back(item);
+          if (!info_group.summary_)
+            for (const Pending& p : info_group.pending_) {
+              auto it = std::find_if(
+                  counts.begin(), counts.end(),
+                  [&](const auto& x) { return x.first == p.consumer_; });
+              if (it == counts.end())
+                counts.emplace_back(p.consumer_, 1);
+              else
+                ++it->second;
+            }
+          if (counts.empty()) {
+            out.AppendNullArray();
+          } else {
+            out.AppendArrayHeader(counts.size());
+            for (const auto& [name, count] : counts) {
+              out.AppendArrayHeader(2);
+              out.AppendBulkString(name);
+              out.AppendInteger(count);
+            }
+          }
         } else {
-          builder.AppendArrayHeader(counts.size());
-          for (const auto& [name, count] : counts) {
-            builder.AppendArrayHeader(2);
-            builder.AppendBulkString(name);
-            builder.AppendInteger(count);
+          out.AppendArrayHeader(pending_output.size());
+          for (const Pending& p : pending_output) {
+            out.AppendArrayHeader(4);
+            out.AppendBulkString(FormatId(p.id_));
+            out.AppendBulkString(p.consumer_);
+            out.AppendInteger(NowMs() - std::min(NowMs(), p.delivery_ms_));
+            out.AppendInteger(p.deliveries_);
           }
         }
-      } else {
-        builder.AppendArrayHeader(pending_output.size());
-        for (const Pending& p : pending_output) {
-          builder.AppendArrayHeader(4);
-          builder.AppendBulkString(FormatId(p.id_));
-          builder.AppendBulkString(p.consumer_);
-          builder.AppendInteger(NowMs() - std::min(NowMs(), p.delivery_ms_));
-          builder.AppendInteger(p.deliveries_);
-        }
-      }
-      co_return Built(builder.View());
+      }));
     case CommandKind::kXInfo:
       if (EqualCi(a[1], "stream")) {
         if (xinfo_full) {
@@ -3319,82 +3328,88 @@ Task<CommandReply> ExecuteImpl(
               [state] { return state->Next(); });
           co_return reply;
         }
-        builder.AppendMapHeader(10);
-        builder.AppendBulkString("length");
-        builder.AppendInteger(
-            info_stream.total_entries_.value_or(info_stream.entries_.size()));
-        builder.AppendBulkString("radix-tree-keys");
-        builder.AppendInteger(info_stream.total_nodes_.value_or(
-            info_stream.node_entries_.size()));
-        builder.AppendBulkString("radix-tree-nodes");
-        builder.AppendInteger(info_stream.entries_.empty() ? 1 : 2);
-        builder.AppendBulkString("last-generated-id");
-        builder.AppendBulkString(FormatId(info_stream.last_id_));
-        builder.AppendBulkString("max-deleted-entry-id");
-        builder.AppendBulkString(FormatId(info_stream.max_deleted_id_));
-        builder.AppendBulkString("entries-added");
-        builder.AppendInteger(info_stream.entries_added_);
-        builder.AppendBulkString("recorded-first-entry-id");
-        builder.AppendBulkString(
-            info_stream.entries_.empty()
-                ? "0-0"
-                : FormatId(info_stream.entries_.front().id_));
-        builder.AppendBulkString("groups");
-        builder.AppendInteger(
-            info_stream.total_groups_.value_or(info_stream.groups_.size()));
-        builder.AppendBulkString("first-entry");
-        if (info_stream.entries_.empty())
-          builder.AppendNull();
-        else
-          AppendEntry(builder, info_stream.entries_.front());
-        builder.AppendBulkString("last-entry");
-        if (info_stream.entries_.empty())
-          builder.AppendNull();
-        else
-          AppendEntry(builder, info_stream.entries_.back());
-      } else if (EqualCi(a[1], "groups")) {
-        builder.AppendArrayHeader(info_groups.size());
-        for (const Group& group : info_groups) {
-          builder.AppendMapHeader(6);
-          builder.AppendBulkString("name");
-          builder.AppendBulkString(group.name_);
-          builder.AppendBulkString("consumers");
-          builder.AppendInteger(GroupConsumerCount(group));
-          builder.AppendBulkString("pending");
-          builder.AppendInteger(GroupPendingCount(group));
-          builder.AppendBulkString("last-delivered-id");
-          builder.AppendBulkString(FormatId(group.last_id_));
-          builder.AppendBulkString("entries-read");
-          if (group.entries_read_ < 0)
-            builder.AppendNull();
+        co_return Built(WriteReply(builder, [&](auto& out) {
+          out.AppendMapHeader(10);
+          out.AppendBulkString("length");
+          out.AppendInteger(
+              info_stream.total_entries_.value_or(info_stream.entries_.size()));
+          out.AppendBulkString("radix-tree-keys");
+          out.AppendInteger(info_stream.total_nodes_.value_or(
+              info_stream.node_entries_.size()));
+          out.AppendBulkString("radix-tree-nodes");
+          out.AppendInteger(info_stream.entries_.empty() ? 1 : 2);
+          out.AppendBulkString("last-generated-id");
+          out.AppendBulkString(FormatId(info_stream.last_id_));
+          out.AppendBulkString("max-deleted-entry-id");
+          out.AppendBulkString(FormatId(info_stream.max_deleted_id_));
+          out.AppendBulkString("entries-added");
+          out.AppendInteger(info_stream.entries_added_);
+          out.AppendBulkString("recorded-first-entry-id");
+          out.AppendBulkString(
+              info_stream.entries_.empty()
+                  ? "0-0"
+                  : FormatId(info_stream.entries_.front().id_));
+          out.AppendBulkString("groups");
+          out.AppendInteger(
+              info_stream.total_groups_.value_or(info_stream.groups_.size()));
+          out.AppendBulkString("first-entry");
+          if (info_stream.entries_.empty())
+            out.AppendNull();
           else
-            builder.AppendInteger(group.entries_read_);
-          builder.AppendBulkString("lag");
-          const std::optional<std::uint64_t> lag = GroupLag(info_stream, group);
-          if (!lag.has_value())
-            builder.AppendNull();
+            AppendEntry(out, info_stream.entries_.front());
+          out.AppendBulkString("last-entry");
+          if (info_stream.entries_.empty())
+            out.AppendNull();
           else
-            builder.AppendInteger(*lag);
-        }
-      } else {
-        builder.AppendArrayHeader(info_consumers.size());
-        for (const Consumer& consumer : info_consumers) {
-          const auto pending = ConsumerPendingCount(info_group, consumer.name_);
-          builder.AppendMapHeader(4);
-          builder.AppendBulkString("name");
-          builder.AppendBulkString(consumer.name_);
-          builder.AppendBulkString("pending");
-          builder.AppendInteger(pending);
-          builder.AppendBulkString("idle");
-          builder.AppendInteger(NowMs() - std::min(NowMs(), consumer.seen_ms_));
-          builder.AppendBulkString("inactive");
-          builder.AppendInteger(consumer.active_ms_
-                                    ? NowMs() -
-                                          std::min(NowMs(), consumer.active_ms_)
-                                    : -1);
-        }
+            AppendEntry(out, info_stream.entries_.back());
+        }));
       }
-      co_return Built(builder.View());
+      co_return Built(WriteReply(builder, [&](auto& out) {
+        if (EqualCi(a[1], "groups")) {
+          out.AppendArrayHeader(info_groups.size());
+          for (const Group& group : info_groups) {
+            out.AppendMapHeader(6);
+            out.AppendBulkString("name");
+            out.AppendBulkString(group.name_);
+            out.AppendBulkString("consumers");
+            out.AppendInteger(GroupConsumerCount(group));
+            out.AppendBulkString("pending");
+            out.AppendInteger(GroupPendingCount(group));
+            out.AppendBulkString("last-delivered-id");
+            out.AppendBulkString(FormatId(group.last_id_));
+            out.AppendBulkString("entries-read");
+            if (group.entries_read_ < 0)
+              out.AppendNull();
+            else
+              out.AppendInteger(group.entries_read_);
+            out.AppendBulkString("lag");
+            const std::optional<std::uint64_t> lag =
+                GroupLag(info_stream, group);
+            if (!lag.has_value())
+              out.AppendNull();
+            else
+              out.AppendInteger(*lag);
+          }
+        } else {
+          out.AppendArrayHeader(info_consumers.size());
+          for (const Consumer& consumer : info_consumers) {
+            const auto pending =
+                ConsumerPendingCount(info_group, consumer.name_);
+            out.AppendMapHeader(4);
+            out.AppendBulkString("name");
+            out.AppendBulkString(consumer.name_);
+            out.AppendBulkString("pending");
+            out.AppendInteger(pending);
+            out.AppendBulkString("idle");
+            out.AppendInteger(NowMs() - std::min(NowMs(), consumer.seen_ms_));
+            out.AppendBulkString("inactive");
+            out.AppendInteger(consumer.active_ms_
+                                  ? NowMs() -
+                                        std::min(NowMs(), consumer.active_ms_)
+                                  : -1);
+          }
+        }
+      }));
     default:
       break;
   }

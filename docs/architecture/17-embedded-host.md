@@ -26,16 +26,22 @@ ownership of its signals and network endpoints. The process can host one Lavik
 data runtime at a time because command bindings and the transaction runtime
 are process-wide.
 
-`Execute` takes binary-safe arguments on an application thread. A foreign
-executor schedules a command coroutine on a data worker. The worker uses the
-Redis command dispatcher with a fresh per-call context and materializes an owned
-RESP3 result before releasing the request's buffers. Command errors are reply
-values. A rejected submission, runtime error or unsupported command returns a
-status. Allocation failures on the calling thread may propagate as C++ exceptions.
-Callers can supply argument views. Submission copies their bytes into the
-command's owned storage before handing it to the worker. The output overload of `Execute` decodes into a caller-owned `DBReply`,
-reusing matching strings and aggregate elements recursively. The worker has
-exclusive access until the synchronous call returns.
+`Execute` copies binary-safe argument views into command-owned storage and
+submits a coroutine through a foreign executor. The worker calls the Redis
+dispatcher with a fresh context and exclusive access to the destination
+`DBReply` until the synchronous call returns. Command errors are reply values.
+A rejected submission, runtime error or unsupported command returns a status.
+Allocation failures on the calling thread may propagate as C++ exceptions.
+
+Handlers can project a complete result directly into the destination using
+RESP3 types. The projection copies borrowed data while the storage lease is
+valid and reuses matching strings and aggregate elements recursively. For
+`MGET`, shards collect owned values in argument order and the coordinator
+fills the array after the shard barrier. Direct disk values are copied from
+their read lease. Handlers that supply wire bytes or lazy chunks retain the
+encoded path. The worker drains those producers and decodes their complete
+reply before signaling the caller.
+
 Each call selects its logical database by index, defaulting to DB 0.
 Concurrent callers can use different databases on the same handle. COPY
 uses the call's database as its source and accepts an explicit destination DB.

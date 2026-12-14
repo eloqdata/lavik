@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "../embedded/reply_builder.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "bycorf/runtime/cross_core.h"
@@ -133,8 +134,7 @@ std::string_view AppendStorageError(ReplyBuilder& reply_builder,
                                          "ERR ", status.message());
 }
 
-void AppendBulkArray(ReplyBuilder& builder,
-                     const std::vector<std::string>& values) {
+void AppendBulkArray(auto& builder, const std::vector<std::string>& values) {
   builder.AppendArrayHeader(values.size());
   builder.AppendBulkStrings(values);
 }
@@ -521,52 +521,58 @@ Task<CommandReply> ExecuteSingleListCommandImpl(
     case CommandKind::kRPushX:
     case CommandKind::kLLen:
       co_return BuiltReply(
-          reply_builder.AppendInteger(static_cast<long long>(result->length_)));
+          IntegerReply(reply_builder, static_cast<long long>(result->length_)));
     case CommandKind::kLPop:
     case CommandKind::kRPop:
       if (op.count_provided_) {
         if (!result->key_exists_) {
-          co_return BuiltReply(reply_builder.AppendNullArray());
+          co_return BuiltReply(NullArrayReply(reply_builder));
         }
-        AppendBulkArray(reply_builder, result->values_);
-        co_return BuiltReply(reply_builder.View());
+        co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+          AppendBulkArray(out, result->values_);
+        }));
       }
       co_return BuiltReply(
           result->values_.empty()
-              ? reply_builder.AppendNull()
-              : reply_builder.AppendBulkString(result->values_.front()));
+              ? NullReply(reply_builder)
+              : BulkStringReply(reply_builder, result->values_.front()));
     case CommandKind::kLIndex:
       co_return BuiltReply(
           result->values_.empty()
-              ? reply_builder.AppendNull()
-              : reply_builder.AppendBulkString(result->values_.front()));
+              ? NullReply(reply_builder)
+              : BulkStringReply(reply_builder, result->values_.front()));
     case CommandKind::kLRange:
-      reply_builder.AppendArrayHeader(result->value_count());
-      reply_builder.AppendBulkStrings(
-          std::views::iota(std::size_t{0}, result->value_count()),
-          [&result](std::size_t i) noexcept { return result->value_view(i); });
-      co_return BuiltReply(reply_builder.View());
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        out.AppendArrayHeader(result->value_count());
+        out.AppendBulkStrings(
+            std::views::iota(std::size_t{0}, result->value_count()),
+            [&result](std::size_t i) noexcept {
+              return result->value_view(i);
+            });
+      }));
     case CommandKind::kLSet:
     case CommandKind::kLTrim:
-      co_return BuiltReply(reply_builder.AppendSimpleString("OK"));
+      co_return BuiltReply(SimpleStringReply(reply_builder, "OK"));
     case CommandKind::kLInsert:
-      co_return BuiltReply(reply_builder.AppendInteger(
-          result->integer_ == -1 ? -1
-                                 : static_cast<long long>(result->length_)));
+      co_return BuiltReply(IntegerReply(
+          reply_builder, result->integer_ == -1
+                             ? -1
+                             : static_cast<long long>(result->length_)));
     case CommandKind::kLRem:
-      co_return BuiltReply(reply_builder.AppendInteger(result->integer_));
+      co_return BuiltReply(IntegerReply(reply_builder, result->integer_));
     case CommandKind::kLPos:
       if (op.count_provided_) {
-        reply_builder.AppendArrayHeader(result->positions_.size());
-        for (std::int64_t position : result->positions_) {
-          reply_builder.AppendInteger(position);
-        }
-        co_return BuiltReply(reply_builder.View());
+        co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+          out.AppendArrayHeader(result->positions_.size());
+          for (std::int64_t position : result->positions_) {
+            out.AppendInteger(position);
+          }
+        }));
       }
       co_return BuiltReply(
           result->positions_.empty()
-              ? reply_builder.AppendNull()
-              : reply_builder.AppendInteger(result->positions_.front()));
+              ? NullReply(reply_builder)
+              : IntegerReply(reply_builder, result->positions_.front()));
     default:
       break;
   }
@@ -721,8 +727,8 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     }
     if (outcome.values_.empty()) {
       if (unavailable != nullptr) *unavailable = true;
-      co_return BuiltReply(move ? reply_builder.AppendNull()
-                                : reply_builder.AppendNullArray());
+      co_return BuiltReply(move ? NullReply(reply_builder)
+                                : NullArrayReply(reply_builder));
     }
     if (!move) {
       replication.SetCommandArgs(
@@ -734,12 +740,13 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     }
     if (move) {
       co_return BuiltReply(
-          reply_builder.AppendBulkString(outcome.values_.front()));
+          BulkStringReply(reply_builder, outcome.values_.front()));
     }
-    reply_builder.AppendArrayHeader(2);
-    reply_builder.AppendBulkString(outcome.key_);
-    AppendBulkArray(reply_builder, outcome.values_);
-    co_return BuiltReply(reply_builder.View());
+    co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+      out.AppendArrayHeader(2);
+      out.AppendBulkString(outcome.key_);
+      AppendBulkArray(out, outcome.values_);
+    }));
   }
 
   tx::Transaction txn(request.latency_trace_);
@@ -813,18 +820,19 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
         replication.SetCommandArgs(
             EncodeListPopEffect(args[arg], pop_left, popped->values_.size()));
         replication.Commit();
-        reply_builder.AppendArrayHeader(2);
-        reply_builder.AppendBulkString(args[arg]);
-        AppendBulkArray(reply_builder, popped->values_);
         for (std::size_t key_arg : key_args) {
           NotifyListBlockingKey(request, args[key_arg]);
         }
-        co_return BuiltReply(reply_builder.View());
+        co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+          out.AppendArrayHeader(2);
+          out.AppendBulkString(args[arg]);
+          AppendBulkArray(out, popped->values_);
+        }));
       }
     }
     (void)co_await release();
     if (unavailable != nullptr) *unavailable = true;
-    co_return BuiltReply(reply_builder.AppendNullArray());
+    co_return BuiltReply(NullArrayReply(reply_builder));
   }
 
   const std::string_view source_key = args[1];
@@ -852,8 +860,8 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     if (!moved->values_.empty()) replication.Commit();
     co_return BuiltReply(
         moved->values_.empty()
-            ? reply_builder.AppendNull()
-            : reply_builder.AppendBulkString(moved->values_.front()));
+            ? NullReply(reply_builder)
+            : BulkStringReply(reply_builder, moved->values_.front()));
   }
 
   const std::uint64_t txid = storage::StorageEngine::AllocateWriteTxid();
@@ -881,7 +889,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
       co_return BuiltReply(AppendStorageError(reply_builder, popped.status()));
     }
     if (unavailable != nullptr) *unavailable = true;
-    co_return BuiltReply(reply_builder.AppendNull());
+    co_return BuiltReply(NullReply(reply_builder));
   }
 
   storage::ListOperation push;
@@ -940,7 +948,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
   replication.Commit();
   NotifyListBlockingKey(request, source_key);
   NotifyListBlockingKey(request, destination_key);
-  co_return BuiltReply(reply_builder.AppendBulkString(popped->values_.front()));
+  co_return BuiltReply(BulkStringReply(reply_builder, popped->values_.front()));
 }
 
 Task<CommandReply> ExecuteBlockingListCommand(const CommandRequest& request,

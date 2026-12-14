@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "../embedded/reply_builder.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -88,7 +89,7 @@ bool ParseInteger(std::string_view text, Integer* output) {
   return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
 }
 
-void AppendBulkArray(ReplyBuilder& builder,
+void AppendBulkArray(auto& builder,
                      const std::vector<std::optional<std::string>>& values) {
   builder.AppendArrayHeader(values.size());
   builder.AppendBulkStrings(values);
@@ -224,45 +225,52 @@ Task<CommandReply> ExecuteSetCommandImpl(
     case CommandKind::kSAdd:
     case CommandKind::kSRem:
     case CommandKind::kSIsMember:
-      co_return BuiltReply(reply_builder.AppendInteger(result->integer_));
+      co_return BuiltReply(IntegerReply(reply_builder, result->integer_));
     case CommandKind::kSCard:
-      co_return BuiltReply(reply_builder.AppendInteger(result->length_));
+      co_return BuiltReply(IntegerReply(reply_builder, result->length_));
     case CommandKind::kSMembers:
-      reply_builder.AppendSetHeader(result->value_count());
-      reply_builder.AppendBulkStrings(
-          std::views::iota(std::size_t{0}, result->value_count()),
-          [&result](std::size_t i) noexcept { return result->value_view(i); });
-      co_return BuiltReply(reply_builder.View());
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        out.AppendSetHeader(result->value_count());
+        out.AppendBulkStrings(
+            std::views::iota(std::size_t{0}, result->value_count()),
+            [&result](std::size_t i) noexcept {
+              return result->value_view(i);
+            });
+      }));
     case CommandKind::kSMIsMember:
-      reply_builder.AppendArrayHeader(result->values_.size());
-      for (const auto& value : result->values_) {
-        reply_builder.AppendInteger(value.has_value() ? 1 : 0);
-      }
-      co_return BuiltReply(reply_builder.View());
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        out.AppendArrayHeader(result->values_.size());
+        for (const auto& value : result->values_) {
+          out.AppendInteger(value.has_value() ? 1 : 0);
+        }
+      }));
     case CommandKind::kSPop:
       if (!operation.count_provided_) {
         co_return BuiltReply(
             result->values_.empty()
-                ? reply_builder.AppendNull()
-                : reply_builder.AppendBulkString(*result->values_.front()));
+                ? NullReply(reply_builder)
+                : BulkStringReply(reply_builder, *result->values_.front()));
       }
-      reply_builder.AppendSetHeader(result->values_.size());
-      reply_builder.AppendBulkStrings(result->values_);
-      co_return BuiltReply(reply_builder.View());
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        out.AppendSetHeader(result->values_.size());
+        out.AppendBulkStrings(result->values_);
+      }));
     case CommandKind::kSRandMember:
       if (!operation.count_provided_) {
         co_return BuiltReply(
             result->values_.empty()
-                ? reply_builder.AppendNull()
-                : reply_builder.AppendBulkString(*result->values_.front()));
+                ? NullReply(reply_builder)
+                : BulkStringReply(reply_builder, *result->values_.front()));
       }
-      AppendBulkArray(reply_builder, result->values_);
-      co_return BuiltReply(reply_builder.View());
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        AppendBulkArray(out, result->values_);
+      }));
     case CommandKind::kSScan:
-      reply_builder.AppendArrayHeader(2);
-      reply_builder.AppendBulkString(std::to_string(result->cursor_));
-      AppendBulkArray(reply_builder, result->values_);
-      co_return BuiltReply(reply_builder.View());
+      co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+        out.AppendArrayHeader(2);
+        out.AppendBulkString(std::to_string(result->cursor_));
+        AppendBulkArray(out, result->values_);
+      }));
     default:
       break;
   }
@@ -745,11 +753,11 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
     if (args[1] == args[2]) {
       if (!context.single_shard_) (void)co_await transaction.Release();
       co_return BuiltReply(
-          reply_builder.AppendInteger(context.source_contains_ ? 1 : 0));
+          IntegerReply(reply_builder, context.source_contains_ ? 1 : 0));
     }
     if (!context.source_exists_) {
       if (!context.single_shard_) (void)co_await transaction.Release();
-      co_return BuiltReply(reply_builder.AppendInteger(0));
+      co_return BuiltReply(IntegerReply(reply_builder, 0));
     }
     if (!context.single_shard_) {
       context.validate_move_destination_ = true;
@@ -767,7 +775,7 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
       }
       if (!context.source_contains_) {
         (void)co_await transaction.Release();
-        co_return BuiltReply(reply_builder.AppendInteger(0));
+        co_return BuiltReply(IntegerReply(reply_builder, 0));
       }
       status = co_await PrepareSetEffects(&context);
       if (!status.ok()) {
@@ -786,7 +794,7 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
       if (!finished.ok()) status = finished;
     }
     if (context.single_shard_ && !context.source_contains_) {
-      co_return BuiltReply(reply_builder.AppendInteger(0));
+      co_return BuiltReply(IntegerReply(reply_builder, 0));
     }
   } else if (store) {
     if (!context.single_shard_) {
@@ -830,18 +838,19 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
   }
 
   if (store) {
-    co_return BuiltReply(reply_builder.AppendInteger(context.output_.size()));
+    co_return BuiltReply(IntegerReply(reply_builder, context.output_.size()));
   }
   if (move) {
-    co_return BuiltReply(reply_builder.AppendInteger(1));
+    co_return BuiltReply(IntegerReply(reply_builder, 1));
   }
   if (request.kind_ == CommandKind::kSInterCard) {
-    co_return BuiltReply(reply_builder.AppendInteger(context.cardinality_));
+    co_return BuiltReply(IntegerReply(reply_builder, context.cardinality_));
   }
   try {
-    reply_builder.AppendSetHeader(context.output_.size());
-    reply_builder.AppendBulkStrings(context.output_);
-    co_return BuiltReply(reply_builder.View());
+    co_return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
+      out.AppendSetHeader(context.output_.size());
+      out.AppendBulkStrings(context.output_);
+    }));
   } catch (const std::length_error&) {
     co_return BuiltReply(AppendStorageError(reply_builder, SetMultiOom()));
   }

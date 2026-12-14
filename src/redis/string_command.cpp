@@ -26,6 +26,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../embedded/reply_builder.h"
 #include "absl/strings/str_cat.h"
 #include "bycorf/runtime/cross_core.h"
 #include "cluster_gate.h"
@@ -45,27 +46,27 @@ namespace {
 
 storage::StorageEngine* g_storage = nullptr;
 
-std::string EncodeSemanticNull(RespVersion version) {
-  return version == RespVersion::k3 ? "_\r\n" : EncodeNullBulkString();
-}
-
 CommandReply Built(std::string_view encoded) {
   CommandReply reply;
   reply.encoded_ = encoded;
   return reply;
 }
 
-EncodedCommandReply StorageError(const absl::Status& status) {
-  if (status.code() == absl::StatusCode::kResourceExhausted &&
-      status.message().starts_with("OOM ")) {
-    return EncodeCommandError(status.message(),
-                              CommandErrorReasonForStatus(status));
+std::string_view StorageError(ReplyBuilder& builder,
+                              const absl::Status& status) {
+  const auto reason = CommandErrorReasonForStatus(status);
+  if ((absl::IsResourceExhausted(status) &&
+       status.message().starts_with("OOM ")) ||
+      status.message().starts_with("WRONGTYPE ")) {
+    return builder.AppendError(reason, status.message());
   }
-  return status.message().starts_with("WRONGTYPE ")
-             ? EncodeCommandError(status.message(),
-                                  CommandErrorReasonForStatus(status))
-             : EncodeCommandError(absl::StrCat("ERR ", status.message()),
-                                  CommandErrorReasonForStatus(status));
+  return builder.AppendError(reason, "ERR ", status.message());
+}
+
+EncodedCommandReply StorageError(const absl::Status& status) {
+  ReplyBuilder builder;
+  StorageError(builder, status);
+  return std::move(builder).ReleaseCommandReply();
 }
 
 absl::Status WrongType() { return WrongTypeError(); }
@@ -461,9 +462,9 @@ absl::StatusOr<bool> ParseBitmapUnit(std::string_view unit) {
   return SyntaxError("syntax error");
 }
 
-bycorf::Task<EncodedCommandReply> RunBitmapLocked(
+bycorf::Task<std::string_view> RunBitmapLocked(
     const CommandRequest& request, const storage::Digest& digest,
-    storage::TxShardWrites* tx,
+    storage::TxShardWrites* tx, ReplyBuilder& builder,
     const storage::MutationPrecondition* mutation_precondition) {
   auto replication =
       tx == nullptr ? PrepareReplicationCommand(request) : std::nullopt;
@@ -477,16 +478,17 @@ bycorf::Task<EncodedCommandReply> RunBitmapLocked(
       request.kind_ == CommandKind::kSetBit) {
     auto parsed_offset = ParseBitOffset(args[2]);
     if (!parsed_offset.ok())
-      co_return EncodeCommandError(
-          absl::StrCat("ERR ", parsed_offset.status().message()),
-          CommandErrorReasonForStatus(parsed_offset.status()));
+      co_return builder.AppendError(
+          CommandErrorReasonForStatus(parsed_offset.status()), "ERR ",
+          parsed_offset.status().message());
     bit_offset = *parsed_offset;
   }
   if (request.kind_ == CommandKind::kSetBit) {
     std::int64_t parsed = 0;
     if (!ParseRedisInt64(args[3], &parsed) || (parsed != 0 && parsed != 1)) {
-      co_return EncodeCommandError("ERR bit is not an integer or out of range",
-                                   CommandErrorReason::kInvalidValue);
+      co_return builder.AppendError(
+          CommandErrorReason::kInvalidValue,
+          "ERR bit is not an integer or out of range");
     }
     bit_value = static_cast<int>(parsed);
   }
@@ -503,21 +505,21 @@ bycorf::Task<EncodedCommandReply> RunBitmapLocked(
     auto result = co_await g_storage->ExecuteStringSegmentLocked(
         db, key, digest, operation, tx, replication ? &*replication : nullptr,
         mutation_precondition);
-    if (!result.ok()) co_return StorageError(result.status());
+    if (!result.ok()) co_return StorageError(builder, result.status());
     if (result->changed_ && request.replication_capture_ != nullptr)
       CaptureReplicationCommand(
           request, std::vector<std::string>(args.begin(), args.end()));
-    co_return EncodeInteger(result->bit_ ? 1 : 0);
+    co_return IntegerReply(builder, result->bit_ ? 1 : 0);
   }
   if (request.kind_ == CommandKind::kBitPos) {
     std::int64_t parsed = 0;
     if (!ParseRedisInt64(args[2], &parsed)) {
-      co_return EncodeCommandError(
-          "ERR value is not an integer or out of range",
-          CommandErrorReason::kInvalidValue);
+      co_return builder.AppendError(
+          CommandErrorReason::kInvalidValue,
+          "ERR value is not an integer or out of range");
     }
     if (parsed != 0 && parsed != 1) {
-      co_return EncodeCommandError("ERR The bit argument must be 1 or 0.");
+      co_return builder.AppendError("ERR The bit argument must be 1 or 0.");
     }
     bit_value = static_cast<int>(parsed);
   }
@@ -527,16 +529,15 @@ bycorf::Task<EncodedCommandReply> RunBitmapLocked(
       request.kind_ == CommandKind::kBitFieldRo) {
     auto parsed = ParseBitFieldPlan(request);
     if (!parsed.ok())
-      co_return EncodeCommandError(
-          absl::StrCat("ERR ", parsed.status().message()),
-          CommandErrorReasonForStatus(parsed.status()));
+      co_return builder.AppendError(
+          CommandErrorReasonForStatus(parsed.status()), "ERR ",
+          parsed.status().message());
     bitfield = std::move(*parsed);
   }
 
   const bool read_only = request.kind_ == CommandKind::kBitCount ||
                          request.kind_ == CommandKind::kBitPos ||
                          (bitfield.has_value() && !bitfield->writes_);
-  std::string reply;
   auto callback = [&](std::optional<storage::CompactValueView> current)
       -> absl::StatusOr<storage::CompactValueUpdate> {
     const bool exists = current.has_value();
@@ -544,7 +545,7 @@ bycorf::Task<EncodedCommandReply> RunBitmapLocked(
         exists ? current->encoded_ : std::string_view{};
     if (request.kind_ == CommandKind::kBitCount) {
       if (!exists) {
-        reply = EncodeInteger(0);
+        IntegerReply(builder, 0);
         return storage::CompactValueUpdate{};
       }
       if (args.size() != 2 && args.size() != 4 && args.size() != 5)
@@ -562,12 +563,12 @@ bycorf::Task<EncodedCommandReply> RunBitmapLocked(
         if (!unit.ok()) return unit.status();
         bit_unit = *unit;
       }
-      reply = EncodeInteger(CountBitmapBits(old, start, end, bit_unit));
+      IntegerReply(builder, CountBitmapBits(old, start, end, bit_unit));
       return storage::CompactValueUpdate{};
     }
     if (request.kind_ == CommandKind::kBitPos) {
       if (!exists) {
-        reply = EncodeInteger(bit_value == 0 ? 0 : -1);
+        IntegerReply(builder, bit_value == 0 ? 0 : -1);
         return storage::CompactValueUpdate{};
       }
       if (args.size() < 3 || args.size() > 6) {
@@ -594,51 +595,56 @@ bycorf::Task<EncodedCommandReply> RunBitmapLocked(
       if (bit_unit && !end_given) {
         end = static_cast<std::int64_t>(old.size() * 8) - 1;
       }
-      reply = EncodeInteger(
-          FindBitmapBit(old, bit_value, start, end, bit_unit, end_given));
+      IntegerReply(builder, FindBitmapBit(old, bit_value, start, end, bit_unit,
+                                          end_given));
       return storage::CompactValueUpdate{};
     }
 
-    ReplyBuilder builder(request.resp_version_);
-    builder.AppendArrayHeader(bitfield->operations_.size());
     std::string next = bitfield->writes_ ? std::string(old) : std::string{};
     if (bitfield->writes_) {
       const std::size_t required =
           static_cast<std::size_t>((bitfield->highest_write_bit_ >> 3) + 1);
       next.resize(std::max(next.size(), required), '\0');
     }
-    for (const BitFieldOperation& operation : bitfield->operations_) {
-      if (operation.opcode_ == BitFieldOpcode::kGet) {
-        if (operation.signed_) {
-          builder.AppendInteger(ReadSignedBitField(
-              bitfield->writes_ ? std::string_view(next) : old,
-              operation.offset_, operation.width_));
-        } else {
-          builder.AppendInteger(static_cast<long long>(ReadUnsignedBitField(
-              bitfield->writes_ ? std::string_view(next) : old,
-              operation.offset_, operation.width_)));
+    WriteReply(builder, [&](auto& out) {
+      out.AppendArrayHeader(bitfield->operations_.size());
+      for (const BitFieldOperation& operation : bitfield->operations_) {
+        if (operation.opcode_ == BitFieldOpcode::kGet) {
+          if (operation.signed_) {
+            out.AppendInteger(ReadSignedBitField(
+                bitfield->writes_ ? std::string_view(next) : old,
+                operation.offset_, operation.width_));
+          } else {
+            out.AppendInteger(static_cast<long long>(ReadUnsignedBitField(
+                bitfield->writes_ ? std::string_view(next) : old,
+                operation.offset_, operation.width_)));
+          }
+          continue;
         }
-        continue;
+        BitFieldResult result;
+        if (operation.signed_) {
+          result = ApplySignedBitField(
+              ReadSignedBitField(next, operation.offset_, operation.width_),
+              operation);
+        } else {
+          result = ApplyUnsignedBitField(
+              ReadUnsignedBitField(next, operation.offset_, operation.width_),
+              operation);
+        }
+        if (result.failed_) {
+          out.AppendNull();
+          continue;
+        }
+        out.AppendInteger(result.reply_);
+        WriteUnsignedBitField(&next, operation.offset_, operation.width_,
+                              result.raw_);
       }
-      BitFieldResult result;
-      if (operation.signed_) {
-        result = ApplySignedBitField(
-            ReadSignedBitField(next, operation.offset_, operation.width_),
-            operation);
-      } else {
-        result = ApplyUnsignedBitField(
-            ReadUnsignedBitField(next, operation.offset_, operation.width_),
-            operation);
-      }
-      if (result.failed_) {
-        builder.AppendNull();
-        continue;
-      }
-      builder.AppendInteger(result.reply_);
-      WriteUnsignedBitField(&next, operation.offset_, operation.width_,
-                            result.raw_);
-    }
-    reply = std::move(builder).ReleaseCommandReply();
+    });
+    // The output array is allocated before applying the first operation.
+    // Never persist a partial update if destination allocation failed.
+    if (auto* output = builder.embedded_output();
+        output && !output->status().ok())
+      return storage::CompactValueUpdate{};
     if (!bitfield->writes_ || (exists && next == old)) {
       return storage::CompactValueUpdate{};
     }
@@ -658,12 +664,15 @@ bycorf::Task<EncodedCommandReply> RunBitmapLocked(
       db, key, digest, storage::ValueType::kString, read_only, callback, tx, 0,
       replication ? &*replication : nullptr, mutation_precondition,
       {.diagnostics_ = request.latency_trace_});
-  co_return status.ok() ? reply : StorageError(status);
+  if (status.ok()) co_return builder.View();
+  // Discard any provisional callback result before reporting a storage error.
+  builder.ResetReply();
+  co_return StorageError(builder, status);
 }
 
-bycorf::Task<EncodedCommandReply> RunStringLocked(
+bycorf::Task<std::string_view> RunStringLocked(
     const CommandRequest& request, const storage::Digest& digest,
-    storage::TxShardWrites* tx,
+    storage::TxShardWrites* tx, ReplyBuilder& builder,
     const storage::MutationPrecondition* mutation_precondition) {
   switch (request.kind_) {
     case CommandKind::kSetEx:
@@ -723,9 +732,9 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
     auto expire_at =
         ParseExpireAt(args[2], seconds, false, seconds ? "setex" : "psetex");
     if (!expire_at.ok()) {
-      co_return EncodeCommandError(
-          absl::StrCat("ERR ", expire_at.status().message()),
-          CommandErrorReasonForStatus(expire_at.status()));
+      co_return builder.AppendError(
+          CommandErrorReasonForStatus(expire_at.status()), "ERR ",
+          expire_at.status().message());
     }
     storage::SetOptions options;
     options.expire_at_ms_ = *expire_at;
@@ -738,8 +747,8 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
       CaptureReplicationCommand(request, {"SET", args[1], args[3], "PXAT",
                                           std::to_string(*expire_at)});
     }
-    co_return result.ok() ? EncodeSimpleString("OK")
-                          : StorageError(result.status());
+    co_return result.ok() ? SimpleStringReply(builder, "OK")
+                          : StorageError(builder, result.status());
   }
 
   if (request.kind_ == CommandKind::kSetNx) {
@@ -753,8 +762,8 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
         request.replication_capture_ != nullptr) {
       CaptureReplicationCommand(request, {"SET", args[1], args[2]});
     }
-    co_return result.ok() ? EncodeInteger(result->applied_ ? 1 : 0)
-                          : StorageError(result.status());
+    co_return result.ok() ? IntegerReply(builder, result->applied_ ? 1 : 0)
+                          : StorageError(builder, result.status());
   }
 
   if (request.kind_ == CommandKind::kGetSet) {
@@ -764,14 +773,13 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
         co_await g_storage->SetLocked(db, key, digest, args[2], options, tx,
                                       replication ? &*replication : nullptr,
                                       set_detail.get(), mutation_precondition);
-    if (!result.ok()) co_return StorageError(result.status());
+    if (!result.ok()) co_return StorageError(builder, result.status());
     if (request.replication_capture_ != nullptr)
       CaptureReplicationCommand(request, {"SET", args[1], args[2]});
-    if (!result->old_value_)
-      co_return EncodeSemanticNull(request.resp_version_);
-    std::string encoded;
-    result->old_value_->AppendNetworkBytes(encoded);
-    co_return encoded;
+    if (!result->old_value_) co_return NullReply(builder);
+    const auto bytes = result->old_value_->value_bytes();
+    co_return BulkStringReply(
+        builder, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
   }
 
   std::int64_t first_integer = 0;
@@ -779,12 +787,13 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
        request.kind_ == CommandKind::kIncrBy ||
        request.kind_ == CommandKind::kDecrBy) &&
       !ParseRedisInt64(args[2], &first_integer)) {
-    co_return EncodeCommandError("ERR value is not an integer or out of range",
-                                 CommandErrorReason::kInvalidValue);
+    co_return builder.AppendError(
+        CommandErrorReason::kInvalidValue,
+        "ERR value is not an integer or out of range");
   }
   if (request.kind_ == CommandKind::kSetRange && first_integer < 0) {
-    co_return EncodeCommandError("ERR offset is out of range",
-                                 CommandErrorReason::kInvalidValue);
+    co_return builder.AppendError(CommandErrorReason::kInvalidValue,
+                                  "ERR offset is out of range");
   }
   if (request.kind_ == CommandKind::kSetRange ||
       request.kind_ == CommandKind::kAppend) {
@@ -798,11 +807,11 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
     auto result = co_await g_storage->ExecuteStringSegmentLocked(
         db, key, digest, operation, tx, replication ? &*replication : nullptr,
         mutation_precondition);
-    if (!result.ok()) co_return StorageError(result.status());
+    if (!result.ok()) co_return StorageError(builder, result.status());
     if (result->changed_ && request.replication_capture_ != nullptr)
       CaptureReplicationCommand(
           request, std::vector<std::string>(args.begin(), args.end()));
-    co_return EncodeInteger(result->length_);
+    co_return IntegerReply(builder, result->length_);
   }
   if (request.kind_ == CommandKind::kGetEx) {
     const bool persist =
@@ -813,8 +822,8 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
                              RedisEqualsIgnoreCase(args[2], "exat") ||
                              RedisEqualsIgnoreCase(args[2], "pxat"));
     if (args.size() != 2 && !persist && !expiration) {
-      co_return EncodeCommandError("ERR syntax error",
-                                   CommandErrorReason::kSyntax);
+      co_return builder.AppendError(CommandErrorReason::kSyntax,
+                                    "ERR syntax error");
     }
     if (tx == nullptr && persist) {
       replication = PrepareReplicationCommand(request, {"PERSIST", args[1]});
@@ -828,7 +837,6 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
     }
   }
 
-  std::string reply;
   std::vector<std::string> captured_args;
   auto callback = [&](std::optional<storage::CompactValueView> current)
       -> absl::StatusOr<storage::CompactValueUpdate> {
@@ -851,9 +859,11 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
     };
 
     if (request.kind_ == CommandKind::kGetDel) {
-      reply = exists ? EncodeBulkString(old)
-                     : EncodeSemanticNull(request.resp_version_);
-      if (!exists) return storage::CompactValueUpdate{};
+      if (!exists) {
+        NullReply(builder);
+        return storage::CompactValueUpdate{};
+      }
+      BulkStringReply(builder, old);
       if (request.replication_capture_ != nullptr)
         captured_args = CopyCommandArgs({"DEL", args[1]});
       return storage::CompactValueUpdate{
@@ -870,10 +880,10 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
 
     if (request.kind_ == CommandKind::kGetEx) {
       if (!exists) {
-        reply = EncodeSemanticNull(request.resp_version_);
+        NullReply(builder);
         return storage::CompactValueUpdate{};
       }
-      reply = EncodeBulkString(old);
+      BulkStringReply(builder, old);
       if (args.size() == 2) return storage::CompactValueUpdate{};
       if (args.size() == 3) {
         if (ttl == 0) return storage::CompactValueUpdate{};
@@ -945,14 +955,7 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
       if (!FormatRedisLongDouble(result, &formatted)) {
         return absl::InternalError("failed to format String float");
       }
-      if (request.resp_version_ == RespVersion::k3) {
-        reply.reserve(formatted.size() + 3);
-        reply.push_back(',');
-        reply.append(formatted);
-        reply.append("\r\n");
-      } else {
-        reply = EncodeBulkString(formatted);
-      }
+      WriteReply(builder, [&](auto& out) { out.AppendDoubleText(formatted); });
       if (replication.has_value()) {
         replication->args_ = {"SET", std::string(key), formatted, "KEEPTTL"};
       }
@@ -992,7 +995,7 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
       return absl::InvalidArgumentError(
           "increment or decrement would overflow");
     }
-    reply = EncodeInteger(result);
+    IntegerReply(builder, result);
     std::string formatted = std::to_string(result);
     if (replication.has_value()) {
       replication->args_ = {"SET", std::string(key), formatted, "KEEPTTL"};
@@ -1010,7 +1013,10 @@ bycorf::Task<EncodedCommandReply> RunStringLocked(
   if (status.ok() && !captured_args.empty()) {
     CaptureReplicationCommand(request, std::move(captured_args));
   }
-  co_return status.ok() ? reply : StorageError(status);
+  if (status.ok()) co_return builder.View();
+  // Discard any provisional callback result before reporting a storage error.
+  builder.ResetReply();
+  co_return StorageError(builder, status);
 }
 
 struct LcsOptions {
@@ -1059,10 +1065,10 @@ struct LcsMatch {
   std::uint32_t length_ = 0;
 };
 
-absl::StatusOr<std::string> BuildLcsReply(std::string_view a,
-                                          std::string_view b,
-                                          const LcsOptions& options,
-                                          RespVersion resp_version) {
+absl::StatusOr<std::string_view> BuildLcsReply(std::string_view a,
+                                               std::string_view b,
+                                               const LcsOptions& options,
+                                               ReplyBuilder& builder) {
   if (a.size() >= UINT32_MAX - 1 || b.size() >= UINT32_MAX - 1) {
     return absl::OutOfRangeError("String too long for LCS");
   }
@@ -1093,7 +1099,7 @@ absl::StatusOr<std::string> BuildLcsReply(std::string_view a,
       }
       previous.swap(current);
     }
-    return EncodeInteger(previous.back());
+    return IntegerReply(builder, previous.back());
   }
   const std::uint64_t rows = a.size() + 1;
   const std::uint64_t columns = b.size() + 1;
@@ -1164,25 +1170,24 @@ absl::StatusOr<std::string> BuildLcsReply(std::string_view a,
       a_start = unset;
     }
   }
-  if (!options.indexes_) return EncodeBulkString(result);
-
-  ReplyBuilder builder(resp_version);
-  builder.AppendMapHeader(2);
-  builder.AppendBulkString("matches");
-  builder.AppendArrayHeader(matches.size());
-  for (const LcsMatch& match : matches) {
-    builder.AppendArrayHeader(options.with_match_length_ ? 3 : 2);
-    builder.AppendArrayHeader(2);
-    builder.AppendInteger(match.a_start_);
-    builder.AppendInteger(match.a_end_);
-    builder.AppendArrayHeader(2);
-    builder.AppendInteger(match.b_start_);
-    builder.AppendInteger(match.b_end_);
-    if (options.with_match_length_) builder.AppendInteger(match.length_);
-  }
-  builder.AppendBulkString("len");
-  builder.AppendInteger(length);
-  return std::move(builder).Release();
+  if (!options.indexes_) return BulkStringReply(builder, result);
+  return WriteReply(builder, [&](auto& out) {
+    out.AppendMapHeader(2);
+    out.AppendBulkString("matches");
+    out.AppendArrayHeader(matches.size());
+    for (const LcsMatch& match : matches) {
+      out.AppendArrayHeader(options.with_match_length_ ? 3 : 2);
+      out.AppendArrayHeader(2);
+      out.AppendInteger(match.a_start_);
+      out.AppendInteger(match.a_end_);
+      out.AppendArrayHeader(2);
+      out.AppendInteger(match.b_start_);
+      out.AppendInteger(match.b_end_);
+      if (options.with_match_length_) out.AppendInteger(match.length_);
+    }
+    out.AppendBulkString("len");
+    out.AppendInteger(length);
+  });
 }
 
 struct LcsReadContext {
@@ -1443,13 +1448,12 @@ bycorf::Task<CommandReply> ExecuteStringCommandLocked(
          .stop_ = stop,
          .value_ = {}});
     if (!result.ok()) {
-      co_return Built(reply_builder.AppendRaw(StorageError(result.status())));
+      co_return Built(StorageError(reply_builder, result.status()));
     }
-    co_return Built(reply_builder.AppendBulkString(result->value_));
+    co_return Built(BulkStringReply(reply_builder, result->value_));
   }
-  EncodedCommandReply encoded =
-      co_await RunStringLocked(request, digest, tx, mutation_precondition);
-  co_return Built(reply_builder.AppendRaw(encoded));
+  co_return Built(co_await RunStringLocked(request, digest, tx, reply_builder,
+                                           mutation_precondition));
 }
 
 bycorf::Task<CommandReply> ExecuteBitmapCommand(const CommandRequest& request,
@@ -1473,9 +1477,8 @@ bycorf::Task<CommandReply> ExecuteBitmapCommandLocked(
     const CommandRequest& request, const storage::Digest& digest,
     storage::TxShardWrites* tx, ReplyBuilder& reply_builder,
     const storage::MutationPrecondition* mutation_precondition) {
-  EncodedCommandReply encoded =
-      co_await RunBitmapLocked(request, digest, tx, mutation_precondition);
-  co_return Built(reply_builder.AppendRaw(encoded));
+  co_return Built(co_await RunBitmapLocked(request, digest, tx, reply_builder,
+                                           mutation_precondition));
 }
 
 bycorf::Task<CommandReply> ExecuteBitOpCommand(const CommandRequest& request,
@@ -1507,8 +1510,7 @@ bycorf::Task<CommandReply> ExecuteBitOpCommand(const CommandRequest& request,
   InstallClusterShardValidator(transaction, request, cluster_validator);
   ReplicationTransactionGuard replication(request, &transaction);
   if (!replication.status().ok()) {
-    co_return Built(
-        reply_builder.AppendRaw(StorageError(replication.status())));
+    co_return Built(StorageError(reply_builder, replication.status()));
   }
   absl::Status status = co_await transaction.Schedule();
   if (!status.ok()) {
@@ -1555,10 +1557,10 @@ bycorf::Task<CommandReply> ExecuteBitOpCommand(const CommandRequest& request,
                                              request.connection_tls_,
                                              reply_builder);
     }
-    co_return Built(reply_builder.AppendRaw(StorageError(status)));
+    co_return Built(StorageError(reply_builder, status));
   }
   replication.Commit();
-  co_return Built(reply_builder.AppendInteger(context.output_.size()));
+  co_return Built(IntegerReply(reply_builder, context.output_.size()));
 }
 
 bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
@@ -1661,8 +1663,8 @@ bycorf::Task<CommandReply> ExecuteLcsCommand(const CommandRequest& request,
         absl::StrCat("ERR ", options.status().message())));
   }
   auto result = BuildLcsReply(context.values_[0], context.values_[1], *options,
-                              request.resp_version_);
-  co_return result.ok() ? Built(reply_builder.AppendRaw(*result))
+                              reply_builder);
+  co_return result.ok() ? Built(*result)
                         : Built(reply_builder.AppendError(
                               CommandErrorReasonForStatus(result.status()),
                               absl::StrCat("ERR ", result.status().message())));
@@ -1710,10 +1712,10 @@ bycorf::Task<EncodedCommandReply> ExecuteLcsLocked(
         absl::StrCat("ERR ", options.status().message()),
         CommandErrorReasonForStatus(options.status()));
   }
-  auto result =
-      BuildLcsReply(values[0], values[1], *options, request.resp_version_);
+  ReplyBuilder builder(request.resp_version_);
+  auto result = BuildLcsReply(values[0], values[1], *options, builder);
   co_return result.ok()
-      ? std::move(*result)
+      ? std::move(builder).ReleaseCommandReply()
       : EncodeCommandError(absl::StrCat("ERR ", result.status().message()),
                            CommandErrorReasonForStatus(result.status()));
 }

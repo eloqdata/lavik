@@ -24,9 +24,9 @@ class ReplyBuilder;
 
 void InitHashCommandStorage(storage::StorageEngine* engine);
 
-// Synchronously encode HGETALL/HKEYS/HVALS from a caller-held compact lease.
+// Synchronously project HGETALL/HKEYS/HVALS from a caller-held compact lease.
 // Returns nullopt for other commands without consuming the snapshot or changing
-// the reply. Input views never escape; the builder owns the completed reply.
+// the reply. Input views never escape the projection.
 std::optional<CommandReply> TryExecuteCompactHashRead(
     CommandKind kind, const storage::CompactReadResult& compact,
     ReplyBuilder& reply_builder);

@@ -150,7 +150,7 @@ class DB {
     return Execute(std::span<const std::string_view>(args), db_id);
   }
 
-  // Decodes directly into out, reusing matching strings and containers
+  // Writes into out, reusing matching strings and containers
   // recursively. Grant exclusive access until the call returns. A Redis
   // error is a successful call containing DBReply::Error. On a non-OK
   // status, out may be partially updated and can be reused for another call.
