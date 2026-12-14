@@ -45,7 +45,8 @@ storage calls, role control, and trusted replay.
 `--unixsocket PATH` adds a local RESP listener alongside TCP/TLS. One
 worker accepts Unix connections and Bycorf distributes them across the data
 workers. The socket has mode `0600` and belongs in a directory controlled
-by the service user. Each accepted connection gets one
+by the service user. The parent directory must deny group and other users
+write access. Mode `0700` meets this requirement. Each accepted connection gets one
 `ConnectionContext` in its serving coroutine. That context retains the selected
 logical database, authentication and cluster-read state, negotiated
 `RespVersion` in its reusable reply builder, `MULTI` queue, WATCH registrations,
