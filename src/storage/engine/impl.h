@@ -2270,11 +2270,8 @@ class StorageEngine::Impl {
     // passes, so they meet here instead of in every BlockState. Cleared once
     // the live-reference pass has run.
     RecoveryMap<std::uint64_t, ExtentIdentity> recovered_extents_;
-    // The prerequisite pass compares every UUID in each digest bucket.
-    // Only buckets with distinct originals need per-winner identities.
-    absl::flat_hash_set<Digest, DigestHash, std::equal_to<Digest>,
-                        RecoveryAllocator<Digest>>
-        recovery_colliding_digests_;
+    // Keep only fixed-size identities across the cold scan. Different UUIDs
+    // can represent equal bytes. Only ambiguous digest buckets need aliases.
     RecoveryMap<const RecordIndex::Entry*, IndirectKeyId>
         recovery_external_keys_;
     RecoveryMap<IndirectKeyId, IndirectKeyId> recovery_key_aliases_;
@@ -2283,6 +2280,11 @@ class StorageEngine::Impl {
       const auto alias = recovery_key_aliases_.find(id);
       return alias == recovery_key_aliases_.end() ? id : alias->second;
     }
+    // The prerequisite pass compares every UUID in each digest bucket.
+    // Only buckets with distinct originals need per-winner identities.
+    absl::flat_hash_set<Digest, DigestHash, std::equal_to<Digest>,
+                        RecoveryAllocator<Digest>>
+        recovery_colliding_digests_;
     absl::StatusOr<bool> MatchesRecoveryKey(const RecordIndex::Entry* entry,
                                             const IndirectKey& key) const {
       if (!recovery_colliding_digests_.contains(key.digest_)) return true;

@@ -1849,8 +1849,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   // All root and child deliveries have drained. Graph reconstruction uses
   // only adjudicated winners, so its allocations need not overlap the index.
   if (worker.id() == 0) recovery_decisions_ = RecoveryDecisions{};
-  store.recovery_colliding_digests_.clear();
-  store.recovery_colliding_digests_.rehash(0);
   store.recovery_key_aliases_.clear();
   store.recovery_key_aliases_.rehash(0);
   std::vector<RecoveryExpiredTombstone> detached_tombstones;
@@ -1885,6 +1883,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   }
   store.recovery_external_keys_.clear();
   store.recovery_external_keys_.rehash(0);
+  store.recovery_colliding_digests_.clear();
+  store.recovery_colliding_digests_.rehash(0);
   // Discarded graphs have already left the index. Pin their UUIDs while
   // the accounting barrier still protects their physical records.
   status = co_await PinRecoveryExpiryKeys(store, detached_tombstones);
