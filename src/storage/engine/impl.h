@@ -556,9 +556,6 @@ struct RecoveryRecord {
   std::optional<RecoveredGroupedRecord> auxiliary_group_;
   std::optional<RecoveryOrderedMetadata> ordered_group_;
   std::optional<RecoveredGroupedRoot> grouped_root_;
-  // Set only by complete graph reconstruction, then consumed by the bounded
-  // physical-accounting pass. A prepared/orphan auxiliary never owns bytes.
-  bool grouped_reachable_ = false;
   // A validated checkpoint entry already names the winner selected at clean
   // shutdown. Successful checkpoint recovery must not retain a second
   // pointer-to-LSN hash table for every key merely to protect that winner
@@ -568,16 +565,12 @@ struct RecoveryRecord {
   bool checkpoint_snapshot_ = false;
 };
 
-// Cold recovery retains every physical auxiliary candidate until the root
-// selects its reachable version. Keep only fields used by that decision and
-// the later live-byte pass: RecoveryRecord also carries root metadata and
-// routing fields, so retaining it for millions of superseded groups can OOM
-// a node whose steady-state index fits in memory.
+// One physical winner per group of a surviving root. Replacing a winner
+// releases its manifest and ordered envelope immediately, even when a hot
+// group has many physical versions in different scan batches.
 struct RecoveryAuxiliaryRecord {
-  RecoveryAuxiliaryRecord(const std::string* key,
-                          const RecoveryRecord& recovered,
-                          std::uint32_t extent_token)
-      : key_(key),
+  explicit RecoveryAuxiliaryRecord(RecoveryRecord& recovered)
+      : extents_(std::move(recovered.extents_)),
         location_(recovered.location_),
         incarnation_(recovered.auxiliary_group_->incarnation_),
         prefix_(recovered.auxiliary_group_->id_.prefix_),
@@ -589,8 +582,6 @@ struct RecoveryAuxiliaryRecord {
                            ? std::make_unique<RecoveryOrderedMetadata>(
                                  *recovered.ordered_group_)
                            : nullptr),
-        extent_token_(extent_token),
-        db_id_(recovered.db_id_),
         prefix_bits_(recovered.auxiliary_group_->id_.bits_),
         retired_(recovered.auxiliary_group_->retired_) {
     assert(recovered.auxiliary_group_->sequence_ ==
@@ -599,15 +590,7 @@ struct RecoveryAuxiliaryRecord {
     assert(recovered.auxiliary_group_->record_token_ == 0);
   }
 
-  // Interned inline name or canonical UUID bytes, owned by recovery_aux_keys_
-  // until all candidates have been consumed.
-  const std::string* key_ = nullptr;
-  // UUID bytes and inline names are separate namespaces, even if the bytes
-  // happen to match. Both roots and candidates use this ordering.
-  auto Identity() const noexcept {
-    return std::tuple(db_id_, location_.key_indirect(),
-                      std::string_view(*key_));
-  }
+  ExtentManifest extents_;
   RecordLocation location_{};
   std::uint64_t incarnation_ = 0;
   std::uint64_t prefix_ = 0;
@@ -616,9 +599,6 @@ struct RecoveryAuxiliaryRecord {
   std::uint64_t batch_txid_ = 0;
   std::uint64_t encoded_bytes_ = 0;
   std::unique_ptr<RecoveryOrderedMetadata> ordered_group_;
-  // One-based index into WorkerStore::recovery_aux_extents_; zero is inline.
-  std::uint32_t extent_token_ = 0;
-  std::uint8_t db_id_ = 0;
   std::uint8_t prefix_bits_ = 0;
   bool retired_ = false;
   bool grouped_reachable_ = false;
@@ -636,13 +616,30 @@ struct RecoveryAuxiliaryRecord {
   }
 };
 
-// Four candidates must fit in one 512-byte deque block. Crossing that
-// boundary raises cold-recovery resident memory sharply on large histories.
-static_assert(sizeof(RecoveryAuxiliaryRecord) <= 112);
+struct RecoveryGroupRoot {
+  RecoveredGroupedRoot root_;
+  std::uint8_t db_id_;
+  // Report conflicts during graph reconstruction so the existing exception
+  // for incomplete, unshielded expired roots remains authoritative.
+  absl::Status error_;
+  std::map<GroupedRecordId, RecoveryAuxiliaryRecord, std::less<GroupedRecordId>,
+           RecoveryAllocator<
+               std::pair<const GroupedRecordId, RecoveryAuxiliaryRecord>>>
+      groups_;
+};
 
-using RecoveryAuxiliaryRecords =
-    std::deque<RecoveryAuxiliaryRecord,
-               RecoveryAllocator<RecoveryAuxiliaryRecord>>;
+// A graph's directory tokens index these borrowed winners until publication.
+using RecoveryAuxiliaryRecords = RecoveryVector<RecoveryAuxiliaryRecord*>;
+
+enum class RecoveryPass { kPrerequisites, kRoots, kGroups };
+
+// Scanners visit the same per-device stripes before any allocator is live.
+// Remember just the blocks with grouped children, never one offset per version.
+struct RecoveryGroupBlock {
+  std::uint64_t block_id_;
+  std::uint64_t allocation_epoch_;
+  std::uint32_t committed_bytes_;
+};
 
 // A selected group has already been checked against its physical payload.
 // Only its location, manifest, and transaction identity survive until the
@@ -2294,34 +2291,13 @@ class StorageEngine::Impl {
     // can map to a different worker after a topology change, so the later
     // live-reference routing charges the transaction block owner.
     RecoveryMap<const RecordIndex::Entry*, std::uint64_t> recovery_txids_;
-    // Group auxiliary versions repeatedly name the same user key. Intern
-    // those names while cold recovery retains physical candidates; views
-    // point into their shared values and are cleared after the candidates.
-    RecoveryMap<std::string_view, std::shared_ptr<const std::string>>
-        recovery_aux_keys_;
-    // External manifests are uncommon relative to physical auxiliary
-    // versions. Retain their shared ownership out of line so every candidate
-    // does not reserve a shared_ptr-sized slot.
-    RecoveryVector<ExtentManifest> recovery_aux_extents_;
-    const ExtentManifest& AuxiliaryExtents(
-        const RecoveryAuxiliaryRecord& record) const {
-      static const ExtentManifest empty;
-      return record.extent_token_ == 0
-                 ? empty
-                 : recovery_aux_extents_.at(record.extent_token_ - 1);
-    }
-    // Root and auxiliary scans can arrive in any physical order. Resolve
-    // their graph only after the shared transaction decision barrier and
-    // top-level winner selection, before live-byte accounting frees orphans.
-    // A deque avoids a full-copy capacity growth while millions of physical
-    // versions accumulate. Recovery sorts it only after scanning finishes.
-    RecoveryAuxiliaryRecords recovery_hash_groups_;
+    // Only the root pass changes index entry addresses. The group pass
+    // uses the final entry as the exact identity across all scanner batches.
+    RecoveryMap<RecordIndex::Entry*, RecoveryGroupRoot> recovery_grouped_roots_;
     // Once a grouped root has selected and validated its physical winners,
     // discard its candidate headers. Keep only compact physical-accounting
     // records until the later live-byte pass.
     RecoveryLiveGroups recovery_live_groups_;
-    RecoveryMap<const RecordIndex::Entry*, RecoveredGroupedRoot>
-        recovery_grouped_roots_;
     // Undo journals of in-flight multi-key writes on this shard, keyed by
     // txid; written and consumed under store_state_mutex.
     absl::flat_hash_map<std::uint64_t, TxUndoLog> tx_undo_;
@@ -4417,7 +4393,8 @@ class StorageEngine::Impl {
   Task<absl::Status> ResolveRecoveryKeyIdentities(WorkerStore& store);
   Task<absl::Status> ScanAssignedBlocks(
       WorkerStore& store, std::vector<RecoveryBatch>* batches,
-      std::vector<std::uint64_t>* zero_blocks,
+      std::vector<std::uint64_t>* zero_blocks, RecoveryPass pass,
+      RecoveryVector<RecoveryGroupBlock>& group_blocks,
       absl::flat_hash_set<std::uint64_t>* prerequisite_decisions = nullptr);
   Task<absl::Status> ApplyRecoveryBatches(WorkerStore& store,
                                           std::vector<RecoveryBatch>* batches);
@@ -4426,6 +4403,8 @@ class StorageEngine::Impl {
       std::vector<std::vector<RecoveryLiveReference>>* batches);
 
   absl::Status ApplyRecovery(unsigned target, RecoveryBatch batch);
+  absl::Status ApplyRecoveredGroup(WorkerStore& store,
+                                   RecoveryRecord& recovered);
 
   absl::Status ApplyRecoveredRecord(WorkerStore& store,
                                     const RecoveryRecord& record);
@@ -4457,8 +4436,7 @@ class StorageEngine::Impl {
       std::vector<RecoveryExpiredTombstone>& expired_tombstones);
   Task<absl::StatusOr<GroupedObject::Handle>> RecoverOrderedObject(
       WorkerStore& store, const OrderedCollectionRoot& root,
-      GroupedObjectVersion version, RecoveryAuxiliaryRecords::iterator first,
-      RecoveryAuxiliaryRecords::iterator last);
+      GroupedObjectVersion version, const RecoveryAuxiliaryRecords& records);
   // Validate only root-selected external groups. Obsolete value-only extents
   // can already be gone while their containing records block remains live.
   Task<absl::Status> ValidateRecoveredGroup(
@@ -5545,6 +5523,7 @@ class StorageEngine::Impl {
   std::unique_ptr<CoroutineBarrier> indirect_key_recovery_barrier_;
   std::unique_ptr<CoroutineBarrier> indirect_key_identity_barrier_;
   std::unique_ptr<CoroutineBarrier> recovery_barrier_;
+  std::unique_ptr<CoroutineBarrier> recovery_groups_barrier_;
   std::unique_ptr<CoroutineBarrier> recovery_accounting_barrier_;
   std::unique_ptr<CoroutineBarrier> free_list_barrier_;
   std::unique_ptr<CoroutineBarrier> orphan_extent_barrier_;

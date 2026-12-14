@@ -1142,6 +1142,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   indirect_key_identity_barrier_ =
       std::make_unique<CoroutineBarrier>(worker_count);
   recovery_barrier_ = std::make_unique<CoroutineBarrier>(worker_count);
+  recovery_groups_barrier_ = std::make_unique<CoroutineBarrier>(worker_count);
   recovery_accounting_barrier_ =
       std::make_unique<CoroutineBarrier>(worker_count);
   free_list_barrier_ = std::make_unique<CoroutineBarrier>(worker_count);
@@ -1712,11 +1713,13 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     }
   }
 
+  RecoveryVector<RecoveryGroupBlock> group_blocks;
   absl::flat_hash_set<std::uint64_t> committed_txids;
   // Publish UUIDs, extent owners and all durable commit decisions before
   // any worker routes data records. A decision may live on another device.
   status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks,
-                                       &committed_txids);
+                                       RecoveryPass::kPrerequisites,
+                                       group_blocks, &committed_txids);
   if (status.ok()) status = co_await ApplyRecoveryBatches(store, &batches);
   if (!status.ok()) {
     Fail(status);
@@ -1760,7 +1763,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       co_return status;
     }
   }
-  status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks);
+  status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks,
+                                       RecoveryPass::kRoots, group_blocks);
   if (!status.ok()) {
     Fail(status);
     co_return status;
@@ -1812,6 +1816,21 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   // allocating grouped directories; auxiliary candidates carry their own LSN.
   store.recovery_lsns_.clear();
   store.recovery_lsns_.rehash(0);
+  // A later root may invalidate even a committed high-revision child.
+  // All roots are stable now. Keep UUID aliases until every scanner has
+  // routed its groups, including on owners with no local blocks to reread.
+  if (!group_blocks.empty()) {
+    status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks,
+                                         RecoveryPass::kGroups, group_blocks);
+    if (status.ok()) status = co_await ApplyRecoveryBatches(store, &batches);
+    if (!status.ok()) {
+      Fail(status);
+      co_return status;
+    }
+    RecoveryVector<RecoveryGroupBlock>().swap(group_blocks);
+  }
+  status = co_await recovery_groups_barrier_->Wait(worker);
+  if (!status.ok()) co_return status;
   store.recovery_key_aliases_.clear();
   store.recovery_key_aliases_.rehash(0);
   std::vector<RecoveryExpiredTombstone> detached_tombstones;
@@ -2120,7 +2139,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       buffered_bytes = 0;
     }
   }
-  store.recovery_hash_groups_.clear();
   RecoveryLiveGroups{}.swap(store.recovery_live_groups_);
   status = co_await ApplyRecoveryLiveReferenceBatches(store, &live_by_owner);
   if (!status.ok()) {
@@ -2584,6 +2602,7 @@ void StorageEngine::Impl::Fail(const absl::Status& status) {
   indirect_key_recovery_barrier_->Abort(status);
   indirect_key_identity_barrier_->Abort(status);
   recovery_barrier_->Abort(status);
+  recovery_groups_barrier_->Abort(status);
   recovery_accounting_barrier_->Abort(status);
   free_list_barrier_->Abort(status);
   orphan_extent_barrier_->Abort(status);

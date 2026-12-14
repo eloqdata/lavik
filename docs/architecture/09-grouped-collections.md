@@ -755,12 +755,19 @@ restricts writes to changed pages and structural neighbours.
 
 ## Recovery, reclamation and snapshots
 
-Cold scanning gathers roots and auxiliary candidates separately. They match
-by database and either inline key bytes or a verified long-key UUID identity.
-After transaction adjudication and root selection, recovery reads the
-original long key for each winning grouped root. It rebuilds each winning
-incarnation, including retained parent markers, and checks routing coverage
-and aggregate counts. Under the
+Cold recovery selects roots before routing auxiliary records. Rereading
+blocks containing children trades startup I/O for memory proportional to
+distinct groups of surviving roots, independent of their update history.
+The key owner matches each child by database and either inline key bytes or
+a verified long-key UUID identity. Both the outer transaction and any
+command-local batch must have committed. Within the winning incarnation,
+the highest revision allowed by the root wins for each complete prefix or
+ordered page ID. A Sorted Set's member index has its own revision ceiling,
+which can lag its ordered pages. Physical LSN only breaks relocation ties.
+
+After all scanners finish, recovery reads the original long key for each
+winning grouped root. It rebuilds the graph, including retained parent
+markers, and checks routing coverage and aggregate counts. Under the
 [full-device expiration policy](04-storage-and-recovery.md#expiry-and-tombstones),
 a graph reconstruction data-loss result may discard only an expired,
 unshielded winner, and only with startup expiration authority. Recovery never

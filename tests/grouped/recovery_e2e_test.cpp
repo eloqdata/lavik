@@ -503,7 +503,7 @@ class ChildServer {
                        std::string_view fail_transaction_write = {},
                        std::string_view pause_record_write = {},
                        std::string_view pause_root_pin = {},
-                       rlim_t stack_bytes = 0) {
+                       rlim_t stack_bytes = 0, std::string max_memory = "1G") {
     const int listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     Check(listener >= 0, "port socket failed");
     sockaddr_in address{.sin_family = AF_INET,
@@ -566,7 +566,7 @@ class ChildServer {
                                     "--recv-buffers-per-worker",
                                     "8",
                                     "--max-memory",
-                                    "1G",
+                                    std::move(max_memory),
                                     "--flush-max-ms",
                                     "20",
                                     "--logtostderr",
@@ -1078,6 +1078,37 @@ TEST(GroupedRecoveryE2e, LegacyCompactWorkspaceRemainsBoundedUnderOom) {
   EXPECT_EQ(recovered.Command({"EXISTS", kStreamKey}), ":0");
 }
 
+TEST(GroupedRecoveryE2e, OneHashGroupWithManyRevisionsFitsAtRestart) {
+  // One worker owns the key, but both scanners encounter its history. The
+  // live graph fits comfortably. Retaining every revision would add over
+  // 34 MiB to that owner's share before directory construction even starts.
+  RecordImage image(40);
+  constexpr std::uint64_t versions = 320000;
+  auto group = SingleGroup(4);
+  for (std::uint64_t seq = 1; seq <= versions; ++seq) {
+    image.Group("hash", group, seq);
+    if (seq % 16000 == 0) image.FinishBlock(BlockKind::kRecords);
+  }
+  group.value_.entries_.front().value_ = "winner";
+  image.Group("hash", group, versions + 1);
+  // A later physical copy of an old version and a revision beyond the
+  // winning root must both lose, regardless of scanner interleaving.
+  group.value_.entries_.front().value_ = "vvvv";
+  image.Group("hash", group, versions);
+  image.Group("hash", group, versions + 2);
+  image.Root("hash",
+             GroupedHashRoot{.incarnation_ = 17,
+                             .field_count_ = 1,
+                             .group_count_ = 1,
+                             .revision_ = versions + 1},
+             7);
+  image.Finish();
+  ChildServer server(image, false, {}, false, false, {}, {}, {}, {}, 0, "304M");
+  EXPECT_EQ(server.Command({"HGET", "hash", "field"}), "winner");
+  EXPECT_EQ(server.Command({"DBSIZE"}), ":1");
+  EXPECT_EQ(server.Wait(true), 0) << server.Log();
+}
+
 TEST(GroupedRecoveryE2e, IgnoresUncommittedAndFutureGroupVersions) {
   RecordImage image;
   auto group = SingleGroup();
@@ -1420,7 +1451,7 @@ TEST(GroupedRecoveryE2e, IndexedSortedSetRequiresAndChecksMemberGraph) {
                               .incarnation_ = 17,
                               .id_ = 1,
                               .entries_ = {{member, 3.5}}};
-    image.OrderedGroup("indexed", page, 1, 0, true);
+    image.OrderedGroup("indexed", page, 2, 0, true);
     OrderedCollectionRoot root{
         .kind_ = OrderedCollectionKind::kSortedSet,
         .incarnation_ = 17,
@@ -1429,12 +1460,12 @@ TEST(GroupedRecoveryE2e, IndexedSortedSetRequiresAndChecksMemberGraph) {
         .last_group_ = 1,
         .next_group_id_ = 2,
         .group_count_ = 1,
-        .revision_ = 1,
+        .revision_ = 2,
         .member_index_ = GroupedHashRoot{.incarnation_ = 17,
                                          .field_count_ = 1,
                                          .group_count_ = 1,
                                          .revision_ = 1}};
-    image.OrderedRoot("indexed", root, 1);
+    image.OrderedRoot("indexed", root, 2);
     std::vector<ExtentRef> member_extents;
     if (mode != 1) {
       HashGroupSnapshot prefix{.incarnation_ = 17};
@@ -1451,7 +1482,8 @@ TEST(GroupedRecoveryE2e, IndexedSortedSetRequiresAndChecksMemberGraph) {
                           .logical_size_ = 1,
                           .mutation_sequence_ = 1};
       member_extents = image.GroupPayload("indexed", *encoded, header);
-      // A newer, committed but root-unreachable member version must not win.
+      // This revision is visible to the ordered root, but the member index
+      // still names revision 1. Selecting by the page revision loses it.
       prefix.value_.entries_[0].value_ = EncodeSortedSetMemberScore(99);
       encoded = EncodeHashGroup(prefix);
       ASSERT_TRUE(encoded.ok());
