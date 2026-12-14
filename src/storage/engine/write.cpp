@@ -67,8 +67,6 @@ absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
   };
   move_pointer_key(store.external_manifests_);
   move_pointer_key(store.recovery_external_keys_);
-  move_pointer_key(store.recovery_lsns_);
-  move_pointer_key(store.recovery_txids_);
   move_pointer_key(store.recovery_grouped_roots_);
 
   index.DestroyDetached(replaced);

@@ -288,8 +288,122 @@ std::size_t ScanBatchTarget(unsigned workers, unsigned worker_id) {
 
 }  // namespace
 
+// One scanner lends its window to one synchronous owner merge at a time.
+// A miss returns only the disk address. Index entries can move or be replaced
+// by another scanner while I/O is in flight, so retry the same record from
+// key lookup and check the new winner against the window again.
+struct StorageEngine::Impl::RecoveryLsnWindow {
+  std::uint64_t block_id_ = kInvalidBlockId;
+  std::size_t start_ = 0;
+  std::span<const std::byte> bytes_;
+
+  bool needs_read() const {
+    return block_id_ != kInvalidBlockId && bytes_.empty();
+  }
+
+  std::span<const std::byte> Header(const RecordIndexPrefix& winner) {
+    const std::size_t offset = winner.record_offset();
+    const auto size =
+        std::min<std::size_t>(winner.total_disk_bytes(), kMaxRecordHeaderBytes);
+    if (block_id_ == winner.block_id() && offset >= start_ &&
+        offset + size <= start_ + bytes_.size())
+      return bytes_.subspan(offset - start_, size);
+
+    block_id_ = winner.block_id();
+    start_ = offset - offset % kDirectIoAlignment;
+    bytes_ = {};
+    return {};
+  }
+};
+
+Task<absl::StatusOr<std::span<const std::byte>>>
+StorageEngine::Impl::ReadRecoveryHeaders(WorkerStore& scanner,
+                                         std::uint64_t block_id,
+                                         std::size_t start, std::size_t bytes) {
+  // Checkpoint prefetch has drained. Defrag holds the current scan image
+  // and Tomb Raider may be decoding an extent. The Tx cleaner is idle until
+  // recovery ends. Even delegated reads borrow the initiating scanner's
+  // workspace, so requests from other scanners cannot overwrite it.
+  assert(scanner.checkpoint_reads_in_flight_.load(std::memory_order_acquire) ==
+         0);
+  auto io =
+      scanner.buffers_.maintenance_read_buffer(MaintenanceReadKind::kTxCleaner);
+  assert(bytes <= io.size_ && start + bytes <= kStorageBlockBytes);
+  io.size_ = bytes;
+  // The physical owner may still have a pending block batch. Route by device
+  // eligibility, independent of the not-yet-published BlockState.
+  unsigned reader = scanner.worker_->id();
+  if (bycorf::SpdkStorageEnabled()) {
+    const auto& owners = device_owners_[DeviceIndexForBlock(block_id)];
+    if (!std::binary_search(owners.begin(), owners.end(), reader))
+      reader = owners[block_id % owners.size()];
+  }
+  const auto [file, base] = FileOffset(block_id);
+  const auto offset = base + start;
+  auto read = [this, reader, io, file,
+               offset]() -> Task<absl::StatusOr<std::size_t>> {
+    auto& store = *stores_[reader];
+    co_return co_await ReadStorageBuffer(
+        *store.worker_, store.files_[file], io,
+        store.buffers_.workspace_registered(io), offset);
+  };
+  absl::StatusOr<std::size_t> result;
+  if (reader == scanner.worker_->id())
+    result = co_await read();
+  else
+    result = co_await bycorf::SubmitTaskTo(reader, read);
+  if (!result.ok()) co_return result.status();
+  if (*result != io.size_)
+    co_return absl::DataLossError("short recovery header read");
+  co_return std::span<const std::byte>(io.data_, io.size_);
+}
+
+Task<absl::Status> StorageEngine::Impl::ResolveRecoveryTxids(
+    WorkerStore& scanner, std::span<RecoveryLiveReference> roots) {
+  // Index order scatters a batch across blocks. Group in place and read
+  // just the aligned range covering the winning headers in each block.
+  // Recovery has already checked their commit decisions and cannot recycle
+  // any of these allocations until all owners finish accounting.
+  std::sort(roots.begin(), roots.end(), [](const auto& a, const auto& b) {
+    if (a.block_id_ != b.block_id_) return a.block_id_ < b.block_id_;
+    return a.tagged_record_offset_ < b.tagged_record_offset_;
+  });
+  while (!roots.empty()) {
+    const auto block_id = roots.front().block_id_;
+    const auto next = std::find_if(
+        roots.begin(), roots.end(),
+        [block_id](const auto& ref) { return ref.block_id_ != block_id; });
+    const auto block = std::span(roots.begin(), next);
+    const std::size_t first = block.front().tagged_record_offset_;
+    const std::size_t start = first - first % kDirectIoAlignment;
+    const auto& last = block.back();
+    const auto end =
+        AlignDirect(last.tagged_record_offset_ +
+                    std::min<std::size_t>(last.bytes_, kMaxRecordHeaderBytes));
+    auto read =
+        co_await ReadRecoveryHeaders(scanner, block_id, start, end - start);
+    if (!read.ok()) co_return read.status();
+    for (auto& ref : block) {
+      RecordHeader header{};
+      std::string_view key;
+      if (!DecodeRecordHeader(read->subspan(ref.tagged_record_offset_ - start),
+                              &header, &key) ||
+          header.txid_ == 0 || header.kind_ == RecordKind::kTxCommit ||
+          header.auxiliary_group_ ||
+          header.allocation_epoch_ != ref.allocation_epoch_ ||
+          header.total_disk_bytes_ != ref.bytes_)
+        co_return absl::DataLossError(
+            "winner changed during recovery transaction ID read");
+      ref.txid_ = header.txid_;
+    }
+    roots = roots.subspan(block.size());
+  }
+  co_return absl::OkStatus();
+}
+
 Task<absl::Status> StorageEngine::Impl::ApplyRecoveryBatches(
     WorkerStore& store, std::vector<RecoveryBatch>* batches) {
+  RecoveryLsnWindow window;
   for (unsigned target = 0; target < worker_count_; ++target) {
     RecoveryBatch& pending = batches->at(target);
     if (pending.blocks_.empty() && pending.records_.empty() &&
@@ -298,17 +412,21 @@ Task<absl::Status> StorageEngine::Impl::ApplyRecoveryBatches(
     }
     RecoveryBatch batch;
     std::swap(batch, pending);
-    if (target == store.worker_->id()) {
-      absl::Status applied = ApplyRecovery(target, std::move(batch));
+    std::size_t next = 0;
+    for (;;) {
+      auto applied = co_await bycorf::SubmitTo(
+          target, [this, target, &batch, &next, &window]() {
+            return ApplyRecovery(target, batch, next, window);
+          });
       if (!applied.ok()) co_return applied;
-      continue;
-    }
-    absl::Status applied = co_await bycorf::SubmitTo(
-        target, [this, target, batch = std::move(batch)]() mutable {
-          return ApplyRecovery(target, std::move(batch));
-        });
-    if (!applied.ok()) {
-      co_return applied;
+      if (!window.needs_read()) break;
+      // Two aligned pages cover even a straddling record header.
+      auto read = co_await ReadRecoveryHeaders(
+          store, window.block_id_, window.start_,
+          std::min(kStorageBlockBytes - window.start_,
+                   kDirectIoAlignment + kMaxRecordHeaderBytes));
+      if (!read.ok()) co_return read.status();
+      window.bytes_ = *read;
     }
   }
   co_return absl::OkStatus();
@@ -1073,7 +1191,9 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
 }
 
 absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
-                                                RecoveryBatch batch) {
+                                                RecoveryBatch& batch,
+                                                std::size_t& next,
+                                                RecoveryLsnWindow& window) {
   WorkerStore& store = *stores_[target];
   for (const RecoveryBlock& recovered : batch.blocks_) {
     const ActiveBlock& block = recovered.block_;
@@ -1109,7 +1229,10 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
     // appending to one would otherwise dereference an absent in-memory copy.
   }
 
-  for (RecoveryRecord& recovered : batch.records_) {
+  // A retry must not reset block accounting or replay earlier candidates.
+  batch.blocks_.clear();
+  for (; next < batch.records_.size(); ++next) {
+    RecoveryRecord& recovered = batch.records_[next];
     if (recovered.auxiliary_group_.has_value()) {
       auto applied = ApplyRecoveredGroup(store, recovered);
       if (!applied.ok()) return applied;
@@ -1117,8 +1240,8 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
     }
     if (recovered.txid_ != 0 && !recovery_decisions_.Contains(recovered.txid_))
       continue;
-    absl::Status applied = ApplyRecoveredRecord(store, recovered);
-    if (!applied.ok()) return applied;
+    absl::Status applied = ApplyRecoveredRecord(store, recovered, window);
+    if (!applied.ok() || window.needs_read()) return applied;
   }
   for (const RecoveryBatch::CommitRecord& commit : batch.commit_records_) {
     BlockState* state = FindBlockState(store, commit.block_id_);
@@ -1242,7 +1365,8 @@ absl::Status StorageEngine::Impl::ApplyRecoveredGroup(
 }
 
 absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
-    WorkerStore& store, const RecoveryRecord& recovered) {
+    WorkerStore& store, const RecoveryRecord& recovered,
+    RecoveryLsnWindow& window) {
   auto& partition =
       recovered.indirect_key_
           ? PartitionFor(store, recovered.indirect_key_->id_[0] & 0x3fff)
@@ -1252,7 +1376,6 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       .key_ = recovered.key_,
       .indirect_key_ = recovered.indirect_key_.get(),
       .db_id_ = recovered.db_id_,
-      .txid_ = recovered.txid_,
       .lsn_ = recovered.lsn_,
       .replication_epoch_ = recovered.replication_epoch_,
       .location_ = recovered.location_,
@@ -1260,15 +1383,15 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       .grouped_root_ = recovered.grouped_root_.has_value()
                            ? &*recovered.grouped_root_
                            : nullptr,
-      .checkpoint_snapshot_ = recovered.checkpoint_snapshot_,
   };
-  return ApplyRecoveredRecord(store, partition, view);
+  return ApplyRecoveredRecord(store, partition, view, &window);
 }
 
 absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
     WorkerStore& store, WorkerStore::PartitionStore& partition,
-    const RecoveryRecordView& recovered) {
+    const RecoveryRecordView& recovered, RecoveryLsnWindow* window) {
   assert(recovered.extents_ != nullptr);
+  assert((window == nullptr) == recovered.checkpoint_snapshot_);
   {
     if (recovered.replication_epoch_ != partition.replication_epoch_) {
       return absl::OkStatus();
@@ -1311,45 +1434,57 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
     // whichever version currently wins learns whether a strictly older,
     // still-unexpired value remains on disk. Equal sequences are relocated
     // copies of the same version and shield nothing.
-    std::uint64_t current_lsn = 0;
-    if (found != nullptr) {
-      const auto recovered_lsn = store.recovery_lsns_.find(found);
-      if (recovered_lsn != store.recovery_lsns_.end()) {
-        current_lsn = recovered_lsn->second;
-      } else if (checkpoint_active_.load(std::memory_order_acquire)) {
-        // Checkpoint entries are the clean-shutdown winners. Avoid retaining
-        // one redundant hash-table node per key on the successful path while
-        // still preventing an equal-sequence stale copy from replacing one.
-        current_lsn = std::numeric_limits<std::uint64_t>::max();
+    const auto sequence = recovered.location_.mutation_sequence_;
+    bool candidate_newer =
+        found == nullptr || sequence > found->value_.mutation_sequence_;
+    if (found && sequence == found->value_.mutation_sequence_) {
+      // During cold merging the in-memory bit marks a validated checkpoint
+      // winner on fallback. Its location takes precedence over physical LSN.
+      bool compare_lsn =
+          !recovered.checkpoint_snapshot_ && !found->value_.in_memory();
+      if (recovered.grouped_root_ && found->value_.grouped()) {
+        const auto current_root = store.recovery_grouped_roots_.find(found);
+        if (current_root == store.recovery_grouped_roots_.end()) {
+          return absl::DataLossError("grouped winner has no revision metadata");
+        }
+        // One replay envelope can modify a Hash several times. Its local
+        // revision orders those mutations even across later GC copies.
+        const auto revision = [](const auto& root) { return root.revision_; };
+        const auto incoming_revision =
+            std::visit(revision, *recovered.grouped_root_);
+        const auto current_revision =
+            std::visit(revision, current_root->second.root_);
+        if (incoming_revision != current_revision) {
+          candidate_newer = incoming_revision > current_revision;
+          compare_lsn = false;
+        }
+      }
+      if (compare_lsn) {
+        // The root scan already validated this header and its allocation
+        // epoch. Blocks cannot be recycled until recovery completes. Check
+        // the record identity before trusting the reread LSN.
+        const auto bytes = window->Header(found->value_);
+        if (bytes.empty()) return absl::OkStatus();
+        RecordHeader header{};
+        std::string_view key;
+        if (!DecodeRecordHeader(bytes, &header, &key) ||
+            header.auxiliary_group_ || header.db_id_ != recovered.db_id_ ||
+            header.db_epoch_ != DbEpoch(recovered.db_id_) ||
+            header.replication_epoch_ != recovered.replication_epoch_ ||
+            header.mutation_sequence_ != sequence ||
+            header.total_disk_bytes_ != found->value_.total_disk_bytes() ||
+            header.kind_ != found->value_.kind() ||
+            header.value_type_ != found->value_.value_type() ||
+            header.grouped_ != found->value_.grouped() ||
+            header.key_bytes_ != key_bytes ||
+            header.key_indirect_ != (indirect != nullptr) ||
+            (indirect ? store.RecoveryKeyId(header.key_id_) !=
+                            store.RecoveryKeyId(indirect->id_)
+                      : key != recovered.key_))
+          return absl::DataLossError("winner changed during recovery LSN read");
+        candidate_newer = recovered.lsn_ > header.lsn_;
       }
     }
-    bool equal_command_newer = recovered.lsn_ > current_lsn;
-    if (found != nullptr && recovered.grouped_root_ != nullptr &&
-        found->value_.grouped() &&
-        recovered.location_.mutation_sequence_ ==
-            found->value_.mutation_sequence_) {
-      const auto current_root = store.recovery_grouped_roots_.find(found);
-      if (current_root == store.recovery_grouped_roots_.end()) {
-        return absl::DataLossError("grouped winner has no revision metadata");
-      }
-      // One replay envelope can modify the same Hash several times while
-      // retaining its outer command sequence. The independent root revision
-      // orders those mutations; a later physical GC copy is not a newer value.
-      const auto revision = [](const auto& root) { return root.revision_; };
-      const auto incoming_revision =
-          std::visit(revision, *recovered.grouped_root_);
-      const auto current_revision =
-          std::visit(revision, current_root->second.root_);
-      if (incoming_revision != current_revision) {
-        equal_command_newer = incoming_revision > current_revision;
-      }
-    }
-    const bool candidate_newer = found == nullptr ||
-                                 recovered.location_.mutation_sequence_ >
-                                     found->value_.mutation_sequence_ ||
-                                 (recovered.location_.mutation_sequence_ ==
-                                      found->value_.mutation_sequence_ &&
-                                  equal_command_newer);
     if (candidate_newer) {
       if (recovered.location_.grouped() !=
           (recovered.grouped_root_ != nullptr)) {
@@ -1373,7 +1508,6 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
               ExpireAt(*found) > std::max(recovered.location_.expire_at_ms_,
                                           UnixTimeMillis()))));
       }
-      winner.set_tx_tagged(recovered.txid_ != 0);
       RecordIndex::Entry* winner_entry = found;
       if (winner_entry != nullptr) {
         auto replaced = ReplaceIndexLocation(store, index, winner_entry,
@@ -1392,9 +1526,6 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         }
         AddFullSyncCoverageEntry(partition, recovered.db_id_, key_bytes);
       }
-      if (!recovered.checkpoint_snapshot_) {
-        store.recovery_lsns_.insert_or_assign(winner_entry, recovered.lsn_);
-      }
       if (recovered.grouped_root_ != nullptr) {
         store.recovery_grouped_roots_.insert_or_assign(
             winner_entry, RecoveryGroupRoot{.root_ = *recovered.grouped_root_,
@@ -1403,11 +1534,6 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
                                             .groups_ = {}});
       } else {
         store.recovery_grouped_roots_.erase(winner_entry);
-      }
-      if (recovered.txid_ != 0) {
-        store.recovery_txids_.insert_or_assign(winner_entry, recovered.txid_);
-      } else if (found != nullptr || !recovered.checkpoint_snapshot_) {
-        store.recovery_txids_.erase(winner_entry);
       }
       if (winner.external()) {
         store.external_manifests_.insert_or_assign(winner_entry,
@@ -1539,7 +1665,6 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       --partition.live_key_count_[root_db];
       --store.live_key_count_[root_db];
       --partition.expiring_key_count_[root_db];
-      store.recovery_txids_.erase(entry);
       store.external_manifests_.erase(entry);
       store.recovery_external_keys_.erase(entry);
       const auto key_bytes = entry->logical_key_size();

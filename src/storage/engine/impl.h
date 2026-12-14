@@ -556,13 +556,6 @@ struct RecoveryRecord {
   std::optional<RecoveredGroupedRecord> auxiliary_group_;
   std::optional<RecoveryOrderedMetadata> ordered_group_;
   std::optional<RecoveredGroupedRoot> grouped_root_;
-  // A validated checkpoint entry already names the winner selected at clean
-  // shutdown. Successful checkpoint recovery must not retain a second
-  // pointer-to-LSN hash table for every key merely to protect that winner
-  // from equal-sequence copies; checkpoint_active_ provides that protection.
-  // If validation later falls back to a cold scan, InitializeWorker first
-  // materializes the equivalent UINT64_MAX markers for the loaded prefix.
-  bool checkpoint_snapshot_ = false;
 };
 
 // One physical winner per group of a surviving root. Replacing a winner
@@ -669,7 +662,6 @@ struct RecoveryRecordView {
   std::string_view key_;
   const IndirectKey* indirect_key_ = nullptr;
   std::uint8_t db_id_ = 0;
-  std::uint64_t txid_ = 0;
   std::uint64_t lsn_ = 0;
   std::uint64_t replication_epoch_ = 1;
   RecordLocation location_{};
@@ -714,6 +706,9 @@ struct RecoveryLiveReference {
   std::uint32_t extent_payload_bytes_ = 0;
   std::uint32_t extent_index_ = 0;
   std::uint32_t extent_payload_checksum_ = 0;
+  // Only tagged roots need their transaction ID resolved from disk. Zero
+  // cannot name a record because every block starts with header pages.
+  std::uint32_t tagged_record_offset_ = 0;
 };
 
 // Routing records and live-accounting references are held only until their
@@ -2285,13 +2280,6 @@ class StorageEngine::Impl {
       const auto alias = recovery_key_aliases_.find(id);
       return alias == recovery_key_aliases_.end() ? id : alias->second;
     }
-    // Recovery-only physical LSN of the candidate installed in each index
-    // entry. Cleared after all versions have been merged.
-    RecoveryMap<const RecordIndex::Entry*, std::uint64_t> recovery_lsns_;
-    // Recovery-only txid of the final winner in each entry. Physical blocks
-    // can map to a different worker after a topology change, so the later
-    // live-reference routing charges the transaction block owner.
-    RecoveryMap<const RecordIndex::Entry*, std::uint64_t> recovery_txids_;
     // Only the root pass changes index entry addresses. The group pass
     // uses the final entry as the exact identity across all scanner batches.
     RecoveryMap<RecordIndex::Entry*, RecoveryGroupRoot> recovery_grouped_roots_;
@@ -4403,15 +4391,25 @@ class StorageEngine::Impl {
       WorkerStore& store,
       std::vector<std::vector<RecoveryLiveReference>>* batches);
 
-  absl::Status ApplyRecovery(unsigned target, RecoveryBatch batch);
+  struct RecoveryLsnWindow;
+  absl::Status ApplyRecovery(unsigned target, RecoveryBatch& batch,
+                             std::size_t& next, RecoveryLsnWindow& window);
+  // The returned bytes are borrowed until the scanner's next header read.
+  Task<absl::StatusOr<std::span<const std::byte>>> ReadRecoveryHeaders(
+      WorkerStore& scanner, std::uint64_t block_id, std::size_t start,
+      std::size_t bytes);
+  Task<absl::Status> ResolveRecoveryTxids(
+      WorkerStore& scanner, std::span<RecoveryLiveReference> roots);
   absl::Status ApplyRecoveredGroup(WorkerStore& store,
                                    RecoveryRecord& recovered);
 
   absl::Status ApplyRecoveredRecord(WorkerStore& store,
-                                    const RecoveryRecord& record);
+                                    const RecoveryRecord& record,
+                                    RecoveryLsnWindow& window);
   absl::Status ApplyRecoveredRecord(WorkerStore& store,
                                     WorkerStore::PartitionStore& partition,
-                                    const RecoveryRecordView& record);
+                                    const RecoveryRecordView& record,
+                                    RecoveryLsnWindow* window = nullptr);
   struct RecoveryExpiredTombstone {
     // Resolve physical locations to UUID pins before defrag can move a
     // record. Only expiry repair needs to read the original bytes.
