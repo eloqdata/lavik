@@ -31,6 +31,7 @@
 #include "gtest/gtest.h"
 #include "lavik/db.h"
 #include "lavik/fault_injection.h"
+#include "lavik/memory.h"
 
 namespace lavik {
 namespace {
@@ -207,6 +208,29 @@ class EmbeddedDBTest : public ::testing::Test {
   }
   DBOptions options_;
 };
+
+TEST_F(EmbeddedDBTest, ExplicitMemoryBudgetIsSharedAcrossWorkers) {
+  options_.max_memory_bytes = 5ULL << 30;
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  EXPECT_EQ(GetMemoryStats().max_bytes_, options_.max_memory_bytes);
+  const auto steady =
+      options_.max_memory_bytes - options_.max_memory_bytes / 10;
+  for (unsigned i = 0; i < options_.workers; ++i)
+    EXPECT_EQ(GetWorkerMemoryStats(i).retained_limit_bytes_,
+              steady / options_.workers);
+}
+
+TEST_F(EmbeddedDBTest, InsufficientBudgetRejectsOpenAndAllowsRetry) {
+  options_.workers = 1;
+  options_.max_memory_bytes = 1;
+  auto rejected = DB::Open(options_);
+  ASSERT_TRUE(absl::IsResourceExhausted(rejected.status()))
+      << rejected.status();
+  options_.max_memory_bytes = 0;
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+}
 
 TEST_F(EmbeddedDBTest, RefusesLockedStorage) {
   const int fd = open(options_.data_files.front().c_str(), O_RDWR);

@@ -26,6 +26,11 @@ ownership of its signals and network endpoints. The process can host one Lavik
 data runtime at a time because command bindings and the transaction runtime
 are process-wide.
 
+`DBOptions::max_memory_bytes` sets the [memory admission budget](04-storage-and-recovery.md)
+shared by Lavik's data workers. Zero selects 80% of the effective host or
+cgroup capacity. Applications must leave room for their own memory, temporary
+allocations and reply payloads outside the budget.
+
 `Execute` copies binary-safe argument views into command-owned storage and
 submits a coroutine through a foreign executor. The worker calls the Redis
 dispatcher with a fresh context and exclusive access to the destination
@@ -54,6 +59,11 @@ bookkeeping. Bycorf moves the queued callback out of the slot before
 dispatch or cancellation, allowing immediate reuse. The worker releases
 its borrowed command arguments before publishing the result.
 Large argument lists and payloads can grow beyond the inline buffers.
+
+Worker dispatch is `noexcept`. An allocation exception escaping coroutine
+creation or scheduling terminates the host process. Copying a reply can
+return `ResourceExhausted` after a write takes effect, so callers cannot
+infer that a write is safe to retry from the status alone.
 
 Workers use the same dispatcher and publish completed slots to a per-context
 multi-producer inbox. Dropping the last producer without a result publishes
