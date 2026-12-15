@@ -817,18 +817,13 @@ absl::StatusOr<ReadBufferLease> RegisteredBufferPool::AllocateReadOutputBuffer(
   if (free_output_buffers_.empty()) {
     // Returning an output is noexcept and must not allocate bookkeeping. Grow
     // both ID tables before allocating the payload; failure leaves no lease.
-    try {
-      if (output_buffers_.size() == output_buffers_.capacity()) {
-        const auto capacity = std::min<std::size_t>(
-            ReadBufferLease::kReleaseTokenMask,
-            std::max<std::size_t>(8, output_buffers_.capacity() * 2));
-        output_buffers_.reserve(capacity);
-      }
-      free_output_buffers_.reserve(output_buffers_.capacity());
-    } catch (const std::bad_alloc&) {
-      return absl::ResourceExhaustedError(
-          "heap output bookkeeping allocation failed");
+    if (output_buffers_.size() == output_buffers_.capacity()) {
+      const auto capacity = std::min<std::size_t>(
+          ReadBufferLease::kReleaseTokenMask,
+          std::max<std::size_t>(8, output_buffers_.capacity() * 2));
+      output_buffers_.reserve(capacity);
     }
+    free_output_buffers_.reserve(output_buffers_.capacity());
   }
   auto* data = static_cast<std::byte*>(::operator new[](
       bytes, std::align_val_t(options_.alignment_), std::nothrow));
