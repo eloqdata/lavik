@@ -350,10 +350,10 @@ deadline, or timeout for a slow held predecessor.
 | Waiter flavors, txid ordering, removal, and tombstones | `include/lavik/tx/tx_queue.h` |
 | Shard-local acquisition, ordered and bypass-ready polling, WATCH tables, runtime, and metrics | `include/lavik/tx/tx_shard.h`, `src/tx/tx_shard.cpp` |
 | Key grouping, schedule/cancel/arm phases, callbacks, barriers, and release | `include/lavik/tx/transaction.h`, `src/tx/transaction.cpp` |
-| Runtime creation, worker binding, and recovery seeding | `src/redis/server.cpp`, `src/redis/data_worker_startup.cpp`, `src/storage/engine/init.cpp` |
+| Runtime creation, worker binding, and recovery seeding | `src/redis/server.cpp`, `src/redis/data_worker_startup.cpp`, `src/storage/engine/recovery/startup.cpp` |
 | Command construction, multi-hop use, WATCH checks, replication entry hook, and INFO fields | `include/lavik/command.h`, `include/lavik/session.h`, `src/redis/command.cpp`, `src/redis/string_command.cpp`, `src/redis/set_command.cpp`, `src/redis/list_command.cpp`, `src/redis/sort_command.cpp`, `src/redis/zset_command.cpp` |
 | Owner routing and the pre-locked storage contract | `include/lavik/storage/engine.h`, `src/storage/engine/impl.h` |
 | Ordinary and background storage participation in transaction locks | `src/storage/engine/read.cpp`, `src/storage/engine/write.cpp`, `src/storage/engine/expire.cpp`, `src/storage/engine/backup.cpp`, `src/storage/engine/replication.cpp`, `src/storage/engine/tomb_raider.cpp` |
 | Mutation and database-wide WATCH marking | `src/storage/engine/write.cpp`, `src/storage/engine/expire.cpp`, `src/storage/engine/flush_db.cpp`, `src/storage/engine/replication.cpp` |
-| Durable write ids, undo/commit boundary, worker-local commit batching and backpressure, and storage-owned crash atomicity | `include/lavik/storage/engine.h`, `src/storage/engine.cpp`, `src/storage/engine/write.cpp`, `src/redis/command.cpp`, `src/storage/engine/recovery.cpp`, `src/storage/engine/tx_cleaner.cpp` |
+| Durable write ids, undo/commit boundary, worker-local commit batching and backpressure, and storage-owned crash atomicity | `include/lavik/storage/engine.h`, `src/storage/engine.cpp`, `src/storage/engine/write.cpp`, `src/redis/command.cpp`, `src/storage/engine/recovery/decisions.h`, `src/storage/engine/recovery/apply.cpp`, `src/storage/engine/tx_cleaner.cpp` |
 | Direct lock tests and end-to-end transaction coverage | `tests/tx_lock_test.cpp`, `tests/multikey_e2e_test.cpp`, `tests/multi_exec_e2e_test.cpp`, `tests/atomicity_stress_e2e_test.cpp` |

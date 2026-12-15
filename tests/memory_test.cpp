@@ -28,8 +28,8 @@
 #include <utility>
 #include <vector>
 
-#include "../src/storage/engine/recovery_allocator.h"
-#include "../src/storage/engine/recovery_budget.h"
+#include "../src/storage/engine/recovery/allocator.h"
+#include "../src/storage/engine/recovery/budget.h"
 
 TEST(MemoryTest, RetainedAdmissionLeavesTenPercentOutsideRetainedState) {
   constexpr std::uint64_t kInitialLimit = 1024ULL * 1024 * 1024;
