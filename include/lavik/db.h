@@ -35,6 +35,10 @@ namespace lavik {
 struct DBOptions {
   std::vector<std::string> data_files;
   unsigned workers = 1;
+  // Lavik's memory admission budget across all workers, in bytes. Zero uses
+  // 80% of the smaller of host and cgroup capacity. Leave headroom for the
+  // application, temporary allocations and replies outside this budget.
+  std::uint64_t max_memory_bytes = 0;
 };
 
 // Owned RESP3 command result. Null and empty bulk strings are distinct. Redis
@@ -147,7 +151,9 @@ class AsyncContext {
 
   // Copies arguments before returning. OK reserves exactly one completion,
   // including runtime failures and cancellation. Rejection (including
-  // ResourceExhausted when full) produces none. Allocation may throw.
+  // ResourceExhausted when full) produces none. Caller allocation may throw.
+  // As with Execute, reply allocation can fail after a write takes effect.
+  // An exception escaping worker dispatch terminates the host process.
   absl::Status Submit(std::span<const std::string_view> args,
                       std::uint64_t user_data, int db_id = 0);
   absl::Status Submit(std::initializer_list<std::string_view> args,
@@ -187,7 +193,8 @@ class DB {
   // safe. Caller-thread allocation failures may throw std::bad_alloc.
   // A failure to allocate the owned reply returns ResourceExhausted. The
   // command may already have applied its writes when this happens.
-  // An unhandled exception in a Bycorf worker coroutine terminates the process.
+  // An exception escaping worker dispatch or a Bycorf coroutine terminates
+  // the host process.
   absl::StatusOr<DBReply> Execute(std::vector<std::string> args, int db_id = 0);
 
   // Views are binary safe and need only remain valid until Execute returns.

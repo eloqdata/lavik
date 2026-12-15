@@ -344,7 +344,7 @@ struct Host {
     }
     auto status = bycorf::ConfigureIoBackends({});
     if (!status.ok()) return status;
-    status = InitMemoryLimit(0, workers);
+    status = InitMemoryLimit(options.max_memory_bytes, workers);
     if (!status.ok()) return status;
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
