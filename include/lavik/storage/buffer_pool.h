@@ -447,7 +447,8 @@ class RegisteredBufferPool {
   // Allocate ordinary heap memory for assembling a value, even on SPDK.
   // Never consumes arena capacity and must not be submitted to storage I/O.
   // Preserves reply framing space, retained accounting and owner-local release
-  // through the same lease type as disk reads. Allocation failure is returned.
+  // through the same lease type as disk reads. Payload allocation failure
+  // returns ResourceExhausted. Growing the ID tables can throw std::bad_alloc.
   absl::StatusOr<ReadBufferLease> AllocateReadOutputBuffer(
       std::size_t minimum_payload_bytes);
 
