@@ -26,6 +26,7 @@
 #include "device_affinity.h"
 #include "flush_policy.h"
 #include "impl.h"
+#include "recovery_budget.h"
 
 namespace lavik::storage {
 namespace {

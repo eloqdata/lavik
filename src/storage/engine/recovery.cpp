@@ -21,6 +21,7 @@
 
 #include "impl.h"
 #include "lavik/storage/detail/stream_records.h"
+#include "recovery_budget.h"
 
 namespace lavik::storage {
 

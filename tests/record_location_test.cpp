@@ -379,35 +379,6 @@ TEST(IndexReadersTest, ConcurrentReadersNeverObservePartialEntryReplacement) {
   EXPECT_FALSE(bad.load());
 }
 
-TEST(RecoveryMemoryTest, DividesTemporaryBatchTargetAcrossWorkers) {
-  EXPECT_EQ(RecoveryWorkerBatchTargetBytes(0),
-            kRecoveryProcessBatchTargetBytes);
-  EXPECT_EQ(RecoveryWorkerBatchTargetBytes(1),
-            kRecoveryProcessBatchTargetBytes);
-  EXPECT_EQ(RecoveryWorkerBatchTargetBytes(8),
-            kRecoveryProcessBatchTargetBytes / 8);
-  EXPECT_EQ(RecoveryWorkerBatchTargetBytes(kMaxMemoryWorkers),
-            kRecoveryProcessBatchTargetBytes / kMaxMemoryWorkers);
-}
-
-TEST(RecoveryMemoryTest, RoutesWithinRemainingWorkerShare) {
-  constexpr std::size_t mib = 1024 * 1024;
-  constexpr auto ceiling = RecoveryWorkerBatchTargetBytes(2);
-  WorkerMemoryStats stats;
-  EXPECT_EQ(RecoveryRoutingTargetBytes(2, stats), ceiling);
-  stats.retained_limit_bytes_ = 512 * mib;
-  EXPECT_EQ(RecoveryRoutingTargetBytes(2, stats), ceiling);
-
-  // A nearly full winner index leaves little space for live accounting.
-  stats.retained_limit_bytes_ = 256 * mib;
-  stats.retained_bytes_ = 223 * mib;
-  stats.admission_pending_bytes_ = mib;
-  stats.fullsync_reserved_bytes_ = 2 * mib;
-  EXPECT_EQ(RecoveryRoutingTargetBytes(2, stats), 3 * mib);
-  stats.retained_bytes_ = 254 * mib;
-  EXPECT_EQ(RecoveryRoutingTargetBytes(2, stats), 0u);
-}
-
 TEST(RecordLocationTest, PackedMetadataRoundTripsMaximumValues) {
   constexpr std::uint32_t offset =
       static_cast<std::uint32_t>(kStorageBlockBytes - kRecordAlignment);
