@@ -483,9 +483,14 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
     WorkerStore& store, std::vector<RecoveryBatch>* batches,
     std::vector<std::uint64_t>* zero_blocks, RecoveryPass pass,
     RecoveryVector<RecoveryGroupBlock>& group_blocks,
-    RecoveryDecisions* prerequisite_decisions) {
+    RecoveryDecisions* prerequisite_decisions, RecoveryGroupWindow window) {
   const bool prerequisite_pass = pass == RecoveryPass::kPrerequisites;
-  const bool groups_only = pass == RecoveryPass::kGroups;
+  const bool replay =
+      pass == RecoveryPass::kGroups || pass == RecoveryPass::kGroupRoots;
+  const bool children = pass == RecoveryPass::kGroups;
+  // Aggregate on the scanner. A popular key should not contend on a
+  // process-wide counter for each of its obsolete versions.
+  std::vector<std::uint64_t> group_counts;
   assert(prerequisite_pass == (prerequisite_decisions != nullptr));
   std::size_t next_group_block = 0;
   // Startup drains checkpoint prefetch before this phase. All scan/grouped
@@ -573,16 +578,21 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       const std::uint64_t block_id = MakeBlockId(device.id_, local_block);
       // The stripe order is stable across passes. A scanner only revisits
       // its own marked blocks, preserving device affinity and read order.
-      if (groups_only) {
+      if (replay) {
         if (next_group_block == group_blocks.size()) co_return absl::OkStatus();
-        if (group_blocks[next_group_block].block_id_ != block_id) continue;
+        const auto& marked = group_blocks[next_group_block];
+        if (marked.block_id_ != block_id) continue;
+        if (!(children ? marked.children_ : marked.roots_)) {
+          ++next_group_block;
+          continue;
+        }
       }
       const DeviceAllocator& allocator = *device_allocators_[device_index];
       const std::size_t bitmap_byte = local_block / 8;
       const unsigned bitmap_bit = local_block % 8;
       if ((std::to_integer<unsigned>(allocator.scan_bitmap_[bitmap_byte]) &
            (1U << bitmap_bit)) == 0) {
-        if (groups_only)
+        if (replay)
           co_return absl::DataLossError("group block lost its allocation");
         if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/false);
         continue;
@@ -590,7 +600,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       const std::uint32_t file_id = device.file_index_;
       const std::uint64_t block_offset =
           static_cast<std::uint64_t>(local_block) * kStorageBlockBytes;
-      const auto image = groups_only ? recovery : header_buffer;
+      const auto image = replay ? recovery : header_buffer;
       auto read = co_await ReadStorageBuffer(
           *store.worker_, store.files_[file_id], image,
           store.buffers_.workspace_registered(image), block_offset);
@@ -604,7 +614,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       std::span<const std::byte, kBlockHeaderBytes> block_bytes(
           header_buffer.data_, kBlockHeaderBytes);
       BlockHeader block{};
-      if (groups_only) {
+      if (replay) {
         const auto& expected = group_blocks[next_group_block++];
         if (!DecodeBlockHeaderPages(block_bytes, &block) ||
             block.allocation_epoch_ != expected.allocation_epoch_ ||
@@ -691,7 +701,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           prerequisite_pass && block.kind_ == BlockKind::kTransaction;
       if (!decisions_only && prerequisite_pass != key_or_extent) continue;
       const std::uint16_t block_owner = RecoveredBlockOwner(block, block_id);
-      if (!decisions_only && !groups_only) {
+      if (!decisions_only && !replay) {
         RecoveryBlock recovered{ActiveBlock{
             .block_id_ = block_id,
             .writer_id_ = block.writer_id_,
@@ -716,7 +726,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         continue;
       }
 
-      if (!groups_only) {
+      if (!replay) {
         read = co_await ReadStorageBuffer(
             *store.worker_, store.files_[file_id], recovery,
             store.buffers_.workspace_registered(recovery), block_offset);
@@ -765,8 +775,9 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         }
         // Block ownership, commit records and physical UUID dependencies
         // are registered only once, even for mixed root/auxiliary blocks.
-        if (groups_only && (!record.auxiliary_group_ ||
-                            record.kind_ == RecordKind::kTxCommit)) {
+        if (replay &&
+            (!(children ? record.auxiliary_group_ : record.grouped_) ||
+             record.kind_ == RecordKind::kTxCommit)) {
           record_offset += record.total_disk_bytes_;
           ++records;
           continue;
@@ -810,16 +821,38 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           ++records;
           continue;
         }
-        if (pass == RecoveryPass::kRoots && record.auxiliary_group_) {
-          // The counter floors above must include every prepare. Defer the
-          // payload check, manifest decode and real UUID pin to the group
-          // pass, which visits even obsolete children before epoch filtering.
-          if (group_blocks.empty() || group_blocks.back().block_id_ != block_id)
-            group_blocks.push_back(
-                {block_id, block.allocation_epoch_, block.committed_bytes_});
-          record_offset += record.total_disk_bytes_;
-          ++records;
-          continue;
+        IndirectKeyHandle indirect_key;
+        Digest digest{};
+        if (!prerequisite_pass) {
+          if (record.key_indirect_) {
+            auto handle = co_await FindIndirectKey(record.key_id_);
+            if (!handle.ok()) co_return handle.status();
+            indirect_key = *handle;
+            if (indirect_key->location_.logical_size_ != record.key_bytes_)
+              co_return absl::DataLossError("indirect key length mismatch");
+          }
+          digest = indirect_key ? indirect_key->digest_ : ComputeDigest(key);
+          // Route each grouped record exactly once, including obsolete
+          // versions whose physical UUID still needs a source-block pin.
+          if (record.grouped_ || record.auxiliary_group_) {
+            if (!replay) {
+              if (group_blocks.empty() ||
+                  group_blocks.back().block_id_ != block_id)
+                group_blocks.push_back({block_id, block.allocation_epoch_,
+                                        block.committed_bytes_});
+              auto& marked = group_blocks.back();
+              marked.roots_ |= record.grouped_;
+              marked.children_ |= record.auxiliary_group_;
+              if (group_counts.empty())
+                group_counts.resize(RecoveryGroupWindow::kBuckets);
+              ++group_counts[RecoveryGroupWindow::Bucket(digest)];
+            }
+            if (!replay || !window.Contains(digest)) {
+              record_offset += record.total_disk_bytes_;
+              ++records;
+              continue;
+            }
+          }
         }
         const std::byte* payload =
             recovery.data_ + record_offset + record.header_bytes_;
@@ -940,16 +973,10 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           ++records;
           continue;
         }
-        IndirectKeyHandle indirect_key;
-        if (record.key_indirect_) [[unlikely]] {
-          auto handle = co_await FindIndirectKey(record.key_id_);
-          if (!handle.ok()) co_return handle.status();
-          indirect_key = *handle;
-          if (indirect_key->location_.logical_size_ != record.key_bytes_)
-            co_return absl::DataLossError("indirect key length mismatch");
+        if (indirect_key) [[unlikely]] {
           auto retain = [this, block_owner, block_id,
                          epoch = block.allocation_epoch_, record_offset,
-                         ref = *handle] {
+                         ref = indirect_key] {
             auto& physical = *stores_[block_owner];
             physical.indirect_key_references_[{block_id, epoch}].emplace(
                 record_offset,
@@ -974,8 +1001,6 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           co_return absl::Status(absl::StatusCode::kInternal,
                                  "invalid or corrupt committed record header");
         }
-        const Digest digest =
-            indirect_key ? indirect_key->digest_ : ComputeDigest(key);
         if (record.replication_epoch_ !=
             epoch_values_[kLogicalDatabaseCount + partition_id]) {
           record_offset += record.total_disk_bytes_;
@@ -1172,12 +1197,16 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
             absl::StatusCode::kInternal,
             "block committed boundary does not match records");
       }
-      if (!decisions_only && !groups_only)
+      if (!decisions_only && !replay)
         ReportRecoveryProgress(records, /*allocated=*/true);
     }
     if (!scanned_block) break;
   }
-  if (groups_only && next_group_block != group_blocks.size())
+  for (std::size_t i = 0; i < group_counts.size(); ++i)
+    if (group_counts[i] != 0)
+      recovery_group_counts_[i].fetch_add(group_counts[i],
+                                          std::memory_order_relaxed);
+  if (replay && next_group_block != group_blocks.size())
     co_return absl::DataLossError("incomplete grouped recovery scan");
   // Do not let the caller make any cleared slot reusable unless every write
   // is durable. A failed sync aborts recovery before allocator publication;
@@ -1518,7 +1547,8 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         }
         AddFullSyncCoverageEntry(partition, recovered.db_id_, key_bytes);
       }
-      if (recovered.grouped_root_ != nullptr) {
+      if (recovered.grouped_root_ != nullptr &&
+          !recovered.checkpoint_snapshot_) {
         store.recovery_grouped_roots_.insert_or_assign(
             winner_entry, RecoveryGroupRoot{.root_ = *recovered.grouped_root_,
                                             .db_id_ = recovered.db_id_,

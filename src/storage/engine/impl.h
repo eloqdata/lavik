@@ -618,14 +618,30 @@ struct RecoveryGroupRoot {
 // A graph's directory tokens index these borrowed winners until publication.
 using RecoveryAuxiliaryRecords = RecoveryVector<RecoveryAuxiliaryRecord*>;
 
-enum class RecoveryPass { kPrerequisites, kRoots, kGroups };
+enum class RecoveryPass { kPrerequisites, kRoots, kGroupRoots, kGroups };
+
+// Separate keys in a hot Redis slot by their full digest. Even obsolete
+// revisions and UUID aliases of one key must fall into the same window.
+struct RecoveryGroupWindow {
+  static constexpr unsigned kBuckets = 4096;
+  static unsigned Bucket(Digest digest) { return digest.value_ % kBuckets; }
+  unsigned begin_ = 0;
+  unsigned end_ = 0;
+  bool Contains(Digest digest) const {
+    const unsigned bucket = Bucket(digest);
+    return bucket >= begin_ && bucket < end_;
+  }
+};
 
 // Scanners visit the same per-device stripes before any allocator is live.
-// Remember just the blocks with grouped children, never one offset per version.
+// Remember only which grouped passes need a block, never one offset per
+// version.
 struct RecoveryGroupBlock {
   std::uint64_t block_id_;
   std::uint64_t allocation_epoch_;
   std::uint32_t committed_bytes_;
+  bool roots_ = false;
+  bool children_ = false;
 };
 
 // Non-owning counterpart used while a validated checkpoint buffer remains
@@ -4365,7 +4381,8 @@ class StorageEngine::Impl {
       WorkerStore& store, std::vector<RecoveryBatch>* batches,
       std::vector<std::uint64_t>* zero_blocks, RecoveryPass pass,
       RecoveryVector<RecoveryGroupBlock>& group_blocks,
-      RecoveryDecisions* prerequisite_decisions = nullptr);
+      RecoveryDecisions* prerequisite_decisions = nullptr,
+      RecoveryGroupWindow window = {});
   Task<absl::Status> ApplyRecoveryBatches(WorkerStore& store,
                                           std::vector<RecoveryBatch>* batches);
   Task<absl::Status> ApplyRecoveryLiveReferenceBatches(
@@ -5503,6 +5520,11 @@ class StorageEngine::Impl {
   std::unique_ptr<CoroutineBarrier> indirect_key_recovery_barrier_;
   std::unique_ptr<CoroutineBarrier> indirect_key_identity_barrier_;
   std::unique_ptr<CoroutineBarrier> recovery_barrier_;
+  // First-pass counts become immutable at recovery_barrier_. A window
+  // finishes on every worker before the next can deliver more candidates.
+  std::unique_ptr<std::atomic<std::uint64_t>[]> recovery_group_counts_;
+  std::atomic<std::uint64_t> recovery_group_arrivals_{0};
+  std::atomic<bool> recovery_group_failed_{false};
   std::unique_ptr<CoroutineBarrier> recovery_groups_barrier_;
   std::unique_ptr<CoroutineBarrier> recovery_accounting_barrier_;
   std::unique_ptr<CoroutineBarrier> free_list_barrier_;

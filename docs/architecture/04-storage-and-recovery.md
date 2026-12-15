@@ -539,20 +539,22 @@ Recovery proceeds as follows:
    alongside indirect keys and extent block ownership. After all scanners finish,
    worker 0 combines their decisions into an immutable index shared by the
    root and child scans. Only explicit commit records establish membership.
-   The root scan merges committed tagged records in the same bounded batches
-   as ordinary keys. Each scanner marks blocks containing grouped children.
-   Each physical UUID dependency is registered once, in the pass that
-   consumes its record.
+   The ordinary scan merges committed records, marks blocks with grouped
+   roots or children, and counts grouped records by key digest. Workers
+   use the combined counts to select the same digest ranges. Each range
+   merges its grouped roots with already installed ordinary winners before
+   admitting children. Each physical UUID dependency is registered once,
+   in the pass that consumes its record.
 5. Each key owner chooses the highest mutation sequence. For grouped roots
    with the same sequence, the higher local revision wins. To break a tie
    between physical copies, the scanner reads the current winner's LSN
    into a fixed maintenance buffer on demand. The key owner repeats the
    lookup because another batch may have replaced the winner during I/O.
    Recovery also rebuilds whether the winner shields an older, potentially
-   live value. Once all roots are final, scanners reread only the marked
-   blocks. Key owners keep one eligible version per group identity across
-   batches. A barrier drains those deliveries before recovery releases
-   the decision index and UUID aliases. During
+   live value. Within each range, scanners revisit only marked blocks.
+   Key owners keep one eligible version per group identity across batches
+   and publish complete directories before moving to the next range. All
+   ranges share the decision index, UUID aliases and expiration cut. During
    [graph reconstruction](09-grouped-collections.md#recovery-reclamation-and-snapshots),
    workers apply the expired-root exception. Only after a complete graph is
    validated and published do workers route its reachable children and their

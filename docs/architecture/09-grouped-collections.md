@@ -755,11 +755,13 @@ restricts writes to changed pages and structural neighbours.
 
 ## Recovery, reclamation and snapshots
 
-Cold recovery selects roots before routing auxiliary records. Each scanner
-retains one descriptor per block containing children, including blocks with
-only obsolete revisions, until it finishes rereading those blocks. The key
-owner retains at most one candidate per distinct group of a winning root,
-regardless of how many revisions of that group are on disk.
+Cold recovery reconstructs grouped objects in ranges of the full key digest.
+A shared histogram sizes ranges by physical record count. A digest bucket
+stays together even when its history or a single graph exceeds the target.
+Scanners mark blocks containing grouped roots or children and revisit them
+for each range. Workers finish root selection before routing children, then
+finish graph publication before the next range. The key owner keeps at most
+one candidate per distinct group of a winning root in the current range.
 
 Children match roots by database and either inline key bytes or a verified
 long-key UUID identity. Both the outer transaction and any
@@ -768,7 +770,7 @@ the highest revision allowed by the root wins for each complete prefix or
 ordered page ID. A Sorted Set's member index has its own revision ceiling,
 which can lag its ordered pages. Physical LSN only breaks relocation ties.
 
-After all scanners finish, recovery reads the original long key for each
+After each range drains, recovery reads the original long key for each
 winning grouped root. It rebuilds the graph, including retained parent
 markers, and checks routing coverage and aggregate counts. Under the
 [full-device expiration policy](04-storage-and-recovery.md#expiry-and-tombstones),
