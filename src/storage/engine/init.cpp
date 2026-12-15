@@ -2116,69 +2116,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       }
     }
   }
-  // Auxiliary records and their extents are independent physical owners.
-  // Only complete graph reconstruction marks a candidate reachable; neither
-  // an uncommitted prepare nor a superseded incarnation contributes bytes.
-  // Flush per extent as well as per group, keeping a single oversized Hash
-  // from defeating the worker's bounded recovery-batch memory target.
-  for (const RecoveryLiveGroup& recovered : store.recovery_live_groups_) {
-    const RecordLocation& location = recovered.location_;
-    if (location.block_owner() >= worker_count_) {
-      status =
-          absl::DataLossError("recovered Hash group has no physical owner");
-      Fail(status);
-      co_return status;
-    }
-    live_by_owner[location.block_owner()].push_back(RecoveryLiveReference{
-        .block_id_ = location.block_id(),
-        .allocation_epoch_ = location.allocation_epoch(),
-        .txid_ = recovered.txid_,
-        .batch_txid_ = recovered.batch_txid_,
-        .bytes_ = location.total_disk_bytes(),
-    });
-    buffered_bytes += sizeof(RecoveryLiveReference);
-    const ExtentManifest& extents = recovered.extents_;
-    if (extents != nullptr) {
-      for (std::size_t index = 0; index < extents->size(); ++index) {
-        const ExtentRef& extent = extents->at(index);
-        const std::uint16_t owner = BlockOwner(extent.block_id_);
-        if (owner >= worker_count_) {
-          status = absl::DataLossError("Hash group has an unscanned extent");
-          Fail(status);
-          co_return status;
-        }
-        live_by_owner[owner].push_back(RecoveryLiveReference{
-            .block_id_ = extent.block_id_,
-            .allocation_epoch_ = extent.allocation_epoch_,
-            .bytes_ = extent.payload_bytes_,
-            .extent_ = true,
-            .extent_payload_bytes_ = extent.payload_bytes_,
-            .extent_index_ = static_cast<std::uint32_t>(index),
-            .extent_payload_checksum_ = extent.payload_checksum_,
-        });
-        buffered_bytes += sizeof(RecoveryLiveReference);
-        if (buffered_bytes >= batch_target_bytes) {
-          status =
-              co_await ApplyRecoveryLiveReferenceBatches(store, &live_by_owner);
-          if (!status.ok()) {
-            Fail(status);
-            co_return status;
-          }
-          buffered_bytes = 0;
-        }
-      }
-    }
-    if (buffered_bytes >= batch_target_bytes) {
-      status =
-          co_await ApplyRecoveryLiveReferenceBatches(store, &live_by_owner);
-      if (!status.ok()) {
-        Fail(status);
-        co_return status;
-      }
-      buffered_bytes = 0;
-    }
-  }
-  RecoveryLiveGroups{}.swap(store.recovery_live_groups_);
   status = co_await ApplyRecoveryLiveReferenceBatches(store, &live_by_owner);
   if (!status.ok()) {
     Fail(status);

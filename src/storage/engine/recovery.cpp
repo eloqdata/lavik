@@ -1586,6 +1586,14 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     WorkerStore& store, std::optional<std::uint64_t> expiration_now_ms,
     std::vector<RecoveryExpiredTombstone>& expired_tombstones) {
   auto& roots = store.recovery_grouped_roots_;
+  // All physical blocks are published before graph reconstruction. Send
+  // references as each complete graph becomes visible, while its winners
+  // still own both transaction IDs. A small batch amortizes worker hops
+  // without competing with the directories being built on this owner.
+  const auto target = std::min<std::size_t>(
+      64 * 1024, RecoveryWorkerBatchTargetBytes(worker_count_));
+  std::vector<std::vector<RecoveryLiveReference>> live(worker_count_);
+  std::size_t buffered = 0;
   std::size_t released_since_collect = 0;
   for (auto it = roots.begin(); it != roots.end();) {
     // Detach this root's scratch before any failure path can erase the
@@ -1608,15 +1616,52 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       }
       co_return absl::OkStatus();
     };
-    auto retain_selected = [&] {
-      for (auto* physical : records) {
+    auto account_selected = [&]() -> Task<absl::Status> {
+      for (const auto* physical : records) {
         if (!physical->grouped_reachable_) continue;
-        store.recovery_live_groups_.push_back(RecoveryLiveGroup{
-            .location_ = physical->location_,
-            .extents_ = std::move(physical->extents_),
+        const auto& location = physical->location_;
+        if (location.block_owner() >= worker_count_)
+          co_return absl::DataLossError(
+              "recovered group has no physical owner");
+        live[location.block_owner()].push_back({
+            .block_id_ = location.block_id(),
+            .allocation_epoch_ = location.allocation_epoch(),
             .txid_ = physical->txid_,
             .batch_txid_ = physical->batch_txid_,
+            .bytes_ = location.total_disk_bytes(),
         });
+        buffered += sizeof(RecoveryLiveReference);
+        const auto& extents = physical->extents_;
+        if (extents) {
+          for (std::size_t i = 0; i < extents->size(); ++i) {
+            const auto& extent = extents->at(i);
+            const auto owner = BlockOwner(extent.block_id_);
+            if (owner >= worker_count_)
+              co_return absl::DataLossError("group has an unscanned extent");
+            live[owner].push_back({
+                .block_id_ = extent.block_id_,
+                .allocation_epoch_ = extent.allocation_epoch_,
+                .bytes_ = extent.payload_bytes_,
+                .extent_ = true,
+                .extent_payload_bytes_ = extent.payload_bytes_,
+                .extent_index_ = static_cast<std::uint32_t>(i),
+                .extent_payload_checksum_ = extent.payload_checksum_,
+            });
+            buffered += sizeof(RecoveryLiveReference);
+            if (buffered >= target) {
+              auto applied =
+                  co_await ApplyRecoveryLiveReferenceBatches(store, &live);
+              if (!applied.ok()) co_return applied;
+              buffered = 0;
+            }
+          }
+        }
+        if (buffered >= target) {
+          auto applied =
+              co_await ApplyRecoveryLiveReferenceBatches(store, &live);
+          if (!applied.ok()) co_return applied;
+          buffered = 0;
+        }
       }
       released_since_collect += records.size();
       if (released_since_collect >= 250'000) {
@@ -1624,6 +1669,7 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
         mi_collect(true);
         released_since_collect = 0;
       }
+      co_return absl::OkStatus();
     };
     const RecordLocation location = MaterializeIndexLocation(*entry);
     std::string original;
@@ -1683,7 +1729,8 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       auto published = partition.grouped_objects_[root_db].Publish(
           key, nullptr, std::move(*object));
       if (!published.ok()) co_return published;
-      retain_selected();
+      auto accounted = co_await account_selected();
+      if (!accounted.ok()) co_return accounted;
       continue;
     }
     RecoveryVector<RecoveredGroupedRecord> candidates;
@@ -1735,11 +1782,12 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     auto published = partition.grouped_objects_[root_db].Publish(
         key, nullptr, std::move(*object));
     if (!published.ok()) co_return published;
-    retain_selected();
+    auto accounted = co_await account_selected();
+    if (!accounted.ok()) co_return accounted;
   }
   roots.rehash(0);
   mi_collect(true);
-  co_return absl::OkStatus();
+  co_return co_await ApplyRecoveryLiveReferenceBatches(store, &live);
 }
 
 Task<absl::StatusOr<GroupedObject::Handle>>
