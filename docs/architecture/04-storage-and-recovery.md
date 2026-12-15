@@ -390,7 +390,8 @@ registry keeps its digest, length and storage location. Once all physical
 owners are known, recovery verifies that copies of a UUID have identical
 bytes. For distinct UUIDs with matching digests and lengths, it compares
 originals one pair at a time. Only byte-equal keys share a recovery identity.
-The user-record scan merges versions by this identity while each physical
+Only digests with multiple distinct originals need a UUID per index winner.
+The root and child scans use this same classification while each physical
 record pins its own UUID. Each nonempty KeyRecord block holds a recovery
 pin until all workers finish live-byte accounting. This prevents read
 completions from triggering premature defrag. The subsequent block sweep
