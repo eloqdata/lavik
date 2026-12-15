@@ -21,6 +21,7 @@
 
 #include "impl.h"
 #include "lavik/storage/detail/stream_records.h"
+#include "recovery_budget.h"
 
 namespace lavik::storage {
 
@@ -267,27 +268,6 @@ void StorageEngine::Impl::ReportRecoveryProgress(std::uint64_t records,
       scanned_records, block_rate, record_rate / 1000000.0, eta_seconds);
 }
 
-namespace {
-
-// One scanner owns the allocations for every destination until the batches
-// drain. Spend at most a tenth of the remaining share on routing so lazy
-// database indexes and winner maps can grow while the batch is still live.
-// Recompute after each drain. Cross-worker deliveries can change the balance
-// in between, so index admission and batch-end checks remain authoritative.
-std::size_t ScanBatchTarget(unsigned workers, unsigned worker_id) {
-  const auto ceiling = RecoveryWorkerBatchTargetBytes(workers);
-  const auto stats = GetWorkerMemoryStats(worker_id);
-  if (stats.retained_limit_bytes_ == 0) return ceiling;
-  auto available = stats.retained_limit_bytes_;
-  for (const auto used : {stats.retained_bytes_, stats.admission_pending_bytes_,
-                          stats.fullsync_reserved_bytes_}) {
-    available -= std::min(available, used);
-  }
-  return std::min<std::uint64_t>(ceiling, available / 10);
-}
-
-}  // namespace
-
 // One scanner lends its window to one synchronous owner merge at a time.
 // A miss returns only the disk address. Index entries can move or be replaced
 // by another scanner while I/O is in flight, so retry the same record from
@@ -510,7 +490,9 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
   auto try_append = [&]<typename T>(RecoveryVector<T>& items, T& item,
                                     std::size_t payload_bytes = 0) {
     if (buffered_bytes == 0) {
-      batch_target_bytes = ScanBatchTarget(worker_count_, store.worker_->id());
+      // Other scanners can grow this worker's index between batches.
+      batch_target_bytes = RecoveryRoutingTargetBytes(
+          worker_count_, GetWorkerMemoryStats(store.worker_->id()));
     }
     const bool grow = items.size() == items.capacity();
     const auto next = std::max<std::size_t>(1, items.capacity() * 2);

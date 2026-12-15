@@ -562,8 +562,9 @@ Recovery proceeds as follows:
    and command-batch IDs accompany its live bytes.
 6. A cross-worker accounting pass walks each in-memory winner index once and
    charges every surviving root and referenced extent exactly once to its
-   physical block owner. A resumable stable cursor pauses at the worker's
-   share of the 64 MiB target, applies the per-owner batches, and continues
+   physical block owner. After installing the winners, each worker limits
+   its share of the 64 MiB routing target to a tenth of its remaining memory
+   budget. A stable cursor pauses to apply the per-owner batches and resumes
    at the next entry. For transaction-tagged roots only, the key owner groups
    each batch by physical block and rereads the winning headers into a fixed
    maintenance buffer. The physical owner uses the recovered transaction IDs

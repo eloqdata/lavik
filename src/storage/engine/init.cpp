@@ -26,6 +26,7 @@
 #include "device_affinity.h"
 #include "flush_policy.h"
 #include "impl.h"
+#include "recovery_budget.h"
 
 namespace lavik::storage {
 namespace {
@@ -2020,8 +2021,10 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
         std::memory_order_relaxed);
   }
 
-  const std::size_t batch_target_bytes =
-      RecoveryWorkerBatchTargetBytes(worker_count_);
+  // All winners are installed now. Size the accounting pass against the
+  // remaining share, counting the references sent to all physical owners.
+  const std::size_t batch_target_bytes = RecoveryRoutingTargetBytes(
+      worker_count_, GetWorkerMemoryStats(worker.id()));
   std::vector<std::vector<RecoveryLiveReference>> live_by_owner(worker_count_);
   std::size_t buffered_bytes = 0;
   // The registry is immutable between the recovery and accounting barriers;
