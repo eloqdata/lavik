@@ -37,6 +37,8 @@
 #include <utility>
 
 #include "../redis/data_worker_startup.h"
+#include "absl/cleanup/cleanup.h"
+#include "async_test_hooks.h"
 #include "bycorf/io/backend_options.h"
 #include "bycorf/net/server.h"
 #include "dispatch.h"
@@ -66,12 +68,55 @@ bool WorkersExited(const bycorf::Server& server) {
   return poll(&fd, 1, 0) > 0;
 }
 
+// One request at a time owns a slot. The caller, queued notification and
+// suspended frame can each hold a producer. Only dropping the last producer
+// without a result cancels an accepted command.
+struct RequestSlot {
+  CommandArgsStorage input;
+  std::atomic<unsigned> producers{0};
+};
+
+// Copies use the slot's preallocated bookkeeping. The shared_ptr pins
+// the existing caller or queue through publication and any late wake.
+template <class Slot>
+struct Delivery {
+  explicit Delivery(std::shared_ptr<Slot> target) : slot(std::move(target)) {
+    slot->producers.store(1, std::memory_order_relaxed);
+  }
+  Delivery(const Delivery& other) : slot(other.slot) {
+    slot->producers.fetch_add(1, std::memory_order_relaxed);
+  }
+  Delivery(Delivery&&) noexcept = default;
+  ~Delivery() {
+    if (slot && slot->producers.fetch_sub(1, std::memory_order_acq_rel) == 1)
+      slot->Cancel();
+  }
+  void Finish(absl::Status status) noexcept {
+    // Consume this producer without decrementing the count. Post may
+    // still drop its local copy, but it holds the gate until it does so.
+    // No producer can outlive reuse of this slot.
+    auto target = std::move(slot);
+    target->Publish(std::move(status));
+  }
+  std::shared_ptr<Slot> slot;
+};
+
+template <class Slot>
+struct Dispatch {
+  Delivery<Slot> done;
+  std::uint8_t db_id;
+  DBReply& out;
+  void operator()() noexcept;
+};
+
 // Each registered caller admits only one command at a time under its gate.
 // Keep the wait word alive through the wake syscall, even if the caller has
 // already observed the result and exited. A late wake is harmless because
 // the waiter always rechecks the word.
-class ReplySlot {
+class ReplySlot : public RequestSlot {
  public:
+  bycorf::ForeignExecutor::NotificationSlot<Dispatch<ReplySlot>> notification;
+
   void Publish(absl::Status status) noexcept {
     result = std::move(status);
     Signal(kComplete);
@@ -116,31 +161,22 @@ class ReplySlot {
   absl::Status result;
 };
 
-// If a queued callback or detached frame is discarded during shutdown,
-// the last producer releases the waiter just like a broken promise.
-struct Delivery {
-  explicit Delivery(std::shared_ptr<ReplySlot> target)
-      : slot(std::move(target)) {}
-  ~Delivery() {
-    if (slot) slot->Cancel();
-  }
-  void Finish(absl::Status status) noexcept {
-    auto target = std::move(slot);
-    target->Publish(std::move(status));
-  }
-  std::shared_ptr<ReplySlot> slot;
-};
-
-Task<absl::Status> RunCommand(CommandArgsHandle args, std::uint8_t db_id,
-                              DBReply& out, std::shared_ptr<Delivery> done) {
-  // The command outcome belongs to the application. The detached task
-  // completes successfully once it has delivered that outcome.
+template <class Slot>
+Task<absl::Status> RunCommand(std::uint8_t db_id, DBReply& out,
+                              Delivery<Slot> done) {
+  // The caller may reuse the slot as soon as we publish. Release the
+  // command's borrowed input and any dispatch state before that point.
+  std::optional<absl::Status> outcome;
+  absl::Cleanup publish = [&] {
+    if (outcome) done.Finish(std::move(*outcome));
+  };
   auto finish = [&](absl::Status result) {
-    done->Finish(std::move(result));
+    outcome.emplace(std::move(result));
     return absl::OkStatus();
   };
   try {
-    auto request = BuildCommandRequest(RespCommand{std::move(args)}, db_id);
+    auto request = BuildCommandRequest(
+        RespCommand{CommandArgsHandle::TryBorrow(done.slot->input)}, db_id);
     if (!request.ok()) co_return finish(request.status());
     if (!request->spec_ ||
         (request->spec_->flags_ & (kCmdMayBlock | kCmdRequiresServer)))
@@ -149,6 +185,8 @@ Task<absl::Status> RunCommand(CommandArgsHandle args, std::uint8_t db_id,
     LAVIK_FAULT_INJECT(if (LAVIK_FAULT_MATCHES(
                                "LAVIK_EMBEDDED_DROP_REPLY",
                                request->args_[0])) co_return absl::OkStatus(););
+    LAVIK_FAULT_INJECT(if (embedded::drain_test && request->args_[0] == "GET")
+                           embedded::drain_test->resume.acquire(););
     EmbeddedCommandContext connection(db_id, out);
     auto reply = co_await DispatchCommand(connection, *request);
     LAVIK_FAULT_INJECT(
@@ -209,43 +247,42 @@ T Await(const bycorf::Server& server, std::future<T>& result) {
   }
 }
 
-template <class Fn>
-absl::Status Submit(bycorf::ForeignExecutor executor,
-                    const std::shared_ptr<ReplySlot>& slot, Fn fn) {
-  auto done = std::make_shared<Delivery>(slot);
-  auto dispatch = [done, fn = std::move(fn)]() mutable noexcept {
-    try {
-      bycorf::ThisWorker().self_->Spawn(fn(done));
-    } catch (const std::bad_alloc&) {
-      // Spawn can fail after taking ownership of the frame.
-      done->Finish(absl::Status(absl::StatusCode::kResourceExhausted, ""));
-    }
-  };
+template <class Slot>
+void Dispatch<Slot>::operator()() noexcept {
+  bycorf::ThisWorker().self_->Spawn(RunCommand(db_id, out, std::move(done)));
+}
+
+template <class Slot, class Arg>
+absl::Status Post(bycorf::ForeignExecutor executor, std::shared_ptr<Slot> slot,
+                  std::span<const Arg> args, std::uint8_t db_id, DBReply& out) {
+  slot->input.assign(args.begin(), args.end());
+  Delivery<Slot> done(std::move(slot));
+  auto& notification = done.slot->notification;
+  Dispatch<Slot> dispatch{done, db_id, out};
 #if LAVIK_FAULTS_ENABLED
   // Force the real dispatch into a fresh batch, then exit this single-worker
   // loop before the next poll can consume it.
   const bool accepted =
       LAVIK_FAULT_MATCHES("LAVIK_EMBEDDED_EXIT_WITH_PENDING", "1")
-          ? executor.Notify(
-                [executor, dispatch = std::move(dispatch)]() mutable noexcept {
-                  auto& worker = *bycorf::ThisWorker().self_;
-                  (void)executor.Notify(std::move(dispatch));
-                  worker.RequestStop();
-                  (void)worker.NotifyWake();
-                })
-          : executor.Notify(std::move(dispatch));
+          ? executor.Notify([executor, &notification,
+                             dispatch =
+                                 std::move(dispatch)]() mutable noexcept {
+              auto& worker = *bycorf::ThisWorker().self_;
+              (void)executor.NotifyInPlace(notification, std::move(dispatch));
+              worker.RequestStop();
+              (void)worker.NotifyWake();
+            })
+          : executor.NotifyInPlace(notification, std::move(dispatch));
 #else
-  const bool accepted = executor.Notify(std::move(dispatch));
+  const bool accepted =
+      executor.NotifyInPlace(notification, std::move(dispatch));
 #endif
   if (!accepted) {
     // No waiter will consume a cancellation for rejected work.
-    done->slot.reset();
+    done.slot.reset();
     return absl::UnavailableError("data worker rejected submission");
   }
-  // Only producers may retain Delivery while the caller waits. Dropping the
-  // last producer without Finish must wake this thread.
-  done.reset();
-  return slot->Wait();
+  return absl::OkStatus();
 }
 
 class EmbeddedService final : public bycorf::Service {
@@ -345,7 +382,147 @@ struct Host {
   std::optional<EmbeddedService> service;
   bool bound = false;
 };
+
+template <class Arg, class Slot>
+absl::Status PostCommand(Host& active, std::span<const Arg> args, int db_id,
+                         DBReply& out, std::shared_ptr<Slot> slot) {
+  if (active.storage.RuntimeFailureLatched()) [[unlikely]]
+    return absl::UnavailableError("storage failed");
+  auto& service = *active.service;
+  // Start near the first declared key. The shared dispatcher resolves the
+  // full key set and coordinates commands that span several workers.
+  const auto* spec = args.empty() ? nullptr : FindCommand(args.front());
+  const auto owner = spec && spec->first_key_ && spec->first_key_ < args.size()
+                         ? active.storage.OwnerForKey(args[spec->first_key_])
+                         : 0;
+  return Post(service.executors[owner], std::move(slot), args,
+              static_cast<std::uint8_t>(db_id), out);
+}
 }  // namespace
+
+// The consumer owns the free list and the detached FIFO. A producer borrows
+// one reserved slot until publication. Its aliasing shared_ptr keeps the
+// queue alive through a late notify, even if the consumer already exited.
+struct AsyncContext::Impl {
+  struct alignas(64) Slot : RequestSlot {
+    Impl* owner;
+    Slot* next;
+    Completion value;
+    bycorf::ForeignExecutor::NotificationSlot<Dispatch<Slot>> notification;
+
+    void Publish(absl::Status status) noexcept {
+      value.status = std::move(status);
+      owner->Push(this);
+    }
+    void Cancel() noexcept {
+      Publish(absl::Status(absl::StatusCode::kUnavailable, ""));
+    }
+  };
+
+  Impl(Host* host, std::atomic<bool>* closing, std::size_t depth)
+      : host(host), closing(closing), slots(depth) {
+    for (auto& slot : slots) {
+      slot.owner = this;
+      slot.next = free;
+      free = &slot;
+    }
+  }
+
+  void Push(Slot* slot) noexcept {
+    auto* old = inbox.load(std::memory_order_relaxed);
+    do {
+      slot->next = old == &sleeping ? nullptr : old;
+    } while (!inbox.compare_exchange_weak(old, slot, std::memory_order_release,
+                                          std::memory_order_relaxed));
+    // A reader and a concurrent drain can share the sleeping marker.
+    if (old == &sleeping) inbox.notify_all();
+  }
+
+  // Called under gate. Joining an existing wait must leave its marker
+  // intact so the next publication wakes all interested threads.
+  bool ArmWait() {
+    Slot* empty = nullptr;
+    return inbox.compare_exchange_strong(empty, &sleeping) ||
+           empty == &sleeping;
+  }
+
+  void Collect() {
+    auto* head = inbox.load(std::memory_order_relaxed);
+    if (!head || head == &sleeping) return;
+    auto* list = inbox.exchange(nullptr, std::memory_order_acquire);
+    auto* last = list;
+    Slot* first = nullptr;
+    while (list) {
+      auto* node = list;
+      list = node->next;
+      node->next = first;
+      first = node;
+      --pending;
+    }
+    if (tail)
+      tail->next = first;
+    else
+      ready = first;
+    tail = last;
+  }
+
+  std::size_t Read(std::span<Completion> out, bool wait) {
+    if (out.empty()) return 0;
+    // Poll never waits for a concurrent drain to finish collecting.
+    std::unique_lock lock(gate, std::defer_lock);
+    if (wait) {
+      lock.lock();
+    } else if (!lock.try_lock()) {
+      return 0;
+    }
+    if (pending && (!ready || !wait)) {
+      if (wait && ArmWait()) inbox.wait(&sleeping);
+      Collect();
+    }
+    std::size_t n = 0;
+    while (ready && n < out.size()) {
+      auto* slot = ready;
+      ready = slot->next;
+      std::swap(out[n++], slot->value);
+      slot->next = free;
+      free = slot;
+    }
+    if (!ready) tail = nullptr;
+    return n;
+  }
+
+  void Drain() {
+    std::unique_lock lock(gate);
+    host = nullptr;
+    closing = nullptr;
+    while (pending) {
+      if (ArmWait()) {
+        LAVIK_FAULT_INJECT(if (embedded::drain_test && ready)
+                               embedded::drain_test->parked.release(););
+        // The reader may take ready results or collect the last batch
+        // while we sleep. Recheck pending under the gate after each wake.
+        lock.unlock();
+        inbox.wait(&sleeping);
+        lock.lock();
+      } else {
+        Collect();
+      }
+    }
+  }
+
+  alignas(64) std::atomic<Slot*> inbox{nullptr};
+  Slot sleeping{};
+  // Only the application thread and DB::Close take this gate. Workers
+  // publish without it, so Close can drain without application polling.
+  std::mutex gate;
+  Host* host;
+  std::atomic<bool>* closing;
+  std::vector<Slot> slots;
+  Slot* free = nullptr;
+  Slot* ready = nullptr;
+  Slot* tail = nullptr;
+  std::size_t pending = 0;
+};
 
 struct DB::Impl {
   // Only the owning application thread and Close touch this mutex. Keep
@@ -362,6 +539,7 @@ struct DB::Impl {
   std::atomic<bool> closing{false};
   std::mutex lifecycle;
   std::vector<std::weak_ptr<Caller>> callers;
+  std::vector<std::weak_ptr<AsyncContext::Impl>> contexts;
 
   Caller* CurrentCaller() {
     struct Registration {
@@ -385,6 +563,60 @@ struct DB::Impl {
   std::unique_ptr<Host> host;
   absl::Status closed_status;
 };
+
+AsyncContext::AsyncContext(std::shared_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
+AsyncContext::~AsyncContext() { impl_->Drain(); }
+
+absl::StatusOr<std::unique_ptr<AsyncContext>> DB::CreateAsyncContext(
+    AsyncOptions options) {
+  if (bycorf::ThisWorker().self_)
+    return absl::FailedPreconditionError("requires an application thread");
+  if (!options.queue_depth)
+    return absl::InvalidArgumentError("queue depth must be positive");
+  std::lock_guard lock(impl_->lifecycle);
+  if (impl_->closing.load())
+    return absl::FailedPreconditionError("database closed");
+  auto state = std::make_shared<AsyncContext::Impl>(
+      impl_->host.get(), &impl_->closing, options.queue_depth);
+  std::erase_if(impl_->contexts, [](const auto& c) { return c.expired(); });
+  impl_->contexts.emplace_back(state);
+  return std::unique_ptr<AsyncContext>(new AsyncContext(std::move(state)));
+}
+
+absl::Status AsyncContext::Submit(std::span<const std::string_view> args,
+                                  std::uint64_t user_data, int db_id) {
+  if (bycorf::ThisWorker().self_)
+    return absl::FailedPreconditionError("requires an application thread");
+  auto& ctx = *impl_;
+  std::lock_guard lock(ctx.gate);
+  if (!ctx.host || ctx.closing->load())
+    return absl::FailedPreconditionError("database closed");
+  if (db_id < 0 || db_id >= storage::kLogicalDatabaseCount)
+    return absl::InvalidArgumentError("DB index is out of range");
+  auto* slot = ctx.free;
+  if (!slot) return absl::ResourceExhaustedError("completion queue full");
+  // The worker can publish before Post returns, overwriting slot->next.
+  // Save the successor first. Rejection never transfers slot ownership.
+  auto* next = slot->next;
+  slot->value.user_data = user_data;
+  auto status = PostCommand(*ctx.host, args, db_id, slot->value.reply,
+                            std::shared_ptr<Impl::Slot>(impl_, slot));
+  if (status.ok()) {
+    ctx.free = next;
+    ++ctx.pending;
+  }
+  return status;
+}
+
+std::size_t AsyncContext::Poll(std::span<Completion> out) {
+  return impl_->Read(out, false);
+}
+
+std::size_t AsyncContext::Wait(std::span<Completion> out) {
+  return impl_->Read(out, true);
+}
 
 DB::DB() : impl_(std::make_unique<Impl>()) {}
 DB::~DB() { (void)Close(); }
@@ -421,22 +653,9 @@ absl::Status DB::Impl::Execute(std::span<const Arg> args, int db_id,
     return absl::FailedPreconditionError("database closed");
   if (db_id < 0 || db_id >= storage::kLogicalDatabaseCount) [[unlikely]]
     return absl::InvalidArgumentError("DB index is out of range");
-  auto& active = *host;
-  if (active.storage.RuntimeFailureLatched()) [[unlikely]]
-    return absl::UnavailableError("storage failed");
-  auto& service = *active.service;
-  // Start near the first declared key. The shared dispatcher resolves the
-  // full key set and coordinates commands that span several workers.
-  const auto* spec = args.empty() ? nullptr : FindCommand(args.front());
-  const auto owner = spec && spec->first_key_ && spec->first_key_ < args.size()
-                         ? active.storage.OwnerForKey(args[spec->first_key_])
-                         : 0;
-  return Submit(service.executors[owner], caller->slot,
-                [args = CommandArgsHandle(args.begin(), args.end()), &out,
-                 db_id = static_cast<std::uint8_t>(db_id)](auto done) mutable {
-                  return RunCommand(std::move(args), db_id, out,
-                                    std::move(done));
-                });
+  auto status = PostCommand(*host, args, db_id, out, caller->slot);
+  if (!status.ok()) return status;
+  return caller->slot->Wait();
 }
 
 absl::StatusOr<DBReply> DB::Execute(std::vector<std::string> args, int db_id) {
@@ -479,6 +698,10 @@ absl::Status DB::Close() {
       }
     }
     impl_->callers.clear();
+    for (auto& weak : impl_->contexts) {
+      if (auto ctx = weak.lock()) ctx->Drain();
+    }
+    impl_->contexts.clear();
     impl_->closed_status = impl_->host->Drain();
     impl_->host.reset();
     impl_->lease.reset();

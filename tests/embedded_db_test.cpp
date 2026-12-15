@@ -19,11 +19,13 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <future>
 #include <latch>
 #include <limits>
 #include <thread>
 
+#include "../src/embedded/async_test_hooks.h"
 #include "../src/embedded/reply.h"
 #include "../src/embedded/reply_builder.h"
 #include "gtest/gtest.h"
@@ -426,7 +428,243 @@ TEST_F(EmbeddedDBTest, PerCallDatabase) {
       std::holds_alternative<std::monostate>(exec({"GET", "copied"}, 3)));
 }
 
+TEST_F(EmbeddedDBTest, AsyncReusesArgumentsAfterEarlyReturnAndLargeValues) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 1});
+  ASSERT_TRUE(ctx.ok());
+  std::array<Completion, 1> out;
+  // Force every command through the same slot, including requests that
+  // fail to build and those requiring a larger argument allocation.
+  for (std::size_t i = 0; i < 128; ++i) {
+    ASSERT_TRUE((*ctx)->Submit({}, 1).ok());
+    ASSERT_EQ((*ctx)->Wait(out), 1u);
+    EXPECT_TRUE(absl::IsInvalidArgument(out[0].status));
+    const std::string key = std::to_string(i);
+    const std::string value(i % 2 ? 4096 : 7, static_cast<char>(i));
+    ASSERT_TRUE((*ctx)->Submit({"SET", key, std::string(value)}, 2).ok());
+    ASSERT_EQ((*ctx)->Wait(out), 1u);
+    ASSERT_TRUE(out[0].status.ok());
+    ASSERT_TRUE((*ctx)->Submit({"GET", key}, 3).ok());
+    ASSERT_EQ((*ctx)->Wait(out), 1u);
+    ASSERT_TRUE(out[0].status.ok());
+    EXPECT_EQ(out[0].reply.AsString(), value);
+  }
+}
+
+TEST_F(EmbeddedDBTest, AsyncBoundedOwnedResults) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      (*db)->CreateAsyncContext({.queue_depth = 0}).status()));
+  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 1});
+  ASSERT_TRUE(ctx.ok());
+  std::array<Completion, 2> out;
+  EXPECT_EQ((*ctx)->Wait(out), 0u);
+  EXPECT_TRUE(absl::IsInvalidArgument((*ctx)->Submit({"GET", "x"}, 1, 16)));
+  std::string key("a\0b", 3);
+  std::string value("xyz\0", 4);
+  ASSERT_TRUE((*ctx)->Submit({"SET", key, value}, 17, 3).ok());
+  value.clear();
+  EXPECT_EQ((*ctx)->Wait({}), 0u);
+  EXPECT_TRUE(absl::IsResourceExhausted((*ctx)->Submit({"GET", key}, 18)));
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_EQ(out[0].user_data, 17u);
+  ASSERT_TRUE(out[0].status.ok());
+  EXPECT_EQ(out[0].reply.AsSimpleString(), "OK");
+  ASSERT_TRUE((*ctx)->Submit({"GET", key}, 19, 3).ok());
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_EQ(out[0].user_data, 19u);
+  EXPECT_EQ(out[0].reply.AsString(), std::string("xyz\0", 4));
+  ASSERT_TRUE((*ctx)->Submit({"GET", key}, 20).ok());
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_TRUE(out[0].reply.IsNull());
+  ASSERT_TRUE((*ctx)->Submit({"SELECT", "0"}, 21).ok());
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_TRUE(absl::IsUnimplemented(out[0].status));
+  ASSERT_TRUE((*ctx)->Submit({"GET"}, 22).ok());
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  ASSERT_TRUE(out[0].status.ok());
+  EXPECT_TRUE(out[0].reply.IsError());
+  EXPECT_EQ((*ctx)->Poll(out), 0u);
+}
+
+TEST_F(EmbeddedDBTest, AsyncClosePreservesUnreadCompletions) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 64});
+  ASSERT_TRUE(ctx.ok());
+  for (unsigned i = 0; i < 64; ++i)
+    ASSERT_TRUE((*ctx)->Submit({"SET", std::to_string(i), "v"}, i).ok());
+  std::array<Completion, 3> batch;
+  std::array<bool, 64> seen{};
+  auto consume = [&](std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& c = batch[i];
+      ASSERT_TRUE(c.status.ok());
+      ASSERT_LT(c.user_data, seen.size());
+      EXPECT_FALSE(seen[c.user_data]);
+      seen[c.user_data] = true;
+    }
+  };
+  consume((*ctx)->Wait(batch));
+  ASSERT_TRUE((*db)->Close().ok());
+  EXPECT_TRUE(absl::IsFailedPrecondition((*db)->CreateAsyncContext().status()));
+  db->reset();
+  EXPECT_TRUE(absl::IsFailedPrecondition((*ctx)->Submit({"GET", "k"}, 65)));
+  while (auto count = (*ctx)->Poll(batch)) consume(count);
+  for (bool found : seen) EXPECT_TRUE(found);
+  EXPECT_EQ((*ctx)->Wait(batch), 0u);
+}
+
+TEST_F(EmbeddedDBTest, AsyncDestructionDrainsAcceptedWrites) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  {
+    auto ctx = (*db)->CreateAsyncContext();
+    ASSERT_TRUE(ctx.ok());
+    for (unsigned i = 0; i < 64; ++i)
+      ASSERT_TRUE((*ctx)->Submit({"INCR", "count"}, i).ok());
+  }
+  auto result = (*db)->Execute({"GET", "count"});
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(result->AsString(), "64");
+}
+
+TEST_F(EmbeddedDBTest, AsyncSubmitAndWaitRaceClose) {
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  std::array<std::thread, 4> callers;
+  std::latch started(callers.size());
+  for (auto& thread : callers) {
+    thread = std::thread([&] {
+      auto ctx = (*db)->CreateAsyncContext({.queue_depth = 16});
+      if (!ctx.ok()) {
+        started.count_down();
+        FAIL() << ctx.status();
+      }
+      unsigned accepted = 0;
+      unsigned consumed = 0;
+      std::array<Completion, 7> batch;
+      for (;;) {
+        auto status =
+            (*ctx)->Submit({"GET", std::to_string(accepted)}, accepted);
+        if (status.ok()) {
+          if (++accepted == 16) started.count_down();
+        } else if (absl::IsResourceExhausted(status)) {
+          consumed += (*ctx)->Wait(batch);
+        } else {
+          if (accepted < 16) started.count_down();
+          EXPECT_TRUE(absl::IsFailedPrecondition(status));
+          break;
+        }
+      }
+      while (auto count = (*ctx)->Wait(batch)) consumed += count;
+      EXPECT_EQ(accepted, consumed);
+    });
+  }
+  started.wait();
+  EXPECT_TRUE((*db)->Close().ok());
+  for (auto& thread : callers) thread.join();
+}
+
 #if LAVIK_FAULTS_ENABLED
+TEST_F(EmbeddedDBTest, AsyncWaitReadsReadyResultWhileCloseDrains) {
+  using namespace std::chrono_literals;
+  embedded::DrainTest hooks;
+  struct Reset {
+    ~Reset() { embedded::drain_test = nullptr; }
+  } reset;
+  embedded::drain_test = &hooks;
+  options_.workers = 1;
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 2});
+  ASSERT_TRUE(ctx.ok());
+  ASSERT_TRUE((*ctx)->Submit({"PING"}, 1).ok());
+  ASSERT_TRUE((*ctx)->Submit({"GET", "later"}, 2).ok());
+  auto close = std::async(std::launch::async, [&] { return (*db)->Close(); });
+  if (!hooks.parked.try_acquire_for(5s)) {
+    hooks.resume.release();
+    FAIL() << "Close never parked with the first result ready";
+  }
+  std::array<Completion, 1> batch;
+  auto first =
+      std::async(std::launch::async, [&] { return (*ctx)->Wait(batch); });
+  const auto available = first.wait_for(5s);
+  EXPECT_EQ(close.wait_for(0s), std::future_status::timeout);
+  hooks.resume.release();
+  EXPECT_EQ(available, std::future_status::ready);
+  ASSERT_EQ(first.get(), 1u);
+  EXPECT_EQ(batch[0].user_data, 1u);
+  EXPECT_TRUE(batch[0].status.ok());
+  ASSERT_EQ((*ctx)->Wait(batch), 1u);
+  EXPECT_EQ(batch[0].user_data, 2u);
+  EXPECT_TRUE(batch[0].status.ok());
+  EXPECT_TRUE(close.get().ok());
+  EXPECT_EQ((*ctx)->Wait(batch), 0u);
+}
+
+TEST_F(EmbeddedDBTest, AsyncReplyFailureDoesNotRetainArguments) {
+  struct ResetFault {
+    ~ResetFault() { unsetenv("LAVIK_EMBEDDED_REPLY_OOM"); }
+  } reset;
+  ASSERT_EQ(setenv("LAVIK_EMBEDDED_REPLY_OOM", "SET", 1), 0);
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 1});
+  ASSERT_TRUE(ctx.ok());
+  std::array<Completion, 1> out;
+  const std::string value(4096, 'x');
+  ASSERT_TRUE((*ctx)->Submit({"SET", "k", value}, 11).ok());
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_TRUE(absl::IsResourceExhausted(out[0].status));
+  ASSERT_TRUE((*ctx)->Submit({"GET", "k"}, 12).ok());
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_EQ(out[0].user_data, 12u);
+  ASSERT_TRUE(out[0].status.ok());
+  EXPECT_EQ(out[0].reply.AsString(), value);
+}
+
+TEST_F(EmbeddedDBTest, AsyncWorkerExitCompletesQueuedRequest) {
+  struct ResetFault {
+    ~ResetFault() { unsetenv("LAVIK_EMBEDDED_EXIT_WITH_PENDING"); }
+  } reset;
+  options_.workers = 1;
+  ASSERT_EQ(setenv("LAVIK_EMBEDDED_EXIT_WITH_PENDING", "1", 1), 0);
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  auto ctx = (*db)->CreateAsyncContext();
+  ASSERT_TRUE(ctx.ok());
+  ASSERT_TRUE((*ctx)->Submit({"INCR", "counter"}, 77).ok());
+  std::array<Completion, 1> out;
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_TRUE(absl::IsUnavailable(out[0].status));
+  EXPECT_EQ(out[0].user_data, 77u);
+  EXPECT_EQ((*ctx)->Poll(out), 0u);
+  EXPECT_FALSE((*db)->Close().ok());
+}
+
+TEST_F(EmbeddedDBTest, AsyncCancellationReturnsCredit) {
+  struct ResetFault {
+    ~ResetFault() { unsetenv("LAVIK_EMBEDDED_DROP_REPLY"); }
+  } reset;
+  ASSERT_EQ(setenv("LAVIK_EMBEDDED_DROP_REPLY", "INCR", 1), 0);
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 1});
+  ASSERT_TRUE(ctx.ok());
+  ASSERT_TRUE((*ctx)->Submit({"INCR", "counter"}, 1).ok());
+  std::array<Completion, 1> out;
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_TRUE(absl::IsUnavailable(out[0].status));
+  ASSERT_TRUE((*ctx)->Submit({"INCRBY", "counter", "7"}, 2).ok());
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  EXPECT_TRUE(out[0].status.ok());
+  EXPECT_EQ(out[0].reply.AsInteger(), 7);
+  EXPECT_EQ(out[0].user_data, 2u);
+}
+
 TEST_F(EmbeddedDBTest, WorkerExitCancelsQueuedCommandAndUnblocksClose) {
   struct ResetFault {
     ~ResetFault() { unsetenv("LAVIK_EMBEDDED_EXIT_WITH_PENDING"); }

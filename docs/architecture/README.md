@@ -27,7 +27,7 @@ references rather than current architecture.
 | Subsystem | Responsibility | Architecture document |
 |---|---|---|
 | System composition | Process lifecycle, runtime dependency, cross-cutting flows, and integrations | [System overview](01-overview.md) |
-| Embedded C++ host | Synchronous in-process command submission, recovery and graceful close | [Embedded host](17-embedded-host.md) |
+| Embedded C++ host | Synchronous calls, asynchronous completion queues, recovery and graceful close | [Embedded host](17-embedded-host.md) |
 | S3 object storage client | Bucket-scoped SigV4 object operations, conditional writes and paginated prefix listing | [S3 object storage client](14-s3-object-client.md) |
 | Azure Blob client | Container-scoped Shared Key object operations, conditional writes and paginated prefix listing | [Azure Blob client](15-azure-blob-client.md) |
 | Record and transaction block flush objects | Live block and metadata publication, transaction ordering, startup reconciliation and cross-layout database restore | [Block flush objects](16-record-block-objects.md) |

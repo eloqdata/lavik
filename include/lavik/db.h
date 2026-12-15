@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -122,6 +123,53 @@ inline std::span<const std::pair<DBReply, DBReply>> DBReply::AsMap() const {
   return std::get<Map>(value).entries;
 }
 
+struct AsyncOptions {
+  // Each context preallocates this many request and completion slots.
+  // Credits are returned when completions are consumed. Large arguments
+  // and reply payloads can still allocate additional memory.
+  std::size_t queue_depth = 256;
+};
+
+// user_data is echoed unchanged. Only inspect reply on OK status. As with
+// Execute, a Redis error is a reply with OK status.
+struct Completion {
+  std::uint64_t user_data = 0;
+  absl::Status status;
+  DBReply reply;
+};
+
+// One application thread owns each context. Commands may execute and
+// complete out of order, even for the same key. Wait for dependencies
+// explicitly. Destruction drains accepted work and discards unread replies.
+class AsyncContext {
+ public:
+  ~AsyncContext();
+
+  // Copies arguments before returning. OK reserves exactly one completion,
+  // including runtime failures and cancellation. Rejection (including
+  // ResourceExhausted when full) produces none. Allocation may throw.
+  absl::Status Submit(std::span<const std::string_view> args,
+                      std::uint64_t user_data, int db_id = 0);
+  absl::Status Submit(std::initializer_list<std::string_view> args,
+                      std::uint64_t user_data, int db_id = 0) {
+    return Submit(std::span<const std::string_view>(args), user_data, db_id);
+  }
+
+  // Move up to out.size() completed results into caller-owned storage.
+  // Poll never waits for work. Wait blocks for at least one result unless
+  // out is empty or there is no outstanding work. Both work after DB close.
+  std::size_t Poll(std::span<Completion> out);
+  std::size_t Wait(std::span<Completion> out);
+
+ private:
+  friend class DB;
+  struct Impl;
+  explicit AsyncContext(std::shared_ptr<Impl> impl);
+  std::shared_ptr<Impl> impl_;
+  AsyncContext(const AsyncContext&) = delete;
+  AsyncContext& operator=(const AsyncContext&) = delete;
+};
+
 // Single-process, single-instance host using dedicated io_uring workers.
 // Open, Execute and Close are synchronous calls for ordinary application
 // threads.
@@ -162,6 +210,10 @@ class DB {
                        DBReply& out, int db_id = 0) {
     return Execute(std::span<const std::string_view>(args), out, db_id);
   }
+
+  // Create one bounded completion queue per application thread.
+  absl::StatusOr<std::unique_ptr<AsyncContext>> CreateAsyncContext(
+      AsyncOptions options = {});
 
   // Rejects further submissions, drains accepted work, flushes and joins all
   // workers. Concurrent callers receive the same terminal status.
