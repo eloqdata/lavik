@@ -19,11 +19,13 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <future>
 #include <latch>
 #include <limits>
 #include <thread>
 
+#include "../src/embedded/async_test_hooks.h"
 #include "../src/embedded/reply.h"
 #include "../src/embedded/reply_builder.h"
 #include "gtest/gtest.h"
@@ -567,6 +569,42 @@ TEST_F(EmbeddedDBTest, AsyncSubmitAndWaitRaceClose) {
 }
 
 #if LAVIK_FAULTS_ENABLED
+TEST_F(EmbeddedDBTest, AsyncWaitReadsReadyResultWhileCloseDrains) {
+  using namespace std::chrono_literals;
+  embedded::DrainTest hooks;
+  struct Reset {
+    ~Reset() { embedded::drain_test = nullptr; }
+  } reset;
+  embedded::drain_test = &hooks;
+  options_.workers = 1;
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok());
+  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 2});
+  ASSERT_TRUE(ctx.ok());
+  ASSERT_TRUE((*ctx)->Submit({"PING"}, 1).ok());
+  ASSERT_TRUE((*ctx)->Submit({"GET", "later"}, 2).ok());
+  auto close = std::async(std::launch::async, [&] { return (*db)->Close(); });
+  if (!hooks.parked.try_acquire_for(5s)) {
+    hooks.resume.release();
+    FAIL() << "Close never parked with the first result ready";
+  }
+  std::array<Completion, 1> batch;
+  auto first =
+      std::async(std::launch::async, [&] { return (*ctx)->Wait(batch); });
+  const auto available = first.wait_for(5s);
+  EXPECT_EQ(close.wait_for(0s), std::future_status::timeout);
+  hooks.resume.release();
+  EXPECT_EQ(available, std::future_status::ready);
+  ASSERT_EQ(first.get(), 1u);
+  EXPECT_EQ(batch[0].user_data, 1u);
+  EXPECT_TRUE(batch[0].status.ok());
+  ASSERT_EQ((*ctx)->Wait(batch), 1u);
+  EXPECT_EQ(batch[0].user_data, 2u);
+  EXPECT_TRUE(batch[0].status.ok());
+  EXPECT_TRUE(close.get().ok());
+  EXPECT_EQ((*ctx)->Wait(batch), 0u);
+}
+
 TEST_F(EmbeddedDBTest, AsyncReplyFailureDoesNotRetainArguments) {
   struct ResetFault {
     ~ResetFault() { unsetenv("LAVIK_EMBEDDED_REPLY_OOM"); }

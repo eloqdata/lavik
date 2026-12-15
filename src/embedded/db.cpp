@@ -38,6 +38,7 @@
 
 #include "../redis/data_worker_startup.h"
 #include "absl/cleanup/cleanup.h"
+#include "async_test_hooks.h"
 #include "bycorf/io/backend_options.h"
 #include "bycorf/net/server.h"
 #include "dispatch.h"
@@ -73,36 +74,31 @@ bool WorkersExited(const bycorf::Server& server) {
 struct RequestSlot {
   CommandArgsStorage input;
   std::atomic<unsigned> producers{0};
-  // Spawn may throw after taking ownership of a suspended frame. A later
-  // teardown of that frame must not cancel a new request in the same slot.
-  std::atomic<std::uint64_t> generation{0};
 };
 
 // Copies use the slot's preallocated bookkeeping. The shared_ptr pins
 // the existing caller or queue through publication and any late wake.
 template <class Slot>
 struct Delivery {
-  explicit Delivery(std::shared_ptr<Slot> target)
-      : slot(std::move(target)), generation(slot->generation.load()) {
+  explicit Delivery(std::shared_ptr<Slot> target) : slot(std::move(target)) {
     slot->producers.store(1, std::memory_order_relaxed);
   }
-  Delivery(const Delivery& other)
-      : slot(other.slot), generation(other.generation) {
+  Delivery(const Delivery& other) : slot(other.slot) {
     slot->producers.fetch_add(1, std::memory_order_relaxed);
   }
   Delivery(Delivery&&) noexcept = default;
   ~Delivery() {
-    if (slot && slot->generation.load() == generation &&
-        slot->producers.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    if (slot && slot->producers.fetch_sub(1, std::memory_order_acq_rel) == 1)
       slot->Cancel();
   }
   void Finish(absl::Status status) noexcept {
+    // Consume this producer without decrementing the count. Post may
+    // still drop its local copy, but it holds the gate until it does so.
+    // No producer can outlive reuse of this slot.
     auto target = std::move(slot);
-    target->generation.fetch_add(1);
     target->Publish(std::move(status));
   }
   std::shared_ptr<Slot> slot;
-  std::uint64_t generation;
 };
 
 template <class Slot>
@@ -189,6 +185,8 @@ Task<absl::Status> RunCommand(std::uint8_t db_id, DBReply& out,
     LAVIK_FAULT_INJECT(if (LAVIK_FAULT_MATCHES(
                                "LAVIK_EMBEDDED_DROP_REPLY",
                                request->args_[0])) co_return absl::OkStatus(););
+    LAVIK_FAULT_INJECT(if (embedded::drain_test && request->args_[0] == "GET")
+                           embedded::drain_test->resume.acquire(););
     EmbeddedCommandContext connection(db_id, out);
     auto reply = co_await DispatchCommand(connection, *request);
     LAVIK_FAULT_INJECT(
@@ -251,12 +249,7 @@ T Await(const bycorf::Server& server, std::future<T>& result) {
 
 template <class Slot>
 void Dispatch<Slot>::operator()() noexcept {
-  try {
-    bycorf::ThisWorker().self_->Spawn(RunCommand(db_id, out, done));
-  } catch (const std::bad_alloc&) {
-    // Spawn can fail after taking ownership of the frame.
-    done.Finish(absl::Status(absl::StatusCode::kResourceExhausted, ""));
-  }
+  bycorf::ThisWorker().self_->Spawn(RunCommand(db_id, out, std::move(done)));
 }
 
 template <class Slot, class Arg>
@@ -441,20 +434,21 @@ struct AsyncContext::Impl {
       slot->next = old == &sleeping ? nullptr : old;
     } while (!inbox.compare_exchange_weak(old, slot, std::memory_order_release,
                                           std::memory_order_relaxed));
-    if (old == &sleeping) inbox.notify_one();
+    // A reader and a concurrent drain can share the sleeping marker.
+    if (old == &sleeping) inbox.notify_all();
   }
 
-  // Only the consumer detaches batches. Installing a sentinel on an empty
-  // inbox makes the empty check and the decision to wake indivisible.
-  void Collect(bool wait) {
-    if (!pending) return;
-    if (wait) {
-      Slot* empty = nullptr;
-      if (inbox.compare_exchange_strong(empty, &sleeping))
-        inbox.wait(&sleeping);
-    } else if (!inbox.load(std::memory_order_relaxed)) {
-      return;
-    }
+  // Called under gate. Joining an existing wait must leave its marker
+  // intact so the next publication wakes all interested threads.
+  bool ArmWait() {
+    Slot* empty = nullptr;
+    return inbox.compare_exchange_strong(empty, &sleeping) ||
+           empty == &sleeping;
+  }
+
+  void Collect() {
+    auto* head = inbox.load(std::memory_order_relaxed);
+    if (!head || head == &sleeping) return;
     auto* list = inbox.exchange(nullptr, std::memory_order_acquire);
     auto* last = list;
     Slot* first = nullptr;
@@ -474,15 +468,17 @@ struct AsyncContext::Impl {
 
   std::size_t Read(std::span<Completion> out, bool wait) {
     if (out.empty()) return 0;
-    // Close can hold the gate while waiting for the last producer. Poll
-    // must remain nonblocking even then.
+    // Poll never waits for a concurrent drain to finish collecting.
     std::unique_lock lock(gate, std::defer_lock);
     if (wait) {
       lock.lock();
     } else if (!lock.try_lock()) {
       return 0;
     }
-    if (!ready || !wait) Collect(wait);
+    if (pending && (!ready || !wait)) {
+      if (wait && ArmWait()) inbox.wait(&sleeping);
+      Collect();
+    }
     std::size_t n = 0;
     while (ready && n < out.size()) {
       auto* slot = ready;
@@ -496,10 +492,22 @@ struct AsyncContext::Impl {
   }
 
   void Drain() {
-    std::lock_guard lock(gate);
+    std::unique_lock lock(gate);
     host = nullptr;
     closing = nullptr;
-    while (pending) Collect(true);
+    while (pending) {
+      if (ArmWait()) {
+        LAVIK_FAULT_INJECT(if (embedded::drain_test && ready)
+                               embedded::drain_test->parked.release(););
+        // The reader may take ready results or collect the last batch
+        // while we sleep. Recheck pending under the gate after each wake.
+        lock.unlock();
+        inbox.wait(&sleeping);
+        lock.lock();
+      } else {
+        Collect();
+      }
+    }
   }
 
   alignas(64) std::atomic<Slot*> inbox{nullptr};

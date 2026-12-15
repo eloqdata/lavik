@@ -52,19 +52,20 @@ Each asynchronous queue slot and each registered synchronous caller owns
 reusable argument storage, a Bycorf notification slot and completion
 bookkeeping. Bycorf moves the queued callback out of the slot before
 dispatch or cancellation, allowing immediate reuse. The worker releases
-its borrowed command arguments before publishing the result. A generation
-check prevents a discarded frame from cancelling a later use of the slot.
+its borrowed command arguments before publishing the result.
 Large argument lists and payloads can grow beyond the inline buffers.
 
 Workers use the same dispatcher and publish completed slots to a per-context
-multi-producer inbox. A dropped producer publishes an unavailable status.
+multi-producer inbox. Dropping the last producer without a result publishes
+`Unavailable` for the accepted request.
 `Poll` detaches completed batches without sleeping. `Wait` parks the sole
 consumer only when work is outstanding and no result is ready. The first
-producer to replace the sleeping marker wakes the consumer. Neither operation
-runs user code on a worker. Close seals submission and collects outstanding
-results without requiring the application to poll. The context retains unread
-results after the DB is closed or destroyed. Destroying the context drains
-accepted work and discards remaining results.
+producer to replace the sleeping marker wakes both the consumer and any
+concurrent drain. Neither operation runs user code on a worker. Close seals
+submission and drains outstanding commands while the application can still
+consume ready results. The context retains unread results after the DB is
+closed or destroyed. Destroying the context drains accepted work and
+discards remaining results.
 
 The embedded dispatch context owns a typed builder for the duration of one
 call. Its static type follows the request through owner routing and selects
