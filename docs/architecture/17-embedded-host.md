@@ -41,6 +41,31 @@ unconsumed notifications along with any suspended command frames. Dropping
 the last producer without a result signals cancellation and wakes the caller.
 A rejected submission leaves the slot available for the next call.
 
+An application thread can also create a bounded `AsyncContext` using
+`DB::CreateAsyncContext`. Each accepted `Submit` copies its arguments and
+reserves one slot until the application consumes the completion. A full queue
+returns `ResourceExhausted` without accepting work. Commands can execute and
+complete out of order even on the same key. Applications use `user_data` to
+match results and wait for dependencies before submitting dependent work.
+
+Each asynchronous queue slot and each registered synchronous caller owns
+reusable argument storage, a Bycorf notification slot and completion
+bookkeeping. Bycorf moves the queued callback out of the slot before
+dispatch or cancellation, allowing immediate reuse. The worker releases
+its borrowed command arguments before publishing the result. A generation
+check prevents a discarded frame from cancelling a later use of the slot.
+Large argument lists and payloads can grow beyond the inline buffers.
+
+Workers use the same dispatcher and publish completed slots to a per-context
+multi-producer inbox. A dropped producer publishes an unavailable status.
+`Poll` detaches completed batches without sleeping. `Wait` parks the sole
+consumer only when work is outstanding and no result is ready. The first
+producer to replace the sleeping marker wakes the consumer. Neither operation
+runs user code on a worker. Close seals submission and collects outstanding
+results without requiring the application to poll. The context retains unread
+results after the DB is closed or destroyed. Destroying the context drains
+accepted work and discards remaining results.
+
 The embedded dispatch context owns a typed builder for the duration of one
 call. Its static type follows the request through owner routing and selects
 the embedded specialization of each shared handler. Handlers can project
