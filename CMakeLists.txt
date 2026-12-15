@@ -460,7 +460,13 @@ add_library(lavik_module
   src/storage/engine/metrics.cpp
   src/storage/engine/read.cpp
   src/storage/engine/read_flight.cpp
-  src/storage/engine/recovery.cpp
+  src/storage/engine/recovery/accounting.cpp
+  src/storage/engine/recovery/apply.cpp
+  src/storage/engine/recovery/expiration.cpp
+  src/storage/engine/recovery/grouped.cpp
+  src/storage/engine/recovery/io.cpp
+  src/storage/engine/recovery/scan.cpp
+  src/storage/engine/recovery/startup.cpp
   src/storage/engine/replication.cpp
   src/storage/engine/replication_log.cpp
   src/storage/engine/redis_export_backlog.cpp

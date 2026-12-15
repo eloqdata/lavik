@@ -262,9 +262,9 @@ class WriteBufferTestPeer {
     // Model the prerequisite pass with a forced same-length digest
     // collision and an equal alias. Distinct sequences avoid physical I/O.
     const Digest unique{1}, collision{2};
-    store.recovery_colliding_digests_.insert(collision);
-    store.recovery_key_aliases_.emplace(IndirectKeyId{0, 4},
-                                        IndirectKeyId{0, 2});
+    store.recovery_.colliding_digests_.insert(collision);
+    store.recovery_.key_aliases_.emplace(IndirectKeyId{0, 4},
+                                         IndirectKeyId{0, 2});
     std::vector<RecoveryBatch> batches(1);
     auto append = [&](Digest digest, std::uint64_t uuid,
                       std::uint64_t sequence) {
@@ -289,9 +289,9 @@ class WriteBufferTestPeer {
     auto result = co_await impl.ApplyRecoveryBatches(store, &batches);
     if (!result.ok()) co_return result;
     if (store.live_key_count_[0] != 3 ||
-        store.recovery_external_keys_.size() != 2)
+        store.recovery_.external_keys_.size() != 2)
       co_return absl::InternalError("incorrect sparse UUID accounting");
-    for (const auto& [entry, id] : store.recovery_external_keys_) {
+    for (const auto& [entry, id] : store.recovery_.external_keys_) {
       const auto expected = id[1] == 2 ? 5u : 4u;
       if (entry->value_.mutation_sequence_ != expected)
         co_return absl::InternalError("aliased winner crossed identities");

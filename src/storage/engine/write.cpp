@@ -66,8 +66,8 @@ absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
     values.insert_or_assign(current, std::move(value));
   };
   move_pointer_key(store.external_manifests_);
-  move_pointer_key(store.recovery_external_keys_);
-  move_pointer_key(store.recovery_grouped_roots_);
+  move_pointer_key(store.recovery_.external_keys_);
+  move_pointer_key(store.recovery_.grouped_roots_);
 
   index.DestroyDetached(replaced);
   return current;
