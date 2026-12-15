@@ -535,7 +535,7 @@ Recovery proceeds as follows:
 4. Records from obsolete database or partition replication epochs are ignored.
    Commit decisions are collected independently of those keyed-record filters.
    The prerequisite scan reads transaction blocks to collect commit decisions
-   alongside indirect keys and extent identities. After all scanners finish,
+   alongside indirect keys and extent block ownership. After all scanners finish,
    worker 0 combines their decisions into an immutable index shared by the
    root and child scans. Only explicit commit records establish membership.
    The root scan merges committed tagged records in the same bounded batches
@@ -563,8 +563,9 @@ Recovery proceeds as follows:
    each batch by physical block and rereads the winning headers into a fixed
    maintenance buffer. The physical owner uses the recovered transaction IDs
    to protect commit decisions during cleaning. One external value's manifest
-   remains an indivisible unit. The owner also verifies every live manifest
-   against the recovered extent headers before the batch is released.
+   remains an indivisible unit. Each sender verifies the live references
+   against durable extent headers in its fixed buffer before charging the
+   owner. Reclamation waits until all senders finish.
 7. Recovery reconstructs ready and cold-free allocator state, reclaims orphan
    extents before it needs new space, and repairs expired winners using the
    same clock and expiration authority as graph reconstruction. Roots discarded

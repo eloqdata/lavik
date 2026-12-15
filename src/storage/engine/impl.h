@@ -346,8 +346,6 @@ struct ActiveBlock {
   // Zero pauses appends while the buffer drains or waits to be reacquired.
   std::uint16_t write_buffer_id_ = 0;
   BlockKind kind_ = BlockKind::kRecords;
-  std::uint32_t extent_index_ = 0;
-  std::uint32_t extent_payload_checksum_ = 0;
 };
 
 // Append/flush metadata survives a temporary return of an active block's
@@ -470,8 +468,8 @@ struct alignas(32) BlockState {
 
 // Every allocated block carries one of these for its whole life, and cold
 // paths scan them in bulk, so keep two per cache line. Anything that only
-// matters while a block is staged in memory belongs in StagingSlot, and
-// anything only an extent block needs belongs in the recovery-scoped map.
+// matters while a block is staged in memory belongs in StagingSlot. Recovery
+// checks extent ordinals and checksums directly against the durable header.
 static_assert(sizeof(BlockState) == 32);
 static_assert(alignof(BlockState) == 32);
 
@@ -497,11 +495,6 @@ inline RecordLocation MaterializePublishedIndexLocation(
   return MaterializePublishedIndexLocation(entry.value_, state,
                                            entry.optional_extra());
 }
-
-struct ExtentIdentity {
-  std::uint32_t extent_index_ = 0;
-  std::uint32_t payload_checksum_ = 0;
-};
 
 using RecoveredGroupedRoot =
     std::variant<GroupedHashRoot, OrderedCollectionRoot>;
@@ -2265,11 +2258,6 @@ class StorageEngine::Impl {
     std::deque<PendingTxCommit> tx_commit_queue_;
     bool tx_commit_runner_ = false;
     AsyncNotification tx_commit_capacity_;
-    // Recovery only. A recovered extent block's identity has to be checked
-    // against the manifests that reference it, and the two arrive in separate
-    // passes, so they meet here instead of in every BlockState. Cleared once
-    // the live-reference pass has run.
-    RecoveryMap<std::uint64_t, ExtentIdentity> recovered_extents_;
     // Keep only fixed-size identities across the cold scan. Different UUIDs
     // can represent equal bytes. Only ambiguous digest buckets need aliases.
     RecoveryMap<const RecordIndex::Entry*, IndirectKeyId>

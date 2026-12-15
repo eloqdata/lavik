@@ -407,6 +407,22 @@ class RecordImage {
     Check(::fdatasync(fd_) == 0, "syncing private recovery image failed");
   }
 
+  void ChangeExtentOrdinal(const ExtentRef& extent) {
+    std::array<std::byte, kBlockHeaderBytes> bytes{};
+    const auto offset = LocalBlockOffset(extent.block_id_);
+    Check(::pread(fd_, bytes.data(), bytes.size(), offset) ==
+              static_cast<ssize_t>(bytes.size()),
+          "reading extent header failed");
+    BlockHeader header{};
+    Check(DecodeBlockHeaderPages(bytes, &header), "invalid fixture extent");
+    ++header.extent_index_;
+    ++header.header_sequence_;
+    std::array<std::byte, kDirectIoAlignment> page{};
+    EncodeBlockHeader(header, page);
+    WriteAt(fd_, page, offset);
+    Check(::fdatasync(fd_) == 0, "syncing extent header failed");
+  }
+
   void CorruptExtentBody(const ExtentRef& extent) {
     // Corrupt a non-prefix extent without changing either copy of its CRC.
     // Startup must read all extents, not stop after obtaining the envelope.
@@ -1661,6 +1677,26 @@ TEST(GroupedRecoveryE2e, RetainsSplitParentRetirementEvidence) {
                 std::string::npos)
           << server.Log();
   }
+}
+
+TEST(GroupedRecoveryE2e, RejectsWrongLiveExtentOrdinalDuringAccounting) {
+  // Ordinary external values are not loaded while choosing root winners.
+  // A valid header checksum must not hide a mismatched manifest ordinal.
+  RecordImage image;
+  auto extents =
+      image.GroupPayload("key", "value",
+                         RecordHeader{.value_type_ = ValueType::kString,
+                                      .external_ = true,
+                                      .logical_size_ = 5,
+                                      .mutation_sequence_ = 1});
+  ASSERT_EQ(extents.size(), 1);
+  image.Finish();
+  image.ChangeExtentOrdinal(extents.front());
+  ChildServer server(image);
+  EXPECT_NE(server.Wait(), 0) << server.Log();
+  EXPECT_NE(server.Log().find("live extent header does not match manifest"),
+            std::string::npos)
+      << server.Log();
 }
 
 TEST(GroupedRecoveryE2e, ValidatesOversizedGroupBeyondItsEnvelopeExtent) {
