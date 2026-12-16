@@ -751,19 +751,23 @@ turn a physical allocator failure into a command or recovery status: an actual
 recoverable capacity policy separate from a process that can no longer uphold
 its in-memory invariants.
 
-`--max-memory` is divided into fixed worker shares; a worker does not borrow
-another worker's unused balance. Retained state is admitted up to 90 percent of
-each share during normal operation. Startup recovery can use 100 percent;
-its candidate deques, winner maps, and grouped
-reconstruction vectors participate in the same accounting. Scan/apply batches
-check the accumulated footprint, and retained index growth continues to use
-admission. Temporary-container growth is checked at batch boundaries rather
+`--max-memory` is divided into fixed worker shares. A worker cannot borrow
+another worker's unused balance. Online admission limits retained growth to
+90 percent of each share. Startup recovery can use the full share, including
+candidate deques, winner maps, and grouped reconstruction vectors. Scan/apply
+batches check the accumulated footprint, and retained index growth continues
+to use admission. Temporary-container growth is checked at batch boundaries rather
 than throwing quota exceptions inside partially modified hash tables. Bounded
 I/O scratch, decoded payloads, and allocator overhead still require RSS
-headroom. After all storage recovery coroutines have returned and their heaps
-have been collected, every worker's remaining footprint must fit its normal
-90-percent share before the server permits startup import and serving. A
-failed transition stops startup. Recovery does not change the disk scan count.
+headroom.
+
+After all recovery coroutines return and workers collect their heaps, retained
+bytes plus pending admissions and full-sync reservations must fit both the full
+process budget and each worker's full share. Exceeding either stops startup.
+Usage above the online limit alone triggers a warning. The 90-percent policy
+resumes before startup import and serving. An over-budget worker rejects new
+retained growth while reads and reclamation that need no such growth can
+proceed. Admission resumes as soon as the requested allocation fits.
 
 Retained memory includes fixed read/write pools and maintenance, device-metadata,
 zero-header, and export workspaces. These are allocated at startup and retained

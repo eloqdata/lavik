@@ -342,7 +342,7 @@ TEST(RecoveryMemoryTest, RoutesWithinRemainingWorkerShare) {
 }  // namespace
 }  // namespace lavik::storage
 
-TEST(MemoryTest, RecoveryUsesFullShareAndMustFitSteadyBudgetBeforeServing) {
+TEST(MemoryTest, RecoveryAtFullBudgetLimitsGrowthUntilReclaimed) {
   constexpr std::uint64_t kMaximum = 1024ULL * 1024 * 1024;
   ASSERT_TRUE(lavik::InitMemoryLimit(kMaximum, 1).ok());
   lavik::BindMemoryAccountingShard(0);
@@ -358,15 +358,27 @@ TEST(MemoryTest, RecoveryUsesFullShareAndMustFitSteadyBudgetBeforeServing) {
     ASSERT_TRUE(reservation);
     EXPECT_FALSE(lavik::WouldExceedMemoryLimit(0));
     EXPECT_FALSE(lavik::TryReserveMemory(1));
-    // Pending construction credit counts too; a barrier must not promote an
-    // in-flight allocation by switching to a smaller policy underneath it.
+    // A batch can account scratch after the last reservation. Even one
+    // extra byte must fail the transition while the reservation is pending.
+    lavik::RetainedMemoryCharge scratch;
+    scratch.Account(lavik::CurrentMemoryAccountingShard(), 1);
     EXPECT_TRUE(absl::IsResourceExhausted(recovery.Finish()));
+    EXPECT_TRUE(lavik::RecoveryMemoryBudget::Active());
     lavik::RetainedMemoryCharge charge;
     charge.Adopt(&*reservation, kMaximum - baseline);
     EXPECT_TRUE(absl::IsResourceExhausted(recovery.Finish()));
-    charge.Reset();
+    scratch.Reset();
     ASSERT_TRUE(recovery.Finish().ok());
+    EXPECT_FALSE(lavik::RecoveryMemoryBudget::Active());
     EXPECT_EQ(lavik::GetWorkerMemoryStats(0).retained_limit_bytes_, steady);
+    EXPECT_TRUE(lavik::WouldExceedMemoryLimit(0));
+    EXPECT_FALSE(lavik::TryReserveMemory(1));
+    EXPECT_FALSE(lavik::TryReserveFullSyncMemory(1));
+    charge.Resize(steady - baseline);
+    EXPECT_FALSE(lavik::WouldExceedMemoryLimit(0));
+    EXPECT_FALSE(lavik::TryReserveMemory(1));
+    charge.Resize(steady - baseline - 1);
+    EXPECT_TRUE(lavik::TryReserveMemory(1));
     EXPECT_FALSE(lavik::TryReserveMemory(steady - baseline + 1));
   }
   lavik::BindMemoryAccountingShard(lavik::kMaxMemoryWorkers);
@@ -398,10 +410,12 @@ TEST(MemoryTest, RecoveryScratchConsumesBudgetAndCreditsItsOriginAfterMove) {
     });
     target.join();
     EXPECT_EQ(lavik::GetWorkerMemoryStats(0).retained_bytes_, baseline);
-    // Global usage still fits 90%, but worker 0 cannot borrow worker 1's
-    // online headroom. Check the per-worker transition independently.
+    // The process has ample headroom, but the worker cannot borrow
+    // another worker's recovery share.
     auto full_share = lavik::TryReserveMemory(kMaximum / 2 - baseline);
     ASSERT_TRUE(full_share);
+    lavik::RetainedMemoryCharge extra;
+    extra.Account(lavik::CurrentMemoryAccountingShard(), 1);
     auto transition = recovery.Finish();
     EXPECT_TRUE(absl::IsResourceExhausted(transition));
     EXPECT_NE(transition.message().find("worker=0"), std::string::npos);
@@ -410,5 +424,24 @@ TEST(MemoryTest, RecoveryScratchConsumesBudgetAndCreditsItsOriginAfterMove) {
   }
   EXPECT_EQ(lavik::GetWorkerMemoryStats(0).retained_limit_bytes_,
             (kMaximum - kMaximum / 10) / 2);
+  lavik::BindMemoryAccountingShard(lavik::kMaxMemoryWorkers);
+}
+
+TEST(MemoryTest, RecoveredWorkerAboveOnlineShareOnlyRestrictsLocalGrowth) {
+  constexpr std::uint64_t kMaximum = 1024ULL * 1024 * 1024;
+  ASSERT_TRUE(lavik::InitMemoryLimit(kMaximum, 2).ok());
+  lavik::BindMemoryAccountingShard(0);
+  lavik::RecoveryMemoryBudget recovery;
+  const auto stats = lavik::GetWorkerMemoryStats(0);
+  ASSERT_LT(stats.retained_bytes_, stats.retained_limit_bytes_);
+  lavik::RetainedMemoryCharge charge;
+  charge.Account(lavik::CurrentMemoryAccountingShard(),
+                 stats.retained_limit_bytes_ - stats.retained_bytes_);
+  ASSERT_TRUE(recovery.Finish().ok());
+  EXPECT_TRUE(lavik::WouldExceedMemoryLimit(0));
+  EXPECT_FALSE(lavik::TryReserveMemory(1));
+  lavik::BindMemoryAccountingShard(1);
+  EXPECT_FALSE(lavik::WouldExceedMemoryLimit(0));
+  EXPECT_TRUE(lavik::TryReserveMemory(1));
   lavik::BindMemoryAccountingShard(lavik::kMaxMemoryWorkers);
 }

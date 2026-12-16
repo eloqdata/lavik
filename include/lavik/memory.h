@@ -176,7 +176,8 @@ absl::Status InitMemoryLimit(std::uint64_t configured_max_bytes,
 // Startup-only budget: recovery may use the entire configured worker share.
 // Create before starting workers and destroy after joining them. Finish must
 // run at a startup barrier, after every worker has released recovery scratch;
-// it refuses the transition if any worker exceeds its normal 90% share.
+// it rejects usage above the full process or worker budget. Recovered
+// state above the online 90% share restricts new growth until it drains.
 // Destruction also restores the normal policy on failed/abandoned startup.
 class RecoveryMemoryBudget {
  public:

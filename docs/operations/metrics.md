@@ -264,14 +264,22 @@ compatibility fields and behavior.
 and accepts byte-size suffixes such as `8GiB`. A value of zero, the default,
 uses 80% of the smaller of the host memory capacity and the process cgroup
 limit. Commands that may grow retained memory return a Redis-compatible OOM
-error when their worker's share would cross 90% of the limit. The remaining 10%
-is passive headroom, not a separately admitted temporary-memory pool. The
-default 5% client-request quota can occupy half of that space. Bounded command,
+error when their worker would exceed 90% of its share. Recovery can
+consume the remaining 10% of headroom. The separate client-request quota
+defaults to 5% of the limit and still applies after recovery. Bounded command,
 IO, and protocol scratch may briefly push process memory above `--max-memory`,
 so this setting is a retained-memory waterline rather than a strict
-instantaneous RSS ceiling. Fixed primary-index arrays, page directories, and
-storage buffer pools consume this retained budget even for an empty database;
-startup rejects a budget that cannot cover the recovered worker footprint.
+instantaneous RSS ceiling. Storage buffer pools consume this budget even on
+an empty server. Index arrays count once a database is activated. Startup
+fails if the recovered footprint exceeds the full process budget or any
+worker's full share.
+
+A `recovered memory exceeds online budget` warning identifies usage above
+the online growth limit. Check the affected worker's
+[memory metrics](#memory-metrics) and RSS before increasing load. Growth
+resumes automatically when enough memory is reclaimed. If fixed allocations
+alone exceed the online limit, increase the budget after checking host
+capacity or reduce fixed allocations and restart.
 Storage I/O allocations remain possible at the waterline to let reads and
 reclamation progress, and their charges reduce headroom for later growth.
 
@@ -831,8 +839,8 @@ sum by (result) (rate(lavik_storage_defrag_runs_total[5m]))
   reusable full-sync coverage reservation.
 - `lavik_worker_client_buffered_request_bytes{worker}`: request bytes charged
   to that worker's independent client-buffer quota.
-- `lavik_worker_memory_limit_bytes{worker}`: the worker's fixed share of the
-  90% retained-memory waterline.
+- `lavik_worker_memory_limit_bytes{worker}`: the worker's full share during
+  storage recovery and its 90% growth limit after the transition.
 
 The provisioned Grafana **Retained Admission Utilization** gauge approximates
 the process-wide admission decision as:
