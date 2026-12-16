@@ -7,7 +7,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
-#include <new>
+#include <memory>
 
 #include "bycorf/runtime/worker.h"
 
@@ -83,24 +83,19 @@ std::unique_ptr<ReadFlightRegistry> ReadFlightRegistry::TryCreate(
   if (capacity > kCapacity) [[unlikely]]
     return {};
   // Reserve conservatively for the pointer table's power-of-two backing, then
-  // charge its observed allocation. Failure only disables this optimization.
+  // charge its observed allocation. A denied reservation disables coalescing.
   const auto bound =
       sizeof(ReadFlightRegistry) + capacity * (sizeof(ReadFlight) + 64) + 128;
   auto reservation = TryReserveMemory(bound);
   if (!reservation) [[unlikely]]
     return {};
-  try {
-    auto result = std::unique_ptr<ReadFlightRegistry>(
-        new ReadFlightRegistry(worker, pool, context, unpin, capacity));
-    const auto bytes = sizeof(ReadFlightRegistry) +
-                       capacity * sizeof(ReadFlight) +
-                       result->allocations_.bytes;
-    assert(bytes <= bound);
-    result->metadata_memory_.Adopt(&*reservation, bytes);
-    return result;
-  } catch (const std::bad_alloc&) {
-    return {};
-  }
+  auto result = std::unique_ptr<ReadFlightRegistry>(
+      new ReadFlightRegistry(worker, pool, context, unpin, capacity));
+  const auto bytes = sizeof(ReadFlightRegistry) +
+                     capacity * sizeof(ReadFlight) + result->allocations_.bytes;
+  assert(bytes <= bound);
+  result->metadata_memory_.Adopt(&*reservation, bytes);
+  return result;
 }
 ReadFlightRegistry::~ReadFlightRegistry() { FinalizeQuiesced(); }
 
