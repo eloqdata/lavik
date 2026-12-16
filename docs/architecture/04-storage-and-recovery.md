@@ -727,10 +727,13 @@ cannot leave old index arenas or record-block live-byte accounting queued for a
 later rebuild. The drain covers the worker FIFO; it is not partitioned by
 replication attempt.
 
-Ordinary online growth remains incremental. Shutdown-checkpoint recovery knows
-each final population exactly and allocates its settled bucket table before
-installing entries, avoiding intermediate rehash tables without changing the
-steady-state load factor or representation.
+Ordinary online growth remains incremental. During cold recovery, the owner
+advances primary index expansion after each new insertion until it finishes or
+memory admission blocks progress. This spends extra time in the merge to avoid
+retaining old tables across partitions that the scan may never revisit.
+Shutdown-checkpoint recovery knows each final population exactly and allocates
+its settled bucket table before installing entries, avoiding intermediate
+rehash tables without changing the steady-state load factor or representation.
 Optional per-key state such as expiration may change an entry's concrete
 representation. Those replacements are owner-serialized, and staged flush,
 coroutine, and transaction-undo state revalidates or retargets its saved entry

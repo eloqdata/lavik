@@ -88,6 +88,7 @@ class WriteBufferTestPeer {
     kCheckpointMissingSlot,
     kRecoveryRead,
     kRecoveryIdentities,
+    kRecoveryRehash,
     kDeviceMetadata,
     kStartupCatalog,
     kResumeActiveStreams,
@@ -295,6 +296,39 @@ class WriteBufferTestPeer {
       const auto expected = id[1] == 2 ? 5u : 4u;
       if (entry->value_.mutation_sequence_ != expected)
         co_return absl::InternalError("aliased winner crossed identities");
+    }
+    co_return absl::OkStatus();
+  }
+
+  static Task<absl::Status> RunRecoveryRehash(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    // Keep every key in one slot and trigger the first expansion on the
+    // last record. No subsequent lookup will help migrate the old table.
+    constexpr std::size_t kKeys = RecordIndex::kMinimumBucketCount * 9 + 1;
+    std::vector<RecoveryBatch> batches(1);
+    for (std::size_t i = 0; i < kKeys; ++i) {
+      auto& record = batches.front().records_.emplace_back();
+      record.key_ = "{rehash}" + std::to_string(i);
+      record.digest_ = ComputeDigest(record.key_);
+      record.location_ = RecordLocation(
+          1, i + 1, 1, 0, 1,
+          RecordLocation::PackedMetadata::Encode(
+              kBlockHeaderBytes + i * 128, 128, 0, false, false, false, false,
+              false, false, RecordKind::kValue, ValueType::kString));
+    }
+    auto result = co_await impl.ApplyRecoveryBatches(store, &batches);
+    if (!result.ok()) co_return result;
+    auto& index = impl.PartitionForKey(store, "{rehash}0").indexes_[0];
+    if (index.rehashing() ||
+        index.allocated_bucket_count() != 2 * RecordIndex::kMinimumBucketCount)
+      co_return absl::InternalError(
+          "recovery left the first resize unfinished");
+    for (std::size_t i = 0; i < kKeys; ++i) {
+      const auto key = "{rehash}" + std::to_string(i);
+      auto* entry = index.Find(ComputeDigest(key), key);
+      if (!entry || entry->value_.mutation_sequence_ != i + 1)
+        co_return absl::InternalError("recovery lost a winner during rehash");
     }
     co_return absl::OkStatus();
   }
@@ -1428,6 +1462,8 @@ class WriteBufferTestPeer {
       co_return co_await RunDeviceMetadata(storage);
     if (scenario == Scenario::kRecoveryIdentities)
       co_return co_await RunRecoveryIdentities(storage);
+    if (scenario == Scenario::kRecoveryRehash)
+      co_return co_await RunRecoveryRehash(storage);
     if (scenario == Scenario::kRecoveryRead)
       co_return co_await RunRecoveryRead(storage);
     if (scenario == Scenario::kCheckpoint ||
@@ -1845,6 +1881,10 @@ class StorageCheckpointBufferTest
 
 TEST(StorageRecoveryBufferTest, OnlyCollidingLongKeysNeedWinnerIdentities) {
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecoveryIdentities);
+}
+
+TEST(StorageRecoveryBufferTest, LastInsertFinishesPrimaryIndexExpansion) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecoveryRehash);
 }
 
 TEST(StorageRecoveryBufferTest, ScansWithoutOrdinarySlotsOrOverflow) {
