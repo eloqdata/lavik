@@ -276,6 +276,9 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     auto directory = HashGroupDirectory::Recover(
         std::get<GroupedHashRoot>(*root), location.mutation_sequence_,
         candidates, {});
+    // The directory owns the selected metadata. Its tokens index records,
+    // so release the candidate capacity before building physical locations.
+    RecoveryVector<RecoveredGroupedRecord>().swap(candidates);
     if (!directory.ok()) {
       if (!discard_expired_graph(directory.status()))
         co_return directory.status();
@@ -407,13 +410,18 @@ StorageEngine::Impl::RecoverOrderedObject(
         member_candidates, {});
     if (!recovered.ok()) co_return recovered.status();
     members = std::move(*recovered);
+    RecoveryVector<RecoveredGroupedRecord>().swap(member_candidates);
   }
   auto directory = OrderedGroupDirectory::Recover(
       root, revision, candidates, {}, version.root_.mutation_sequence_,
       std::move(members));
   if (!directory.ok()) co_return directory.status();
+  // Recover copied the selected entries, including their tokens into records.
+  // A single large String can exceed the recovery window target, so avoid
+  // holding both full candidate and location arrays during index construction.
+  RecoveryVector<RecoveredOrderedGroup>().swap(candidates);
   RecoveryVector<GroupedRecordLocation> locations;
-  locations.reserve(candidates.size());
+  locations.reserve(records.size());
   const auto append = [&](const OrderedGroupEntry& candidate) {
     auto& physical = *records[candidate.record_token_ - 1];
     physical.grouped_reachable_ = true;
