@@ -1236,6 +1236,42 @@ TEST(GroupedRecoveryE2e, ManyGroupedRootsInOneSlotRecoverInWindows) {
     EXPECT_EQ(server.Command({"HGET", key, "field"}), "vvvv");
 }
 
+TEST(GroupedRecoveryE2e, LargeStringRestartsAtTheWriteBudget) {
+  // One root spans 65,536 segments and cannot be split across recovery
+  // windows. Keeping its candidates through index construction exceeds
+  // the same budget that admitted the incremental writes.
+  RecordImage image(128);
+  image.Finish();
+  constexpr std::uint64_t kMiB = 1024 * 1024;
+  const auto budget = std::to_string(186 * kMiB);
+  auto start = [&] {
+    return ChildServer(image, false, {}, true, false, {}, {}, {}, {}, 0, budget,
+                       1);
+  };
+  {
+    auto server = start();
+    grouped_e2e::Client client(server.port());
+    for (std::uint64_t end = kMiB; end <= kMaxStringBytes; end += kMiB) {
+      const auto reply =
+          client.Command({"SETRANGE", "big", std::to_string(end - 1), "x"});
+      ASSERT_EQ(reply.kind_, ':') << reply.text_;
+      ASSERT_EQ(reply.text_, std::to_string(end));
+      // Bound pending writes independently of the device's flush latency.
+      if (end % (32 * kMiB) == 0) client.Durable();
+    }
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  auto recovered = start();
+  ASSERT_EQ(recovered.Command({"STRLEN", "big"}, 60s),
+            ":" + std::to_string(kMaxStringBytes));
+  for (const auto end : {kMiB, kMaxStringBytes / 2, kMaxStringBytes}) {
+    EXPECT_EQ(recovered.Command({"GETRANGE", "big", std::to_string(end - 2),
+                                 std::to_string(end - 1)}),
+              std::string("\0x", 2));
+  }
+  EXPECT_EQ(recovered.Wait(true), 0) << recovered.Log();
+}
+
 TEST(GroupedRecoveryE2e, OneHashGroupWithManyRevisionsFitsAtRestart) {
   // One worker owns the key, but both scanners encounter its history. The
   // live graph fits comfortably. Retaining every revision would add over
