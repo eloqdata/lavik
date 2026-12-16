@@ -262,11 +262,22 @@ The ordinary scan rebuilds them with verified UUID identities, along with
 grouped views and physical UUID dependencies.
 
 After the one load attempt, startup writes an all-zero checkpoint bitmap before
-the parallel storage scan. On success, every matching index block is already
-resident; its allocation bit is also cleared and its block ID enters the
-allocator's cold-free pool. Stale, partial, or invalid checkpoint blocks not
-selected by the bitmap and root are recognized during the normal header scan
-and reclaimed through the same allocation-bitmap lifecycle. The consumed root
+the parallel storage scan. Validated blocks stay allocated but are skipped
+during the KeyRecord pass. For UUID dependencies, each shard keeps only the
+validated block IDs and headers. Once the registry is available, the shard
+rereads those chunks through the same maintenance buffers, verifies the
+original identities and payload checksums, and pins the UUIDs directly in
+the physical reference tables. A failure during this replay stops startup
+because the checkpoint has already been accepted. The consumed root forces
+an ordinary scan on the next attempt.
+
+After all shards finish replay, each scanner clears the allocation bits of
+its validated blocks and returns them to the allocator's cold-free pool.
+The ordinary header scan waits for all retirements. Recovery then checks
+the installed offsets against the committed bounds of each record block.
+The normal header scan recognizes stale, partial, or invalid checkpoint
+blocks not selected by the bitmap and root and reclaims them through the
+same allocation-bitmap lifecycle. The consumed root
 makes interruption of either clearing operation safe. A checkpoint-bitmap
 clear I/O failure is reported but does not block authoritative record recovery;
 the consumed root still prevents reuse.

@@ -1143,7 +1143,13 @@ struct CheckpointIndirectReference {
 };
 
 struct CheckpointLoadResult {
-  std::vector<CheckpointIndirectReference> indirect_references_;
+  // Keep the validated identity of each UUID chunk until the KeyRecord
+  // registry is ready. The physical references themselves stay on disk.
+  struct ReferenceBlock {
+    std::uint64_t block_id_;
+    BlockHeader header_;
+  };
+  std::vector<ReferenceBlock> reference_blocks_;
   absl::Status status_ = absl::OkStatus();
   std::vector<std::uint64_t> blocks_;
   std::uint64_t entry_count_ = 0;
@@ -4863,8 +4869,10 @@ class StorageEngine::Impl {
 
   absl::Status PreallocateCheckpointIndexes(WorkerStore& store);
 
+  enum class CheckpointPass { kInstall, kAttachReferences };
   Task<absl::Status> LoadCheckpoint(WorkerStore& store,
-                                    CheckpointLoadResult* result);
+                                    CheckpointLoadResult* result,
+                                    CheckpointPass pass);
 
   absl::Status ValidateCheckpointIndexSizes(const WorkerStore& store) const;
 
@@ -5125,7 +5133,6 @@ class StorageEngine::Impl {
   std::atomic<bool> checkpoint_active_{false};
   std::vector<CheckpointShardResult> checkpoint_shards_;
   std::vector<CheckpointLoadResult> checkpoint_load_results_;
-  std::uint64_t checkpoint_loaded_block_count_ = 0;
   absl::Status checkpoint_tx_cleanup_status_ = absl::OkStatus();
   absl::Status checkpoint_publish_status_ = absl::OkStatus();
   // A successful root publication makes the clean-shutdown snapshot the next

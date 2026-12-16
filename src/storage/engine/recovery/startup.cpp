@@ -233,7 +233,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   if (!status.ok()) co_return status;
 
   if (checkpoint_active_.load(std::memory_order_acquire)) {
-    checkpoint_load.status_ = co_await LoadCheckpoint(store, &checkpoint_load);
+    checkpoint_load.status_ = co_await LoadCheckpoint(store, &checkpoint_load,
+                                                      CheckpointPass::kInstall);
   }
   status = co_await DrainCheckpointReads(store);
   if (!status.ok()) {
@@ -311,7 +312,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
         checkpoint_load_fell_back_.store(true, std::memory_order_release);
         checkpoint_active_.store(false, std::memory_order_release);
       } else {
-        checkpoint_loaded_block_count_ = loaded_blocks;
+        assert(recovery_allocated_blocks_ >= loaded_blocks);
+        recovery_allocated_blocks_ -= loaded_blocks;
         spdlog::info(
             "loaded shutdown checkpoint generation={} entries={} "
             "accounting-entries={} blocks={} scan-workers={}",
@@ -333,28 +335,6 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     co_return status;
   }
 
-  if (checkpoint_active_.load(std::memory_order_acquire)) {
-    if (worker.id() == 0) {
-      assert(recovery_allocated_blocks_ >= checkpoint_loaded_block_count_);
-      recovery_allocated_blocks_ -= checkpoint_loaded_block_count_;
-    }
-    // Every scan worker retires the blocks it validated. Allocation-bitmap
-    // updates remain serialized by each device owner, while devices and
-    // independent metadata pages can progress concurrently.
-    status = co_await ReturnColdBlocks(std::move(checkpoint_load.blocks_));
-    if (!status.ok()) {
-      Fail(status);
-      co_return status;
-    }
-  } else {
-    checkpoint_load.blocks_.clear();
-    checkpoint_load.live_by_block_.clear();
-    checkpoint_load.live_by_block_.rehash(0);
-  }
-
-  status = co_await checkpoint_retired_barrier_->Wait(worker);
-  if (!status.ok()) co_return status;
-
   // Successful checkpoints already own complete directories. On fallback,
   // borrow validated inline metadata from the detached views one window at
   // a time, without duplicating all root headers during checkpoint loading.
@@ -365,7 +345,10 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   };
   std::vector<FallbackViews> fallback_views;
   if (!checkpoint_active_.load(std::memory_order_acquire)) {
-    checkpoint_load.indirect_references_.clear();
+    checkpoint_load.blocks_.clear();
+    checkpoint_load.reference_blocks_.clear();
+    checkpoint_load.live_by_block_.clear();
+    checkpoint_load.live_by_block_.rehash(0);
     for (auto& partition : store.partitions_)
       for (std::uint8_t db = 0; db < options_.database_count_; ++db)
         if (auto* grouped = partition.grouped_objects_.Get(db);
@@ -442,27 +425,37 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     Fail(status);
     co_return status;
   }
+  // All physical UUIDs, including those of obsolete records, are now
+  // registered. The second pass attaches pins directly from each chunk.
+  // As with body installation, drain abandoned prefetch even on failure.
+  if (!checkpoint_load.reference_blocks_.empty()) {
+    status = co_await LoadCheckpoint(store, &checkpoint_load,
+                                     CheckpointPass::kAttachReferences);
+    const auto drained = co_await DrainCheckpointReads(store);
+    if (!drained.ok()) status = drained;
+    if (!status.ok()) {
+      Fail(status);
+      co_return status;
+    }
+    std::vector<CheckpointLoadResult::ReferenceBlock>{}.swap(
+        checkpoint_load.reference_blocks_);
+  }
   status = co_await indirect_key_identity_barrier_->Wait(worker);
   if (!status.ok()) co_return status;
-  // KeyRecord recovery restores every durable UUID copy, including obsolete
-  // copies and extent ownership. Reattach the checkpoint's physical user-record
-  // references before any block can be reclaimed, even for deleted user keys.
-  for (const auto& ref : checkpoint_load.indirect_references_) {
-    auto handle = co_await FindIndirectKey(ref.key_id_);
-    if (!handle.ok()) {
-      Fail(handle.status());
-      co_return handle.status();
-    }
-    auto& refs =
-        store.indirect_key_references_[{ref.block_id_, ref.allocation_epoch_}];
-    if (!refs.emplace(ref.record_offset_,
-                      PinIndirectKey(store.local_indirect_keys_, *handle))
-             .second) {
-      status = absl::DataLossError("duplicate checkpoint UUID dependency");
+
+  // The scanner retiring a block can differ from its decoding shard. No
+  // worker may release a slot before all rereads finish, or start the root
+  // scan while another worker is still changing the allocation bitmap.
+  if (checkpoint_active_.load(std::memory_order_acquire)) {
+    status = co_await ReturnColdBlocks(std::move(checkpoint_load.blocks_));
+    if (!status.ok()) {
       Fail(status);
       co_return status;
     }
   }
+  status = co_await checkpoint_retired_barrier_->Wait(worker);
+  if (!status.ok()) co_return status;
+
   status = co_await ScanAssignedBlocks(store, &batches, &zero_blocks,
                                        RecoveryPass::kRoots, group_blocks);
   if (!status.ok()) {
@@ -480,20 +473,24 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     co_return status;
   }
 
-  for (const auto& ref : checkpoint_load.indirect_references_) {
-    const auto* state = FindBlockState(store, ref.block_id_);
-    if (!state || !state->allocated_ ||
-        state->allocation_epoch_ != ref.allocation_epoch_ ||
-        state->kind_ != BlockKind::kRecords ||
-        ref.record_offset_ >= state->committed_bytes_) {
-      status = absl::DataLossError(
-          "checkpoint UUID dependency has no matching block");
-      Fail(status);
-      co_return status;
+  // Record block bounds are authoritative only after all root scanners
+  // finish. Validate the installed pins without retaining a second copy.
+  if (checkpoint_active_.load(std::memory_order_acquire)) {
+    for (const auto& [block, refs] : store.indirect_key_references_) {
+      const auto* state = FindBlockState(store, block.first);
+      if (!state || !state->allocated_ ||
+          state->allocation_epoch_ != block.second ||
+          state->kind_ != BlockKind::kRecords ||
+          std::any_of(refs.begin(), refs.end(), [state](const auto& ref) {
+            return ref.first >= state->committed_bytes_;
+          })) {
+        status = absl::DataLossError(
+            "checkpoint UUID dependency has no matching block");
+        Fail(status);
+        co_return status;
+      }
     }
   }
-  std::vector<CheckpointIndirectReference>{}.swap(
-      checkpoint_load.indirect_references_);
 
   // LSN comparisons are only between physical copies of one logical key
   // version. All publications for a key run on its current key owner. Seed
