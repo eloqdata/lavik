@@ -354,6 +354,13 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
           return absl::ResourceExhaustedError(
               "recovery index entry capacity exhausted");
         }
+        // A cold scan may never revisit this partition. Finish growth now
+        // so old tables don't accumulate across batches. Migration preserves
+        // winner_entry. If overflow admission fails, leave both tables
+        // searchable for a later retry.
+        while (!recovered.checkpoint_snapshot_ && index.rehashing()) {
+          if (!index.Maintain()) break;
+        }
         AddFullSyncCoverageEntry(partition, recovered.db_id_, key_bytes);
       }
       if (recovered.grouped_root_ != nullptr &&
