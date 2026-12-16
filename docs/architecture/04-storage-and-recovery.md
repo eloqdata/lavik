@@ -935,8 +935,10 @@ buffer and stable completion object independently of request frames.
 Cancellation detaches a waiter without cancelling that producer. Completion
 removes the entry before waking consumers, so the registry never caches
 completed results. Every consumer validates its own record and population
-context before exposing bytes. Admission exhaustion or metadata allocation
-failure preserves the exclusive read path.
+context before exposing bytes. Reads that cannot join or start a flight
+proceed independently, including when the worker denies the registry's
+metadata reservation. Once admitted, registry allocation failure is fatal
+to the process.
 
 A result with one remaining consumer retains an exclusive lease and GET adds
 bulk framing in that buffer. Multiple consumers receive immutable handles over

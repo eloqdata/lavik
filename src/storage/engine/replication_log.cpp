@@ -15,8 +15,8 @@
  */
 
 #include <atomic>
+#include <cassert>
 #include <cstdlib>
-#include <new>
 #include <optional>
 
 #include "impl.h"
@@ -56,8 +56,7 @@ absl::Status PrepareAdmittedQueueSlot(Queue* queue,
   return absl::OkStatus();
 }
 
-template <typename String>
-bool AddCommandArgumentAllocationBytes(std::span<const String> args,
+bool AddCommandArgumentAllocationBytes(std::span<const std::string> args,
                                        std::size_t* total) noexcept {
   const std::size_t sso_capacity = std::string{}.capacity();
   for (const auto& arg : args) {
@@ -71,6 +70,17 @@ bool AddCommandArgumentAllocationBytes(std::span<const String> args,
     }
   }
   return true;
+}
+
+bool AddCommandAllocationBytes(const std::vector<std::string>& args,
+                               std::size_t* total) noexcept {
+  if (args.capacity() != 0 &&
+      (args.capacity() >
+           std::numeric_limits<std::size_t>::max() / sizeof(std::string) ||
+       !AddAllocationCharge(args.capacity() * sizeof(std::string), total))) {
+    return false;
+  }
+  return AddCommandArgumentAllocationBytes(args, total);
 }
 
 template <typename String>
@@ -151,19 +161,13 @@ bool PublisherHasCapacity(std::size_t logical_bytes, std::size_t capacity,
 
 void AccountReplicationCommand(ReplicationCommandAppend* command) {
   if (command == nullptr || command->retained_owner_ != nullptr) return;
+  // The command already owns these allocations, so their combined charge
+  // should fit in size_t. Compute it even when assertions are disabled.
   std::size_t bytes = 0;
-  if (!AddAllocationCharge(sizeof(RetainedMemoryCharge) + 64, &bytes) ||
-      (command->args_.capacity() != 0 &&
-       !AddAllocationCharge(command->args_.capacity() * sizeof(std::string),
-                            &bytes))) {
-    throw std::bad_alloc();
-  }
-  for (const auto& argument : command->args_) {
-    if (argument.capacity() > std::string{}.capacity() &&
-        !AddAllocationCharge(argument.capacity() + 1, &bytes)) {
-      throw std::bad_alloc();
-    }
-  }
+  [[maybe_unused]] const bool representable =
+      AddAllocationCharge(sizeof(RetainedMemoryCharge) + 64, &bytes) &&
+      AddCommandAllocationBytes(command->args_, &bytes);
+  assert(representable);
   auto charge = std::make_shared<RetainedMemoryCharge>();
   charge->Account(CurrentMemoryAccountingShard(), bytes);
   command->retained_owner_ = std::move(charge);
@@ -200,13 +204,6 @@ std::optional<std::size_t> ReplicationTransactionAllocationBytes(
     std::size_t participant_capacity, std::span<const std::string> prefix,
     const std::vector<std::string>& command_args) noexcept {
   std::size_t total = 0;
-  if (command_args.capacity() != 0 &&
-      (command_args.capacity() >
-           std::numeric_limits<std::size_t>::max() / sizeof(std::string) ||
-       !AddAllocationCharge(command_args.capacity() * sizeof(std::string),
-                            &total))) {
-    return std::nullopt;
-  }
   if (participant_capacity != 0 &&
       (participant_capacity >
            std::numeric_limits<std::size_t>::max() / sizeof(unsigned) ||
@@ -214,8 +211,7 @@ std::optional<std::size_t> ReplicationTransactionAllocationBytes(
     return std::nullopt;
   }
   if (!AddCommandArgumentAllocationBytes(prefix, &total) ||
-      !AddCommandArgumentAllocationBytes(
-          std::span<const std::string>(command_args), &total) ||
+      !AddCommandAllocationBytes(command_args, &total) ||
       !AddAllocationCharge(sizeof(ReplicationTransaction) + 64, &total)) {
     return std::nullopt;
   }

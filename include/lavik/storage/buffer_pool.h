@@ -277,7 +277,8 @@ class RegisteredBufferPool {
   // them here. priority_buffers remain caller-owned and charged; successful
   // Init updates their registration indices. Their allocations must outlive
   // worker I/O and ring teardown. Registration never allocates or charges a
-  // second image. Any allocation failure aborts initialization.
+  // second image. Any allocation failure aborts initialization. Growing
+  // the metadata vectors can throw std::bad_alloc.
   absl::Status Init(bycorf::Worker& worker,
                     const RegisteredBufferPoolOptions& options = {},
                     std::span<bycorf::FixedBuffer> priority_buffers = {});

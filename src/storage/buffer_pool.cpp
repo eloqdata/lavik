@@ -497,12 +497,7 @@ absl::Status RegisteredBufferPool::Init(
   }
   // Descriptors live on the ordinary heap, never in DMA memory. Allocate every
   // possible boundary before registration/publication so splits cannot fail.
-  try {
-    read_metadata_.resize(read_bytes / options.alignment_);
-  } catch (const std::bad_alloc&) {
-    return absl::ResourceExhaustedError(
-        "read arena metadata allocation failed");
-  }
+  read_metadata_.resize(read_bytes / options.alignment_);
   if (!read_allocator_.Init(read_metadata_))
     return absl::OutOfRangeError("read arena exceeds allocator capacity");
   const std::size_t priority_count = priority_buffers.size();

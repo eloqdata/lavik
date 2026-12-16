@@ -134,6 +134,25 @@ TEST(ReplicationCommandTest, AdmittedCaptureAccountsAboveSoftBudget) {
   EXPECT_EQ(lavik::WorkerMemoryAccountingBytes(0), baseline);
 }
 
+TEST(ReplicationCommandTest, AcceptedCommandChargesSpareCapacityOnce) {
+  CaptureMemoryScope memory;
+  const auto baseline = lavik::WorkerMemoryAccountingBytes(0);
+  {
+    lavik::storage::ReplicationCommandAppend command;
+    command.args_ = {"SET", "key", "value"};
+    command.args_.reserve(64);
+    command.args_.back().reserve(4096);
+    lavik::storage::AccountReplicationCommand(&command);
+    const auto charged = lavik::WorkerMemoryAccountingBytes(0);
+    const auto capacity = command.args_.capacity() * sizeof(std::string) +
+                          command.args_.back().capacity() + 1;
+    EXPECT_GE(charged - baseline, static_cast<std::int64_t>(capacity));
+    lavik::storage::AccountReplicationCommand(&command);
+    EXPECT_EQ(lavik::WorkerMemoryAccountingBytes(0), charged);
+  }
+  EXPECT_EQ(lavik::WorkerMemoryAccountingBytes(0), baseline);
+}
+
 TEST(ReplicationCommandTest, CopiedCaptureOwnsItsAllocationCharge) {
   CaptureMemoryScope memory;
   const auto baseline = lavik::WorkerMemoryAccountingBytes(0);

@@ -86,6 +86,8 @@ class ReadFlightRegistry {
   using ReleasePin = void (*)(void*, std::uint64_t, unsigned, bool) noexcept;
   static constexpr std::size_t kCapacity = 1024;
   static constexpr unsigned kMaxConsumers = 32;
+  // Returns null for excess capacity or a rejected metadata reservation.
+  // Allocation failure after admission terminates the process.
   static std::unique_ptr<ReadFlightRegistry> TryCreate(
       bycorf::Worker& worker, RegisteredBufferPool& pool, void* pin_context,
       ReleasePin release_pin, std::size_t capacity = kCapacity) noexcept;
