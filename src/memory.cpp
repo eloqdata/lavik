@@ -37,6 +37,7 @@
 #include "lavik/fault_injection.h"
 #include "mimalloc-stats.h"
 #include "mimalloc.h"
+#include "spdlog/spdlog.h"
 
 namespace lavik {
 namespace {
@@ -271,10 +272,9 @@ bool WorkerWouldExceed(std::uint64_t maximum, std::size_t additional_bytes,
 std::uint64_t SteadyMemoryLimit() noexcept {
   const std::uint64_t maximum =
       g_memory_gauges.max_bytes_.load(std::memory_order_relaxed);
-  // Retained state stops at 90% of the user-visible limit. Client buffers have
-  // a separate 5% quota by default, leaving another 5% for ordinary allocator,
-  // IO, and request-time peaks even when both admitted classes are full.
-  // Temporary allocations are intentionally not admitted one by one.
+  // Online growth leaves 10% for client buffers (5% by default), allocator,
+  // IO and request-time peaks. Recovered state can consume this headroom
+  // until reclamation brings the worker back below its online share.
   return maximum - maximum / 10;
 }
 
@@ -323,14 +323,23 @@ RecoveryMemoryBudget::~RecoveryMemoryBudget() {
 
 absl::Status RecoveryMemoryBudget::Finish() {
   if (!active_) return absl::OkStatus();
-  const auto limit = SteadyMemoryLimit();
+  // The online limit gates new growth. Applying it to already durable data
+  // would also prevent clients from reading or freeing that data.
+  const auto limit = AdmissionMemoryLimit();
+  const auto online = SteadyMemoryLimit();
   const auto total = SaturatingAdd(
       RetainedUsed(),
       SaturatingAdd(SumAdmissionPending(), SumFullSyncReserved()));
   if (limit != 0 && total > limit) {
     return absl::ResourceExhaustedError(
-        absl::StrCat("recovered memory exceeds online budget: used=", total,
+        absl::StrCat("recovered memory exceeds recovery budget: used=", total,
                      " limit=", limit));
+  }
+  if (limit != 0 && total > online) {
+    spdlog::warn(
+        "recovered memory exceeds online budget: used={} "
+        "online_limit={} recovery_limit={}",
+        total, online, limit);
   }
   const unsigned workers = MemoryAccountingWorkerCount();
   for (unsigned worker = 0; limit != 0 && worker < workers; ++worker) {
@@ -338,11 +347,18 @@ absl::Status RecoveryMemoryBudget::Finish() {
     const auto used = SaturatingAdd(
         stats.retained_bytes_, SaturatingAdd(stats.admission_pending_bytes_,
                                              stats.fullsync_reserved_bytes_));
-    const auto share = DistributedShare(limit, worker, workers);
+    const auto share = stats.retained_limit_bytes_;
     if (used > share) {
       return absl::ResourceExhaustedError(absl::StrCat(
-          "recovered memory exceeds online budget: worker=", worker,
+          "recovered memory exceeds recovery budget: worker=", worker,
           " used=", used, " limit=", share));
+    }
+    const auto online_share = DistributedShare(online, worker, workers);
+    if (used > online_share) {
+      spdlog::warn(
+          "recovered memory exceeds online budget: worker={} used={} "
+          "online_limit={} recovery_limit={} growth restricted",
+          worker, used, online_share, share);
     }
   }
   g_recovery_memory_budget.store(false, std::memory_order_relaxed);

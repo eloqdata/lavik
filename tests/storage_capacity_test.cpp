@@ -829,8 +829,8 @@ TEST(StorageCapacityTest, LazyIndexesAreChargedOnlyOnActivation) {
         EXPECT_GE(lavik::WorkerMemoryAccountingBytes(worker) - before,
                   minimum_bytes);
       }
-      // The fixed footprint must participate in recovery's transition to the
-      // steady waterline, even for an empty database.
+      // Even an empty database's fixed footprint must fit the full
+      // recovery budget before the online policy can take effect.
       ASSERT_TRUE(lavik::InitMemoryLimit(32 * kMiB, 2).ok());
       lavik::RecoveryMemoryBudget recovery;
       EXPECT_TRUE(absl::IsResourceExhausted(recovery.Finish()));

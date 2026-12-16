@@ -3666,6 +3666,93 @@ TEST(HashE2eTest, ExpiredShieldedWinnerDoesNotResurrectOlderString) {
   }
 }
 
+TEST(CollectionE2eTest, ColdRecoveryAboveOnlineBudgetResumesGrowthAfterFlush) {
+  ASSERT_FALSE(g_lavik_binary.empty());
+  const std::string prefix = lavik::test::TestDataPathPrefix() +
+                             "lavik-recovery-budget-" +
+                             std::to_string(::getpid());
+  const std::string data_path = prefix + ".data";
+  const std::string log_path = prefix + ".log";
+  FileCleanup data_cleanup(data_path);
+  FileCleanup log_cleanup(log_path);
+  const int fd =
+      ::open(data_path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  ASSERT_GE(fd, 0);
+  const int allocated = ::posix_fallocate(fd, 0, 128ULL * 1024 * 1024);
+  ASSERT_EQ(::close(fd), 0);
+  ASSERT_EQ(allocated, 0);
+
+  const auto port = FindFreePort();
+  {
+    ServerProcess server(g_lavik_binary, port, data_path, log_path, 1);
+    RespClient client(port);
+    // Spread keys across slots so the bucket tables alone exceed the
+    // online allowance and synchronous detach can release them again.
+    for (unsigned i = 0; i < 4096; ++i) {
+      ASSERT_EQ(client.Command({"SET", "key-" + std::to_string(i), "v"}),
+                "+OK");
+    }
+    ASSERT_TRUE(WaitForDurability(client));
+    server.Kill();
+  }
+  // Measure a cold boot so the test is independent of fixed worker costs
+  // and allocator rounding. The periodic sampler starts after recovery.
+  std::uint64_t recovered = 0;
+  {
+    ServerProcess server(g_lavik_binary, port, data_path, log_path, 1);
+    RespClient client(port);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      recovered =
+          InfoUnsigned(client.Command({"INFO", "memory"}), "used_memory")
+              .value_or(0);
+      if (recovered != 0) break;
+      std::this_thread::sleep_for(10ms);
+    }
+    server.Kill();
+  }
+  // Put the online limit 4 MiB below the populated index. Recovery can
+  // still use the full budget on both subsequent boots.
+  constexpr std::uint64_t kExcess = 4ULL * 1024 * 1024;
+  ASSERT_GT(recovered, kExcess);
+  const std::vector<std::string> options{
+      "--max-memory", std::to_string((recovered - kExcess) * 10 / 9)};
+  {
+    ServerProcess server(g_lavik_binary, port, data_path, log_path, 1, {},
+                         options);
+    RespClient client(port);
+    EXPECT_TRUE(WaitForLog(log_path,
+                           "recovered memory exceeds online budget: worker=0"));
+    EXPECT_EQ(client.Command({"DBSIZE"}), ":4096");
+    EXPECT_EQ(client.Command({"GET", "key-0"}), Bulk("v"));
+    EXPECT_TRUE(
+        client.Command({"SET", "key-0", "changed"}).starts_with("-OOM "));
+    EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+    EXPECT_TRUE(
+        client.Command({"SET", "key-0", "changed"}).starts_with("-OOM "));
+    EXPECT_TRUE(client.Command({"EXEC"}).starts_with("-EXECABORT "));
+    EXPECT_TRUE(
+        client
+            .Command({"EVAL", "return redis.pcall('SET',KEYS[1],'changed')",
+                      "1", "key-0"})
+            .starts_with("-OOM "));
+    server.Kill();
+  }
+  {
+    ServerProcess server(g_lavik_binary, port, data_path, log_path, 1, {},
+                         options);
+    RespClient client(port);
+    EXPECT_EQ(client.Command({"GET", "key-0"}), Bulk("v"));
+    EXPECT_TRUE(client.Command({"SET", "new", "value"}).starts_with("-OOM "));
+    EXPECT_EQ(client.Command({"DEL", "key-0"}), ":1");
+    // DEL can retain a tombstone. Wait for actual index reclamation.
+    ASSERT_EQ(client.Command({"FLUSHDB", "SYNC"}), "+OK");
+    EXPECT_EQ(client.Command({"SET", "new", "value"}), "+OK");
+    EXPECT_EQ(client.Command({"GET", "new"}), Bulk("value"));
+    server.Stop();
+  }
+}
+
 TEST(CollectionE2eTest, MemoryLimitStillAllowsShrinkingCommands) {
 #if defined(NDEBUG) && !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "post-recovery OOM injection requires test faults";
