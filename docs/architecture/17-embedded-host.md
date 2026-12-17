@@ -113,8 +113,15 @@ session management and commands that may wait for another caller.
 
 `Close` rejects new work and waits for admitted calls, flushes storage, and
 joins the workers. After a successful close the application may reopen the same
-storage in the same process. An ordinary write
-reply follows Lavik's asynchronous durability semantics.
+storage in the same process. An ordinary write reply follows Lavik's
+asynchronous durability semantics.
+
+Set `DBOptions::shutdown_checkpoint` to `true` on both opens to trade extra
+work at clean shutdown for faster recovery. `Close` builds a
+[one-use index checkpoint](06-shutdown-index-checkpoints.md), which the next
+`Open` can load with the same worker count. A missing or incompatible
+checkpoint falls back to ordinary recovery. The option defaults to `false`
+and does not change when writes become durable.
 
 ## Source map
 

@@ -46,6 +46,10 @@ struct DBOptions {
   // Continuously poll for work instead of sleeping when idle. Reserve a CPU
   // per worker when enabled. This does not change how application threads wait.
   bool busy_loop = false;
+  // Try to restore a one-use index checkpoint on Open and create a new one
+  // on clean Close. This trades shutdown time for faster recovery without
+  // changing write durability. Reopen with the same worker count to reuse it.
+  bool shutdown_checkpoint = false;
 };
 
 // Owned RESP3 command result. Null and empty bulk strings are distinct. Redis
