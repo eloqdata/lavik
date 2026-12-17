@@ -832,6 +832,49 @@ TEST(GroupedRecoveryE2e, IndirectStartupMemoryDoesNotScaleWithKeyPayloads) {
   EXPECT_LT(large, small + 80 * 1024);
 }
 
+TEST(GroupedRecoveryE2e, CheckpointStreamsObsoleteIndirectReferences) {
+  // Keep the winners, record blocks and buffer pools fixed. Only the
+  // number of obsolete records still pinning each UUID changes.
+  auto peak = [](std::uint64_t versions) {
+    RecordImage image(64);
+    std::vector<std::string> keys;
+    for (std::uint64_t i = 1; i <= 12; ++i) {
+      auto& key = keys.emplace_back(std::to_string(i));
+      key.resize(3000, 'k');
+      const IndirectKeyId id{RedisSlot(key), i};
+      image.KeyRecord(id, key);
+      for (std::uint64_t version = 1; version <= versions; ++version)
+        image.IndirectValue(id, key, version == versions ? "last" : "old",
+                            version);
+      image.FinishBlock(BlockKind::kRecords);
+    }
+    {
+      ChildServer cold(image, true, {}, false, false, {}, {}, {}, {}, 0, "1G",
+                       1);
+      EXPECT_EQ(cold.Command({"DBSIZE"}, 60s), ":12");
+      EXPECT_EQ(cold.Wait(true), 0) << cold.Log();
+      EXPECT_NE(cold.Log().find("published shutdown checkpoint generation="),
+                std::string::npos)
+          << cold.Log();
+    }
+    ChildServer restored(image, true, {}, false, false, {}, {}, {}, {}, 0, "1G",
+                         1);
+    EXPECT_EQ(restored.Command({"DBSIZE"}, 60s), ":12");
+    EXPECT_NE(restored.Log().find("loaded shutdown checkpoint generation="),
+              std::string::npos)
+        << restored.Log();
+    for (const auto& key : keys)
+      EXPECT_EQ(restored.Command({"GET", key}), "last");
+    return restored.PeakResidentKiB();
+  };
+  const auto small = peak(1);
+  const auto large = peak(50000);
+  // Allow the final offset maps and allocator variation. A growing vector
+  // of 600,000 decoded 40-byte references alone would reserve 40 MiB.
+  EXPECT_LT(large, small + 32 * 1024)
+      << "small=" << small << " large=" << large;
+}
+
 TEST(GroupedRecoveryE2e, BoundedStartupExpiryWithinOneSlot) {
 #if !LAVIK_FAULTS_ENABLED
   GTEST_SKIP() << "requires the recovery clock hook";
@@ -2094,6 +2137,36 @@ TEST(GroupedRecoveryE2e, FailedCheckpointPrefetchDrainsBeforeRecoveryReuse) {
               std::string::npos)
         << restarted.Log();
   }
+}
+
+TEST(GroupedRecoveryE2e, FailedUuidReplayLeavesOrdinaryRecordsRecoverable) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires prefetch submission failure injection";
+#endif
+  RecordImage image(64);
+  image.Finish();
+  const std::string key(3000, 'k');
+  {
+    ChildServer server(image, true);
+    ASSERT_EQ(server.Command({"SET", key, "value"}), "+OK");
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  {
+    // The snapshot is already accepted when UUID replay starts. Fail closed
+    // and leave the consumed generation unusable on the next boot.
+    grouped_e2e::ScopedEnvironment fail(
+        "LAVIK_FAIL_CHECKPOINT_PREFETCH_AFTER_SUBMIT", "references");
+    ChildServer failed(image, true);
+    EXPECT_NE(failed.Wait(), 0) << failed.Log();
+    EXPECT_NE(failed.Log().find("injected checkpoint UUID replay failure"),
+              std::string::npos)
+        << failed.Log();
+  }
+  ChildServer restarted(image, true);
+  EXPECT_EQ(restarted.Command({"GET", key}), "value");
+  EXPECT_EQ(restarted.Log().find("loaded shutdown checkpoint generation="),
+            std::string::npos)
+      << restarted.Log();
 }
 
 TEST(GroupedRecoveryE2e, FlushDbDetachesAndRetiresTheCompleteGraph) {

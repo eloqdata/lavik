@@ -2205,7 +2205,7 @@ absl::Status StorageEngine::Impl::ValidateCheckpointIndexSizes(
 }
 
 Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
-    WorkerStore& store, CheckpointLoadResult* result) {
+    WorkerStore& store, CheckpointLoadResult* result, CheckpointPass pass) {
   assert(result != nullptr);
   if (!checkpoint_active_.load(std::memory_order_acquire)) {
     co_return absl::OkStatus();
@@ -2267,10 +2267,17 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
     object_size = 0;
     return absl::OkStatus();
   };
+  const bool attach = pass == CheckpointPass::kAttachReferences;
+  const auto block_count =
+      attach ? result->reference_blocks_.size() : result->body_blocks_.size();
+  auto block_at = [result, attach](std::size_t index) {
+    return attach ? result->reference_blocks_[index].block_id_
+                  : result->body_blocks_[index];
+  };
   auto decode_block = [this, &store, result, &fragment_sequence, &object_size,
-                       &object_bytes, &object_reservation, &install_object](
-                          const std::byte* data,
-                          BlockHeader block) -> Task<absl::Status> {
+                       &object_bytes, &object_reservation, &install_object,
+                       attach](const std::byte* data, std::uint64_t block_id,
+                               const BlockHeader& block) -> Task<absl::Status> {
     auto decoded_chunk = ValidateCheckpointChunk(
         data, block, checkpoint_root_.generation_, worker_count_, true);
     if (!decoded_chunk.ok()) co_return decoded_chunk.status();
@@ -2290,6 +2297,8 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
     const std::byte* end = cursor + block.extent_payload_bytes_;
     CheckpointChunkHeader chunk = *decoded_chunk;
     cursor += sizeof(chunk);
+    if (attach && chunk.kind_ != CheckpointChunkKind::kIndirectReferences)
+      co_return absl::DataLossError("checkpoint UUID chunk changed kind");
     if (chunk.kind_ == CheckpointChunkKind::kIndirectReferences) {
       if (chunk.sequence_ != 0 ||
           static_cast<std::size_t>(end - cursor) !=
@@ -2308,8 +2317,20 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
             ref.record_offset_ % kRecordAlignment != 0)
           co_return absl::DataLossError(
               "invalid checkpoint UUID reference identity");
-        result->indirect_references_.push_back(ref);
+        // Check all identities while a corrupt checkpoint can still fall
+        // back. Only the second pass has a complete UUID registry. Its
+        // current image stays pinned across remote lookups.
+        if (!attach) continue;
+        auto handle = co_await FindIndirectKey(ref.key_id_);
+        if (!handle.ok()) co_return handle.status();
+        auto& refs = store.indirect_key_references_[{ref.block_id_,
+                                                     ref.allocation_epoch_}];
+        if (!refs.emplace(ref.record_offset_,
+                          PinIndirectKey(store.local_indirect_keys_, *handle))
+                 .second)
+          co_return absl::DataLossError("duplicate checkpoint UUID dependency");
       }
+      if (!attach) result->reference_blocks_.push_back({block_id, block});
       co_return absl::OkStatus();
     }
     if (chunk.kind_ == CheckpointChunkKind::kObjectFragment) {
@@ -2567,21 +2588,20 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
     slot.Start(*store.worker_, store.files_[file_id], offset,
                checkpoint_root_.generation_, worker_count_);
   };
-  if (!result->body_blocks_.empty()) {
-    start_prefetch(prefetch[0], result->body_blocks_[0]);
-  }
-  LAVIK_FAULT_INJECT(
-      if (store.checkpoint_reads_in_flight_.load(std::memory_order_relaxed) !=
-              0 &&
-          LAVIK_FAULT_MATCHES("LAVIK_FAIL_CHECKPOINT_PREFETCH_AFTER_SUBMIT",
-                              "body")) {
-        co_return absl::InternalError(
-            "injected checkpoint body failure after read submission");
-      });
+  if (block_count != 0) start_prefetch(prefetch[0], block_at(0));
+  LAVIK_FAULT_INJECT(if (store.checkpoint_reads_in_flight_.load(
+                             std::memory_order_relaxed) != 0 &&
+                         LAVIK_FAULT_MATCHES(
+                             "LAVIK_FAIL_CHECKPOINT_PREFETCH_AFTER_SUBMIT",
+                             attach ? "references" : "body")) {
+    co_return absl::InternalError(
+        attach ? "injected checkpoint UUID replay failure after read submission"
+               : "injected checkpoint body failure after read submission");
+  });
   std::size_t remote_reads = 0;
-  for (std::size_t index = 0; index < result->body_blocks_.size(); ++index) {
+  for (std::size_t index = 0; index < block_count; ++index) {
     CheckpointPrefetchSlot& current = prefetch[index % prefetch.size()];
-    const std::uint64_t block_id = result->body_blocks_[index];
+    const std::uint64_t block_id = block_at(index);
     const auto reader = reader_for(block_id);
     CheckpointPrefetchSlot::Result candidate;
     if (reader == store.worker_->id()) {
@@ -2604,15 +2624,22 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
           });
     }
     if (!candidate.ok()) co_return candidate.status();
-    if (index + 1 < result->body_blocks_.size()) {
+    if (index + 1 < block_count) {
       start_prefetch(prefetch[(index + 1) % prefetch.size()],
-                     result->body_blocks_[index + 1]);
+                     block_at(index + 1));
     }
     if (!candidate->has_value()) {
       co_return absl::InternalError(
           "checkpoint body header changed after discovery");
     }
-    absl::Status decoded = co_await decode_block(current.data(), **candidate);
+    // On replay compare the reread header and payload CRC with the
+    // originally validated chunk, even if the new image is self-consistent.
+    const auto& expected =
+        attach ? result->reference_blocks_[index].header_ : **candidate;
+    if (expected.committed_bytes_ != (**candidate).committed_bytes_)
+      co_return absl::DataLossError("checkpoint UUID chunk changed length");
+    absl::Status decoded =
+        co_await decode_block(current.data(), block_id, expected);
     if (!decoded.ok()) co_return decoded;
   }
   if (object_size != 0 || !object_bytes.empty())

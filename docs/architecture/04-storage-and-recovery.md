@@ -456,28 +456,29 @@ and installation without a cross-worker decoded batch. After validating the
 body checksum, each individually validated inline-key entry is installed
 directly from its pinned I/O buffer. The entry carries its validated logical partition and
 runtime digest, so key bytes have no intermediate owning copy and recovery
-does not recalculate Redis slots or key digests. io_uring
-owners can open every configured path; under SPDK the unchanged worker
-topology must also give the shard owner a qpair for the block's controller.
+does not recalculate Redis slots or key digests. io_uring owners can open
+every configured path. Under SPDK a shard can delegate reads to a worker
+with a qpair for the block's controller.
 This removes incremental index rehashing, cross-worker installation, decoded
 entry batches, and per-key routing hashes from inline-key checkpoint recovery while
 retaining worker-bounded temporary I/O memory. Grouped roots and indirect keys
 use sequenced metadata fragments, with admitted scratch for one complete key
 and directory. Recovery restores grouped views without reading collection
-values and reattaches UUID dependencies after the KeyRecord pass.
+values. It validates UUID dependency chunks and retains their block identities
+until the KeyRecord pass makes the UUID registry available.
 Barriers reduce per-worker block, entry, capacity, and shard totals and
-verify each loaded index against its declared size. The root's expected counts make missing
-bitmap bits disable the fast path; stale bits are ignored unless their block
-header names the
-selected generation. Once the complete checkpoint is resident, its discovery
-bitmap is zeroed, each scanner returns its validated blocks through the
-cold-free lifecycle, and another barrier precedes ordinary recovery. A missing
-block, generation or topology mismatch, invalid bound, checksum failure, or
-capacity mismatch disables ordinary-body skipping and retains the full record
-scan. Validated inline keys merge with that scan. Recovery discards indirect
-winners, grouped views and UUID dependencies and reconstructs them from
-durable records. Startup also zeroes stale checkpoint bitmap state when no
-checkpoint is usable.
+verify each loaded index against its declared size. Only blocks from the
+selected generation count toward the expected totals. A missing block,
+generation or topology mismatch, invalid bound, checksum failure, or
+capacity mismatch during validation triggers a full record scan.
+Validated inline keys merge with that scan. Recovery rebuilds indirect
+winners, grouped views and UUID dependencies from durable records.
+
+Startup clears the discovery bitmap even when no checkpoint is usable.
+With a valid checkpoint, owners reread the UUID chunks directly into the
+physical reference tables after the KeyRecord pass. A failure during this
+replay stops startup. Scanners return checkpoint blocks to the cold-free pool
+after all rereads finish and before the ordinary record header scan.
 
 ### Per-worker initialization and teardown
 

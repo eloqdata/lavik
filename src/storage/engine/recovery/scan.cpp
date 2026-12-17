@@ -113,6 +113,12 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
   std::vector<std::uint64_t> group_counts;
   assert(prerequisite_pass == (prerequisite_decisions != nullptr));
   std::size_t next_group_block = 0;
+  // Discovery uses the same physical stripes and device order. Validated
+  // checkpoint blocks stay allocated through UUID replay, but are not part
+  // of the prerequisite scan. Fallback discards this list before scanning.
+  std::span<const std::uint64_t> checkpoint_blocks;
+  if (prerequisite_pass)
+    checkpoint_blocks = checkpoint_load_results_[store.worker_->id()].blocks_;
   // Startup drains checkpoint prefetch before this phase. All scan/grouped
   // recovery passes finish before maintenance can use these images; nested
   // extent validation borrows the separate Tomb Raider workspace.
@@ -198,6 +204,10 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       const std::uint32_t local_block =
           static_cast<std::uint32_t>(device.data_block_begin_ + device_offset);
       const std::uint64_t block_id = MakeBlockId(device.id_, local_block);
+      if (!checkpoint_blocks.empty() && checkpoint_blocks.front() == block_id) {
+        checkpoint_blocks = checkpoint_blocks.subspan(1);
+        continue;
+      }
       // The stripe order is stable across passes. A scanner only revisits
       // its own marked blocks, preserving device affinity and read order.
       if (replay) {
