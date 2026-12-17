@@ -212,6 +212,31 @@ constraints, follow [multi-device storage](multi-device-storage.md). Benchmark
 configurations and reproduction results belong in the
 [performance reports](../../perf_reports/README.md).
 
+## Embedded applications
+
+Build with `LAVIK_KERNEL_BYPASS=ON` and link `lavik::embedded`. Follow the
+same dedicated-controller setup above. Set `BYCORF_EAL_ARGS` with the PCI
+allowlist and `BYCORF_DPDK_MEMORY_MB` in the application's environment before
+the first open. Budget for hugepages separately from Lavik's memory limit.
+
+Pass the complete set of namespace URIs in `DBOptions::data_files`. The
+embedded API selects SPDK from these paths. Each URI names a full PCI address
+and a positive decimal namespace ID, which defaults to 1 if omitted.
+The following call opens namespace 1 on both example controllers above.
+
+```cpp
+auto db = lavik::DB::Open({
+    .data_files = {"spdk://0000:01:00.0/1", "spdk://0000:02:00.0/1"},
+    .workers = 4,
+});
+```
+
+A build without bypass support returns `Unimplemented` for SPDK. Use a new
+process to change backends. After a successful `Close`, the same process can
+reopen its SPDK database. Exit the application before rebinding controllers
+or releasing hugepages. The optional `DBOptions::busy_loop` setting works with
+either backend and can occupy one CPU per worker even when idle.
+
 ## Stop and restore the host
 
 Stop the client, send `SIGTERM` to this Lavik process, and wait for it to exit

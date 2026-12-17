@@ -17,14 +17,26 @@ limitations under the License.
 # Embedded C++ host
 
 An application links the CMake target `lavik::embedded` and includes
-`lavik/db.h`. `DB::Open` starts dedicated io_uring workers and waits for data
+`lavik/db.h`. `DB::Open` starts dedicated data workers and waits for data
 recovery on every worker. Startup consumes any previous clean-shutdown proof
 before admitting writes. The embedded host runs storage and transactions
-without a replication manager. The application provisions the storage files and
-grants this process exclusive use for the lifetime of the handle. It retains
-ownership of its signals and network endpoints. The process can host one Lavik
-data runtime at a time because command bindings and the transaction runtime
-are process-wide.
+without a replication manager. The application retains ownership of its signals
+and network endpoints. The process can host one Lavik data runtime at a time
+because command bindings and the transaction runtime are process-wide.
+
+The application provisions the complete storage set. Files and block devices
+use io_uring and stay exclusively locked through worker teardown. A set of
+`spdk://` URIs selects [SPDK storage](../operations/spdk-storage.md#embedded-applications)
+on dedicated NVMe controllers. The host rejects mixed sets and duplicate
+namespaces before probing. Bycorf fixes the backend for the process lifetime
+before storage preparation, even if a later startup step fails. Each SPDK open
+reacquires temporary metadata queues and releases them before workers start.
+Controller attachments and EAL memory outlive `Close` and remain process-owned.
+
+Workers sleep when idle by default. Set `DBOptions::busy_loop` to `true` to
+keep polling for commands and I/O completions on dedicated CPUs. Each worker
+can consume a full CPU even with no requests. Application threads still block
+in `Execute` and `AsyncContext::Wait` as usual.
 
 `DBOptions::max_memory_bytes` sets the [memory admission budget](04-storage-and-recovery.md)
 shared by Lavik's data workers. Zero selects 80% of the effective host or

@@ -209,6 +209,65 @@ class EmbeddedDBTest : public ::testing::Test {
   DBOptions options_;
 };
 
+TEST_F(EmbeddedDBTest, RejectsInvalidStorageSetsBeforeOpeningOrProbing) {
+  const std::string ns = "spdk://0000:ab:01.0/1";
+  const std::string missing = options_.data_files.front() + ".missing";
+  const std::vector<std::vector<std::string>> invalid = {
+      {missing, ns},
+      {ns, missing},
+      {ns, ns},
+      {ns, "spdk://0000:AB:01.0"},
+      {ns, "spdk://0000:ab:01.0/01"},
+      {"spdk://"},
+      {"spdk://0000:00:20.0/1"},
+      {"spdk://0000:00:00.8/1"},
+      {"spdk://0000:0g:00.0/1"},
+      {"spdk://0000:ab:01.0/"},
+      {"spdk://0000:ab:01.0/0"},
+      {"spdk://0000:ab:01.0/4294967296"},
+      {"spdk://0000:ab:01.0/1/2"},
+      {ns + '\0' + "suffix"},
+      {missing + '\0' + "suffix"},
+  };
+  for (const auto& paths : invalid) {
+    auto db = DB::Open({.data_files = paths});
+    EXPECT_TRUE(absl::IsInvalidArgument(db.status()))
+        << paths.front() << " " << db.status();
+  }
+  EXPECT_TRUE(DB::Open(options_).ok());
+}
+
+TEST_F(EmbeddedDBTest, SpdkUsesTheProcessBackendWithoutOpeningUriAsFile) {
+  // Freeze kernel storage first so even bypass builds never touch real devices.
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  ASSERT_TRUE((*db)->Close().ok());
+  auto spdk = DB::Open(
+      {.data_files = {"spdk://0000:ab:01.0/1", "spdk://0000:ab:01.0/2"}});
+  // Kernel-only builds reject the unavailable backend. Bypass builds reject
+  // changing the process-wide backend after a kernel open.
+  EXPECT_TRUE(absl::IsUnimplemented(spdk.status()) ||
+              absl::IsFailedPrecondition(spdk.status()))
+      << spdk.status();
+  EXPECT_TRUE(DB::Open(options_).ok());
+}
+
+TEST_F(EmbeddedDBTest, BusyLoopServesRequestsAndClosesWhenIdle) {
+  ASSERT_FALSE(options_.busy_loop);
+  options_.busy_loop = true;
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  ASSERT_TRUE((*db)->Execute({"SET", "k", "value"}).ok());
+  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 1});
+  ASSERT_TRUE(ctx.ok()) << ctx.status();
+  ASSERT_TRUE((*ctx)->Submit({"GET", "k"}, 1).ok());
+  std::array<Completion, 1> out;
+  ASSERT_EQ((*ctx)->Wait(out), 1u);
+  ASSERT_TRUE(out[0].status.ok()) << out[0].status;
+  EXPECT_EQ(out[0].reply.AsString(), "value");
+  EXPECT_TRUE((*db)->Close().ok());
+}
+
 TEST_F(EmbeddedDBTest, ExplicitMemoryBudgetIsSharedAcrossWorkers) {
   options_.max_memory_bytes = 5ULL << 30;
   auto db = DB::Open(options_);

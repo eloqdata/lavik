@@ -27,19 +27,23 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <exception>
 #include <future>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <thread>
 #include <utility>
 
 #include "../redis/data_worker_startup.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/strings/ascii.h"
 #include "async_test_hooks.h"
 #include "bycorf/io/backend_options.h"
+#include "bycorf/io/spdk_storage.h"
 #include "bycorf/net/server.h"
 #include "dispatch.h"
 #include "lavik/cluster/runtime.h"
@@ -312,6 +316,45 @@ class EmbeddedService final : public bycorf::Service {
   bycorf::Server server;
 };
 
+// Validate the entire set before locking files, freezing the process backend
+// or probing hardware. Unlike file aliases, two names for the same namespace
+// cannot be detected by flock. An empty namespace must only be labelled once.
+absl::Status ValidateStoragePaths(std::vector<std::string>& paths, bool spdk) {
+  std::set<std::string_view> namespaces;
+  for (auto& path : paths) {
+    if (path.find('\0') != std::string::npos)
+      return absl::InvalidArgumentError("NUL in data file path");
+    if (bycorf::IsSpdkStoragePath(path) != spdk)
+      return absl::InvalidArgumentError("cannot mix SPDK and kernel storage");
+    if (!spdk) continue;
+
+    constexpr std::string_view prefix = "spdk://";
+    const auto body = std::string_view(path).substr(prefix.size());
+    const auto slash = body.find('/');
+    const auto bdf = body.substr(0, slash);
+    if (bdf.size() != 12 || bdf[4] != ':' || bdf[7] != ':' || bdf[10] != '.' ||
+        bdf[8] > '1' || bdf[11] > '7')
+      return absl::InvalidArgumentError("invalid SPDK PCI address");
+    for (auto field : {bdf.substr(0, 4), bdf.substr(5, 2), bdf.substr(8, 2),
+                       bdf.substr(11)}) {
+      if (!std::all_of(field.begin(), field.end(), absl::ascii_isxdigit))
+        return absl::InvalidArgumentError("invalid SPDK PCI address");
+    }
+    std::uint32_t nsid = 1;
+    if (slash != std::string_view::npos) {
+      const auto ns = body.substr(slash + 1);
+      const auto* end = ns.data() + ns.size();
+      const auto parsed = std::from_chars(ns.data(), end, nsid);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || nsid == 0)
+        return absl::InvalidArgumentError("invalid SPDK namespace id");
+    }
+    path = "spdk://" + absl::AsciiStrToLower(bdf) + "/" + std::to_string(nsid);
+    if (!namespaces.insert(path).second)
+      return absl::InvalidArgumentError("duplicate SPDK namespace");
+  }
+  return absl::OkStatus();
+}
+
 struct Host {
   explicit Host(storage::StorageEngineOptions options)
       : storage(std::move(options)) {}
@@ -328,26 +371,40 @@ struct Host {
     for (int fd : locked_files) close(fd);
   }
 
-  absl::Status Start(const DBOptions& options) {
-    const unsigned workers = options.workers;
+  absl::Status LockFiles(const std::vector<std::string>& paths) {
     // Hold advisory locks through worker teardown. Other tools that access
     // raw storage must still be taken offline by the application.
-    locked_files.reserve(options.data_files.size());
-    for (const auto& path : options.data_files) {
-      if (path.find('\0') != std::string::npos)
-        return absl::InvalidArgumentError("NUL in data file path");
+    locked_files.reserve(paths.size());
+    for (const auto& path : paths) {
       const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
       if (fd < 0) return absl::ErrnoToStatus(errno, path);
       locked_files.push_back(fd);
       if (flock(fd, LOCK_EX | LOCK_NB) != 0)
         return absl::ErrnoToStatus(errno, path);
     }
-    auto status = bycorf::ConfigureIoBackends({});
+    return absl::OkStatus();
+  }
+
+  absl::Status Start(const DBOptions& options, bool spdk) {
+    const unsigned workers = options.workers;
+    // An SPDK controller is dedicated to the process and has no file to lock.
+    if (!spdk) {
+      auto locked = LockFiles(options.data_files);
+      if (!locked.ok()) return locked;
+    }
+    auto status = bycorf::ConfigureIoBackends({.spdk_storage = spdk});
     if (!status.ok()) return status;
     status = InitMemoryLimit(options.max_memory_bytes, workers);
     if (!status.ok()) return status;
+    bycorf::FreezeIoBackends();
+    // Prepare releases metadata queues on success. Also return them if an
+    // incomplete probe or a failed recovery preflight aborts startup.
+    absl::Cleanup cleanup = [spdk] {
+      if (spdk) bycorf::ReleaseSpdkStorageMetadataQpairs();
+    };
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
+    std::move(cleanup).Cancel();
     cluster::SetClientMode(ClientMode::kSingle);
     tx::TxRuntime::Create(workers);
     bound = true;
@@ -358,7 +415,8 @@ struct Host {
     server.AddService(&*service);
     status = server.Start({.thread_count_ = workers,
                            .pin_workers_ = false,
-                           .recv_buffer_count_ = 0});
+                           .recv_buffer_count_ = 0,
+                           .busy_loop_ = options.busy_loop});
     if (!status.ok()) return status;
     for (auto& ready : service->ready) {
       auto future = ready.get_future();
@@ -630,10 +688,13 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) {
   auto db = std::unique_ptr<DB>(new DB);
   if (!db->impl_->lease.emplace().acquired())
     return absl::FailedPreconditionError("a Lavik database is already open");
+  const bool spdk = bycorf::IsSpdkStoragePath(options.data_files.front());
+  auto status = ValidateStoragePaths(options.data_files, spdk);
+  if (!status.ok()) return status;
   storage::StorageEngineOptions storage_options;
   storage_options.data_files_ = options.data_files;
   auto host = std::make_unique<Host>(std::move(storage_options));
-  auto status = host->Start(options);
+  status = host->Start(options, spdk);
   if (!status.ok()) return status;
   db->impl_->host = std::move(host);
   return db;
