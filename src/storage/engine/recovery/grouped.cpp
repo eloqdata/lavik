@@ -130,41 +130,46 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
   std::size_t released_since_collect = 0;
   for (auto it = roots.begin(); it != roots.end();) {
     // Detach this root's scratch before any failure path can erase the
-    // index entry. The directory borrows winners only until publication.
+    // index entry.
     auto* entry = it->first;
     auto state = std::move(it->second);
     roots.erase(it++);
     const auto* root = &state.root_;
     const auto root_db = state.db_id_;
+    // Winner selection is over. Move the payloads out of the identity tree
+    // before constructing a second directory for the same key. Tokens use
+    // stable ordinals, and the transaction tags survive through accounting.
     RecoveryAuxiliaryRecords records;
     records.reserve(state.groups_.size());
-    for (auto& [id, physical] : state.groups_) records.push_back(&physical);
+    for (auto& [id, physical] : state.groups_)
+      records.push_back(std::move(physical));
+    state.groups_.clear();
     auto validate_selected = [&]() -> Task<absl::Status> {
       // An incomplete graph must not publish a side view or charge even
       // the children that passed validation before the missing child.
-      for (const auto* physical : records) {
-        if (!physical->grouped_reachable_) continue;
-        auto checked = co_await ValidateRecoveredGroup(store, *physical);
+      for (const auto& physical : records) {
+        if (!physical.grouped_reachable_) continue;
+        auto checked = co_await ValidateRecoveredGroup(store, physical);
         if (!checked.ok()) co_return checked;
       }
       co_return absl::OkStatus();
     };
     auto account_selected = [&]() -> Task<absl::Status> {
-      for (const auto* physical : records) {
-        if (!physical->grouped_reachable_) continue;
-        const auto& location = physical->location_;
+      for (const auto& physical : records) {
+        if (!physical.grouped_reachable_) continue;
+        const auto& location = physical.location_;
         if (location.block_owner() >= worker_count_)
           co_return absl::DataLossError(
               "recovered group has no physical owner");
         live[location.block_owner()].push_back({
             .block_id_ = location.block_id(),
             .allocation_epoch_ = location.allocation_epoch(),
-            .txid_ = physical->txid_,
-            .batch_txid_ = physical->batch_txid_,
+            .txid_ = physical.txid_,
+            .batch_txid_ = physical.batch_txid_,
             .bytes_ = location.total_disk_bytes(),
         });
         buffered += sizeof(RecoveryLiveReference);
-        const auto& extents = physical->extents_;
+        const auto& extents = physical.extents_;
         if (extents) {
           for (std::size_t i = 0; i < extents->size(); ++i) {
             const auto& extent = extents->at(i);
@@ -198,7 +203,7 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       }
       released_since_collect += records.size();
       if (released_since_collect >= 250'000) {
-        state.groups_.clear();
+        RecoveryAuxiliaryRecords().swap(records);
         mi_collect(true);
         released_since_collect = 0;
       }
@@ -268,8 +273,8 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     }
     RecoveryVector<RecoveredGroupedRecord> candidates;
     candidates.reserve(records.size());
-    for (const auto* physical : records) {
-      auto candidate = physical->AdjudicatedGroup();
+    for (const auto& physical : records) {
+      auto candidate = physical.AdjudicatedGroup();
       candidate.record_token_ = candidates.size();
       candidates.push_back(candidate);
     }
@@ -288,7 +293,7 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     locations.reserve(directory->groups().size() +
                       directory->retired_groups().size());
     auto append_location = [&](const RecoveredGroupedRecord& selected) {
-      RecoveryAuxiliaryRecord& physical = *records.at(selected.record_token_);
+      RecoveryAuxiliaryRecord& physical = records.at(selected.record_token_);
       physical.grouped_reachable_ = true;
       locations.push_back(GroupedRecordLocation{
           .id_ = selected.id_,
@@ -327,16 +332,17 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
 }
 
 Task<absl::StatusOr<GroupedObject::Handle>>
-StorageEngine::Impl::RecoverOrderedObject(
-    WorkerStore& store, const OrderedCollectionRoot& root,
-    GroupedObjectVersion version, const RecoveryAuxiliaryRecords& records) {
+StorageEngine::Impl::RecoverOrderedObject(WorkerStore& store,
+                                          const OrderedCollectionRoot& root,
+                                          GroupedObjectVersion version,
+                                          RecoveryAuxiliaryRecords& records) {
   const auto revision =
       root.revision_ == 0 ? version.root_.mutation_sequence_ : root.revision_;
   RecoveryVector<RecoveredGroupedRecord> member_candidates;
   RecoveryVector<RecoveredOrderedGroup> candidates;
   candidates.reserve(std::min<std::size_t>(records.size(), root.group_count_));
   for (std::size_t token = 0; token < records.size(); ++token) {
-    auto& physical = *records[token];
+    auto& physical = records[token];
     auto header = physical.AdjudicatedGroup();
     if (!IsOrderedPageId(header.id_)) {
       header.record_token_ = token;
@@ -400,6 +406,9 @@ StorageEngine::Impl::RecoverOrderedObject(
         candidate.min_score_ = physical.ordered_group_->scores_.min_;
         candidate.max_score_ = physical.ordered_group_->scores_.max_;
       }
+      // From here on the winner only supplies physical coordinates and
+      // decision tags. Its routing envelope now lives in the candidate.
+      physical.ordered_group_.reset();
     }
     candidates.push_back(candidate);
   }
@@ -414,16 +423,13 @@ StorageEngine::Impl::RecoverOrderedObject(
   }
   auto directory = OrderedGroupDirectory::Recover(
       root, revision, candidates, {}, version.root_.mutation_sequence_,
-      std::move(members));
+      std::move(members),
+      [&] { RecoveryVector<RecoveredOrderedGroup>().swap(candidates); });
   if (!directory.ok()) co_return directory.status();
-  // Recover copied the selected entries, including their tokens into records.
-  // A single large String can exceed the recovery window target, so avoid
-  // holding both full candidate and location arrays during index construction.
-  RecoveryVector<RecoveredOrderedGroup>().swap(candidates);
   RecoveryVector<GroupedRecordLocation> locations;
   locations.reserve(records.size());
   const auto append = [&](const OrderedGroupEntry& candidate) {
-    auto& physical = *records[candidate.record_token_ - 1];
+    auto& physical = records[candidate.record_token_ - 1];
     physical.grouped_reachable_ = true;
     locations.push_back(GroupedRecordLocation{
         .id_ = {.prefix_ = candidate.id_, .bits_ = 0},
@@ -436,7 +442,7 @@ StorageEngine::Impl::RecoverOrderedObject(
   for (const auto& candidate : directory->retired_groups()) append(candidate);
   if (const auto* member_directory = directory->member_directory()) {
     auto append_member = [&](const RecoveredGroupedRecord& candidate) {
-      auto& physical = *records[candidate.record_token_];
+      auto& physical = records[candidate.record_token_];
       physical.grouped_reachable_ = true;
       locations.push_back({.id_ = candidate.id_,
                            .location_ = physical.location_,

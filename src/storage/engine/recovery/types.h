@@ -156,8 +156,8 @@ struct RecoveryGroupRoot {
       groups_;
 };
 
-// A graph's directory tokens index these borrowed winners until publication.
-using RecoveryAuxiliaryRecords = RecoveryVector<RecoveryAuxiliaryRecord*>;
+// Directory tokens index these winners through publication and live accounting.
+using RecoveryAuxiliaryRecords = RecoveryVector<RecoveryAuxiliaryRecord>;
 
 enum class RecoveryPass { kPrerequisites, kRoots, kGroupRoots, kGroups };
 

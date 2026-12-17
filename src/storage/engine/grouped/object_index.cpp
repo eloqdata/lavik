@@ -533,11 +533,16 @@ absl::StatusOr<NodeHandle> UpdatePhysical(
 }
 
 template <typename Visitor>
-bool VisitPagesUntil(const NodeHandle& node, const Visitor& visit) {
+bool VisitPagesUntil(const NodeHandle& node, std::size_t& skip,
+                     const Visitor& visit) {
   if (!node) return false;
-  if (node->page_) return visit(*node->page_);
-  return VisitPagesUntil(node->children_[0], visit) ||
-         VisitPagesUntil(node->children_[1], visit);
+  if (skip >= node->size_) {
+    skip -= node->size_;
+    return false;
+  }
+  if (node->page_) return visit(*node->page_, std::exchange(skip, 0));
+  return VisitPagesUntil(node->children_[0], skip, visit) ||
+         VisitPagesUntil(node->children_[1], skip, visit);
 }
 
 }  // namespace
@@ -1282,10 +1287,11 @@ bool GroupedObject::VisitRecordsUntil(
     absl::FunctionRef<bool(GroupedRecordId, const RecordIndexValue&,
                            const std::shared_ptr<const std::vector<ExtentRef>>&,
                            bool)>
-        visitor) const {
+        visitor,
+    std::size_t skip) const {
   const auto& state = *physical_;
   if (state.string_size_) {
-    for (std::size_t i = 0; i < state.string_size_; ++i) {
+    for (std::size_t i = skip; i < state.string_size_; ++i) {
       const auto& page = state.string_pages_[i / kGroupIndexPageEntries];
       const GroupedRecordId id{i + 1, 0};
       if (visitor(id, *page->entries_[i % kGroupIndexPageEntries],
@@ -1295,10 +1301,15 @@ bool GroupedObject::VisitRecordsUntil(
     return false;
   }
 
+  if (skip >= record_count()) return false;
   auto overrides = state.Overrides();
-  const bool stopped =
-      VisitPagesUntil(state.root_, [&](const GroupIndexPage& page) {
-        for (std::size_t i = 0; i < page.ids_.size(); ++i) {
+  const bool stopped = VisitPagesUntil(
+      state.root_, skip, [&](const GroupIndexPage& page, std::size_t first) {
+        // The override array is sorted by the same identity as the trie.
+        // A resumed traversal may have skipped some replacements as well.
+        while (!overrides.empty() && overrides.front().id_ < page.ids_[first])
+          overrides = overrides.subspan(1);
+        for (std::size_t i = first; i < page.ids_.size(); ++i) {
           const auto id = page.ids_[i];
           if (!overrides.empty() && overrides.front().id_ == id) {
             const auto& replacement = overrides.front();

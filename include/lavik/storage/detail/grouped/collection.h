@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/statusor.h"
 #include "lavik/containers/cow_array.h"
 #include "lavik/containers/cow_map.h"
@@ -504,12 +505,16 @@ class OrderedGroupDirectory {
   // cycles, disconnected pages and aggregate count mismatches are corruption.
   // Sorted Sets require an already-recovered member directory matching their
   // embedded Hash root exactly; other collection kinds forbid it.
+  // Once the validated chain owns its entries, release_candidates may reclaim
+  // the input span before the immutable arrays are built. Validation failures
+  // can return before the callback, so the caller still owns cleanup.
   static absl::StatusOr<OrderedGroupDirectory> Recover(
       const OrderedCollectionRoot& root, std::uint64_t root_sequence,
       std::span<const RecoveredOrderedGroup> candidates,
       const absl::flat_hash_set<std::uint64_t>& committed_txids,
       std::uint64_t command_sequence = 0,
-      std::optional<HashGroupDirectory> members = std::nullopt);
+      std::optional<HashGroupDirectory> members = std::nullopt,
+      absl::FunctionRef<void()> release_candidates = [] {});
 
   // Complete after-image metadata, not value deltas. Existing adjudicated
   // pages and retirement evidence stay adjudicated; only changed ids replace

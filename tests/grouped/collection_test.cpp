@@ -655,6 +655,21 @@ TEST(GroupedCollectionTest, SortedSetRebalanceRejectsInvalidOrdering) {
   EXPECT_EQ(right.entries_, before_right);
 }
 
+TEST(GroupedCollectionTest, OrderedRecoveryReleasesInputBeforeBuildingArrays) {
+  const auto root = StringRoot(130 * kStringGroupBytes);
+  auto records = StringCandidates(root);
+  auto directory = OrderedGroupDirectory::Recover(
+      root, 1, records, {}, 0, std::nullopt,
+      [&] { std::vector<RecoveredOrderedGroup>().swap(records); });
+  ASSERT_TRUE(directory.ok()) << directory.status();
+  EXPECT_TRUE(records.empty());
+  ASSERT_EQ(directory->groups().size(), root.group_count_);
+  for (std::size_t i = 0; i < directory->groups().size(); ++i) {
+    EXPECT_EQ(directory->groups()[i].id_, i + 1);
+    EXPECT_EQ(directory->groups()[i].record_token_, i + 1);
+  }
+}
+
 TEST(GroupedCollectionTest, StringSegmentsValidateLengthsAndDirectPositions) {
   OrderedGroupSnapshot first{
       .kind_ = OrderedCollectionKind::kString,

@@ -1076,7 +1076,8 @@ absl::StatusOr<OrderedGroupDirectory> OrderedGroupDirectory::Recover(
     const OrderedCollectionRoot& root, std::uint64_t root_sequence,
     std::span<const RecoveredOrderedGroup> candidates,
     const absl::flat_hash_set<std::uint64_t>& committed_txids,
-    std::uint64_t command_sequence, std::optional<HashGroupDirectory> members) {
+    std::uint64_t command_sequence, std::optional<HashGroupDirectory> members,
+    absl::FunctionRef<void()> release_candidates) {
   if (root.member_index_.has_value() != members.has_value() ||
       (members && members->root() != *root.member_index_))
     return absl::DataLossError("Sorted Set member directory/root mismatch");
@@ -1170,6 +1171,10 @@ absl::StatusOr<OrderedGroupDirectory> OrderedGroupDirectory::Recover(
       count != root.item_count_)
     return absl::DataLossError(
         "disconnected ordered pages or aggregate mismatch");
+  // No borrowed winner survives this point. A single large object can fill
+  // a recovery window and still need a full ring and rank index.
+  winners.clear();
+  release_candidates();
   std::sort(ids.begin(), ids.end());
   std::sort(retired.begin(), retired.end(),
             [](const auto& a, const auto& b) { return a.id_ < b.id_; });

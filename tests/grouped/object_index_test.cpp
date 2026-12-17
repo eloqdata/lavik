@@ -1250,6 +1250,25 @@ TEST(GroupedObjectIndexTest, CoordinateChangesPreserveSnapshotsAndTraversal) {
           ++next;
         });
     EXPECT_EQ(next, expected.end());
+    // Resume inside pages and past pending replacements in the immutable
+    // overlay. Every batch starts at the first record not yet serialized.
+    next = expected.begin();
+    std::size_t consumed = 0;
+    while (current->VisitRecordsUntil(
+        [&](auto id, const auto& entry, const auto&, bool) {
+          if (next == expected.end()) {
+            ADD_FAILURE() << "resumed traversal duplicated records";
+            return false;
+          }
+          EXPECT_EQ(id, next->first);
+          EXPECT_EQ(entry.block_id(), next->second);
+          ++next;
+          return ++consumed % 37 == 0;
+        },
+        consumed)) {
+    }
+    EXPECT_EQ(consumed, expected.size());
+    EXPECT_EQ(next, expected.end());
     const auto target = group.id_;
     std::size_t count = 0;
     EXPECT_TRUE(current->VisitRecordsUntil(

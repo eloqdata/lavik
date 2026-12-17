@@ -241,11 +241,17 @@ entries without the multi-version arbitration used by the ordinary record
 scan. Each owner borrows two fixed maintenance read buffers.
 Startup drains all prefetch I/O, including abandoned and delegated reads, before
 another checkpoint phase, cold scan, or maintenance can reuse those images.
-Complex-object encoding also uses a bounded stream buffer; encoding and decoding reserve
-scratch for one complete key and its directory metadata at a time. Temporary
-object memory therefore depends on the largest key/directory, not collection
-value bytes or the total key population. Barriers reduce the per-scanner block,
-index-entry, accounting-entry, capacity, and shard results. Block and
+The writer streams each key and directory into a shared fragment buffer.
+It resumes traversal on the frozen view after each fragment write. The
+loader reserves one complete metadata frame at a time. Inline keys fit in
+fixed scratch, so their serialized frames can be released before directory
+construction. Larger keys borrow the frame through installation. For ordered
+objects the loader releases the candidate array once it has validated the
+page chain, before building the resident directory. Collection value bytes
+stay on disk.
+
+Barriers reduce the per-scanner block, index-entry, accounting-entry,
+capacity, and shard results. Block and
 index-entry totals must exactly match the root, every worker must have
 capacity, index, and accounting chunks represented, and each installed index
 size must equal its capacity declaration. The published total block count makes a missing chunk
