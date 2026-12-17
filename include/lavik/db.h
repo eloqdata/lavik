@@ -33,12 +33,19 @@ namespace lavik {
 
 // The caller provisions the data files and grants the database exclusive use.
 struct DBOptions {
+  // Use files and block devices for io_uring, or exclusively SPDK namespace
+  // URIs such as spdk://0000:01:00.0/1 with LAVIK_KERNEL_BYPASS=ON. Dedicate
+  // those controllers to this process. Once initialized, the storage backend
+  // is fixed for the process lifetime, including across Close and Open.
   std::vector<std::string> data_files;
   unsigned workers = 1;
   // Lavik's memory admission budget across all workers, in bytes. Zero uses
   // 80% of the smaller of host and cgroup capacity. Leave headroom for the
   // application, temporary allocations and replies outside this budget.
   std::uint64_t max_memory_bytes = 0;
+  // Continuously poll for work instead of sleeping when idle. Reserve a CPU
+  // per worker when enabled. This does not change how application threads wait.
+  bool busy_loop = false;
 };
 
 // Owned RESP3 command result. Null and empty bulk strings are distinct. Redis
@@ -176,7 +183,7 @@ class AsyncContext {
   AsyncContext& operator=(const AsyncContext&) = delete;
 };
 
-// Single-process, single-instance host using dedicated io_uring workers.
+// Single-process, single-instance host using dedicated data workers.
 // Open, Execute and Close are synchronous calls for ordinary application
 // threads.
 class DB {
