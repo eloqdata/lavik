@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "lavik/storage/flush_policy.h"
 
 namespace lavik {
 
@@ -46,6 +47,15 @@ struct DBOptions {
   // Continuously poll for work instead of sleeping when idle. Reserve a CPU
   // per worker when enabled. This does not change how application threads wait.
   bool busy_loop = false;
+  // Try to restore a one-use index checkpoint on Open and create a new one
+  // on clean Close. This trades shutdown time for faster recovery without
+  // changing write durability. Reopen with the same worker count to reuse it.
+  bool shutdown_checkpoint = false;
+  // Maximum bytes per data write for block flushes and payload extents.
+  // Must be a positive multiple of the storage set's direct-I/O alignment,
+  // at most 8 MiB. Smaller writes can reduce read stalls at the cost of
+  // extra I/O completions. This does not change when a flush starts.
+  std::size_t max_flush_write_bytes = storage::kDefaultMaxFlushWriteBytes;
 };
 
 // Owned RESP3 command result. Null and empty bulk strings are distinct. Redis

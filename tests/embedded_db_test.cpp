@@ -28,10 +28,12 @@
 #include "../src/embedded/async_test_hooks.h"
 #include "../src/embedded/reply.h"
 #include "../src/embedded/reply_builder.h"
+#include "absl/cleanup/cleanup.h"
 #include "gtest/gtest.h"
 #include "lavik/db.h"
 #include "lavik/fault_injection.h"
 #include "lavik/memory.h"
+#include "lavik/storage/format.h"
 
 namespace lavik {
 namespace {
@@ -265,6 +267,68 @@ TEST_F(EmbeddedDBTest, BusyLoopServesRequestsAndClosesWhenIdle) {
   ASSERT_EQ((*ctx)->Wait(out), 1u);
   ASSERT_TRUE(out[0].status.ok()) << out[0].status;
   EXPECT_EQ(out[0].reply.AsString(), "value");
+  EXPECT_TRUE((*db)->Close().ok());
+}
+
+TEST_F(EmbeddedDBTest, FlushWriteLimitMustFitAndAlignToTheStorageSet) {
+  EXPECT_EQ(options_.max_flush_write_bytes, 1024u * 1024);
+  // The regular-file backend requires 4 KiB alignment, even when the host
+  // also has devices that allow smaller direct writes.
+  for (std::size_t limit : {0u, 2048u, 4097u, 8u * 1024 * 1024 + 4096}) {
+    options_.max_flush_write_bytes = limit;
+    auto db = DB::Open(options_);
+    ASSERT_FALSE(db.ok()) << limit;
+    EXPECT_TRUE(absl::IsInvalidArgument(db.status())) << db.status();
+  }
+
+  // An aligned cap need not be a power of two or divide the flush trigger.
+  options_.max_flush_write_bytes = 12 * 1024;
+  // Force payload extents as well as the block containing their manifest.
+  const std::string value(storage::kStorageBlockBytes, 'v');
+  {
+    auto db = DB::Open(options_);
+    ASSERT_TRUE(db.ok()) << db.status();
+    auto set = (*db)->Execute({"SET", "key", value});
+    ASSERT_TRUE(set.ok()) << set.status();
+    ASSERT_FALSE(set->IsError());
+    ASSERT_TRUE((*db)->Close().ok());
+  }
+  options_.max_flush_write_bytes = 1024 * 1024;
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  auto get = (*db)->Execute({"GET", "key"});
+  ASSERT_TRUE(get.ok()) << get.status();
+  ASSERT_TRUE(get->IsString());
+  EXPECT_EQ(get->AsString(), value);
+  EXPECT_TRUE((*db)->Close().ok());
+}
+
+TEST_F(EmbeddedDBTest, ShutdownCheckpointRestoresIndexOnReopen) {
+  ASSERT_FALSE(options_.shutdown_checkpoint);
+  options_.shutdown_checkpoint = true;
+  const auto seed = storage::CurrentDigestSeed();
+  absl::Cleanup restore_seed = [&] { storage::RestoreDigestSeed(seed); };
+  {
+    auto db = DB::Open(options_);
+    ASSERT_TRUE(db.ok()) << db.status();
+    auto set = (*db)->Execute({"SET", "key", "value"});
+    ASSERT_TRUE(set.ok()) << set.status();
+    ASSERT_FALSE(set->IsError());
+    ASSERT_TRUE((*db)->Close().ok());
+  }
+
+  // A cold scan would recover the value too. Simulate a new process seed
+  // while the runtime is stopped so only checkpoint recovery restores it.
+  auto fresh_seed = seed;
+  fresh_seed[0] ^= 1;
+  storage::RestoreDigestSeed(fresh_seed);
+  auto db = DB::Open(options_);
+  ASSERT_TRUE(db.ok()) << db.status();
+  EXPECT_EQ(storage::CurrentDigestSeed(), seed);
+  auto get = (*db)->Execute({"GET", "key"});
+  ASSERT_TRUE(get.ok()) << get.status();
+  ASSERT_TRUE(get->IsString());
+  EXPECT_EQ(get->AsString(), "value");
   EXPECT_TRUE((*db)->Close().ok());
 }
 

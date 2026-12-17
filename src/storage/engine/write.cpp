@@ -18,7 +18,6 @@
 #include <iterator>
 
 #include "absl/strings/str_cat.h"
-#include "flush_policy.h"
 #include "grouped/dependency_test_hook.h"
 #include "impl.h"
 #include "lavik/error_detail.h"
@@ -2090,7 +2089,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
       absl::Status write_status = absl::OkStatus();
       for (std::size_t offset = write_begin; offset < write_bytes;) {
         const std::size_t chunk =
-            std::min(kMaxFlushWriteBytes, write_bytes - offset);
+            std::min(options_.max_flush_write_bytes_, write_bytes - offset);
         auto written = co_await WriteStorageBuffer(
             *store.worker_, store.files_[file_id],
             std::span<const std::byte>(staging.data_ + offset, chunk),

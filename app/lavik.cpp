@@ -67,6 +67,8 @@ int main(int argc, char** argv) {
   std::string client_query_buffer_limit =
       std::to_string(options.client_query_buffer_limit_bytes_);
   unsigned flush_size_kb = 128;
+  unsigned max_flush_write_kb =
+      static_cast<unsigned>(options.max_flush_write_bytes_ / 1024);
   std::vector<std::string> redis_replicaof_cli;
 
   app.add_option("config", config_file,
@@ -349,6 +351,12 @@ int main(int argc, char** argv) {
                  "timer or durability flushes)")
       ->capture_default_str()
       ->check(CLI::PositiveNumber);
+  app.add_option("--max-flush-write-kb", max_flush_write_kb,
+                 "Maximum data write per block or extent submission in KiB "
+                 "(must meet direct-I/O alignment)")
+      ->capture_default_str()
+      ->check(CLI::Range(1u, static_cast<unsigned>(
+                                 lavik::storage::kStorageBlockBytes / 1024)));
   app.add_option("--tomb-raider-interval-ms", options.tomb_raider_interval_ms_,
                  "Interval between tombstone-reclaim disk sweeps (0 disables)")
       ->capture_default_str()
@@ -462,6 +470,8 @@ int main(int argc, char** argv) {
   options.storage_read_buffer_bytes_ =
       static_cast<std::size_t>(storage_read_buffer_kb) * kKiB;
   options.flush_size_bytes_ = static_cast<std::size_t>(flush_size_kb) * kKiB;
+  options.max_flush_write_bytes_ =
+      static_cast<std::size_t>(max_flush_write_kb) * kKiB;
   const absl::Status logging_status =
       lavik::InitializeLogging(options.logging_);
   if (!logging_status.ok()) {

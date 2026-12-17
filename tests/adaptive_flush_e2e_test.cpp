@@ -147,6 +147,35 @@ TEST(AdaptiveFlushE2e, InflightTailContinuesAndUsesAlreadyAvailableBatch) {
   CheckRecovered(disk, keys, value);
 }
 
+TEST(AdaptiveFlushE2e, WriteLimitSplitsDataWithoutLoweringDirtyThreshold) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires submission tracing";
+#endif
+  PrivateDisk disk;
+  std::vector<std::string> keys;
+  const std::string value(4096, 'c');
+  {
+    ScopedEnvironment trace("LAVIK_TRACE_FLUSH_SUBMISSIONS", "1");
+    constexpr std::string_view args[] = {"--max-flush-write-kb=16"};
+    Server server(disk, 1, {}, {}, false, 2, "1G", {}, {}, 0, kLongFlushTimerMs,
+                  args);
+    Client client(server.port());
+    std::size_t appended = 0;
+    while (appended < kTriggerBytes / 2)
+      appended += AppendCompact(client, keys, value);
+    EXPECT_EQ(Stat(client, "storage_flushes_pending"), 0);
+    EXPECT_TRUE(SubmissionSizes(server.Log()).empty());
+    while (appended < kTriggerBytes)
+      appended += AppendCompact(client, keys, value);
+    client.Durable();
+    const auto sizes = SubmissionSizes(server.Log());
+    ASSERT_GE(sizes.size(), 8u);
+    EXPECT_EQ(sizes.front(), 16 * 1024);
+    for (const auto bytes : sizes) EXPECT_LE(bytes, 16 * 1024);
+  }
+  CheckRecovered(disk, keys, value);
+}
+
 TEST(AdaptiveFlushE2e, AgeTimerFlushesPrefixBelowThreshold) {
   PrivateDisk disk;
   std::vector<std::string> keys;

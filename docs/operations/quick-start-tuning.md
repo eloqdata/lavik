@@ -86,9 +86,11 @@ when using several files or raw devices.
 The server and generated plan both default to `--flush-max-ms=100`. This bounds
 the age of a partially filled write block before periodic flushing requests
 submission; size-triggered writes can flush sooner. `--flush-size-kb` sets the
-dirty-byte trigger threshold, which defaults to 128 KiB. It does not limit an
-individual write I/O: a flush uses the data already accumulated in its snapshot,
-submitting up to 1 MiB at a time without waiting to fill that amount. Explicit
+dirty-byte trigger threshold, which defaults to 128 KiB. The independent
+`--max-flush-write-kb` option limits each block or payload extent data write
+to 1024 KiB by default. Choose a positive size up to 8192 KiB aligned to every
+device in the set. Smaller submissions can reduce read stalls but add I/O
+completion round trips. A flush uses the available snapshot data. Explicit
 durability requests and the periodic timer can flush smaller tails. Data
 accumulated during an in-flight flush is queued again as soon as that flush
 finishes if the new tail has reached the threshold.

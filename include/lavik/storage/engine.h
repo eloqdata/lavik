@@ -42,6 +42,7 @@
 #include "lavik/storage/buffer_pool.h"
 #include "lavik/storage/collection_page.h"
 #include "lavik/storage/detail/record_location.h"
+#include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
 #include "lavik/storage/packed_values.h"
 #include "lavik/storage/read_flight.h"
@@ -93,6 +94,9 @@ struct StorageEngineOptions {
   // Also bounds each awaited record-block read during defrag and transaction
   // cleaning. Startup validates power-of-two direct-I/O alignment.
   std::size_t flush_size_bytes_ = 128 * 1024;
+  // Bound each data submission in a block or payload extent flush. The
+  // commit header remains a single, separate write after data is durable.
+  std::size_t max_flush_write_bytes_ = kDefaultMaxFlushWriteBytes;
   // Maximum concurrent record, transaction and indirect-key flushes per
   // worker. One additional ordinary block can accept appends during rollover.
   unsigned flush_depth_ = 1;

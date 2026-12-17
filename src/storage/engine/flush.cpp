@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include "flush_policy.h"
 #include "impl.h"
 #include "lavik/object_store/database_archive.h"
 
@@ -479,7 +478,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     }
     for (std::size_t write_offset = write_begin; write_offset < write_bytes;) {
       const std::size_t chunk_bytes =
-          std::min(kMaxFlushWriteBytes, write_bytes - write_offset);
+          std::min(options_.max_flush_write_bytes_, write_bytes - write_offset);
       LAVIK_FAULT_INJECT(
           if (std::getenv("LAVIK_TRACE_FLUSH_SUBMISSIONS") != nullptr)
               spdlog::info("test flush data submission bytes={}",

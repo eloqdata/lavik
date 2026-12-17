@@ -1049,8 +1049,9 @@ submission-sized batch; explicit durability requests also flush smaller tails.
 The flush snapshots the staged prefix, zero-pads its tail to a direct-I/O page,
 and advances the append cursor to the following page so an already durable data
 page is never modified again. Appends can accumulate beyond that immutable
-snapshot while its I/O is in flight. Submission sizes follow the available
-snapshot data within a bounded I/O size, independently of the trigger threshold.
+snapshot while its I/O is in flight. A separate startup limit bounds each
+data write for both staged snapshots and payload extents. It respects the
+storage set's direct-I/O alignment and leaves commit headers indivisible.
 
 Each worker appends ordinary records to one block at a time. Its flush window
 tracks allocations in append order. At depth P, up to P ordinary blocks may

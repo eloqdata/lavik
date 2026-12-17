@@ -29,6 +29,7 @@
 #include "lavik/replication.h"
 #include "lavik/resp.h"
 #include "lavik/slowlog.h"
+#include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
 
 namespace lavik {
@@ -111,6 +112,8 @@ struct ServerOptions {
   // Dirty-byte trigger and defrag record-read chunk size, independent of the
   // maximum physical write size.
   std::size_t flush_size_bytes_ = 128ULL * 1024;
+  // Maximum aligned data submission for block flushes and payload extents.
+  std::size_t max_flush_write_bytes_ = storage::kDefaultMaxFlushWriteBytes;
   std::vector<std::string> data_files_{"lavik.data"};
   // Build and publish an index checkpoint after a clean shutdown drain. The
   // default keeps the existing recovery and shutdown cost unchanged.

@@ -13,6 +13,6 @@ namespace lavik::storage {
 // need not wait for this much data, while an accumulated snapshot can use it
 // immediately without paying an I/O completion round trip per trigger-sized
 // piece. The bound also limits how much one submission puts ahead of readers.
-inline constexpr std::size_t kMaxFlushWriteBytes = 1024 * 1024;
+inline constexpr std::size_t kDefaultMaxFlushWriteBytes = 1024 * 1024;
 
 }  // namespace lavik::storage
