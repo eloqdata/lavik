@@ -38,6 +38,11 @@ keep polling for commands and I/O completions on dedicated CPUs. Each worker
 can consume a full CPU even with no requests. Application threads still block
 in `Execute` and `AsyncContext::Wait` as usual.
 
+`DBOptions::max_flush_write_bytes` bounds each data write for block flushes
+and payload extents independently of the dirty-byte trigger. It defaults to
+1 MiB and must be a positive multiple of the storage set's direct-I/O
+alignment up to 8 MiB. The limit can change on reopen.
+
 `DBOptions::max_memory_bytes` sets the [memory admission budget](04-storage-and-recovery.md)
 shared by Lavik's data workers. Zero selects 80% of the effective host or
 cgroup capacity. Applications must leave room for their own memory, temporary

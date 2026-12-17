@@ -19,7 +19,6 @@
 #include "absl/strings/str_cat.h"
 #include "archive_state.h"
 #include "device_affinity.h"
-#include "flush_policy.h"
 #include "impl.h"
 
 namespace lavik::storage {
@@ -330,6 +329,17 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     }
     direct_io_alignment = std::max(direct_io_alignment, probed->io_alignment_);
     path_info.push_back(*probed);
+  }
+
+  // Check the entire set before reset or label writes. Every chunk advances
+  // both the file offset and the buffer address by this many bytes.
+  if (options_.max_flush_write_bytes_ == 0 ||
+      options_.max_flush_write_bytes_ > kStorageBlockBytes ||
+      options_.max_flush_write_bytes_ % direct_io_alignment != 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "max flush write size must be a positive multiple of the direct-I/O "
+        "alignment (",
+        direct_io_alignment, " bytes) and at most 8 MiB"));
   }
 
   // Bootstrap reads borrow worker zero's maintenance image before workers or
@@ -802,7 +812,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   }
   spdlog::info("storage direct-I/O alignment={} bytes", direct_io_alignment_);
   spdlog::info("storage flush trigger={} bytes maximum submission={} bytes",
-               options_.flush_size_bytes_, kMaxFlushWriteBytes);
+               options_.flush_size_bytes_, options_.max_flush_write_bytes_);
 
   absl::Status system_state = LoadSystemState(startup_read);
   if (!system_state.ok()) return system_state;

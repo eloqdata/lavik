@@ -694,6 +694,7 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) {
   storage::StorageEngineOptions storage_options;
   storage_options.data_files_ = options.data_files;
   storage_options.shutdown_checkpoint_ = options.shutdown_checkpoint;
+  storage_options.max_flush_write_bytes_ = options.max_flush_write_bytes;
   auto host = std::make_unique<Host>(std::move(storage_options));
   status = host->Start(options, spdk);
   if (!status.ok()) return status;

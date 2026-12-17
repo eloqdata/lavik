@@ -2228,7 +2228,7 @@ int RunServer(ServerOptions options) {
       "maxmemory_clients={} resp_buffer_cache_limit={} "
       "client_query_buffer_limit={} "
       "flush_max_ms={} "
-      "flush_size_bytes={} "
+      "flush_size_bytes={} max_flush_write_bytes={} "
       "defrag_max_active_per_device={} defrag_sleep_ms={} "
       "defrag_record_sleep_us={} defrag_paused={} shutdown_checkpoint={} "
       "replication_backlog_backpressure={}",
@@ -2246,9 +2246,10 @@ int RunServer(ServerOptions options) {
       FormatClientBufferLimit(options.maxmemory_clients_),
       FormatClientBufferLimit(options.resp_buffer_cache_limit_),
       options.client_query_buffer_limit_bytes_, options.flush_max_ms_,
-      options.flush_size_bytes_, options.defrag_max_active_per_device_,
-      options.defrag_sleep_ms_, options.defrag_record_sleep_us_,
-      options.defrag_paused_, options.shutdown_checkpoint_,
+      options.flush_size_bytes_, options.max_flush_write_bytes_,
+      options.defrag_max_active_per_device_, options.defrag_sleep_ms_,
+      options.defrag_record_sleep_us_, options.defrag_paused_,
+      options.shutdown_checkpoint_,
       options.replication_options_.backlog_backpressure_);
 
   const absl::Status memory_status =
@@ -2325,6 +2326,7 @@ int RunServer(ServerOptions options) {
   storage_options.flush_max_ms_ = options.flush_max_ms_;
   storage_options.flush_depth_ = options.flush_depth_;
   storage_options.flush_size_bytes_ = options.flush_size_bytes_;
+  storage_options.max_flush_write_bytes_ = options.max_flush_write_bytes_;
   storage_options.replication_publish_queue_bytes_ =
       options.replication_publish_queue_bytes_;
   storage_options.replication_backlog_backpressure_ =
