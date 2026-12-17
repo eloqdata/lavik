@@ -205,12 +205,14 @@ class GroupedObject {
     });
   }
   // Same physical order and borrowing rules. Stops when the visitor returns
-  // true, including before entering the next index page.
+  // true, including before entering the next index page. A caller may resume
+  // on the same immutable view by passing the number of records consumed.
   bool VisitRecordsUntil(
       absl::FunctionRef<
           bool(GroupedRecordId, const RecordIndexValue&,
                const std::shared_ptr<const std::vector<ExtentRef>>&, bool)>
-          visitor) const;
+          visitor,
+      std::size_t skip = 0) const;
 
  private:
   // Common physical ownership validation and allocation; directory-specific

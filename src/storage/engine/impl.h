@@ -4152,7 +4152,7 @@ class StorageEngine::Impl {
       std::vector<RecoveryExpiredTombstone>& expired_tombstones);
   Task<absl::StatusOr<GroupedObject::Handle>> RecoverOrderedObject(
       WorkerStore& store, const OrderedCollectionRoot& root,
-      GroupedObjectVersion version, const RecoveryAuxiliaryRecords& records);
+      GroupedObjectVersion version, RecoveryAuxiliaryRecords& records);
   // Validate only root-selected external groups. Obsolete value-only extents
   // can already be gone while their containing records block remains live.
   Task<absl::Status> ValidateRecoveredGroup(

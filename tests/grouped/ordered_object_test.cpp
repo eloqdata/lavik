@@ -619,6 +619,16 @@ TEST(GroupedOrderedObjectTest, StringVectorSharesUntouchedPagesAndOldViews) {
         EXPECT_FALSE(retired);
         ++visited;
       });
+  std::size_t resumed = 64;
+  EXPECT_FALSE((*relocated)
+                   ->VisitRecordsUntil(
+                       [&](auto id, const auto& entry, const auto&, bool) {
+                         EXPECT_EQ(id.prefix_, ++resumed);
+                         EXPECT_EQ(&entry, (*relocated)->FindRecord(id));
+                         return false;
+                       },
+                       resumed));
+  EXPECT_EQ(resumed, count);
   EXPECT_EQ(visited, count);
 }
 

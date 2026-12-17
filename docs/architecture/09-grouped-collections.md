@@ -771,8 +771,11 @@ ordered page ID. A Sorted Set's member index has its own revision ceiling,
 which can lag its ordered pages. Physical LSN only breaks relocation ties.
 
 After each range drains, recovery reads the original long key for each
-winning grouped root. It rebuilds the graph, including retained parent
-markers, and checks routing coverage and aggregate counts. Under the
+winning grouped root. The owner releases the selection tree before building
+the directory. Stable ordinals connect the selected pages to their physical
+locations and transaction tags through publication and live accounting.
+Recovery checks routing coverage and aggregate counts, including retained
+parent markers. Under the
 [full-device expiration policy](04-storage-and-recovery.md#expiry-and-tombstones),
 a graph reconstruction data-loss result may discard only an expired,
 unshielded winner, and only with startup expiration authority. Recovery never

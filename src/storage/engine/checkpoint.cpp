@@ -379,6 +379,29 @@ class CheckpointObjectReader {
   std::span<const std::byte> remaining_;
 };
 
+// The decoded key must survive until the side view and index are installed.
+// Keep short keys in bounded worker scratch so the much larger serialized
+// directory can be released before constructing its resident replacement.
+// Indirect keys can themselves span fragments. Borrow them in place to
+// avoid a second unbounded copy.
+struct CheckpointObjectFrame {
+  std::vector<std::byte> bytes;
+  std::optional<MemoryReservation> reservation;
+  std::array<char, kInlineKeyMaxBytes> inline_key;
+
+  void KeepKey(std::string_view& key) {
+    if (key.size() > inline_key.size()) return;
+    key.copy(inline_key.data(), key.size());
+    key = {inline_key.data(), key.size()};
+    Reset();
+  }
+
+  void Reset() {
+    std::vector<std::byte>().swap(bytes);
+    reservation.reset();
+  }
+};
+
 struct CheckpointObjectData {
   CheckpointObjectHeader header;
   std::string_view key;
@@ -389,12 +412,12 @@ struct CheckpointObjectData {
 };
 
 absl::StatusOr<CheckpointObjectData> DecodeCheckpointObject(
-    std::span<const std::byte> bytes, unsigned workers, unsigned owner,
+    CheckpointObjectFrame& frame, unsigned workers, unsigned owner,
     unsigned databases,
     const std::function<GroupedObjectVersion(std::uint16_t, std::uint8_t,
                                              const RecordLocation&)>& version,
     const std::shared_ptr<ScanHashMapEntryArena>& arena) {
-  CheckpointObjectReader reader(bytes);
+  CheckpointObjectReader reader(frame.bytes);
   CheckpointObjectData result;
   auto& h = result.header;
   if (!reader.Read(h) || h.reserved != 0 || h.db >= databases ||
@@ -439,6 +462,7 @@ absl::StatusOr<CheckpointObjectData> DecodeCheckpointObject(
   RecoveryVector<RecoveredGroupedRecord> hash_records;
   RecoveryVector<RecoveredOrderedGroup> ordered_records;
   RecoveryVector<GroupedRecordLocation> locations;
+  locations.reserve(h.groups);
   absl::flat_hash_set<std::pair<std::uint64_t, std::uint8_t>> identities;
   for (std::uint64_t i = 0; i < h.groups; ++i) {
     CheckpointGroupHeader g;
@@ -485,6 +509,10 @@ absl::StatusOr<CheckpointObjectData> DecodeCheckpointObject(
   }
   if (reader.remaining() != 0)
     return absl::DataLossError("checkpoint object trailing bytes");
+  // Every other decoded field owns its bytes. No reader or root view is
+  // accessed after this point, including on a failed directory validation.
+  frame.KeepKey(result.key);
+  identities.clear();
   const absl::flat_hash_set<std::uint64_t> committed;
   const auto object_version = version(h.partition, h.db, *location);
   absl::StatusOr<GroupedObject::Handle> object;
@@ -497,6 +525,7 @@ absl::StatusOr<CheckpointObjectData> DecodeCheckpointObject(
                                                  hash_records, committed);
       if (!members.ok()) return members.status();
       member_directory = std::move(*members);
+      RecoveryVector<RecoveredGroupedRecord>().swap(hash_records);
     } else if (!hash_records.empty()) {
       return absl::DataLossError("checkpoint member graph on non-ZSet");
     }
@@ -504,7 +533,8 @@ absl::StatusOr<CheckpointObjectData> DecodeCheckpointObject(
     // directory root carry the independent local graph revision.
     auto directory = OrderedGroupDirectory::Recover(
         root, root.revision_, ordered_records, committed,
-        location->mutation_sequence_, std::move(member_directory));
+        location->mutation_sequence_, std::move(member_directory),
+        [&] { RecoveryVector<RecoveredOrderedGroup>().swap(ordered_records); });
     if (!directory.ok()) return directory.status();
     object = GroupedObject::CreateOrdered(object_version, std::move(*directory),
                                           locations, arena);
@@ -513,6 +543,7 @@ absl::StatusOr<CheckpointObjectData> DecodeCheckpointObject(
         std::get<GroupedHashRoot>(*result.root), location->mutation_sequence_,
         hash_records, committed);
     if (!directory.ok()) return directory.status();
+    RecoveryVector<RecoveredGroupedRecord>().swap(hash_records);
     object = GroupedObject::Create(object_version, std::move(*directory),
                                    locations, arena);
   }
@@ -1337,30 +1368,22 @@ Task<absl::Status> StorageEngine::Impl::BuildShutdownCheckpointShard(
       if (!encoded.ok()) co_return encoded.status();
       root = std::move(*encoded);
     }
-    std::size_t total = sizeof(CheckpointObjectHeader) + key.size() +
-                        root.size() +
-                        (extents ? extents->size() * sizeof(ExtentRef) : 0);
+    const std::size_t prefix_bytes =
+        sizeof(CheckpointObjectHeader) + key.size() + root.size() +
+        (extents ? extents->size() * sizeof(ExtentRef) : 0);
+    std::size_t total = prefix_bytes;
     if (object)
       object->ForEachRecord([&](auto, const auto&, const auto& refs, bool) {
         total += sizeof(CheckpointGroupHeader) +
                  (refs ? refs->size() * sizeof(ExtentRef) : 0);
       });
-    // One object's directory/key is temporary, never its value. This also
-    // admits keys larger than an 8 MiB checkpoint chunk without silently
-    // expanding checkpoint scratch beyond maxmemory.
-    auto reservation = TryReserveMemory(AllocatorUsableSizeForRequest(total));
-    if (!reservation)
-      co_return MemoryLimitError("OOM checkpoint object metadata");
-    std::vector<std::byte> bytes;
-    bytes.reserve(total);
-    auto append = [&](const void* data, std::size_t size) {
-      if (size == 0) return;
-      const auto* first = static_cast<const std::byte*>(data);
-      bytes.insert(bytes.end(), first, first + size);
-    };
-    auto append_extents = [&](const ExtentManifest& refs) {
-      if (refs) append(refs->data(), refs->size() * sizeof(ExtentRef));
-    };
+    // The frozen view is stable across fragment writes. Stream the frame
+    // directly into the shared chunk instead of duplicating a whole key and
+    // directory while the online index is still resident.
+    // Repeated small group appends can otherwise grow the vector past the
+    // fragment limit and keep both allocations during the last resize.
+    if (total > stream_capacity / 2) object_stream.reserve(stream_capacity);
+    const std::uint64_t object_size = total;
     CheckpointObjectHeader header{
         .location = SaveLocation(location),
         .digest = ComputeDigest(key),
@@ -1371,72 +1394,102 @@ Task<absl::Status> StorageEngine::Impl::BuildShutdownCheckpointShard(
         .root_bytes = static_cast<std::uint32_t>(root.size()),
         .partition = partition.id_,
         .db = db};
-    append(&header, sizeof(header));
-    append(key.data(), key.size());
-    append_extents(extents);
-    append(root.data(), root.size());
-    absl::Status status = account_extents(extents);
+    auto status = account_extents(extents);
     if (!status.ok()) co_return status;
-    if (object)
-      object->VisitRecordsUntil([&](auto id, const auto& value,
-                                    const auto& refs, bool retired) {
-        const auto physical = MaterializeIndexLocation(value);
-        if (physical.tx_tagged()) {
-          status = absl::FailedPreconditionError(
-              "checkpoint group still transaction-tagged");
-          return true;
-        }
-        CheckpointGroupHeader group{
-            .location = SaveLocation(physical),
-            .id = id.prefix_,
-            .extent_count = static_cast<std::uint32_t>(refs ? refs->size() : 0),
-            .bits = id.bits_,
-            .retired = static_cast<std::uint8_t>(retired)};
-        if (object->is_ordered() && IsOrderedPageId(id)) {
-          const auto* route =
-              object->ordered_directory().FindRecord(id.prefix_);
-          if (!route) {
-            status = absl::DataLossError("checkpoint ordered route missing");
-            return true;
-          }
-          group.previous = route->previous_;
-          group.next = route->next_;
-          group.lsn = route->lsn_;
-          group.encoded_bytes = route->encoded_bytes_;
-          group.min_score = route->min_score_;
-          group.max_score = route->max_score_;
-        } else {
-          const auto& directory = object->directory();
-          const RecoveredGroupedRecord* route = nullptr;
-          if (retired) {
-            const auto it = directory.retired_groups().find(id);
-            if (it != directory.retired_groups().end()) route = &it->second;
-          } else {
-            const auto it = directory.groups().find(id.prefix_);
-            if (it != directory.groups().end()) route = &it->second;
-          }
-          if (!route) {
-            status = absl::DataLossError("checkpoint prefix route missing");
-            return true;
-          }
-          group.lsn = route->lsn_;
-          group.encoded_bytes = route->encoded_bytes_;
-        }
-        append(&group, sizeof(group));
-        append_extents(refs);
-        status = account_extents(refs);
-        return !status.ok();
-      });
-    if (!status.ok()) co_return status;
-    if (bytes.size() != total)
+    for (auto part :
+         {std::as_bytes(std::span(&object_size, 1)),
+          std::as_bytes(std::span(&header, 1)), std::as_bytes(std::span(key)),
+          extents ? std::as_bytes(std::span(*extents))
+                  : std::span<const std::byte>{},
+          std::as_bytes(std::span(root))}) {
+      status = co_await append_object_stream(part);
+      if (!status.ok()) co_return status;
+    }
+    // A group and its bounded manifest fit in an empty fragment. Stop the
+    // synchronous visitor before the first record that would overflow, then
+    // resume at that ordinal after the write. Never borrow an entry over IO.
+    static_assert(sizeof(CheckpointGroupHeader) +
+                      kMaxStringExtents * sizeof(ExtentRef) <=
+                  stream_capacity);
+    std::size_t written = prefix_bytes;
+    std::size_t consumed = 0;
+    while (consumed < header.groups) {
+      const bool full = object->VisitRecordsUntil(
+          [&](auto id, const auto& value, const auto& refs, bool retired) {
+            if (refs && refs->size() > kMaxStringExtents) {
+              status =
+                  absl::DataLossError("checkpoint group manifest too large");
+              return true;
+            }
+            const auto bytes = sizeof(CheckpointGroupHeader) +
+                               (refs ? refs->size() * sizeof(ExtentRef) : 0);
+            if (bytes > stream_capacity - object_stream.size()) return true;
+            const auto physical = MaterializeIndexLocation(value);
+            if (physical.tx_tagged()) {
+              status = absl::FailedPreconditionError(
+                  "checkpoint group still transaction-tagged");
+              return true;
+            }
+            CheckpointGroupHeader group{
+                .location = SaveLocation(physical),
+                .id = id.prefix_,
+                .extent_count =
+                    static_cast<std::uint32_t>(refs ? refs->size() : 0),
+                .bits = id.bits_,
+                .retired = static_cast<std::uint8_t>(retired)};
+            if (object->is_ordered() && IsOrderedPageId(id)) {
+              const auto* route =
+                  object->ordered_directory().FindRecord(id.prefix_);
+              if (!route) {
+                status =
+                    absl::DataLossError("checkpoint ordered route missing");
+                return true;
+              }
+              group.previous = route->previous_;
+              group.next = route->next_;
+              group.lsn = route->lsn_;
+              group.encoded_bytes = route->encoded_bytes_;
+              group.min_score = route->min_score_;
+              group.max_score = route->max_score_;
+            } else {
+              const auto& directory = object->directory();
+              const RecoveredGroupedRecord* route = nullptr;
+              if (retired) {
+                const auto it = directory.retired_groups().find(id);
+                if (it != directory.retired_groups().end()) route = &it->second;
+              } else {
+                const auto it = directory.groups().find(id.prefix_);
+                if (it != directory.groups().end()) route = &it->second;
+              }
+              if (!route) {
+                status = absl::DataLossError("checkpoint prefix route missing");
+                return true;
+              }
+              group.lsn = route->lsn_;
+              group.encoded_bytes = route->encoded_bytes_;
+            }
+            status = account_extents(refs);
+            if (!status.ok()) return true;
+            auto append = [&](auto values) {
+              auto data = std::as_bytes(values);
+              object_stream.insert(object_stream.end(), data.begin(),
+                                   data.end());
+            };
+            append(std::span(&group, 1));
+            if (refs) append(std::span(*refs));
+            written += bytes;
+            ++consumed;
+            return false;
+          },
+          consumed);
+      if (!status.ok()) co_return status;
+      if (!full) break;
+      status = co_await flush_object_stream();
+      if (!status.ok()) co_return status;
+    }
+    if (written != total || consumed != header.groups)
       co_return absl::InternalError(
           "checkpoint object size changed during freeze");
-    const std::uint64_t object_size = bytes.size();
-    status = co_await append_object_stream(
-        std::as_bytes(std::span(&object_size, 1)));
-    if (!status.ok()) co_return status;
-    status = co_await append_object_stream(bytes);
-    if (!status.ok()) co_return status;
     ++result.entry_count_;
     co_return absl::OkStatus();
   };
@@ -2222,12 +2275,10 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
   }
 
   std::uint64_t fragment_sequence = 0, object_size = 0;
-  std::vector<std::byte> object_bytes;
-  std::optional<MemoryReservation> object_reservation;
+  CheckpointObjectFrame frame;
   auto install_object = [&]() -> absl::Status {
     auto decoded = DecodeCheckpointObject(
-        object_bytes, worker_count_, store.worker_->id(),
-        options_.database_count_,
+        frame, worker_count_, store.worker_->id(), options_.database_count_,
         [&](std::uint16_t partition_id, std::uint8_t db,
             const RecordLocation& location) {
           auto& partition = PartitionFor(store, partition_id);
@@ -2262,8 +2313,7 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
       AtomicMax(&recovery_max_txid_, object.object->revision());
     }
     ++result->entry_count_;
-    std::vector<std::byte>{}.swap(object_bytes);
-    object_reservation.reset();
+    frame.Reset();
     object_size = 0;
     return absl::OkStatus();
   };
@@ -2275,7 +2325,7 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
                   : result->body_blocks_[index];
   };
   auto decode_block = [this, &store, result, &fragment_sequence, &object_size,
-                       &object_bytes, &object_reservation, &install_object,
+                       &frame, &install_object,
                        attach](const std::byte* data, std::uint64_t block_id,
                                const BlockHeader& block) -> Task<absl::Status> {
     auto decoded_chunk = ValidateCheckpointChunk(
@@ -2340,28 +2390,28 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
       while (cursor != end) {
         if (object_size == 0) {
           const auto count = std::min<std::size_t>(
-              sizeof(std::uint64_t) - object_bytes.size(), end - cursor);
-          object_bytes.insert(object_bytes.end(), cursor, cursor + count);
+              sizeof(std::uint64_t) - frame.bytes.size(), end - cursor);
+          frame.bytes.insert(frame.bytes.end(), cursor, cursor + count);
           cursor += count;
-          if (object_bytes.size() != sizeof(std::uint64_t)) continue;
-          std::memcpy(&object_size, object_bytes.data(), sizeof(object_size));
+          if (frame.bytes.size() != sizeof(std::uint64_t)) continue;
+          std::memcpy(&object_size, frame.bytes.data(), sizeof(object_size));
           // The complete checkpoint bounds any single frame before allocation.
           if (object_size < sizeof(CheckpointObjectHeader) ||
               object_size / kExtentPayloadBytes > checkpoint_root_.block_count_)
             co_return absl::DataLossError(
                 "invalid checkpoint object frame size");
-          object_reservation =
+          frame.reservation =
               TryReserveMemory(AllocatorUsableSizeForRequest(object_size));
-          if (!object_reservation)
+          if (!frame.reservation)
             co_return MemoryLimitError("OOM checkpoint object recovery");
-          object_bytes.clear();
-          object_bytes.reserve(object_size);
+          frame.bytes.clear();
+          frame.bytes.reserve(object_size);
         }
         const auto count = std::min<std::size_t>(
-            object_size - object_bytes.size(), end - cursor);
-        object_bytes.insert(object_bytes.end(), cursor, cursor + count);
+            object_size - frame.bytes.size(), end - cursor);
+        frame.bytes.insert(frame.bytes.end(), cursor, cursor + count);
         cursor += count;
-        if (object_bytes.size() == object_size) {
+        if (frame.bytes.size() == object_size) {
           auto status = install_object();
           if (!status.ok()) co_return status;
         }
@@ -2642,7 +2692,7 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
         co_await decode_block(current.data(), block_id, expected);
     if (!decoded.ok()) co_return decoded;
   }
-  if (object_size != 0 || !object_bytes.empty())
+  if (object_size != 0 || !frame.bytes.empty())
     co_return absl::DataLossError("incomplete checkpoint object stream");
   if (remote_reads != 0) {
     spdlog::info(

@@ -1279,6 +1279,56 @@ TEST(GroupedRecoveryE2e, ManyGroupedRootsInOneSlotRecoverInWindows) {
     EXPECT_EQ(server.Command({"HGET", key, "field"}), "vvvv");
 }
 
+TEST(GroupedRecoveryE2e, LargeListDirectorySpansCheckpointFragments) {
+  // Small payloads keep the fixture cheap. One page per element gives the
+  // same directory as a large RPUSH workload, bigger than one fragment.
+  RecordImage image(64);
+  constexpr std::uint64_t count = 125000;
+  for (std::uint64_t id = 1; id <= count; ++id) {
+    image.OrderedGroup(
+        "list",
+        OrderedGroupSnapshot{.kind_ = OrderedCollectionKind::kList,
+                             .incarnation_ = 17,
+                             .id_ = id,
+                             .previous_ = id - 1,
+                             .next_ = id == count ? 0 : id + 1,
+                             .entries_ = {{std::to_string(id)}}},
+        1);
+    if (id % 20000 == 0) image.FinishBlock(BlockKind::kRecords);
+  }
+  image.OrderedRoot("list",
+                    OrderedCollectionRoot{.kind_ = OrderedCollectionKind::kList,
+                                          .incarnation_ = 17,
+                                          .item_count_ = count,
+                                          .first_group_ = 1,
+                                          .last_group_ = count,
+                                          .next_group_id_ = count + 1,
+                                          .group_count_ = count,
+                                          .revision_ = 1},
+                    1);
+  image.Finish();
+  // Require both the cold path and the checkpoint fast path to fit. Falling
+  // back after a failed decode would otherwise hide a peak on the second boot.
+  for (bool restored : {false, true}) {
+    ChildServer server(image, true, {}, false, false, {}, {}, {}, {}, 0, "224M",
+                       1);
+    ASSERT_EQ(server.Command({"LLEN", "list"}, 60s),
+              ":" + std::to_string(count));
+    for (auto id : {1u, 74000u, 75000u, 125000u}) {
+      EXPECT_EQ(server.Command({"LINDEX", "list", std::to_string(id - 1)}),
+                std::to_string(id));
+    }
+    if (restored)
+      EXPECT_NE(server.Log().find("loaded shutdown checkpoint generation="),
+                std::string::npos)
+          << server.Log();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+    EXPECT_NE(server.Log().find("published shutdown checkpoint generation="),
+              std::string::npos)
+        << server.Log();
+  }
+}
+
 TEST(GroupedRecoveryE2e, LargeStringRestartsAtTheWriteBudget) {
   // One root spans 65,536 segments and cannot be split across recovery
   // windows. Keeping its candidates through index construction exceeds
