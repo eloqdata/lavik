@@ -770,7 +770,8 @@ def wait_operation(fixture, operation_id, expected, description, timeout=20):
     raise H.Failure(f"timeout ({timeout}s) waiting for: {description}; getop={latest}")
 
 
-def wait_owner(fixture, owner, nodes, timeout=90):
+def wait_owner(fixture, owner, nodes, timeout=90, *, require_healthy=False):
+    """Optionally wait for a confirmed lease before a one-shot Owner write."""
     latest = None
     deadline = time.monotonic() + timeout
 
@@ -783,6 +784,12 @@ def wait_owner(fixture, owner, nodes, timeout=90):
         return (
             latest.get("result") == "ready"
             and group.get("term") == "2"
+            # READY records the Grant write. A later heartbeat confirms that
+            # the new Owner installed the lease for this term.
+            and (
+                not require_healthy
+                or group.get("automatic_failover_state") == "healthy"
+            )
             and group.get("owner_node_id") == owner
             and all(
                 members.get(node.node_id, {}).get("current_session")
@@ -1528,7 +1535,7 @@ def run_controlled(
                 fixture.metas, "begin", "controlled", loss="none"
             )
             successor = begin["candidate"]
-        wait_owner(fixture, successor, fixture.data_nodes)
+        wait_owner(fixture, successor, fixture.data_nodes, require_healthy=True)
         post_cutover = "after-cutover"
         if (
             redis_call(fixture.by_id[successor], ["SET", key, post_cutover]) != "OK"
@@ -1601,6 +1608,7 @@ def run_controlled(
             return (
                 latest.get("result") == "ready"
                 and group.get("term") == "3"
+                and group.get("automatic_failover_state") == "healthy"
                 and second_owner in (OWNER, CANDIDATE, FOLLOWER)
                 and second_owner != successor
                 and all(
