@@ -37,6 +37,9 @@ SPDK NVMe namespaces, so capacity scales with storage. Networking uses kernel
 TCP with io_uring by default, with an optional
 [experimental DPDK backend](docs/operations/building-and-packaging.md#experimental-dpdk-networking).
 
+You can also [embed Lavik in a C++ application](docs/embedded/README.md)
+and run commands in-process without a separate server.
+
 ## Highlights
 
 - **Grow beyond RAM.** Keep a compact key index in memory and values on NVMe;

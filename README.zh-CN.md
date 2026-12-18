@@ -34,6 +34,8 @@ Lavik 是面向 Linux、使用 C++23 编写的键值服务器，支持 RESP2 和
 使数据容量随存储容量扩展。网络默认使用内核 TCP 和 io_uring，也可选择
 [实验性 DPDK 后端](docs/operations/building-and-packaging.md#experimental-dpdk-networking)。
 
+也可以[将 Lavik 嵌入 C++ 应用](docs/embedded/README.zh-CN.md)，直接在进程内执行命令，无需单独启动服务器。
+
 <a id="highlights"></a>
 
 ## 核心特性
