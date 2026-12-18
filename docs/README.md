@@ -16,8 +16,8 @@ limitations under the License.
 
 # Lavik documentation
 
-This directory separates current architecture documentation, historical design
-references, and operational runbooks for Lavik.
+This directory contains application guides, architecture documentation,
+historical design references, and operational runbooks for Lavik.
 
 For development setup, builds, tests, formatting, and commit steps, start
 with the [contributing guide](../CONTRIBUTING.md).
@@ -26,6 +26,7 @@ with the [contributing guide](../CONTRIBUTING.md).
 
 | Directory | Purpose | Authority |
 |---|---|---|
+| [`embedded/`](embedded/README.md) ([中文](embedded/README.zh-CN.md)) | Embed Lavik in a C++ application, run commands and handle results | Application usage guide for the [public API](../include/lavik/db.h) |
 | [`architecture/`](architecture/README.md) | Compactly explains the current system's core design: module boundaries, lifecycles, primary flows, invariants, integrations, and stable rationale | Current architecture authority, subject to source code and tests |
 | [`design-docs/`](design-docs/README.md) | Preserves past designs, compatibility research, tradeoffs, and architectural evolution for reference | Historical, non-authoritative context; it is not maintained as a description of the current code |
 | [`operations/`](operations/README.md) | Provides build, packaging, storage-operation, observability, and host-tuning runbooks | Current operational guidance; scripts and configuration remain authoritative |
