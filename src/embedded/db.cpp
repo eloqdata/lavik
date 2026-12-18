@@ -29,11 +29,11 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
-#include <exception>
 #include <future>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -193,9 +193,6 @@ Task<absl::Status> RunCommand(std::uint8_t db_id, DBReply& out,
                            embedded::drain_test->resume.acquire(););
     EmbeddedCommandContext connection(db_id, out);
     auto reply = co_await DispatchCommand(connection, *request);
-    LAVIK_FAULT_INJECT(
-        if (LAVIK_FAULT_MATCHES("LAVIK_EMBEDDED_REPLY_OOM",
-                                request->args_[0])) throw std::bad_alloc(););
     if (reply.disk_value_.valid()) {
       const auto value = reply.disk_value_.value_bytes();
       const std::string_view bytes(reinterpret_cast<const char*>(value.data()),
@@ -224,10 +221,6 @@ Task<absl::Status> RunCommand(std::uint8_t db_id, DBReply& out,
     auto result = embedded::Decode(bytes, out);
     if (result.ok() && !bytes.empty()) co_return finish(BadReply());
     co_return finish(std::move(result));
-  } catch (const std::bad_alloc&) {
-    // An empty Abseil status message fits inline even if allocation keeps
-    // failing. Dispatch may already have applied a write before reply copying.
-    co_return finish(absl::Status(absl::StatusCode::kResourceExhausted, ""));
   } catch (const std::length_error& e) {
     co_return finish(absl::InvalidArgumentError(e.what()));
   }
@@ -426,13 +419,9 @@ struct Host {
     return absl::OkStatus();
   }
 
-  absl::Status Drain() try {
+  absl::Status Drain() {
     storage.BeginShutdown();
     return storage.FlushForShutdown();
-  } catch (const std::bad_alloc&) {
-    // Close also runs from the destructor. Report allocation failure without
-    // allocating an error message during teardown.
-    return absl::Status(absl::StatusCode::kResourceExhausted, "");
   }
   std::vector<int> locked_files;
   RecoveryMemoryBudget memory;

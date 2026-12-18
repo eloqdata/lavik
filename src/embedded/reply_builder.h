@@ -18,7 +18,6 @@
 
 #include <charconv>
 #include <functional>
-#include <new>
 #include <optional>
 #include <stdexcept>
 
@@ -62,9 +61,6 @@ class EmbeddedReplyWriter {
  public:
   explicit EmbeddedReplyWriter(DBReply& out) : out_(out) {}
 
-  // Bycorf terminates on exceptions escaping a coroutine. Catch allocation
-  // failures here, before control returns to the handler. A write may have
-  // committed already, so the caller receives a status without re-execution.
   template <class Emit>
   void Write(Emit emit) {
     frames_.clear();
@@ -73,8 +69,6 @@ class EmbeddedReplyWriter {
       emit(*this);
       if (!written_ || !frames_.empty()) throw InvalidReply{};
       status_ = absl::OkStatus();
-    } catch (const std::bad_alloc&) {
-      status_ = absl::Status(absl::StatusCode::kResourceExhausted, "");
     } catch (const std::length_error&) {
       status_ = absl::Status(absl::StatusCode::kInvalidArgument, "");
     } catch (InvalidReply) {

@@ -23,6 +23,7 @@
 #include <future>
 #include <latch>
 #include <limits>
+#include <new>
 #include <thread>
 
 #include "../src/embedded/async_test_hooks.h"
@@ -144,11 +145,11 @@ TEST(EmbeddedReplyTest, DirectOutputHandlesReplacementAndFailure) {
 
   builder.Write([](auto& out) { out.AppendArrayHeader(1); });
   EXPECT_TRUE(absl::IsInternal(builder.status()));
-  builder.Write([](auto& out) {
+  auto fail_mid_reply = [](auto& out) {
     out.AppendSetHeader(2);
     throw std::bad_alloc();
-  });
-  EXPECT_TRUE(absl::IsResourceExhausted(builder.status()));
+  };
+  EXPECT_THROW(builder.Write(fail_mid_reply), std::bad_alloc);
   builder.Write([](auto& out) { out.AppendNull(); });
   EXPECT_TRUE(builder.status().ok());
   EXPECT_TRUE(reply.IsNull());
@@ -752,27 +753,6 @@ TEST_F(EmbeddedDBTest, AsyncWaitReadsReadyResultWhileCloseDrains) {
   EXPECT_EQ((*ctx)->Wait(batch), 0u);
 }
 
-TEST_F(EmbeddedDBTest, AsyncReplyFailureDoesNotRetainArguments) {
-  struct ResetFault {
-    ~ResetFault() { unsetenv("LAVIK_EMBEDDED_REPLY_OOM"); }
-  } reset;
-  ASSERT_EQ(setenv("LAVIK_EMBEDDED_REPLY_OOM", "SET", 1), 0);
-  auto db = DB::Open(options_);
-  ASSERT_TRUE(db.ok());
-  auto ctx = (*db)->CreateAsyncContext({.queue_depth = 1});
-  ASSERT_TRUE(ctx.ok());
-  std::array<Completion, 1> out;
-  const std::string value(4096, 'x');
-  ASSERT_TRUE((*ctx)->Submit({"SET", "k", value}, 11).ok());
-  ASSERT_EQ((*ctx)->Wait(out), 1u);
-  EXPECT_TRUE(absl::IsResourceExhausted(out[0].status));
-  ASSERT_TRUE((*ctx)->Submit({"GET", "k"}, 12).ok());
-  ASSERT_EQ((*ctx)->Wait(out), 1u);
-  EXPECT_EQ(out[0].user_data, 12u);
-  ASSERT_TRUE(out[0].status.ok());
-  EXPECT_EQ(out[0].reply.AsString(), value);
-}
-
 TEST_F(EmbeddedDBTest, AsyncWorkerExitCompletesQueuedRequest) {
   struct ResetFault {
     ~ResetFault() { unsetenv("LAVIK_EMBEDDED_EXIT_WITH_PENDING"); }
@@ -840,20 +820,6 @@ TEST_F(EmbeddedDBTest, CancelledDeliveryDoesNotPoisonNextCommand) {
   ASSERT_TRUE(next.ok()) << next.status();
   ASSERT_TRUE(next->IsInteger());
   EXPECT_EQ(next->AsInteger(), 7);
-}
-
-TEST_F(EmbeddedDBTest, ReplyAllocationFailureAfterWrite) {
-  struct ResetFault {
-    ~ResetFault() { unsetenv("LAVIK_EMBEDDED_REPLY_OOM"); }
-  } reset;
-  ASSERT_EQ(setenv("LAVIK_EMBEDDED_REPLY_OOM", "INCR", 1), 0);
-  auto db = DB::Open(options_);
-  ASSERT_TRUE(db.ok()) << db.status();
-  auto increment = (*db)->Execute({"INCR", "count"});
-  EXPECT_TRUE(absl::IsResourceExhausted(increment.status()));
-  auto value = (*db)->Execute({"GET", "count"});
-  ASSERT_TRUE(value.ok()) << value.status();
-  EXPECT_EQ(std::get<std::string>(value->value), "1");
 }
 #endif
 

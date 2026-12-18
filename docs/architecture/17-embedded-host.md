@@ -77,10 +77,9 @@ dispatch or cancellation, allowing immediate reuse. The worker releases
 its borrowed command arguments before publishing the result.
 Large argument lists and payloads can grow beyond the inline buffers.
 
-Worker dispatch is `noexcept`. An allocation exception escaping coroutine
-creation or scheduling terminates the host process. Copying a reply can
-return `ResourceExhausted` after a write takes effect, so callers cannot
-infer that a write is safe to retry from the status alone.
+Worker dispatch is `noexcept`. An exception escaping dispatch or a Bycorf
+coroutine terminates the host process. This includes `std::bad_alloc` while
+building a reply, which can happen after a write takes effect.
 
 Workers use the same dispatcher and publish completed slots to a per-context
 multi-producer inbox. Dropping the last producer without a result publishes
