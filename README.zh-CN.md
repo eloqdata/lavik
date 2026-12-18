@@ -250,7 +250,7 @@ sudo install -m 0755 build/lavik build/lavik-meta build/lavik-ctl /usr/local/bin
 
 ## 快速开始
 
-在 C++ 应用内使用 Lavik，可以参考[嵌入式示例](examples/embedded/main.cpp)和[编译运行步骤](docs/operations/building-and-packaging.md#linking-an-embedded-application)。
+在 C++ 应用中使用 Lavik，请参阅[嵌入式模式使用指南](docs/embedded/README.zh-CN.md)，也可以按[编译运行步骤](docs/operations/building-and-packaging.md#linking-an-embedded-application)试用[示例程序](examples/embedded/main.cpp)。
 
 如需超出下方基础示例的部署方式，请参阅：
 
