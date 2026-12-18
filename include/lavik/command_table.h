@@ -78,6 +78,10 @@ enum CommandFlag : std::uint32_t {
   // Needs a persistent session or a server facility (e.g. scripting,
   // replication, or server-wide control). Internal execution metadata.
   kCmdRequiresServer = 1u << 13,
+  // May notify list, sorted-set, or stream waiters directly or by committing
+  // child commands. Dispatch drains their transitive wakes before replying.
+  // Independent of kCmdMayBlock and internal to Lavik (not a COMMAND flag).
+  kCmdMayWakeBlocking = 1u << 14,
 };
 
 // Key positions follow the Redis key-spec convention: `first_key` is the

@@ -119,6 +119,7 @@ constexpr std::size_t kIdentityCount =
 
 constexpr std::uint32_t kKeyedRead = kCmdReadOnly | kCmdUsesDbGate;
 constexpr std::uint32_t kKeyedWrite = kCmdWrite | kCmdUsesDbGate;
+constexpr std::uint32_t kKeyedWakeWrite = kKeyedWrite | kCmdMayWakeBlocking;
 
 // kCmdKeyViewComplete audit legend: the flag is granted only where the
 // command's transaction participants / replication envelope flows are exactly
@@ -158,10 +159,10 @@ constexpr CommandSpec kCommandTable[] = {
     // envelope's participants are always the view's shards.
     {"eval", CommandKind::kEval, 3, 0, 0, 0, 1,
      kCmdDynamicWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
-         kCmdKeyViewComplete | kCmdRequiresServer},
+         kCmdKeyViewComplete | kCmdRequiresServer | kCmdMayWakeBlocking},
     {"evalsha", CommandKind::kEvalSha, 3, 0, 0, 0, 1,
      kCmdDynamicWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
-         kCmdKeyViewComplete | kCmdRequiresServer},
+         kCmdKeyViewComplete | kCmdRequiresServer | kCmdMayWakeBlocking},
     {"eval_ro", CommandKind::kEvalRo, 3, 0, 0, 0, 1,
      kCmdReadOnly | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
          kCmdRequiresServer},
@@ -174,7 +175,7 @@ constexpr CommandSpec kCommandTable[] = {
     // eval; declared keys are exactly the participant set.
     {"fcall", CommandKind::kFCall, 3, 0, 0, 0, 1,
      kCmdDynamicWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
-         kCmdKeyViewComplete | kCmdRequiresServer},
+         kCmdKeyViewComplete | kCmdRequiresServer | kCmdMayWakeBlocking},
     {"fcall_ro", CommandKind::kFCallRo, 3, 0, 0, 0, 1,
      kCmdReadOnly | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
          kCmdRequiresServer},
@@ -189,11 +190,11 @@ constexpr CommandSpec kCommandTable[] = {
      kCmdReadOnly | kCmdGlobal | kCmdUsesDbGate | kCmdNoKeys},
     {"type", CommandKind::kType, 2, 2, 1, 1, 1, kKeyedRead},
     {"dump", CommandKind::kDump, 2, 2, 1, 1, 1, kKeyedRead},
-    {"restore", CommandKind::kRestore, 4, 0, 1, 1, 1, kKeyedWrite},
+    {"restore", CommandKind::kRestore, 4, 0, 1, 1, 1, kKeyedWakeWrite},
     // key view INCOMPLETE: BY/GET patterns expand the lock set from the
     // source's data at execution time (sort_command.cpp CollectPatternKeys).
     {"sort", CommandKind::kSort, 2, 0, 1, 1, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys},
     {"sort_ro", CommandKind::kSortRo, 2, 0, 1, 1, 1, kKeyedRead},
     {"randomkey", CommandKind::kRandomKey, 1, 1, 0, 0, 1,
      kCmdReadOnly | kCmdUsesDbGate | kCmdNoKeys},
@@ -225,47 +226,45 @@ constexpr CommandSpec kCommandTable[] = {
     {"setrange", CommandKind::kSetRange, 4, 4, 1, 1, 1, kKeyedWrite},
     {"substr", CommandKind::kSubstr, 4, 4, 1, 1, 1, kKeyedRead},
     {"lcs", CommandKind::kLcs, 3, 0, 1, 2, 1, kKeyedRead | kCmdMultiShard},
-    {"lpush", CommandKind::kLPush, 3, 0, 1, 1, 1, kKeyedWrite},
-    {"lpushx", CommandKind::kLPushX, 3, 0, 1, 1, 1, kKeyedWrite},
-    {"rpush", CommandKind::kRPush, 3, 0, 1, 1, 1, kKeyedWrite},
-    {"rpushx", CommandKind::kRPushX, 3, 0, 1, 1, 1, kKeyedWrite},
-    {"lpop", CommandKind::kLPop, 2, 3, 1, 1, 1, kKeyedWrite},
-    {"rpop", CommandKind::kRPop, 2, 3, 1, 1, 1, kKeyedWrite},
+    {"lpush", CommandKind::kLPush, 3, 0, 1, 1, 1, kKeyedWakeWrite},
+    {"lpushx", CommandKind::kLPushX, 3, 0, 1, 1, 1, kKeyedWakeWrite},
+    {"rpush", CommandKind::kRPush, 3, 0, 1, 1, 1, kKeyedWakeWrite},
+    {"rpushx", CommandKind::kRPushX, 3, 0, 1, 1, 1, kKeyedWakeWrite},
+    {"lpop", CommandKind::kLPop, 2, 3, 1, 1, 1, kKeyedWakeWrite},
+    {"rpop", CommandKind::kRPop, 2, 3, 1, 1, 1, kKeyedWakeWrite},
     {"llen", CommandKind::kLLen, 2, 2, 1, 1, 1, kKeyedRead,
      storage::ValueType::kList, true},
     {"lindex", CommandKind::kLIndex, 3, 3, 1, 1, 1, kKeyedRead,
      storage::ValueType::kList},
     {"lrange", CommandKind::kLRange, 4, 4, 1, 1, 1, kKeyedRead,
      storage::ValueType::kList},
-    {"lset", CommandKind::kLSet, 4, 4, 1, 1, 1, kKeyedWrite},
-    {"linsert", CommandKind::kLInsert, 5, 5, 1, 1, 1, kKeyedWrite},
-    {"lrem", CommandKind::kLRem, 4, 4, 1, 1, 1, kKeyedWrite},
-    {"ltrim", CommandKind::kLTrim, 4, 4, 1, 1, 1, kKeyedWrite},
+    {"lset", CommandKind::kLSet, 4, 4, 1, 1, 1, kKeyedWakeWrite},
+    {"linsert", CommandKind::kLInsert, 5, 5, 1, 1, 1, kKeyedWakeWrite},
+    {"lrem", CommandKind::kLRem, 4, 4, 1, 1, 1, kKeyedWakeWrite},
+    {"ltrim", CommandKind::kLTrim, 4, 4, 1, 1, 1, kKeyedWakeWrite},
     {"lpos", CommandKind::kLPos, 3, 0, 1, 1, 1, kKeyedRead,
      storage::ValueType::kList},
     // key view complete: ExecuteListMultiKey transacts on key_args {1,2}.
     {"lmove", CommandKind::kLMove, 5, 5, 1, 2, 1,
-     kKeyedWrite | kCmdMultiShard | kCmdKeyViewComplete},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdKeyViewComplete},
     {"rpoplpush", CommandKind::kRPopLPush, 3, 3, 1, 2, 1,
-     kKeyedWrite | kCmdMultiShard | kCmdKeyViewComplete},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdKeyViewComplete},
     // LMPOP/BLMPOP have argument-dependent key ranges. Their handlers build
     // the concrete transaction key set after parsing numkeys.
     // key view complete: ExecuteListMultiKey key_args = {2..2+numkeys-1},
     // exactly the movable view below (LMPop is the non-blocking variant).
     {"lmpop", CommandKind::kLMPop, 4, 0, 2, 0, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
-         kCmdKeyViewComplete},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys | kCmdKeyViewComplete},
     {"blpop", CommandKind::kBLPop, 3, 0, 1, -2, 1,
-     kKeyedWrite | kCmdMultiShard | kCmdMayBlock},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMayBlock},
     {"brpop", CommandKind::kBRPop, 3, 0, 1, -2, 1,
-     kKeyedWrite | kCmdMultiShard | kCmdMayBlock},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMayBlock},
     {"blmove", CommandKind::kBLMove, 6, 6, 1, 2, 1,
-     kKeyedWrite | kCmdMultiShard | kCmdMayBlock},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMayBlock},
     {"brpoplpush", CommandKind::kBRPopLPush, 4, 4, 1, 2, 1,
-     kKeyedWrite | kCmdMultiShard | kCmdMayBlock},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMayBlock},
     {"blmpop", CommandKind::kBLMPop, 5, 0, 3, 0, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
-         kCmdMayBlock},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys | kCmdMayBlock},
     {"hset", CommandKind::kHSet, 4, 0, 1, 1, 1, kKeyedWrite},
     {"hmset", CommandKind::kHMSet, 4, 0, 1, 1, 1, kKeyedWrite},
     {"lavik.hreplace", CommandKind::kHReplace, 4, 0, 1, 1, 1, kKeyedWrite},
@@ -330,29 +329,27 @@ constexpr CommandSpec kCommandTable[] = {
     {"sunionstore", CommandKind::kSUnionStore, 3, 0, 1, -1, 1,
      kKeyedWrite | kCmdMultiShard | kCmdKeyViewComplete},
     {"bzmpop", CommandKind::kBZMPop, 5, 0, 3, 0, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
-         kCmdMayBlock},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys | kCmdMayBlock},
     {"bzpopmax", CommandKind::kBZPopMax, 3, 0, 1, -2, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMayBlock},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMayBlock},
     {"bzpopmin", CommandKind::kBZPopMin, 3, 0, 1, -2, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMayBlock},
-    {"zadd", CommandKind::kZAdd, 4, 0, 1, 1, 1, kKeyedWrite},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMayBlock},
+    {"zadd", CommandKind::kZAdd, 4, 0, 1, 1, 1, kKeyedWakeWrite},
     {"zcard", CommandKind::kZCard, 2, 2, 1, 1, 1, kKeyedRead,
      storage::ValueType::kSortedSet, true},
     {"zcount", CommandKind::kZCount, 4, 4, 1, 1, 1, kKeyedRead,
      storage::ValueType::kSortedSet},
-    {"zincrby", CommandKind::kZIncrBy, 4, 4, 1, 1, 1, kKeyedWrite},
+    {"zincrby", CommandKind::kZIncrBy, 4, 4, 1, 1, 1, kKeyedWakeWrite},
     {"zlexcount", CommandKind::kZLexCount, 4, 4, 1, 1, 1, kKeyedRead,
      storage::ValueType::kSortedSet},
     // key view complete: ExecuteZSetMultiPopAttempt transacts on
     // ParseMultiPopShape key_args = {2..2+numkeys-1}, exactly the movable view.
     {"zmpop", CommandKind::kZMPop, 4, 0, 2, 0, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys |
-         kCmdKeyViewComplete},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys | kCmdKeyViewComplete},
     {"zmscore", CommandKind::kZMScore, 3, 0, 1, 1, 1, kKeyedRead,
      storage::ValueType::kSortedSet},
-    {"zpopmax", CommandKind::kZPopMax, 2, 3, 1, 1, 1, kKeyedWrite},
-    {"zpopmin", CommandKind::kZPopMin, 2, 3, 1, 1, 1, kKeyedWrite},
+    {"zpopmax", CommandKind::kZPopMax, 2, 3, 1, 1, 1, kKeyedWakeWrite},
+    {"zpopmin", CommandKind::kZPopMin, 2, 3, 1, 1, 1, kKeyedWakeWrite},
     {"zrandmember", CommandKind::kZRandMember, 2, 4, 1, 1, 1, kKeyedRead,
      storage::ValueType::kSortedSet},
     {"zrange", CommandKind::kZRange, 4, 0, 1, 1, 1, kKeyedRead,
@@ -360,7 +357,7 @@ constexpr CommandSpec kCommandTable[] = {
     // key view complete: ExecuteZSetMultiKey transacts on destination arg1
     // plus source arg2; both sit inside the static {1,2} view.
     {"zrangestore", CommandKind::kZRangeStore, 5, 0, 1, 2, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdKeyViewComplete},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdKeyViewComplete},
     {"zrangebylex", CommandKind::kZRangeByLex, 4, 0, 1, 1, 1, kKeyedRead,
      storage::ValueType::kSortedSet},
     {"zrangebyscore", CommandKind::kZRangeByScore, 4, 0, 1, 1, 1, kKeyedRead,
@@ -391,7 +388,7 @@ constexpr CommandSpec kCommandTable[] = {
     // key view INCOMPLETE: the view below covers only the source keys; the
     // destination arg1 joins the transaction separately (ExecuteZSetMultiKey).
     {"zdiffstore", CommandKind::kZDiffStore, 4, 0, 3, 0, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys},
     {"zinter", CommandKind::kZInter, 3, 0, 2, 0, 1,
      kCmdReadOnly | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys},
     {"zintercard", CommandKind::kZInterCard, 3, 0, 2, 0, 1,
@@ -399,14 +396,14 @@ constexpr CommandSpec kCommandTable[] = {
     // key view INCOMPLETE: same shape as zdiffstore (destination arg1 outside
     // the source-only view).
     {"zinterstore", CommandKind::kZInterStore, 4, 0, 3, 0, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys},
     {"zunion", CommandKind::kZUnion, 3, 0, 2, 0, 1,
      kCmdReadOnly | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys},
     // key view INCOMPLETE: same shape as zdiffstore (destination arg1 outside
     // the source-only view).
     {"zunionstore", CommandKind::kZUnionStore, 4, 0, 3, 0, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys},
-    {"geoadd", CommandKind::kGeoAdd, 5, 0, 1, 1, 1, kKeyedWrite},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys},
+    {"geoadd", CommandKind::kGeoAdd, 5, 0, 1, 1, 1, kKeyedWakeWrite},
     {"geodist", CommandKind::kGeoDist, 4, 5, 1, 1, 1, kKeyedRead,
      storage::ValueType::kSortedSet},
     {"geohash", CommandKind::kGeoHash, 2, 0, 1, 1, 1, kKeyedRead,
@@ -417,12 +414,12 @@ constexpr CommandSpec kCommandTable[] = {
     // by the GEO handler and joins the transaction from outside the view,
     // which names only the mandatory source (see DetermineKeys below).
     {"georadius", CommandKind::kGeoRadius, 6, 0, 1, 1, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys},
     {"georadius_ro", CommandKind::kGeoRadiusRo, 6, 0, 1, 1, 1, kKeyedRead,
      storage::ValueType::kSortedSet},
     // key view INCOMPLETE: same STORE/STOREDIST shape as georadius.
     {"georadiusbymember", CommandKind::kGeoRadiusByMember, 5, 0, 1, 1, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdMovableKeys},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdMovableKeys},
     {"georadiusbymember_ro", CommandKind::kGeoRadiusByMemberRo, 5, 0, 1, 1, 1,
      kKeyedRead, storage::ValueType::kSortedSet},
     {"geosearch", CommandKind::kGeoSearch, 7, 0, 1, 1, 1, kKeyedRead,
@@ -430,24 +427,24 @@ constexpr CommandSpec kCommandTable[] = {
     // key view complete: ExecuteZSetMultiKey transacts on destination arg1
     // plus source arg2; both sit inside the static {1,2} view.
     {"geosearchstore", CommandKind::kGeoSearchStore, 8, 0, 1, 2, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdKeyViewComplete},
-    {"xadd", CommandKind::kXAdd, 5, 0, 1, 1, 1, kKeyedWrite},
-    {"xdel", CommandKind::kXDel, 3, 0, 1, 1, 1, kKeyedWrite},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdKeyViewComplete},
+    {"xadd", CommandKind::kXAdd, 5, 0, 1, 1, 1, kKeyedWakeWrite},
+    {"xdel", CommandKind::kXDel, 3, 0, 1, 1, 1, kKeyedWakeWrite},
     {"xlen", CommandKind::kXLen, 2, 2, 1, 1, 1, kKeyedRead,
      storage::ValueType::kStream, true},
     {"xrange", CommandKind::kXRange, 4, 6, 1, 1, 1, kKeyedRead,
      storage::ValueType::kStream},
     {"xrevrange", CommandKind::kXRevRange, 4, 6, 1, 1, 1, kKeyedRead,
      storage::ValueType::kStream},
-    {"xtrim", CommandKind::kXTrim, 4, 7, 1, 1, 1, kKeyedWrite},
-    {"xsetid", CommandKind::kXSetId, 3, 7, 1, 1, 1, kKeyedWrite},
+    {"xtrim", CommandKind::kXTrim, 4, 7, 1, 1, 1, kKeyedWakeWrite},
+    {"xsetid", CommandKind::kXSetId, 3, 7, 1, 1, 1, kKeyedWakeWrite},
     {"xgroup", CommandKind::kXGroup, 2, 8, 2, 2, 1,
-     kKeyedWrite | kCmdMovableKeys},
-    {"xack", CommandKind::kXAck, 4, 0, 1, 1, 1, kKeyedWrite},
+     kKeyedWakeWrite | kCmdMovableKeys},
+    {"xack", CommandKind::kXAck, 4, 0, 1, 1, 1, kKeyedWakeWrite},
     {"xpending", CommandKind::kXPending, 3, 9, 1, 1, 1, kKeyedRead,
      storage::ValueType::kStream},
-    {"xclaim", CommandKind::kXClaim, 6, 0, 1, 1, 1, kKeyedWrite},
-    {"xautoclaim", CommandKind::kXAutoClaim, 6, 9, 1, 1, 1, kKeyedWrite},
+    {"xclaim", CommandKind::kXClaim, 6, 0, 1, 1, 1, kKeyedWakeWrite},
+    {"xautoclaim", CommandKind::kXAutoClaim, 6, 9, 1, 1, 1, kKeyedWakeWrite},
     {"xinfo", CommandKind::kXInfo, 2, 6, 2, 2, 1, kKeyedRead | kCmdMovableKeys,
      storage::ValueType::kStream},
     {"xread", CommandKind::kXRead, 4, 0, 0, 0, 1,
@@ -479,13 +476,13 @@ constexpr CommandSpec kCommandTable[] = {
     // key view complete: ExecuteRename adds exactly args[1] and args[2]; the
     // same-key shortcut touches one shard by construction.
     {"rename", CommandKind::kRename, 3, 3, 1, 2, 1,
-     kKeyedWrite | kCmdMultiShard | kCmdKeyViewComplete},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdKeyViewComplete},
     {"renamenx", CommandKind::kRenameNx, 3, 3, 1, 2, 1,
-     kKeyedWrite | kCmdMultiShard | kCmdKeyViewComplete},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdKeyViewComplete},
     // key view complete: ExecuteCopy adds exactly args[1] and args[2]; the DB
     // option changes the destination database, never the shard set.
     {"copy", CommandKind::kCopy, 3, 0, 1, 2, 1,
-     kCmdWrite | kCmdUsesDbGate | kCmdMultiShard | kCmdKeyViewComplete},
+     kKeyedWakeWrite | kCmdMultiShard | kCmdKeyViewComplete},
     {"exists", CommandKind::kExists, 2, 0, 1, -1, 1,
      kKeyedRead | kCmdMultiShard},
     {"touch", CommandKind::kTouch, 2, 0, 1, -1, 1, kKeyedRead | kCmdMultiShard},
@@ -500,7 +497,7 @@ constexpr CommandSpec kCommandTable[] = {
     {"multi", CommandKind::kMulti, 1, 1, 0, 0, 1,
      kCmdNoKeys | kCmdRequiresServer},
     {"exec", CommandKind::kExec, 1, 1, 0, 0, 1,
-     kCmdNoKeys | kCmdRequiresServer},
+     kCmdNoKeys | kCmdRequiresServer | kCmdMayWakeBlocking},
     {"discard", CommandKind::kDiscard, 1, 1, 0, 0, 1,
      kCmdNoKeys | kCmdRequiresServer},
     {"watch", CommandKind::kWatch, 2, 0, 1, -1, 1,

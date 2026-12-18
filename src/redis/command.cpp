@@ -13454,11 +13454,10 @@ Task<CommandReply> DispatchForContext(Context& ctx, CommandRequest& request) {
     // classification, including dynamic Lua writes and PUBLISH.
     return !ctx.in_multi_ && ExecCommandMayReplicate(request);
   }();
-  // Plain SET cannot make list, sorted-set, or stream waiters ready. Avoid an
-  // atomic cascade object and its completion check on this high-volume path;
-  // commands with broader effects retain the conservative cascade lifetime.
+  const std::uint32_t flags =
+      request.spec_ != nullptr ? request.spec_->flags_ : 0;
   std::optional<BlockingWakeCascade> cascade;
-  if (kind != CommandKind::kSet) cascade.emplace();
+  if ((flags & kCmdMayWakeBlocking) != 0) cascade.emplace();
   BlockingWakeCascade* previous_cascade = ctx.blocking_wake_cascade_;
   ctx.blocking_wake_cascade_ =
       cascade.has_value() ? &*cascade : previous_cascade;
@@ -13469,8 +13468,7 @@ Task<CommandReply> DispatchForContext(Context& ctx, CommandRequest& request) {
     ~RestoreCascade() { ctx_.blocking_wake_cascade_ = previous_; }
   } restore{ctx, previous_cascade};
   request.resp_version_ = ctx.resp_version();
-  const bool may_block =
-      request.spec_ != nullptr && (request.spec_->flags_ & kCmdMayBlock) != 0;
+  const bool may_block = (flags & kCmdMayBlock) != 0;
   const std::uint64_t started = bycorf::ReadCycleCounter();
   CommandReply reply =
       co_await DispatchCommandImpl(ctx, request, DispatchOutput(ctx), identity);

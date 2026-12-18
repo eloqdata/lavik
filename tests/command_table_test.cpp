@@ -96,6 +96,45 @@ TEST(CommandTableTest, CanonicalIdentitiesPreserveAliasesAndUnknown) {
   EXPECT_EQ(CommandCanonicalName(CommandKind::kCount), "unknown");
 }
 
+TEST(CommandTableTest, BlockingWakeSourcesIncludeIndirectWrites) {
+  for (const auto& spec : lavik::CommandSpecs()) {
+    if ((spec.flags_ & lavik::kCmdReadOnly) != 0) {
+      EXPECT_EQ(spec.flags_ & lavik::kCmdMayWakeBlocking, 0u) << spec.name_;
+    }
+  }
+  // Pops can leave entries for the next waiter. STORE destinations and
+  // committed child writes can also become ready without a direct push.
+  for (const char* name :
+       {"LPUSH",   "LPOP",    "LMOVE",       "BLMOVE", "SORT",           "ZADD",
+        "ZPOPMIN", "ZMPOP",   "ZUNIONSTORE", "GEOADD", "GEOSEARCHSTORE", "XADD",
+        "XGROUP",  "RENAME",  "RENAMENX",    "COPY",   "RESTORE",        "EXEC",
+        "EVAL",    "EVALSHA", "FCALL"}) {
+    SCOPED_TRACE(name);
+    const auto* spec = FindCommand(name);
+    ASSERT_NE(spec, nullptr);
+    EXPECT_NE(spec->flags_ & lavik::kCmdMayWakeBlocking, 0u);
+  }
+}
+
+TEST(CommandTableTest, CommandsWithoutNotificationsSkipBlockingWakeCascade) {
+  // Dispatch selects the cascade before arity validation. Omit arguments to
+  // exercise that choice synchronously without storage or a waiter registry.
+  for (const char* name : {"GET", "XREAD", "WAIT", "SET", "INCR", "MSET",
+                           "HSET", "SADD", "EVAL_RO", "FCALL_RO"}) {
+    SCOPED_TRACE(name);
+    lavik::ConnectionContext context;
+    auto request =
+        lavik::BuildCommandRequest(lavik::RespCommand{.args_ = {name}}, 0);
+    ASSERT_TRUE(request.ok()) << request.status();
+    auto task = lavik::DispatchCommand(context, *request);
+    auto handle = std::move(task).ReleaseHandle();
+    handle.resume();
+    EXPECT_TRUE(handle.done());
+    EXPECT_EQ(request->blocking_wake_cascade_, nullptr);
+    handle.destroy();
+  }
+}
+
 TEST(CommandTableTest, DispatchSelectsOutputIndependentlyOfRespVersion) {
   // ECHO is synchronous and needs no storage. Both hosts negotiate RESP3,
   // so only the static context type can distinguish their output paths.
