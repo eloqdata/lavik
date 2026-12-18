@@ -24,12 +24,37 @@ class ReplyBuilder;
 
 void InitHashCommandStorage(storage::StorageEngine* engine);
 
-// Synchronously project HGETALL/HKEYS/HVALS from a caller-held compact lease.
-// Returns nullopt for other commands without consuming the snapshot or changing
-// the reply. Input views never escape the projection.
+// Hash and Set share the compact Hash encoding. Only commands that can finish
+// synchronously also try direct admission when the connection owns the key.
+constexpr std::optional<storage::HashOperationKind> CompactHashProjection(
+    CommandKind kind) {
+  switch (kind) {
+    case CommandKind::kHGet:
+      return storage::HashOperationKind::kGet;
+    case CommandKind::kSCard:
+      return storage::HashOperationKind::kLength;
+    case CommandKind::kSIsMember:
+      return storage::HashOperationKind::kExists;
+    case CommandKind::kSMIsMember:
+      return storage::HashOperationKind::kGetMany;
+    case CommandKind::kHGetAll:
+      return storage::HashOperationKind::kGetAll;
+    case CommandKind::kHKeys:
+    case CommandKind::kSMembers:
+      return storage::HashOperationKind::kKeys;
+    case CommandKind::kHVals:
+      return storage::HashOperationKind::kValues;
+    default:
+      return std::nullopt;
+  }
+}
+
+// Synchronously project an arity-checked request from a caller-held compact
+// lease. Returns nullopt for other commands without consuming the snapshot or
+// changing the reply. Input views never escape the projection.
 template <class Builder>
 std::optional<CommandReply> TryExecuteCompactHashRead(
-    CommandKind kind, const storage::CompactReadResult& compact,
+    const CommandRequest& request, const storage::CompactReadResult& compact,
     Builder& reply_builder);
 
 // A supplied compact snapshot bypasses storage only for standalone read-only

@@ -16,15 +16,22 @@
 
 #include "hash_command.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdint>
 #include <limits>
 #include <ranges>
+#include <span>
 
 #include "../embedded/reply_builder.h"
+#include "absl/container/fixed_array.h"
 #include "cluster_gate.h"
+#include "lavik/error_detail.h"
+#include "lavik/memory.h"
 #include "lavik/resp.h"
 #include "lavik/storage/detail/hash_codec.h"
+#include "lavik/storage/detail/hash_read.h"
 
 namespace lavik {
 
@@ -81,7 +88,7 @@ Task<CommandReply> ExecuteHashCommandImpl(
     const storage::CompactReadResult* compact = nullptr) {
   if (compact != nullptr) {
     if (auto reply =
-            TryExecuteCompactHashRead(request.kind_, *compact, reply_builder))
+            TryExecuteCompactHashRead(request, *compact, reply_builder))
       co_return std::move(*reply);
   }
   const auto& args = request.args_;
@@ -339,32 +346,89 @@ Task<CommandReply> ExecuteHashCommandImpl(
   co_return BuiltReply(reply_builder.AppendError("ERR unreachable Hash reply"));
 }
 
+template <class Builder>
+CommandReply CompactSetMembershipReply(
+    const CommandRequest& request,
+    const std::optional<storage::CompactValueView>& value, Builder& builder) {
+  const auto count = request.args_.size() - 2;
+  const auto emit = [&](std::span<const std::uint8_t> present) {
+    return BuiltReply(WriteReply(builder, [&](auto& out) {
+      out.AppendArrayHeader(count);
+      for (std::size_t i = 0; i < count; ++i)
+        out.AppendInteger(present.empty() ? 0 : present[i]);
+    }));
+  };
+  if (!value) return emit({});
+
+  // One sorted lookup scans the payload once. Keep only a presence byte per
+  // original position, including duplicates. Admit both arrays before either
+  // spills from the stack and release them before returning the read lease.
+  constexpr std::size_t kInline = 8;
+  constexpr std::size_t kBytesPerMember =
+      sizeof(storage::HashFieldLookup) + sizeof(std::uint8_t);
+  std::optional<MemoryReservation> scratch;
+  if (count > kInline) {
+    if (count > SIZE_MAX / kBytesPerMember ||
+        !(scratch = TryReserveMemory(count * kBytesPerMember))) {
+      RecordMemoryRejection();
+      return BuiltReply(AppendStorageError(
+          builder, MemoryLimitError("OOM Set membership lookup")));
+    }
+  }
+  absl::FixedArray<storage::HashFieldLookup, kInline> lookups(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    lookups[i].field_ = request.args_[i + 2];
+    lookups[i].result_index_ = i;
+  }
+  std::ranges::sort(lookups, {}, &storage::HashFieldLookup::field_);
+  auto status = storage::FindCompactHashFields(value->encoded_,
+                                               value->logical_size_, lookups);
+  if (!status.ok()) return BuiltReply(AppendStorageError(builder, status));
+  absl::FixedArray<std::uint8_t, kInline> present(count);
+  for (const auto& lookup : lookups)
+    present[lookup.result_index_] = lookup.value_.has_value();
+  return emit(present);
+}
+
 }  // namespace
 
 template <class Builder>
 std::optional<CommandReply> TryExecuteCompactHashRead(
-    CommandKind kind, const storage::CompactReadResult& compact,
+    const CommandRequest& request, const storage::CompactReadResult& compact,
     Builder& reply_builder) {
-  storage::HashOperationKind projection;
-  switch (kind) {
-    case CommandKind::kHGetAll:
-      projection = storage::HashOperationKind::kGetAll;
-      break;
-    case CommandKind::kHKeys:
-      projection = storage::HashOperationKind::kKeys;
-      break;
-    case CommandKind::kHVals:
-      projection = storage::HashOperationKind::kValues;
-      break;
-    default:
-      return std::nullopt;
-  }
+  const auto kind = request.kind_;
+  const auto projection = CompactHashProjection(kind);
+  if (!projection) return std::nullopt;
   if (!compact.ok())
     return BuiltReply(AppendStorageError(reply_builder, compact.status()));
+  if (kind == CommandKind::kSCard)
+    return BuiltReply(
+        IntegerReply(reply_builder, *compact ? (**compact).logical_size_ : 0));
+  if (kind == CommandKind::kSMIsMember)
+    return CompactSetMembershipReply(request, *compact, reply_builder);
+  if (kind == CommandKind::kHGet || kind == CommandKind::kSIsMember) {
+    // A Set member is a field with an empty value. An engaged optional
+    // indicates a match. Both builders consume the view within the lease.
+    std::optional<std::string_view> matched;
+    if (*compact) {
+      const auto& value = **compact;
+      auto found = storage::FindCompactHashField(
+          value.encoded_, value.logical_size_, request.args_[2]);
+      if (!found.ok())
+        return BuiltReply(AppendStorageError(reply_builder, found.status()));
+      matched = *found;
+    }
+    if (kind == CommandKind::kSIsMember)
+      return BuiltReply(IntegerReply(reply_builder, matched.has_value()));
+    return BuiltReply(matched ? BulkStringReply(reply_builder, *matched)
+                              : NullReply(reply_builder));
+  }
   const auto project = [&](std::size_t count, auto&& append) {
     return BuiltReply(WriteReply(reply_builder, [&](auto& out) {
       if (kind == CommandKind::kHGetAll)
         out.AppendMapHeader(count);
+      else if (kind == CommandKind::kSMembers)
+        out.AppendSetHeader(count);
       else
         out.AppendArrayHeader(count);
       append(out);
@@ -396,8 +460,10 @@ std::optional<CommandReply> TryExecuteCompactHashRead(
       auto entry = reader->Next();
       if (!entry.ok())
         return BuiltReply(AppendStorageError(reply_builder, entry.status()));
-      if (kind != CommandKind::kHVals) components[count++] = entry->field_;
-      if (kind != CommandKind::kHKeys) components[count++] = entry->value_;
+      if (*projection != storage::HashOperationKind::kValues)
+        components[count++] = entry->field_;
+      if (*projection != storage::HashOperationKind::kKeys)
+        components[count++] = entry->value_;
     }
     return project(reader->size(), [&](auto& out) {
       out.AppendBulkStrings(
@@ -405,10 +471,12 @@ std::optional<CommandReply> TryExecuteCompactHashRead(
     });
   } else {
     storage::HashOperation operation;
-    operation.kind_ = projection;
+    operation.kind_ = *projection;
     operation.packed_output_ = true;
-    auto result =
-        storage::ReadCompactHash(compact, operation, storage::ValueType::kHash);
+    const auto type = kind == CommandKind::kSMembers
+                          ? storage::ValueType::kSet
+                          : storage::ValueType::kHash;
+    auto result = storage::ReadCompactHash(compact, operation, type);
     if (!result.ok())
       return BuiltReply(AppendStorageError(reply_builder, result.status()));
     return project(result->length_, [&](auto& out) {

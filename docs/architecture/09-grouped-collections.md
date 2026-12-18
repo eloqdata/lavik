@@ -562,14 +562,6 @@ entries into an admitted immutable snapshot of packed bytes and offsets,
 without an intermediate logical collection or a string allocation per entry.
 The result owns the snapshot across worker hops; reply construction borrows
 its selected field/value views only while that ownership remains alive.
-Connection-worker compact Hash full replies can instead encode synchronously
-while holding the physical read lease. Bounded projections borrow entry views
-directly into reply construction; larger projections retain the admitted packed
-snapshot. This direct path also admits standalone full Hash reads whose key is
-owned by the connection worker. No borrowed payload survives reply encoding.
-Fallback owner-side compact full reads use the owned result contract. Point
-reads and internal consumers retain their optional owned-value contract unless
-they explicitly request a snapshot.
 The parent joins every launched read before returning, including on error,
 and rechecks the population and view status after each join. Optional window
 admission covers scheduling metadata and task scratch; insufficient headroom
@@ -578,6 +570,14 @@ Oversized groups retain sequential reads of their payload extents, each routed
 to its own owner; the group window does not impose a separate extent-owner limit.
 External group assembly also keeps its output in ordinary heap memory so
 waiting for extent buffers cannot exhaust the fixed pool.
+
+For [direct compact reads](04-storage-and-recovery.md#reads-and-pins), the
+connection worker builds replies synchronously. `SCARD` needs only the index
+count. While holding a physical read lease, `HGET` borrows the matched value
+and `SISMEMBER` and `SMISMEMBER` use field presence, preserving operand order
+and duplicates. Bounded full Hash and Set projections borrow entry views,
+while larger projections retain the admitted packed snapshot. No borrowed
+payload survives reply encoding. Owner-side fallback reads use owned results.
 
 Hash/Set point operations load each affected prefix group once. Point reads
 scan encoded entries and retain only requested values. Multi-field reads group
@@ -913,7 +913,7 @@ the reusable containers have independent tests under `tests/containers/`.
 
 | Responsibility | Source |
 |---|---|
-| Compact Hash reply dispatch, borrowed views and physical lease lifetime | `src/redis/command.cpp`, `src/redis/hash_command.cpp`, `src/storage/engine/read.cpp`, `tests/compact_hash_reply_test.cpp` |
+| Compact Hash and Set reply dispatch, borrowed views and physical lease lifetime | `src/redis/command.cpp`, `src/redis/hash_command.cpp`, `src/redis/set_command.cpp`, `src/storage/engine/read.cpp`, `tests/compact_hash_reply_test.cpp` |
 | Prefix snapshots, mutation planning and persistent routing | `include/lavik/storage/detail/grouped/hash.h`, `src/storage/engine/grouped/hash.cpp` |
 | Owner-local group arbitration, ordered lock sets and waiter lifetime | `include/lavik/storage/detail/grouped/lock.h`, `src/storage/engine/grouped/lock.cpp`, `tests/grouped/lock_test.cpp` |
 | Logical collection encodings, shared indexed v2 bodies and per-element validation | `include/lavik/storage/detail/hash_codec.h`, `ordered_compact_codec.h`, `ordered_index.h`; `src/storage/engine/hash_codec.cpp`, `ordered_compact_codec.cpp`, `list_tree.cpp`, `src/redis/zset_command.cpp` |
