@@ -169,8 +169,8 @@ class AsyncContext {
   // Copies arguments before returning. OK reserves exactly one completion,
   // including runtime failures and cancellation. Rejection (including
   // ResourceExhausted when full) produces none. Caller allocation may throw.
-  // As with Execute, reply allocation can fail after a write takes effect.
-  // An exception escaping worker dispatch terminates the host process.
+  // As with Execute, an exception escaping worker dispatch or a command
+  // coroutine terminates the host process.
   absl::Status Submit(std::span<const std::string_view> args,
                       std::uint64_t user_data, int db_id = 0);
   absl::Status Submit(std::initializer_list<std::string_view> args,
@@ -208,10 +208,9 @@ class DB {
   // invalid index returns InvalidArgument. SELECT, FLUSHALL, scripts and
   // session commands are unavailable. Arguments and bulk replies are binary
   // safe. Caller-thread allocation failures may throw std::bad_alloc.
-  // A failure to allocate the owned reply returns ResourceExhausted. The
-  // command may already have applied its writes when this happens.
-  // An exception escaping worker dispatch or a Bycorf coroutine terminates
-  // the host process.
+  // An exception escaping worker dispatch or a command coroutine terminates
+  // the host process. This includes std::bad_alloc while building a reply,
+  // which can happen after a write takes effect.
   absl::StatusOr<DBReply> Execute(std::vector<std::string> args, int db_id = 0);
 
   // Views are binary safe and need only remain valid until Execute returns.
@@ -241,6 +240,8 @@ class DB {
 
   // Rejects further submissions, drains accepted work, flushes and joins all
   // workers. Concurrent callers receive the same terminal status.
+  // Caller-thread allocation failures may throw std::bad_alloc. An exception
+  // escaping Close during DB destruction terminates the host process.
   absl::Status Close();
 
  private:
