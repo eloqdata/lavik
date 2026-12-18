@@ -1731,7 +1731,7 @@ TEST(ListE2eTest, CircularBlockingMovesDrainBeforeTriggerReply) {
     return false;
   };
 
-  auto run_cycle = [&](bool transaction) {
+  auto run_cycle = [&](auto trigger) {
     const std::string deleted = client.Command({"DEL", first, second});
     EXPECT_TRUE(deleted == ":0" || deleted == ":1");
     auto forward = std::async(std::launch::async, [port, first, second] {
@@ -1745,13 +1745,7 @@ TEST(ListE2eTest, CircularBlockingMovesDrainBeforeTriggerReply) {
     });
     ASSERT_TRUE(wait_for_blocked_clients(2));
 
-    if (transaction) {
-      EXPECT_EQ(client.Command({"MULTI"}), "+OK");
-      EXPECT_EQ(client.Command({"RPUSH", first, "foo"}), "+QUEUED");
-      EXPECT_EQ(client.Command({"EXEC"}), "*1\r\n:1");
-    } else {
-      EXPECT_EQ(client.Command({"RPUSH", first, "foo"}), ":1");
-    }
+    trigger();
 
     // Redis drains ready keys, including nested wakes, before accepting the
     // next command. The value must already have completed both moves here.
@@ -1764,8 +1758,18 @@ TEST(ListE2eTest, CircularBlockingMovesDrainBeforeTriggerReply) {
     EXPECT_TRUE(wait_for_blocked_clients(0));
   };
 
-  run_cycle(false);
-  run_cycle(true);
+  run_cycle([&] { EXPECT_EQ(client.Command({"RPUSH", first, "foo"}), ":1"); });
+  run_cycle([&] {
+    EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+    EXPECT_EQ(client.Command({"RPUSH", first, "foo"}), "+QUEUED");
+    EXPECT_EQ(client.Command({"EXEC"}), "*1\r\n:1");
+  });
+  run_cycle([&] {
+    EXPECT_EQ(
+        client.Command(
+            {"EVAL", "return redis.call('RPUSH',KEYS[1],'foo')", "1", first}),
+        ":1");
+  });
   server.Stop();
 }
 
