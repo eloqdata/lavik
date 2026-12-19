@@ -33,7 +33,6 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -178,52 +177,48 @@ Task<absl::Status> RunCommand(std::uint8_t db_id, DBReply& out,
     outcome.emplace(std::move(result));
     return absl::OkStatus();
   };
-  try {
-    auto request = BuildCommandRequest(
-        RespCommand{CommandArgsHandle::TryBorrow(done.slot->input)}, db_id);
-    if (!request.ok()) co_return finish(request.status());
-    if (!request->spec_ ||
-        (request->spec_->flags_ & (kCmdMayBlock | kCmdRequiresServer)))
-      co_return finish(
-          absl::UnimplementedError("command unavailable in embedded mode"));
-    LAVIK_FAULT_INJECT(if (LAVIK_FAULT_MATCHES(
-                               "LAVIK_EMBEDDED_DROP_REPLY",
-                               request->args_[0])) co_return absl::OkStatus(););
-    LAVIK_FAULT_INJECT(if (embedded::drain_test && request->args_[0] == "GET")
-                           embedded::drain_test->resume.acquire(););
-    EmbeddedCommandContext connection(db_id, out);
-    auto reply = co_await DispatchCommand(connection, *request);
-    if (reply.disk_value_.valid()) {
-      const auto value = reply.disk_value_.value_bytes();
-      const std::string_view bytes(reinterpret_cast<const char*>(value.data()),
-                                   value.size());
+  auto request = BuildCommandRequest(
+      RespCommand{CommandArgsHandle::TryBorrow(done.slot->input)}, db_id);
+  if (!request.ok()) co_return finish(request.status());
+  if (!request->spec_ ||
+      (request->spec_->flags_ & (kCmdMayBlock | kCmdRequiresServer)))
+    co_return finish(
+        absl::UnimplementedError("command unavailable in embedded mode"));
+  LAVIK_FAULT_INJECT(
+      if (LAVIK_FAULT_MATCHES("LAVIK_EMBEDDED_DROP_REPLY",
+                              request->args_[0])) co_return absl::OkStatus(););
+  LAVIK_FAULT_INJECT(if (embedded::drain_test && request->args_[0] == "GET")
+                         embedded::drain_test->resume.acquire(););
+  EmbeddedCommandContext connection(db_id, out);
+  auto reply = co_await DispatchCommand(connection, *request);
+  if (reply.disk_value_.valid()) {
+    const auto value = reply.disk_value_.value_bytes();
+    const std::string_view bytes(reinterpret_cast<const char*>(value.data()),
+                                 value.size());
 
-      embedded::Reuse<std::string>(out).assign(bytes);
-      co_return finish(absl::OkStatus());
-    }
-    // A final wire reply (including a replacement error) takes precedence
-    // over any earlier result. Stream producers can have an empty prefix.
-    if (reply.encoded_.empty() && !reply.continuation_)
-      co_return finish(connection.output_.status());
-    std::string joined;
-    std::string_view bytes = reply.encoded_;
-    if (reply.continuation_) {
-      joined.assign(bytes);
-      for (const auto& part : reply.continuation_->fragments_) joined += part;
-      while (reply.continuation_->source_) {
-        auto part = co_await reply.continuation_->source_();
-        if (!part.ok()) co_return finish(part.status());
-        if (part->empty()) break;
-        joined += *part;
-      }
-      bytes = joined;
-    }
-    auto result = embedded::Decode(bytes, out);
-    if (result.ok() && !bytes.empty()) co_return finish(BadReply());
-    co_return finish(std::move(result));
-  } catch (const std::length_error& e) {
-    co_return finish(absl::InvalidArgumentError(e.what()));
+    embedded::Reuse<std::string>(out).assign(bytes);
+    co_return finish(absl::OkStatus());
   }
+  // A final wire reply (including a replacement error) takes precedence
+  // over any earlier result. Stream producers can have an empty prefix.
+  if (reply.encoded_.empty() && !reply.continuation_)
+    co_return finish(connection.output_.status());
+  std::string joined;
+  std::string_view bytes = reply.encoded_;
+  if (reply.continuation_) {
+    joined.assign(bytes);
+    for (const auto& part : reply.continuation_->fragments_) joined += part;
+    while (reply.continuation_->source_) {
+      auto part = co_await reply.continuation_->source_();
+      if (!part.ok()) co_return finish(part.status());
+      if (part->empty()) break;
+      joined += *part;
+    }
+    bytes = joined;
+  }
+  auto result = embedded::Decode(bytes, out);
+  if (result.ok() && !bytes.empty()) co_return finish(BadReply());
+  co_return finish(std::move(result));
 }
 
 template <class T>

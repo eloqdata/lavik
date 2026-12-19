@@ -24,6 +24,7 @@
 #include <latch>
 #include <limits>
 #include <new>
+#include <stdexcept>
 #include <thread>
 
 #include "../src/embedded/async_test_hooks.h"
@@ -145,6 +146,10 @@ TEST(EmbeddedReplyTest, DirectOutputHandlesReplacementAndFailure) {
 
   builder.Write([](auto& out) { out.AppendArrayHeader(1); });
   EXPECT_TRUE(absl::IsInternal(builder.status()));
+  auto oversized_array = [](auto& out) {
+    out.AppendArrayHeader(DBReply::Array{}.max_size() + 1);
+  };
+  EXPECT_THROW(builder.Write(oversized_array), std::length_error);
   auto fail_mid_reply = [](auto& out) {
     out.AppendSetHeader(2);
     throw std::bad_alloc();

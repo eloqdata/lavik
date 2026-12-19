@@ -19,7 +19,6 @@
 #include <charconv>
 #include <functional>
 #include <optional>
-#include <stdexcept>
 
 #include "absl/container/inlined_vector.h"
 #include "lavik/db.h"
@@ -69,8 +68,6 @@ class EmbeddedReplyWriter {
       emit(*this);
       if (!written_ || !frames_.empty()) throw InvalidReply{};
       status_ = absl::OkStatus();
-    } catch (const std::length_error&) {
-      status_ = absl::Status(absl::StatusCode::kInvalidArgument, "");
     } catch (InvalidReply) {
       status_ = absl::Status(absl::StatusCode::kInternal, "");
     }
