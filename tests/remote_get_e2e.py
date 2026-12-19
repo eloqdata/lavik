@@ -78,6 +78,7 @@ def collection_reads(keys):
     h, s, l, z, g, x = keys
     return [
         [b"HGET", h, b"a"],
+        [b"HGET", h, b"absent"],
         [b"HMGET", h, b"b", b"absent", b"a", b"b"],
         [b"HLEN", h],
         [b"HEXISTS", h, b"a"],
@@ -89,6 +90,7 @@ def collection_reads(keys):
         [b"HSCAN", h, b"0", b"COUNT", b"0"],
         [b"SCARD", s],
         [b"SISMEMBER", s, b"a"],
+        [b"SISMEMBER", s, b"absent"],
         [b"SMISMEMBER", s, b"b", b"absent", b"a", b"b"],
         [b"SMEMBERS", s],
         [b"SSCAN", s, b"0", b"MATCH", b"a*"],
@@ -161,8 +163,8 @@ def check_hash_transaction(client, port, key):
                 assert peer.batch(
                     [
                         [b"MULTI"],
+                        [b"HSET", key, b"a", b"pending", b"b", value],
                         [b"HSET", key, b"a", value],
-                        [b"HSET", key, b"b", value],
                         [b"EXEC"],
                     ]
                 )[-1] == [0, 0]
@@ -172,7 +174,10 @@ def check_hash_transaction(client, port, key):
     with ThreadPoolExecutor(max_workers=1) as pool:
         task = pool.submit(writer)
         for _ in range(600):
-            got = client.batch([[b"HMGET", key, b"a", b"b"]])[0]
+            single, got = client.batch(
+                [[b"HGET", key, b"a"], [b"HMGET", key, b"a", b"b"]]
+            )
+            assert single in (b"old", b"new"), single
             assert got in ([b"old", b"old"], [b"new", b"new"]), got
             whole = client.batch([[b"HGETALL", key]])[0]
             pairs = dict(zip(whole[::2], whole[1::2], strict=True))
@@ -321,8 +326,7 @@ def main():
         with (support.WORKDIR / "data").open("wb") as file:
             file.truncate(512 * 1024 * 1024)
         check()
-        # Every connection and key share one worker here, so full Hash reads
-        # exercise local direct admission, including overlapping EXEC writes.
+        # All keys here exercise local admission on the connection worker.
         support.WORKDIR = Path(directory) / "local"
         support.WORKDIR.mkdir()
         with (support.WORKDIR / "data").open("wb") as file:
@@ -333,12 +337,26 @@ def main():
             try:
                 key = b"local-hash"
                 check_hash_transaction(client, port, key)
+                members = [b"", b"a\x00b", b"c"]
+                local_set = b"local-set"
+                assert client.batch([[b"SADD", local_set, *members]]) == [3]
                 drain(client)
                 for version in (b"2", b"3"):
                     client.batch([[b"HELLO", version]])
                     assert_owner_parity(
                         client,
-                        [[kind, key] for kind in (b"HGETALL", b"HKEYS", b"HVALS")],
+                        [
+                            [b"HGET", key, b"a"],
+                            [b"HGET", key, b"absent"],
+                            [b"HGETALL", key],
+                            [b"HKEYS", key],
+                            [b"HVALS", key],
+                            [b"SCARD", local_set],
+                            [b"SISMEMBER", local_set, b""],
+                            [b"SISMEMBER", local_set, b"a"],
+                            [b"SMISMEMBER", local_set, *([*members, b"a"] * 3)],
+                            [b"SMEMBERS", local_set],
+                        ],
                     )
             finally:
                 client.close()

@@ -13956,17 +13956,13 @@ Task<CommandReply> ExecuteCommandBody(
         const std::uint16_t slot = routed ? request.RoutedPartitionId()
                                           : storage::RedisSlot(args[key_arg]);
         const unsigned target = slot % g_storage->worker_count();
-        const bool local_hash_projection =
-            request.kind_ == CommandKind::kHGetAll ||
-            request.kind_ == CommandKind::kHKeys ||
-            request.kind_ == CommandKind::kHVals;
-        if ((target != ThisWorker().id_ || local_hash_projection) &&
+        if ((target != ThisWorker().id_ ||
+             CompactHashProjection(request.kind_)) &&
             request.spec_ != nullptr &&
             request.spec_->remote_read_type_ != storage::ValueType::kNone) {
-          // Full Hash projections can use the same published-index admission
-          // on their owner. This avoids the general Hash read/write task chain
-          // without bypassing a writer's closed read-intent stripe. EXEC/Lua
-          // retain their separately locked dispatch path.
+          // Hash and Set projections use the same published-index admission
+          // on their owner, respecting a writer's closed read-intent stripe.
+          // EXEC/Lua retain their separately locked dispatch path.
           std::unique_ptr<ReadLatencyTrace> private_read;
           ReadLatencyTrace* detail = nullptr;
           if (request.latency_trace_) {
@@ -14011,11 +14007,10 @@ Task<CommandReply> ExecuteCommandBody(
                 compact = (**fast).view();
               else if (!absl::IsNotFound(fast->status()))
                 compact = fast->status();
-              // The admitted read already owns the immutable payload. Full
-              // Hash projections can finish synchronously here instead of
-              // allocating storage-dispatch and Hash-command task frames.
-              if (auto projected = TryExecuteCompactHashRead(
-                      request.kind_, compact, reply_builder))
+              // Finish eligible Hash and Set reads while the lease is held,
+              // skipping the storage dispatch and command task frames.
+              if (auto projected = TryExecuteCompactHashRead(request, compact,
+                                                             reply_builder))
                 reply = std::move(*projected);
               else
                 reply = co_await ExecuteStorageCommand(request, reply_builder,

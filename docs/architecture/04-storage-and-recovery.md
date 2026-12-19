@@ -907,9 +907,10 @@ serving-generation admission. GET and read-only Hash, Set, List, Sorted Set/GEO
 and Stream commands share this path. Transaction-owned reads, multi-key reads
 and blocking operations retain their owner-side coordination. Repeated random
 replies retain their existing bounded snapshot streamer.
-Standalone full Hash projections also attempt this direct path when the
-connection worker owns the key, using the same published-index admission and
-immutable block pin. Closed mutation intents and unsupported representations
+Standalone `HGET`, `HGETALL`, `HKEYS`, `HVALS`, `SCARD`, `SISMEMBER`,
+`SMISMEMBER` and `SMEMBERS` also attempt this path when the connection worker
+owns the key. They use the same published-index admission and pin the block
+for payload reads. Closed mutation intents and unsupported representations
 retain the ordinary locked owner path.
 
 A short index reader guard on the key owner protects a complete-key compact
@@ -959,11 +960,11 @@ Slots are reused after their final return, with wrapping 48-bit generations
 matched by equality; stale tickets are assumed not to survive a complete
 generation cycle of the same slot.
 Collection handlers share compact evaluation and reply semantics with owner
-reads. Connection-worker compact Hash full projections can encode directly from
-the held read lease; other collection paths retain owned results through reply
-streaming. Command parsing precedes
-consumption of any captured read error. No borrowed index entry survives
-suspension.
+reads. The connection worker can encode compact `HGET` values, Set membership
+results and bounded full Hash/Set projections directly from the held read
+lease. Other collection paths retain owned results through reply streaming.
+Command parsing precedes consumption of any captured read error. No borrowed
+index entry survives suspension.
 
 The index snapshot orders the read before a subsequently admitted writer. The
 block pin survives I/O and cancellation cleanup, so writes can append and retire
@@ -1565,7 +1566,7 @@ current source code are authoritative for present storage behavior.
 
 | Claim | Repository source |
 |---|---|
-| Compact Hash reply dispatch, borrowed views and physical lease lifetime | `src/redis/command.cpp`, `src/redis/hash_command.cpp`, `src/storage/engine/read.cpp`, `tests/compact_hash_reply_test.cpp` |
+| Compact Hash and Set reply dispatch, borrowed views and physical lease lifetime | `src/redis/command.cpp`, `src/redis/hash_command.cpp`, `src/redis/set_command.cpp`, `src/storage/engine/read.cpp`, `tests/compact_hash_reply_test.cpp` |
 | Public lifecycle, routing, typed operations, locked transaction contract, snapshots, epochs, maintenance, and durability interfaces | `include/lavik/storage/engine.h` |
 | Worker, partition, block, append-stream, allocator, recovery, and background-maintenance state | `src/storage/engine/impl.h` |
 | Runtime index representation, shared entry arena, runtime key digests, and asynchronous entry-identity validation | `include/lavik/storage/scan_hash_map.h`, `include/lavik/storage/format.h`, `src/storage/format.cpp`, `src/storage/engine/impl.h`, `src/storage/engine/init.cpp`, `src/storage/engine/write.cpp`, `src/storage/engine/flush.cpp` |

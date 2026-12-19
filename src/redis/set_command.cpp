@@ -36,6 +36,7 @@
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/worker.h"
 #include "cluster_gate.h"
+#include "hash_command.h"
 #include "lavik/command_table.h"
 #include "lavik/error_detail.h"
 #include "lavik/memory.h"
@@ -101,6 +102,11 @@ Task<CommandReply> ExecuteSetCommandImpl(
     const CommandRequest& request, const storage::Digest* digest,
     storage::TxShardWrites* tx, Builder& reply_builder,
     const storage::CompactReadResult* compact = nullptr) {
+  if (compact != nullptr) {
+    if (auto reply =
+            TryExecuteCompactHashRead(request, *compact, reply_builder))
+      co_return std::move(*reply);
+  }
   const auto& args = request.args_;
   if (request.kind_ == CommandKind::kSPop) {
     MarkReplicationCommandHandled(request);
