@@ -1441,7 +1441,10 @@ void VerifyTtlReapingReducesMemory(RespClient& client) {
 
   const std::string last_key = key_for(expiring_keys - 1);
   const auto expired_deadline = std::chrono::steady_clock::now() + ttl + 5s;
-  while (client.Command({"GET", last_key}) != "$-1") {
+  // Poll only the inline key's metadata. If the write buffer rolls over,
+  // a GET before expiry can allocate the worker's read-flight registry
+  // after the baseline and charge it to the index reclamation check.
+  while (client.Command({"EXISTS", last_key}) != ":0") {
     if (std::chrono::steady_clock::now() > expired_deadline) {
       Fail("memory fixture TTL did not expire");
     }
