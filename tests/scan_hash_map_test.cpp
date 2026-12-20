@@ -37,13 +37,20 @@ using lavik::storage::ComputeDigest;
 using lavik::storage::Digest;
 using lavik::storage::ScanHashMap;
 using lavik::storage::ScanHashMapEntryArena;
+using lavik::storage::ScanHashMapInlineEntryPolicy;
+
+// Tests with synthetic digests must retain them across rehash instead of
+// recomputing the hash of the shared placeholder key.
+template <unsigned MaxBucketExponent = 32>
+using DigestMap = ScanHashMap<std::uint64_t, MaxBucketExponent,
+                              ScanHashMapInlineEntryPolicy<std::uint64_t, 0>>;
 
 #define ASSERT_CHECK(condition, message) ASSERT_TRUE(condition) << message
 
 }  // namespace
 
 TEST(ScanHashMapTest, LookupCoversEveryFingerprintWithHolesAndCollisions) {
-  using Map = ScanHashMap<std::uint64_t, 0>;
+  using Map = DigestMap<0>;
   // A saturated direct bucket puts all positions (including the final four)
   // on the lookup path. Exercise all byte values and nearby differing tags.
   for (std::uint64_t tag = 0; tag < 256; ++tag) {
@@ -54,7 +61,7 @@ TEST(ScanHashMapTest, LookupCoversEveryFingerprintWithHolesAndCollisions) {
     for (std::uint64_t slot = 0; slot < 12; ++slot) {
       const std::uint64_t actual = slot % 3 == 0 ? tag ^ 1 : tag;
       const Digest digest{(actual << 56) | slot};
-      auto* entry = map.InsertNew(digest, "external", slot, false);
+      auto* entry = map.InsertNew(digest, "external", slot);
       ASSERT_NE(entry, nullptr);
       entries.push_back(entry);
       addresses.push_back(reinterpret_cast<std::uintptr_t>(entry));
@@ -95,7 +102,7 @@ TEST(ScanHashMapTest,
      TaggedAddressSurvivesChainCompactionAndRejectsStaleSlots) {
   // One bucket forces overflow chains; pairs share a tag so filtering alone
   // cannot establish identity. External keys allow controlled digest values.
-  using Map = ScanHashMap<std::uint64_t, 0>;
+  using Map = DigestMap<0>;
   Map map;
   struct Saved {
     std::uintptr_t address;
@@ -104,7 +111,7 @@ TEST(ScanHashMapTest,
   std::vector<Saved> saved;
   for (std::uint64_t i = 0; i < 48; ++i) {
     const Digest digest{((i / 2) << 56) | 7};
-    auto* entry = map.InsertNew(digest, "external", i, false);
+    auto* entry = map.InsertNew(digest, "external", i);
     ASSERT_NE(entry, nullptr);
     saved.push_back({reinterpret_cast<std::uintptr_t>(entry), digest});
   }
@@ -136,9 +143,8 @@ TEST(ScanHashMapTest,
   // The arena may reuse an erased address. A new, differently tagged key
   // must not become visible through the old receipt in that case either.
   for (std::uint64_t i = 0; i < 48; ++i) {
-    ASSERT_NE(
-        map.InsertNew(Digest{((128 + i) << 56) | 7}, "external", i, false),
-        nullptr);
+    ASSERT_NE(map.InsertNew(Digest{((128 + i) << 56) | 7}, "external", i),
+              nullptr);
   }
   for (std::size_t i = 0; i < saved.size(); i += 3) {
     EXPECT_EQ(lookup(saved[i]), nullptr);
@@ -146,14 +152,14 @@ TEST(ScanHashMapTest,
 }
 
 TEST(ScanHashMapTest, TaggedAddressResolvesBothTablesDuringRehash) {
-  using Map = ScanHashMap<std::uint64_t>;
+  using Map = DigestMap<>;
   Map map;
   ASSERT_TRUE(map.PreallocateForExpectedSize(576));
   std::uint64_t inserted = 0;
   Map::Entry* old_entry = nullptr;
   while (!map.rehashing() && inserted < 2048) {
-    auto* entry = map.InsertNew(Digest{(7ULL << 56) | inserted}, "external",
-                                inserted, false);
+    auto* entry =
+        map.InsertNew(Digest{(7ULL << 56) | inserted}, "external", inserted);
     ASSERT_NE(entry, nullptr);
     if (inserted == 63) old_entry = entry;
     ++inserted;
@@ -161,7 +167,7 @@ TEST(ScanHashMapTest, TaggedAddressResolvesBothTablesDuringRehash) {
   ASSERT_TRUE(map.rehashing());
   ASSERT_NE(old_entry, nullptr);
   const Digest digest{(7ULL << 56) | 63};
-  auto* new_entry = map.InsertNew(digest, "external", 9999, false);
+  auto* new_entry = map.InsertNew(digest, "external", 9999);
   ASSERT_NE(new_entry, nullptr);
   ASSERT_TRUE(map.rehashing());
   auto check = [&] {
@@ -205,9 +211,13 @@ TEST(ScanHashMapTest, CandidatePredicateOnlySeesMatchingKeys) {
 }
 
 TEST(ScanHashMapTest, IndirectRecoveryPreservesCollisionCandidates) {
-  ScanHashMap<std::uint64_t> map;
+  ScanHashMap<std::uint64_t, 32,
+              ScanHashMapInlineEntryPolicy<std::uint64_t, 63>>
+      map;
   const std::string key(64, 'k');
   const Digest digest = ComputeDigest(key);
+  EXPECT_EQ(map.InsertNewIndirect(digest, 63, 0), nullptr);
+  EXPECT_TRUE(map.empty());
   auto* first = map.InsertNewIndirect(digest, key.size(), 1);
   auto* second = map.InsertNewIndirect(digest, key.size(), 2);
   ASSERT_NE(first, nullptr);
@@ -215,7 +225,7 @@ TEST(ScanHashMapTest, IndirectRecoveryPreservesCollisionCandidates) {
   ASSERT_NE(map.InsertNewIndirect(digest, key.size() + 1, 3), nullptr);
   ASSERT_NE(map.InsertNew(digest, key, 4), nullptr);
   const auto candidates = map.FindIndirectCandidates(digest, key.size());
-  ASSERT_EQ(candidates.size(), 2);
+  ASSERT_EQ(candidates.size(), 3);
   EXPECT_NE(std::find(candidates.begin(), candidates.end(), first),
             candidates.end());
   EXPECT_NE(std::find(candidates.begin(), candidates.end(), second),
@@ -224,15 +234,15 @@ TEST(ScanHashMapTest, IndirectRecoveryPreservesCollisionCandidates) {
 }
 
 TEST(ScanHashMapTest, CandidatePredicateFiltersExternalIdentityAndStopsEarly) {
-  ScanHashMap<std::uint64_t> map;
+  DigestMap<> map;
   ASSERT_TRUE(map.PreallocateForExpectedSize(576));
   const Digest digest{7};
   // External entries intentionally share the same in-memory digest/length.
   // Their values stand in for independently verified physical identities.
   for (std::uint64_t i = 0; i < 32; ++i) {
-    ASSERT_NE(map.InsertNew(digest, "external", i, false), nullptr);
+    ASSERT_NE(map.InsertNew(digest, "external", i), nullptr);
   }
-  ASSERT_NE(map.InsertNew(digest, "different-length", 100, false), nullptr);
+  ASSERT_NE(map.InsertNew(digest, "different-length", 100), nullptr);
   auto candidates = map.FindCandidates(digest, "external");
   ASSERT_EQ(candidates.size(), 32);
   unsigned calls = 0;
@@ -264,19 +274,18 @@ TEST(ScanHashMapTest, CandidatePredicateFiltersExternalIdentityAndStopsEarly) {
 }
 
 TEST(ScanHashMapTest, CandidatePredicateContinuesIntoRehashTable) {
-  ScanHashMap<std::uint64_t> map;
+  DigestMap<> map;
   ASSERT_TRUE(map.PreallocateForExpectedSize(576));
   std::uint64_t inserted = 0;
   while (!map.rehashing() && inserted < 2048) {
-    ASSERT_NE(map.InsertNew(Digest{inserted}, "external", inserted, false),
-              nullptr);
+    ASSERT_NE(map.InsertNew(Digest{inserted}, "external", inserted), nullptr);
     ++inserted;
   }
   ASSERT_TRUE(map.rehashing());
   ASSERT_GT(inserted, 63);
   // Bucket 63 has not moved during the initial migration steps. Add a second
   // candidate to the new table and reject the old-table candidate first.
-  auto* wanted = map.InsertNew(Digest{63}, "external", 9999, false);
+  auto* wanted = map.InsertNew(Digest{63}, "external", 9999);
   ASSERT_NE(wanted, nullptr);
   ASSERT_TRUE(map.rehashing());
   std::vector<std::uint64_t> visited;
@@ -407,20 +416,20 @@ TEST(ScanHashMapTest, ShrinkingPreservesEveryCursorPosition) {
 
 TEST(ScanHashMapTest,
      ShrinkMergesOverflowChainsAndKeepsExternalEntryAddresses) {
-  ScanHashMap<std::uint64_t> map;
+  DigestMap<> map;
   ASSERT_TRUE(map.PreallocateForExpectedSize(144));
-  std::vector<ScanHashMap<std::uint64_t>::Entry*> entries;
+  std::vector<DigestMap<>::Entry*> entries;
   // Distinct external digests alternate between old buckets 0 and 8, which
   // merge into bucket 0. More than one overflow bucket is needed after merge.
   for (std::size_t i = 0; i < 40; ++i) {
-    entries.push_back(map.InsertNew(Digest{i * 8}, "external", i, false));
+    entries.push_back(map.InsertNew(Digest{i * 8}, "external", i));
     ASSERT_NE(entries.back(), nullptr);
   }
   ASSERT_TRUE(map.Erase(entries.back()));
   entries.pop_back();
   ASSERT_TRUE(map.rehashing());
   auto detached = map.Detach();
-  ScanHashMap<std::uint64_t> moved = std::move(detached);
+  DigestMap<> moved = std::move(detached);
   for (unsigned step = 0; step < 64 && moved.Maintain(); ++step) {
   }
   ASSERT_EQ(moved.allocated_bucket_count(), 8);
@@ -484,10 +493,10 @@ TEST(ScanHashMapTest, ShrinkMergeRetriesOverflowAdmissionWithoutLosingEntries) {
   for (bool externally_admitted : {false, true}) {
     auto arena = std::make_shared<ScanHashMapEntryArena>(
         ScanHashMapEntryArena::kMaximumPageId, externally_admitted);
-    ScanHashMap<std::uint64_t> map(arena);
+    DigestMap<> map(arena);
     ASSERT_TRUE(map.PreallocateForExpectedSize(144));
     for (unsigned i = 0; i < 24; ++i) {
-      ASSERT_NE(map.InsertNew(Digest{i * 8}, "external", i, false), nullptr);
+      ASSERT_NE(map.InsertNew(Digest{i * 8}, "external", i), nullptr);
     }
     ASSERT_TRUE(map.Erase(Digest{23 * 8}, "external"));
     // Migrate old buckets 0..7. Bucket 8 needs to merge eleven entries into
@@ -566,18 +575,18 @@ TEST(ScanHashMapTest, SharedArenaReusesSlotsAndRejectsPageIdExhaustion) {
     map.InsertNew(ComputeDigest(key), key, i);
   }
   EXPECT_EQ(arena->allocated_pages(), 1);
-  EXPECT_FALSE(first.CanAllocateEntry("overflow", true, false));
+  EXPECT_FALSE(first.CanAllocateEntry("overflow", false));
   EXPECT_EQ(first.InsertNew(ComputeDigest("overflow"), "overflow", 1), nullptr);
 
   EXPECT_TRUE(first.Erase(ComputeDigest("k0"), "k0"));
-  EXPECT_TRUE(first.CanAllocateEntry("replacement", true, false));
+  EXPECT_TRUE(first.CanAllocateEntry("replacement", false));
   first.InsertNew(ComputeDigest("replacement"), "replacement", 1);
   EXPECT_EQ(arena->allocated_pages(), 1);
 
   first.Clear();
   second.Clear();
   EXPECT_EQ(arena->allocated_pages(), 0);
-  EXPECT_TRUE(first.CanAllocateEntry("after-clear", true, false));
+  EXPECT_TRUE(first.CanAllocateEntry("after-clear", false));
   first.InsertNew(ComputeDigest("after-clear"), "after-clear", 1);
   EXPECT_EQ(arena->allocated_pages(), 1);
 }
@@ -587,19 +596,18 @@ TEST(ScanHashMapTest, ReportsPhysicalAllocationOnlyOnSlowPath) {
   ScanHashMap<std::uint64_t> map(arena);
   const Digest first = ComputeDigest("first");
   const std::size_t first_allocation =
-      map.RequiredAllocationBytes(first, "first", true, false, true);
+      map.RequiredAllocationBytes(first, "first", false, true);
   EXPECT_GE(first_allocation, ScanHashMapEntryArena::kSpanBytes);
 
   map.InsertNew(first, "first", 1);
   EXPECT_EQ(arena->allocated_pages(), 1);
   const Digest second = ComputeDigest("second");
-  EXPECT_EQ(map.RequiredAllocationBytes(second, "second", true, false, true),
-            0);
+  EXPECT_EQ(map.RequiredAllocationBytes(second, "second", false, true), 0);
 
   map.Clear();
   EXPECT_EQ(arena->allocated_pages(), 0);
   const std::size_t after_directory_allocation =
-      map.RequiredAllocationBytes(second, "second", true, false, true);
+      map.RequiredAllocationBytes(second, "second", false, true);
   EXPECT_GE(after_directory_allocation, ScanHashMapEntryArena::kSpanBytes);
   // The first slow path admits the initial raw 32 KiB directory array.
   // Clearing entries retains that array for reuse, so the next span no longer
@@ -807,7 +815,7 @@ TEST(ScanHashMapTest, AccountsForOverflowPoolVectorGrowth) {
   // The next child crosses both vectors' 512-element capacity boundary. Its
   // admission must include those backing reallocations, not only one bucket.
   const std::string next = "next";
-  EXPECT_GT(map.RequiredAllocationBytes(Digest{0}, next, true, false, true),
+  EXPECT_GT(map.RequiredAllocationBytes(Digest{0}, next, false, true),
             8ULL * 1024);
 }
 
@@ -1219,20 +1227,19 @@ TEST(ScanHashMapTest, InsertScanMoveDetachAndErase) {
 }
 
 TEST(ScanHashMapTest, ExternalKeyStoresOnlyDigestAndLogicalLength) {
-  ScanHashMap<std::uint64_t> map;
+  DigestMap<> map;
   const std::string key(8192, 'x');
   const Digest digest = ComputeDigest(key);
-  auto inserted = map.InsertOrAssign(digest, key, 42, false);
+  auto inserted = map.InsertOrAssign(digest, key, 42);
   ASSERT_TRUE(inserted.inserted_);
   EXPECT_FALSE(inserted.entry_->key_complete());
   EXPECT_TRUE(inserted.entry_->key().empty());
   EXPECT_EQ(inserted.entry_->logical_key_size(), key.size());
-  EXPECT_EQ(inserted.entry_->key_metadata_bytes(), 3);
+  EXPECT_EQ(inserted.entry_->key_metadata_bytes(), 2);
   EXPECT_EQ(inserted.entry_->external_key_digest(), digest);
   const std::uintptr_t entry_address =
       reinterpret_cast<std::uintptr_t>(inserted.entry_);
-  const std::uint32_t address_hash =
-      ScanHashMap<std::uint64_t>::AddressHash(*inserted.entry_);
+  const std::uint32_t address_hash = DigestMap<>::AddressHash(*inserted.entry_);
   EXPECT_EQ(map.FindAddress(entry_address, address_hash), inserted.entry_);
   EXPECT_EQ(map.Find(digest, key), inserted.entry_);
   EXPECT_TRUE(map.Erase(inserted.entry_));
@@ -1262,21 +1269,20 @@ TEST(ScanHashMapTest, InlineShortKeyComparisonCoversEveryByte) {
 
 TEST(ScanHashMapTest, KeyMetadataVarintUsesExpectedWidths) {
   using Entry = ScanHashMap<std::uint64_t>::Entry;
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(0, true), 1);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(63, true), 1);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(64, true), 2);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(8191, false), 2);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(8192, false), 3);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(1'048'575, true), 3);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(1'048'576, true), 4);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(134'217'727, false), 4);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(134'217'728, false), 5);
-  EXPECT_EQ(Entry::KeyMetadataBytesFor(Entry::kMaxLogicalKeySize, true), 5);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(0), 1);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(127), 1);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(128), 2);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(16'383), 2);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(16'384), 3);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(2'097'151), 3);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(2'097'152), 4);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(268'435'455), 4);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(268'435'456), 5);
+  EXPECT_EQ(Entry::KeyMetadataBytesFor(Entry::kMaxLogicalKeySize), 5);
 
   ScanHashMap<std::uint64_t> map;
   for (const std::size_t length :
-       {std::size_t{0}, std::size_t{1}, std::size_t{63}, std::size_t{64},
-        std::size_t{8191}, std::size_t{8192}}) {
+       {0, 1, 63, 64, 127, 128, 8191, 8192, 16383, 16384}) {
     const std::string key(length, static_cast<char>('a' + length % 26));
     const Digest digest = ComputeDigest(key);
     auto inserted = map.InsertOrAssign(digest, key, length);
@@ -1285,8 +1291,23 @@ TEST(ScanHashMapTest, KeyMetadataVarintUsesExpectedWidths) {
     EXPECT_EQ(inserted.entry_->logical_key_size(), length);
     EXPECT_EQ(inserted.entry_->key(), key);
     EXPECT_EQ(inserted.entry_->key_metadata_bytes(),
-              Entry::KeyMetadataBytesFor(length, true));
+              Entry::KeyMetadataBytesFor(length));
     EXPECT_EQ(map.Find(digest, key), inserted.entry_);
+  }
+}
+
+TEST(ScanHashMapTest, IndirectLengthRoundTripsWithoutAllocatingKeyBytes) {
+  DigestMap<> map;
+  for (const std::uint32_t length :
+       {127u, 128u, 16'383u, 16'384u, 2'097'151u, 2'097'152u, 268'435'455u,
+        268'435'456u, DigestMap<>::Entry::kMaxLogicalKeySize}) {
+    const Digest digest{length};
+    const auto* entry = map.InsertNewIndirect(digest, length, 1);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->logical_key_size(), length);
+    EXPECT_EQ(entry->key_metadata_bytes(),
+              DigestMap<>::Entry::KeyMetadataBytesFor(length));
+    EXPECT_EQ(entry->external_key_digest(), digest);
   }
 }
 
@@ -1351,10 +1372,10 @@ TEST(ScanHashMapTest, ConstAndMutableLookupCrossBucketBoundaries) {
 }
 
 TEST(ScanHashMapTest, CandidateExceptionInOverflowPreservesTraversal) {
-  ScanHashMap<std::uint64_t, 0> map;
+  DigestMap<0> map;
   const Digest digest{0xff00000000000007ULL};
   for (std::uint64_t i = 0; i < 36; ++i) {
-    ASSERT_NE(map.InsertNew(digest, "external", i, false), nullptr);
+    ASSERT_NE(map.InsertNew(digest, "external", i), nullptr);
   }
   const auto before = map.FindCandidates(digest, "external");
   unsigned calls = 0;

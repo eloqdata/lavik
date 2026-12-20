@@ -1709,7 +1709,10 @@ class StorageEngine::Impl {
       // cleared, allowing the session to reuse one largest-partition budget.
       std::size_t memory_credit_bytes_ = 0;
       bool arena_credit_consumed_ = false;
-      ScanHashMap<KeyPhase> key_phases_;
+      using KeyPhaseMap = ScanHashMap<
+          KeyPhase, std::numeric_limits<std::uint32_t>::digits,
+          ScanHashMapInlineEntryPolicy<KeyPhase, kInlineKeyMaxBytes>>;
+      KeyPhaseMap key_phases_;
       struct PendingSnapshotKey {
         std::string key_;
         ValueType value_type_ = ValueType::kNone;

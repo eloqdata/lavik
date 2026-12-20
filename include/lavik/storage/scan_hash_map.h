@@ -834,8 +834,12 @@ inline ScanHashMapEntryArena::Handle ScanHashMapEntryArena::HandleOf(
 // sizes a new allocation; TailBytes describes the retained representation.
 // CanAssign must reject a value that needs a wider representation.
 // InitializeTail runs before the key tail is populated.
-template <typename Value>
+// Maps that can verify digest candidates externally may bound the inline key
+// payload. By default every key stays complete, including long snapshot keys.
+template <typename Value, std::size_t MaxInlineKeyBytes =
+                              std::numeric_limits<std::size_t>::max()>
 struct ScanHashMapInlineEntryPolicy {
+  static constexpr std::size_t kMaxInlineKeyBytes = MaxInlineKeyBytes;
   using StoredValue = Value;
   struct Extra {};
   static constexpr std::size_t kMaxTailBytes = 0;
@@ -1144,8 +1148,9 @@ class ScanHashMap {
     static constexpr std::uint32_t kMaxLogicalKeySize =
         (std::uint32_t{1} << 31) - 1;
 
-    // Key length and inline/external representation live in a varint directly
-    // before the key tail. Keeping the aligned value first lets common entries
+    // Only the logical length precedes the key payload. The policy fixes the
+    // representation for each length, so replacing a value can copy the key
+    // tail unchanged. Keeping the aligned value first lets common entries
     // use exactly the value's footprint instead of reserving another aligned
     // word for fixed-width key metadata and a cached bucket hash.
     StoredValue value_{};
@@ -1173,8 +1178,19 @@ class ScanHashMap {
       EntryPolicy::Assign(&value_, optional_extra(), value, value_tail());
     }
 
+    // A digest-only match requires the caller to verify the original bytes.
+    static constexpr bool KeyCompleteFor(std::size_t length) noexcept {
+      return length <= EntryPolicy::kMaxInlineKeyBytes;
+    }
+
+    // Payload bytes exclude the length varint and any value tail.
+    static constexpr std::size_t KeyPayloadBytesFor(
+        std::size_t length) noexcept {
+      return KeyCompleteFor(length) ? length : sizeof(Digest);
+    }
+
     bool key_complete() const noexcept {
-      return DecodeKeyMetadata(tail()).key_complete_;
+      return KeyCompleteFor(logical_key_size());
     }
 
     std::uint32_t logical_key_size() const noexcept {
@@ -1187,18 +1203,13 @@ class ScanHashMap {
       return DecodeKeyMetadata(tail()).encoded_bytes_;
     }
 
-    // Returns the varint width without constructing an Entry. The external
-    // representation bit shares the same varint with the logical length.
-    static std::uint8_t KeyMetadataBytesFor(std::uint32_t logical_size,
-                                            bool key_complete) noexcept {
-      assert(logical_size <= kMaxLogicalKeySize);
-      return EncodedKeyMetadataBytes((logical_size << 1) |
-                                     static_cast<std::uint32_t>(!key_complete));
-    }
+    // Returns the varint width without constructing an Entry.
+    static std::uint8_t KeyMetadataBytesFor(
+        std::uint32_t logical_size) noexcept;
 
     std::string_view key() const noexcept {
       const KeyMetadata metadata = DecodeKeyMetadata(tail());
-      return metadata.key_complete_
+      return KeyCompleteFor(metadata.logical_size_)
                  ? std::string_view(reinterpret_cast<const char*>(
                                         tail() + metadata.encoded_bytes_),
                                     metadata.logical_size_)
@@ -1208,7 +1219,7 @@ class ScanHashMap {
     Digest external_key_digest() const noexcept {
       Digest digest;
       const KeyMetadata metadata = DecodeKeyMetadata(tail());
-      if (!metadata.key_complete_) {
+      if (!KeyCompleteFor(metadata.logical_size_)) {
         std::memcpy(&digest, tail() + metadata.encoded_bytes_, sizeof(digest));
       }
       return digest;
@@ -1221,7 +1232,7 @@ class ScanHashMap {
       const KeyMetadata metadata = DecodeKeyMetadata(tail());
       if (metadata.logical_size_ != key.size()) return false;
       const std::byte* payload = tail() + metadata.encoded_bytes_;
-      if (metadata.key_complete_) {
+      if (KeyCompleteFor(metadata.logical_size_)) {
         // Decimal benchmark and application identifiers commonly occupy
         // 8--16 bytes. Two overlapping 8-byte comparisons cover that whole
         // range without reading beyond either object and avoid an out-of-line
@@ -1255,9 +1266,8 @@ class ScanHashMap {
     };
 
     static Allocation Create(ScanHashMapEntryArena& arena, const Digest& digest,
-                             std::string_view key, const Value& value,
-                             bool key_complete = true) {
-      return CreateImpl(arena, digest, key, value, key_complete);
+                             std::string_view key, const Value& value) {
+      return CreateImpl(arena, digest, key, value);
     }
 
     static Allocation CreateReplacement(ScanHashMapEntryArena& arena,
@@ -1273,20 +1283,17 @@ class ScanHashMap {
     template <typename Key>
     static Allocation CreateImpl(ScanHashMapEntryArena& arena,
                                  const Digest& digest, Key input,
-                                 const Value& value, bool key_complete);
+                                 const Value& value);
 
     struct KeyMetadata {
       std::uint32_t logical_size_ = 0;
       std::uint8_t encoded_bytes_ = 0;
-      bool key_complete_ = true;
     };
 
     explicit Entry(const StoredValue& value) : value_(value) {}
 
-    static std::uint8_t EncodedKeyMetadataBytes(std::uint32_t encoded) noexcept;
     static std::uint8_t EncodeKeyMetadata(std::byte* output,
-                                          std::uint32_t logical_size,
-                                          bool key_complete) noexcept;
+                                          std::uint32_t logical_size) noexcept;
     static KeyMetadata DecodeKeyMetadata(const std::byte* input) noexcept;
     std::size_t tail_bytes() const noexcept;
 
@@ -1459,13 +1466,12 @@ class ScanHashMap {
   // Callers that publish other state before
   // insertion must check this while mutation remains owner-serialized and
   // report ResourceExhausted instead of allowing the handle namespace to wrap.
-  bool CanAllocateEntry(std::string_view key, bool key_complete, bool has_extra,
+  bool CanAllocateEntry(std::string_view key, bool has_extra,
                         std::size_t value_tail_bytes =
                             EntryPolicy::kMaxTailBytes) const noexcept {
     if (key.size() > Entry::kMaxLogicalKeySize) return false;
-    const std::size_t bytes =
-        EntryAllocationBytes(static_cast<std::uint32_t>(key.size()),
-                             key_complete, has_extra, value_tail_bytes);
+    const std::size_t bytes = EntryAllocationBytes(
+        static_cast<std::uint32_t>(key.size()), has_extra, value_tail_bytes);
     return arena_ == nullptr || arena_->CanAllocate(bytes);
   }
 
@@ -1475,19 +1481,17 @@ class ScanHashMap {
   // reservation across the non-suspending mutation, closing the admission to
   // allocator-accounting race without adding work to ordinary page reuse.
   std::size_t RequiredAllocationBytes(
-      const Digest& digest, std::string_view key, bool key_complete,
-      bool has_extra, bool inserting,
-      std::size_t value_tail_bytes =
-          EntryPolicy::kMaxTailBytes) const noexcept {
+      const Digest& digest, std::string_view key, bool has_extra,
+      bool inserting, std::size_t value_tail_bytes = EntryPolicy::kMaxTailBytes)
+      const noexcept {
     auto add = [](std::size_t left, std::size_t right) noexcept {
       return right > std::numeric_limits<std::size_t>::max() - left
                  ? std::numeric_limits<std::size_t>::max()
                  : left + right;
     };
 
-    const std::size_t entry_bytes =
-        EntryAllocationBytes(static_cast<std::uint32_t>(key.size()),
-                             key_complete, has_extra, value_tail_bytes);
+    const std::size_t entry_bytes = EntryAllocationBytes(
+        static_cast<std::uint32_t>(key.size()), has_extra, value_tail_bytes);
     std::size_t required = arena_ == nullptr
                                ? ScanHashMapEntryArena::kPageBytes
                                : arena_->AllocationBytesIfNewPage(entry_bytes);
@@ -1753,7 +1757,7 @@ class ScanHashMap {
   }
 
   InsertResult InsertOrAssign(const Digest& digest, std::string_view key,
-                              const Value& value, bool key_complete = true) {
+                              const Value& value) {
     auto write = CloseForWrite(digest);
     RequireDrained(write);
     if (Entry* existing = Find(digest, key); existing != nullptr) {
@@ -1768,7 +1772,7 @@ class ScanHashMap {
     EnsureTable();
     MaybeStartExpansion();
     typename Entry::Allocation allocation =
-        Entry::Create(EnsureArena(), digest, key, value, key_complete);
+        Entry::Create(EnsureArena(), digest, key, value);
     if (allocation.entry_ == nullptr) return {nullptr, false, true};
     try {
       if (!AddToTable(Rehashing() ? tables_[1] : tables_[0], allocation.handle_,
@@ -1784,28 +1788,29 @@ class ScanHashMap {
   }
 
   Entry* InsertNew(const Digest& digest, std::string_view key,
-                   const Value& value, bool key_complete = true) {
-    return InsertNewImpl(digest, key, value, key_complete);
+                   const Value& value) {
+    return InsertNewImpl(digest, key, value);
   }
 
   // Insert a previously verified indirect identity without materializing
   // key_bytes bytes just to populate the index's length field.
   Entry* InsertNewIndirect(const Digest& digest, std::size_t key_bytes,
                            const Value& value) {
-    return InsertNewImpl(digest, key_bytes, value, false);
+    // Length alone cannot populate an inline payload.
+    if (Entry::KeyCompleteFor(key_bytes)) return nullptr;
+    return InsertNewImpl(digest, key_bytes, value);
   }
 
  private:
   template <typename Key>
-  Entry* InsertNewImpl(const Digest& digest, Key key, const Value& value,
-                       bool key_complete) {
+  Entry* InsertNewImpl(const Digest& digest, Key key, const Value& value) {
     auto write = CloseForWrite(digest);
     RequireDrained(write);
     EnsureArena();
     EnsureTable();
     MaybeStartExpansion();
     typename Entry::Allocation allocation =
-        Entry::CreateImpl(EnsureArena(), digest, key, value, key_complete);
+        Entry::CreateImpl(EnsureArena(), digest, key, value);
     if (allocation.entry_ == nullptr) return nullptr;
     try {
       if (!AddToTable(Rehashing() ? tables_[1] : tables_[0], allocation.handle_,
@@ -2398,11 +2403,10 @@ class ScanHashMap {
   }
 
   static std::size_t EntryAllocationBytes(
-      std::uint32_t logical_size, bool key_complete, bool has_extra,
+      std::uint32_t logical_size, bool has_extra,
       std::size_t value_tail_bytes) noexcept {
-    const std::size_t metadata =
-        Entry::KeyMetadataBytesFor(logical_size, key_complete);
-    const std::size_t payload = key_complete ? logical_size : sizeof(Digest);
+    const std::size_t metadata = Entry::KeyMetadataBytesFor(logical_size);
+    const std::size_t payload = Entry::KeyPayloadBytesFor(logical_size);
     return (has_extra ? sizeof(ExtendedEntry) : sizeof(Entry)) +
            value_tail_bytes + metadata + payload;
   }
@@ -3200,7 +3204,8 @@ template <typename Value, unsigned MaxBucketExponent, typename EntryPolicy,
           std::size_t ReadStripeCount>
 std::uint8_t
 ScanHashMap<Value, MaxBucketExponent, EntryPolicy, ReadStripeCount>::Entry::
-    EncodedKeyMetadataBytes(std::uint32_t encoded) noexcept {
+    KeyMetadataBytesFor(std::uint32_t encoded) noexcept {
+  assert(encoded <= kMaxLogicalKeySize);
   std::uint8_t bytes = 1;
   while (encoded >= 0x80) {
     encoded >>= 7;
@@ -3211,15 +3216,12 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy, ReadStripeCount>::Entry::
 
 template <typename Value, unsigned MaxBucketExponent, typename EntryPolicy,
           std::size_t ReadStripeCount>
-std::uint8_t ScanHashMap<
-    Value, MaxBucketExponent, EntryPolicy,
-    ReadStripeCount>::Entry::EncodeKeyMetadata(std::byte* output,
-                                               std::uint32_t logical_size,
-                                               bool key_complete) noexcept {
+std::uint8_t
+ScanHashMap<Value, MaxBucketExponent, EntryPolicy, ReadStripeCount>::Entry::
+    EncodeKeyMetadata(std::byte* output, std::uint32_t logical_size) noexcept {
   assert(output != nullptr);
   assert(logical_size <= kMaxLogicalKeySize);
-  std::uint32_t encoded =
-      (logical_size << 1) | static_cast<std::uint32_t>(!key_complete);
+  std::uint32_t encoded = logical_size;
   // Create() already sized the allocation; count bytes as they are written.
   // Zero metadata still occupies one byte.
   std::uint8_t index = 0;
@@ -3250,9 +3252,8 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy, ReadStripeCount>::Entry::
     encoded |= static_cast<std::uint32_t>(byte & 0x7f) << (index * 7);
     if ((byte & 0x80) == 0) {
       return KeyMetadata{
-          .logical_size_ = encoded >> 1,
+          .logical_size_ = encoded,
           .encoded_bytes_ = static_cast<std::uint8_t>(index + 1),
-          .key_complete_ = (encoded & 1) == 0,
       };
     }
   }
@@ -3265,8 +3266,7 @@ template <typename Value, unsigned MaxBucketExponent, typename EntryPolicy,
 std::size_t ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
                         ReadStripeCount>::Entry::tail_bytes() const noexcept {
   const KeyMetadata metadata = DecodeKeyMetadata(tail());
-  return metadata.encoded_bytes_ +
-         (metadata.key_complete_ ? metadata.logical_size_ : sizeof(Digest));
+  return metadata.encoded_bytes_ + KeyPayloadBytesFor(metadata.logical_size_);
 }
 
 template <typename Value, unsigned MaxBucketExponent, typename EntryPolicy,
@@ -3277,8 +3277,7 @@ typename ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
 ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
             ReadStripeCount>::Entry::CreateImpl(ScanHashMapEntryArena& arena,
                                                 const Digest& digest, Key input,
-                                                const Value& value,
-                                                bool key_complete) {
+                                                const Value& value) {
   std::string_view key;
   std::size_t key_bytes;
   if constexpr (std::is_same_v<Key, std::string_view>) {
@@ -3287,14 +3286,11 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   } else {
     static_assert(std::is_same_v<Key, std::size_t>);
     key_bytes = input;
-    key_complete = false;
   }
   if (key_bytes > kMaxLogicalKeySize) return {};
   const std::uint32_t logical_size = static_cast<std::uint32_t>(key_bytes);
-  const std::uint32_t encoded_metadata =
-      (logical_size << 1) | static_cast<std::uint32_t>(!key_complete);
-  const std::size_t metadata_bytes = EncodedKeyMetadataBytes(encoded_metadata);
-  const std::size_t payload_bytes = key_complete ? key_bytes : sizeof(digest);
+  const std::size_t metadata_bytes = KeyMetadataBytesFor(logical_size);
+  const std::size_t payload_bytes = KeyPayloadBytesFor(logical_size);
   const std::size_t tail_bytes = metadata_bytes + payload_bytes;
   const bool extended = EntryPolicy::HasExtraValue(value);
   const std::size_t header_bytes =
@@ -3323,13 +3319,13 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   }
   EntryPolicy::InitializeTail(&entry->value_, value, entry->value_tail());
   const std::uint8_t written_metadata =
-      EncodeKeyMetadata(entry->tail(), logical_size, key_complete);
+      EncodeKeyMetadata(entry->tail(), logical_size);
   assert(written_metadata == metadata_bytes);
   std::byte* payload = entry->tail() + written_metadata;
-  if (key_complete && !key.empty()) {
-    std::memcpy(payload, key.data(), key.size());
-  } else if (!key_complete) {
+  if (!KeyCompleteFor(logical_size)) {
     std::memcpy(payload, &digest, sizeof(digest));
+  } else if (!key.empty()) {
+    std::memcpy(payload, key.data(), key.size());
   }
   return {.entry_ = entry, .handle_ = allocation.handle_};
 }

@@ -429,7 +429,8 @@ absl::StatusOr<CheckpointObjectData> DecodeCheckpointObject(
   result.location = *location;
   // Unlike the hot inline checkpoint path, complex keys pay this validation
   // once per object. A malformed fragment must not publish a cross-shard view.
-  if (RedisSlot(result.key) != h.partition ||
+  if (location->key_indirect() != (h.key_bytes > kInlineKeyMaxBytes) ||
+      RedisSlot(result.key) != h.partition ||
       ComputeDigest(result.key) != h.digest)
     return absl::DataLossError("checkpoint object key identity mismatch");
   auto extents = reader.ReadExtents(h.extent_count, location->external());
@@ -2550,7 +2551,8 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
         const std::string_view key(key_data, key_bytes);
         const bool external = (flags & kExternal) != 0;
         const bool key_indirect = (flags & kKeyIndirect) != 0;
-        if (external != (extent_count != 0) ||
+        if (key_indirect != (key_bytes > kInlineKeyMaxBytes) ||
+            external != (extent_count != 0) ||
             !RecordLocation::CanEncodeBlockIdentity(entry_block_id,
                                                     allocation_epoch)) {
           return absl::InternalError("invalid checkpoint record location");
@@ -2576,8 +2578,8 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
           return absl::InternalError(
               "checkpoint entry has no declared database capacity");
         }
-        RecordIndex::Entry* installed = partition.indexes_[db_id].InsertNew(
-            entry.digest_, key, location, !key_indirect);
+        RecordIndex::Entry* installed =
+            partition.indexes_[db_id].InsertNew(entry.digest_, key, location);
         if (installed == nullptr) {
           return absl::ResourceExhaustedError(
               "checkpoint index entry capacity exhausted");

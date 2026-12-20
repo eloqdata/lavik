@@ -51,13 +51,12 @@ std::string SnapshotMapKey(std::uint8_t db_id, std::string_view key) {
 template <typename Map>
 std::optional<MemoryReservation> ReserveSnapshotMapInsert(
     Map& map, const Digest& digest, std::string_view key) noexcept {
-  if (!map.CanAllocateEntry(key, /*key_complete=*/true,
-                            /*has_extra=*/false)) {
+  if (!map.CanAllocateEntry(key, /*has_extra=*/false)) {
     return std::nullopt;
   }
-  const std::size_t required = map.RequiredAllocationBytes(
-      digest, key, /*key_complete=*/true, /*has_extra=*/false,
-      /*inserting=*/true);
+  const std::size_t required =
+      map.RequiredAllocationBytes(digest, key, /*has_extra=*/false,
+                                  /*inserting=*/true);
   if (required == std::numeric_limits<std::size_t>::max()) {
     return std::nullopt;
   }

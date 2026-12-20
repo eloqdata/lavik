@@ -41,13 +41,13 @@ absl::Status StorageEngine::Impl::InsertIndirectKey(
   const auto key = IndirectKeyIdBytes(handle->id_);
   const auto digest = ComputeDigest(key);
   auto& index = store.indirect_keys_;
-  if (!index.CanAllocateEntry(key, true, false))
+  if (!index.CanAllocateEntry(key, false))
     return absl::ResourceExhaustedError(
         "indirect key index capacity exhausted");
   // The shared arena accounts actual bytes but relies on its caller to admit
   // allocation. No suspension may separate this check from insertion.
-  auto admission = TryReserveMemory(
-      index.RequiredAllocationBytes(digest, key, true, false, true));
+  auto admission =
+      TryReserveMemory(index.RequiredAllocationBytes(digest, key, false, true));
   if (!admission) {
     RecordMemoryRejection();
     return MemoryLimitError("OOM indirect key index admission");
