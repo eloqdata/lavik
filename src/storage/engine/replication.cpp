@@ -220,17 +220,15 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
           QueueExpiredCandidate(store, partition.id_, db_id, *current, *key);
         } else if (!TryConsumeFullSyncCoverageCredit(
                        store, session_id, capture->second,
-                       coverage_key.size() <= kInlineKeyMaxBytes
-                           ? coverage_key.size()
-                           : sizeof(Digest),
+                       WorkerStore::FullSyncCapture::KeyPhaseMap::Entry::
+                           KeyPayloadBytesFor(coverage_key.size()),
                        /*allocates_arena_entry=*/true)) {
           status = absl::ResourceExhaustedError(
               "full-sync coverage memory credit exhausted");
         } else {
           const auto phase = capture->second.key_phases_.InsertOrAssign(
               digest, coverage_key,
-              WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight,
-              coverage_key.size() <= kInlineKeyMaxBytes);
+              WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight);
           if (phase.rejected_) {
             InvalidateFullSyncSession(store, session_id);
             status = absl::ResourceExhaustedError(
@@ -565,14 +563,11 @@ Task<absl::StatusOr<ScanBatch>> StorageEngine::Impl::ResumeScanPartition(
 
 std::uint64_t StorageEngine::Impl::FullSyncCoverageEntryBytes(
     std::size_t logical_key_bytes) const noexcept {
-  // Coverage uses the current inline threshold even when recovery materialized
-  // a record written under a different threshold. Larger keys contribute only
-  // the digest retained by the coverage map. The factor of two matches the
-  // worst case where key identity is present in both owners during replacement.
+  // Charge the payload retained by the coverage map. During replacement
+  // both owners can hold the same key identity at once.
   const std::uint64_t retained_key_bytes =
-      logical_key_bytes <= kInlineKeyMaxBytes
-          ? static_cast<std::uint64_t>(logical_key_bytes)
-          : sizeof(Digest);
+      WorkerStore::FullSyncCapture::KeyPhaseMap::Entry::KeyPayloadBytesFor(
+          logical_key_bytes);
   assert(retained_key_bytes <= (std::numeric_limits<std::uint64_t>::max() -
                                 kFullSyncReplacementMetadataBytes) /
                                    2);
@@ -1192,8 +1187,7 @@ void StorageEngine::Impl::AcknowledgePartitionFullSyncOverrides(
       // acknowledged override; no new session headroom is consumed here.
       const auto restored = capture->second.key_phases_.InsertOrAssign(
           ComputeDigest(acknowledged.key_), acknowledged.key_,
-          WorkerStore::FullSyncCapture::KeyPhase::kTailingWithOverrideCredit,
-          acknowledged.key_.size() <= kInlineKeyMaxBytes);
+          WorkerStore::FullSyncCapture::KeyPhase::kTailingWithOverrideCredit);
       if (restored.rejected_) {
         InvalidateFullSyncSession(store, session_id);
         return;
@@ -1304,8 +1298,7 @@ absl::Status StorageEngine::Impl::CompletePartitionDbReplication(
   // Only one DB scans at a time. With no replacement left for this DB, all
   // coverage structures belong to the completed scan and can be destroyed
   // before its logical credit is made available to the next DB.
-  capture->second.key_phases_ =
-      ScanHashMap<WorkerStore::FullSyncCapture::KeyPhase>{};
+  capture->second.key_phases_ = WorkerStore::FullSyncCapture::KeyPhaseMap{};
   decltype(capture->second.pending_snapshot_keys_){}.swap(
       capture->second.pending_snapshot_keys_);
   capture->second.pending_snapshot_cursor_ = 0;

@@ -348,8 +348,7 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         winner_entry =
             indirect
                 ? index.InsertNewIndirect(recovered.digest_, key_bytes, winner)
-                : index.InsertNew(recovered.digest_, recovered.key_, winner,
-                                  !winner.key_indirect());
+                : index.InsertNew(recovered.digest_, recovered.key_, winner);
         if (winner_entry == nullptr) {
           return absl::ResourceExhaustedError(
               "recovery index entry capacity exhausted");

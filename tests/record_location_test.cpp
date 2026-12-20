@@ -40,10 +40,9 @@ TEST(RecordIndexTest, BucketFloorSurvivesGrowthShrinkAndPopulationReplacement) {
               RecordIndexEntryPolicy>
       owner_only;
   const auto digest = ComputeDigest("keep");
-  EXPECT_EQ(
-      index.RequiredAllocationBytes(digest, "keep", true, false, true),
-      owner_only.RequiredAllocationBytes(digest, "keep", true, false, true) +
-          31 * 64);
+  EXPECT_EQ(index.RequiredAllocationBytes(digest, "keep", false, true),
+            owner_only.RequiredAllocationBytes(digest, "keep", false, true) +
+                31 * 64);
   ASSERT_NE(index.InsertNew(digest, "keep", RecordLocation{}), nullptr);
   ASSERT_EQ(index.allocated_bucket_count(), 32);
   for (unsigned i = 0; i < 400; ++i) {
@@ -98,8 +97,8 @@ TEST(RecordIndexTest, ReadStatesAreClosedAndCacheLineIsolated) {
 // Production only enables primary RecordIndex readers. This compact test map
 // exercises the same protocol with directly inspectable payloads.
 using ConcurrentIndex =
-    ScanHashMap<std::uint64_t, 32, ScanHashMapInlineEntryPolicy<std::uint64_t>,
-                32>;
+    ScanHashMap<std::uint64_t, 32,
+                ScanHashMapInlineEntryPolicy<std::uint64_t, 0>, 32>;
 
 std::shared_ptr<ScanHashMapEntryArena> ConcurrentArena() {
   auto arena = std::make_shared<ScanHashMapEntryArena>(63);
@@ -109,7 +108,7 @@ std::shared_ptr<ScanHashMapEntryArena> ConcurrentArena() {
 
 TEST(IndexReadersTest, LastReaderNotifiesOnceAndIntentSurvivesResizeScope) {
   ConcurrentIndex map(ConcurrentArena());
-  ASSERT_NE(map.InsertNew(Digest{0}, "key", 1, false), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{0}, "key", 1), nullptr);
   unsigned notifications = 0;
   map.SetReaderNotifier(&notifications, [](void* ctx) noexcept {
     ++*static_cast<unsigned*>(ctx);
@@ -138,8 +137,8 @@ TEST(IndexReadersTest, LastReaderNotifiesOnceAndIntentSurvivesResizeScope) {
 TEST(IndexReadersTest,
      StripeClosureAndNestedGlobalClosureDrainExistingReaders) {
   ConcurrentIndex map(ConcurrentArena());
-  ASSERT_NE(map.InsertNew(Digest{0}, "external", 1, false), nullptr);
-  ASSERT_NE(map.InsertNew(Digest{1}, "external", 2, false), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{0}, "external", 1), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{1}, "external", 2), nullptr);
   EXPECT_FALSE(map.TryRead(Digest{0}));
   map.EnableConcurrentReads();
   auto read = map.TryRead(Digest{0});
@@ -159,7 +158,7 @@ TEST(IndexReadersTest,
   all.Reset();
   EXPECT_FALSE(map.TryRead(Digest{0}));
   EXPECT_TRUE(map.TryRead(Digest{1}));
-  map.InsertOrAssign(Digest{0}, "external", 3, false);
+  map.InsertOrAssign(Digest{0}, "external", 3);
   writer.Reset();
   auto verified = map.TryRead(Digest{0});
   ASSERT_TRUE(verified);
@@ -168,7 +167,7 @@ TEST(IndexReadersTest,
 
 TEST(IndexReadersTest, NestedStructuralScopesRetainClosureAndRecheckNextDrain) {
   ConcurrentIndex map(ConcurrentArena());
-  ASSERT_NE(map.InsertNew(Digest{0}, "external", 1, false), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{0}, "external", 1), nullptr);
   map.EnableConcurrentReads();
   auto reader = map.TryRead(Digest{0});
   ASSERT_TRUE(reader);
@@ -198,13 +197,13 @@ TEST(IndexReadersTest, NestedStructuralScopesRetainClosureAndRecheckNextDrain) {
 TEST(IndexReadersTest, ExpansionCompletionKeepsEnclosingWriteClosed) {
   ConcurrentIndex map(ConcurrentArena());
   for (unsigned i = 0; i < 288; ++i)
-    ASSERT_NE(map.InsertNew(Digest{i}, "external", i, false), nullptr);
+    ASSERT_NE(map.InsertNew(Digest{i}, "external", i), nullptr);
   ASSERT_FALSE(map.rehashing());
   map.EnableConcurrentReads();
   {
     auto write = map.CloseForWrite(Digest{288});
     ASSERT_TRUE(write.ready());
-    ASSERT_NE(map.InsertNew(Digest{288}, "external", 288, false), nullptr);
+    ASSERT_NE(map.InsertNew(Digest{288}, "external", 288), nullptr);
   }
   ASSERT_TRUE(map.rehashing());
   for (unsigned step = 0; step < 64 && map.rehashing(); ++step) {
@@ -214,7 +213,7 @@ TEST(IndexReadersTest, ExpansionCompletionKeepsEnclosingWriteClosed) {
     // Even Find's final migration must leave every stripe closed until the
     // enclosing mutation finishes, not just the stripe of the written key.
     EXPECT_FALSE(map.TryRead(Digest{1}));
-    map.InsertOrAssign(Digest{0}, "external", step, false);
+    map.InsertOrAssign(Digest{0}, "external", step);
     EXPECT_TRUE(write.ready());
     EXPECT_FALSE(map.TryRead(Digest{1}));
   }
@@ -227,7 +226,7 @@ TEST(IndexReadersTest, ShrinkWaitsForReadersAndOwnerFindResumesIt) {
   ConcurrentIndex map(ConcurrentArena());
   ASSERT_TRUE(map.PreallocateForExpectedSize(400));  // 64 buckets
   for (unsigned i = 0; i < 4; ++i)
-    ASSERT_NE(map.InsertNew(Digest{i}, "external", i, false), nullptr);
+    ASSERT_NE(map.InsertNew(Digest{i}, "external", i), nullptr);
   map.EnableConcurrentReads();
   auto read = map.TryRead(Digest{0});
   ASSERT_TRUE(read);
@@ -260,8 +259,8 @@ TEST(IndexReadersTest, SharedOverflowGrowthAndDetachRequireAllReadersToDrain) {
   ConcurrentIndex map(ConcurrentArena());
   // Twelve entries fill bucket zero without triggering table growth.
   for (unsigned i = 0; i < 12; ++i)
-    ASSERT_NE(map.InsertNew(Digest{i * 32}, "external", i, false), nullptr);
-  ASSERT_NE(map.InsertNew(Digest{1}, "external", 1, false), nullptr);
+    ASSERT_NE(map.InsertNew(Digest{i * 32}, "external", i), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{1}, "external", 1), nullptr);
   map.EnableConcurrentReads();
   auto reader = map.TryRead(Digest{1});
   ASSERT_TRUE(reader);
@@ -270,7 +269,7 @@ TEST(IndexReadersTest, SharedOverflowGrowthAndDetachRequireAllReadersToDrain) {
   EXPECT_FALSE(map.TryRead(Digest{2}));
   reader.Reset();
   ASSERT_TRUE(writer.ready());
-  ASSERT_NE(map.InsertNew(Digest{12 * 32}, "external", 12, false), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{12 * 32}, "external", 12), nullptr);
   writer.Reset();
   reader = map.TryRead(Digest{1});
   ASSERT_TRUE(reader);
@@ -282,7 +281,7 @@ TEST(IndexReadersTest, SharedOverflowGrowthAndDetachRequireAllReadersToDrain) {
   detach.Reset();
   EXPECT_FALSE(map.TryRead(Digest{1}));  // empty population
   EXPECT_FALSE(old.TryRead(Digest{1}));  // detached maps are private
-  ASSERT_NE(map.InsertNew(Digest{1}, "external", 99, false), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{1}, "external", 99), nullptr);
   EXPECT_TRUE(map.TryRead(Digest{1}));
   old.Clear();
 }
@@ -290,8 +289,8 @@ TEST(IndexReadersTest, SharedOverflowGrowthAndDetachRequireAllReadersToDrain) {
 TEST(IndexReadersTest, FullBucketUpdateDefersGlobalInsertionAdmission) {
   ConcurrentIndex map(ConcurrentArena());
   for (unsigned i = 0; i < 12; ++i)
-    ASSERT_NE(map.InsertNew(Digest{i * 32}, "external", i, false), nullptr);
-  ASSERT_NE(map.InsertNew(Digest{1}, "external", 1, false), nullptr);
+    ASSERT_NE(map.InsertNew(Digest{i * 32}, "external", i), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{1}, "external", 1), nullptr);
   map.EnableConcurrentReads();
   auto other_reader = map.TryRead(Digest{1});
   ASSERT_TRUE(other_reader);
@@ -307,7 +306,7 @@ TEST(IndexReadersTest, FullBucketUpdateDefersGlobalInsertionAdmission) {
   EXPECT_FALSE(insertion.ready());
   other_reader.Reset();
   ASSERT_TRUE(insertion.ready());
-  ASSERT_NE(map.InsertNew(Digest{12 * 32}, "external", 12, false), nullptr);
+  ASSERT_NE(map.InsertNew(Digest{12 * 32}, "external", 12), nullptr);
   insertion.Reset();
   EXPECT_FALSE(map.TryRead(Digest{0}));
   update.Reset();
@@ -318,7 +317,7 @@ TEST(IndexReadersTest, FullBucketUpdateDefersGlobalInsertionAdmission) {
 TEST(IndexReadersTest, LookupUpdateRetainsGlobalClosureThroughRehash) {
   ConcurrentIndex map(ConcurrentArena());
   for (unsigned i = 0; i < 289; ++i)
-    ASSERT_NE(map.InsertNew(Digest{i}, "external", i, false), nullptr);
+    ASSERT_NE(map.InsertNew(Digest{i}, "external", i), nullptr);
   ASSERT_TRUE(map.rehashing());
   map.EnableConcurrentReads();
   for (unsigned step = 0; step < 64 && map.rehashing(); ++step) {
@@ -705,37 +704,36 @@ TEST(RecordLocationTest, TxUndoPrefixRetargetDoesNotRequireAddressCache) {
 }
 
 TEST(RecordLocationTest, IndexKeyMatchingPreservesTailAndCollisionSemantics) {
-  const auto packed = RecordLocation::PackedMetadata::Encode(
-      kBlockHeaderBytes, kRecordAlignment, 0, true, false, false, false, false,
-      false, RecordKind::kValue, ValueType::kString);
   for (const bool expiring : {false, true}) {
-    for (const bool complete : {false, true}) {
-      for (const std::size_t length : {0, 1, 63, 64, 8191, 8192}) {
-        RecordIndex index;
-        const std::string key(length, '\0');
-        const Digest digest = ComputeDigest(key);
-        auto* entry = index.InsertNew(
-            digest, key,
-            RecordLocation(1, 2, 3, expiring ? 1234 : 0, 4, packed), complete);
-        ASSERT_NE(entry, nullptr);
-        EXPECT_EQ(entry->key_complete(), complete);
-        EXPECT_EQ(index.Find(digest, key), entry);
-        EXPECT_EQ(std::as_const(index).Find(digest, key), entry);
-        // Force lookup into the same bucket/tag. Length must still match,
-        // and complete keys must distinguish bytes even on a digest collision.
-        EXPECT_EQ(index.Find(digest, key + "x"), nullptr);
-        if (!key.empty()) {
-          std::string collision = key;
-          collision.back() = 'x';
-          EXPECT_EQ(index.Find(digest, collision), complete ? nullptr : entry);
-        }
-        // Incomplete entries are candidates verified against disk by storage;
-        // their stored digest remains necessary even with matching length/tag.
-        if (!complete) {
-          Digest other_digest = digest;
-          other_digest.value_ ^= 1;
-          EXPECT_EQ(index.Find(other_digest, key), nullptr);
-        }
+    for (const std::size_t length :
+         {0, 1, 63, 64, 127, 128, 2048, 2049, 8191, 8192}) {
+      const bool complete = length <= kInlineKeyMaxBytes;
+      const auto packed = RecordLocation::PackedMetadata::Encode(
+          kBlockHeaderBytes, kRecordAlignment, 0, true, false, !complete, false,
+          false, false, RecordKind::kValue, ValueType::kString);
+      RecordIndex index;
+      const std::string key(length, '\0');
+      const Digest digest = ComputeDigest(key);
+      auto* entry = index.InsertNew(
+          digest, key, RecordLocation(1, 2, 3, expiring ? 1234 : 0, 4, packed));
+      ASSERT_NE(entry, nullptr);
+      EXPECT_EQ(entry->key_complete(), complete);
+      EXPECT_EQ(index.Find(digest, key), entry);
+      EXPECT_EQ(std::as_const(index).Find(digest, key), entry);
+      // Force lookup into the same bucket/tag. Length must still match,
+      // and complete keys must distinguish bytes even on a digest collision.
+      EXPECT_EQ(index.Find(digest, key + "x"), nullptr);
+      if (!key.empty()) {
+        std::string collision = key;
+        collision.back() = 'x';
+        EXPECT_EQ(index.Find(digest, collision), complete ? nullptr : entry);
+      }
+      // Incomplete entries are candidates verified against disk by storage;
+      // their stored digest remains necessary even with matching length/tag.
+      if (!complete) {
+        Digest other_digest = digest;
+        other_digest.value_ ^= 1;
+        EXPECT_EQ(index.Find(other_digest, key), nullptr);
       }
     }
   }
@@ -752,13 +750,15 @@ TEST(RecordLocationTest, VariableLogicalSizePreservesMetadataAndKeyTail) {
   constexpr std::array<std::size_t, 8> key_sizes = {0,  1,  10,  16,
                                                     63, 64, 128, 2048};
   for (const auto size : sizes) {
-    for (const auto key_size : key_sizes) {
+    for (const auto inline_size : key_sizes) {
       for (unsigned flags = 0; flags < 512; ++flags) {
         const bool tombstone = (flags & 128) != 0;
         const auto type = tombstone ? ValueType::kNone
                                     : static_cast<ValueType>(1 + flags % 6);
         const std::uint64_t expiry = (flags & 64) ? UINT64_MAX : 0;
-        const bool indirect = key_size != 0 && (flags & 32);
+        const bool indirect = flags & 32;
+        const auto key_size =
+            indirect ? kInlineKeyMaxBytes + 1 + inline_size : inline_size;
         const auto metadata = RecordLocation::PackedMetadata::Encode(
             kStorageBlockBytes - kRecordAlignment,
             kStorageBlockBytes - kBlockHeaderBytes, owner, flags & 1, flags & 2,
@@ -770,7 +770,7 @@ TEST(RecordLocationTest, VariableLogicalSizePreservesMetadataAndKeyTail) {
         const std::string key(key_size, '\xa5');
         const Digest digest = ComputeDigest(key);
         RecordIndex index;
-        const auto* entry = index.InsertNew(digest, key, expected, !indirect);
+        const auto* entry = index.InsertNew(digest, key, expected);
         ASSERT_NE(entry, nullptr);
         const auto actual = MaterializeForTest(*entry, epoch, owner);
         EXPECT_EQ(actual.block_id(), expected.block_id());
@@ -871,6 +871,30 @@ TEST(RecordLocationTest, VariableLogicalSizeGrowthAndShrinkPreserveKey) {
   }
 }
 
+TEST(RecordIndexTest, AdmissionUsesLengthVarintAndDigestPayload) {
+  // A one-page arena cannot switch size classes while an entry is live.
+  // With a one-byte value size and length, a 74-byte key fits exactly in
+  // 96 bytes. Both admission and insertion must agree with a 73-byte key.
+  for (const std::size_t length : {74, 2049}) {
+    auto arena = std::make_shared<ScanHashMapEntryArena>(1);
+    RecordIndex index(arena);
+    const bool indirect = length > kInlineKeyMaxBytes;
+    const auto metadata = RecordLocation::PackedMetadata::Encode(
+        kBlockHeaderBytes, kRecordAlignment, 0, false, false, indirect, false,
+        false, false, RecordKind::kValue, ValueType::kString);
+    const RecordLocation location(1, 2, 3, 0, 1, metadata);
+    const std::string seed(indirect ? length + 1 : length - 1, 'a');
+    ASSERT_NE(index.InsertNew(ComputeDigest(seed), seed, location), nullptr);
+    const std::string key(length, 'b');
+    const auto digest = ComputeDigest(key);
+    EXPECT_TRUE(index.CanAllocateEntry(key, false, 1));
+    EXPECT_EQ(index.RequiredAllocationBytes(digest, key, false, true, 1), 0);
+    auto* entry = index.InsertNew(digest, key, location);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(index.Find(digest, key), entry);
+  }
+}
+
 TEST(RecordLocationTest, LogicalWidthAdmissionFailureLeavesOldEntryUsable) {
   // 20 + 1 logical byte + 1 key-metadata byte + 10 key bytes fits the
   // 32-byte class. A second logical byte needs the 40-byte class, whose
@@ -885,8 +909,8 @@ TEST(RecordLocationTest, LogicalWidthAdmissionFailureLeavesOldEntryUsable) {
   auto* entry =
       index.InsertNew(digest, key, RecordLocation(1, 2, 3, 0, 255, metadata));
   ASSERT_NE(entry, nullptr);
-  EXPECT_TRUE(index.CanAllocateEntry(key, true, false, 1));
-  EXPECT_FALSE(index.CanAllocateEntry(key, true, false, 2));
+  EXPECT_TRUE(index.CanAllocateEntry(key, false, 1));
+  EXPECT_FALSE(index.CanAllocateEntry(key, false, 2));
 
   RecordIndex::Entry* replaced = nullptr;
   EXPECT_EQ(index.ReplaceValue(entry, RecordLocation(1, 4, 3, 0, 256, metadata),

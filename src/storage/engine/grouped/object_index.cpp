@@ -43,12 +43,11 @@ template <typename Map>
 absl::Status Insert(Map& map, std::string_view key,
                     const typename Map::StoredValue& value) {
   const Digest digest = ComputeDigest(key);
-  if (!map.CanAllocateEntry(key, true, false)) {
+  if (!map.CanAllocateEntry(key, false)) {
     return absl::ResourceExhaustedError(
         "grouped index entry capacity exhausted");
   }
-  const auto bytes =
-      map.RequiredAllocationBytes(digest, key, true, false, true);
+  const auto bytes = map.RequiredAllocationBytes(digest, key, false, true);
   auto reservation = TryReserveMemory(bytes);
   if (!reservation.has_value()) {
     RecordMemoryRejection();
@@ -1426,7 +1425,7 @@ absl::Status GroupedObjectIndex::Publication::RefreshExpected(
 std::size_t GroupedObjectIndex::PublicationAllocationBytes(
     const Digest& digest, std::string_view key) const noexcept {
   if (objects_.Find(digest, key) != nullptr) return 0;
-  return objects_.RequiredAllocationBytes(digest, key, true, false, true);
+  return objects_.RequiredAllocationBytes(digest, key, false, true);
 }
 
 absl::StatusOr<GroupedObjectIndex::Publication>

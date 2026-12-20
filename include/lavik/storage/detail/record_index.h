@@ -241,6 +241,9 @@ static_assert(sizeof(RecordIndexExpiry) == 8);
 struct RecordIndexEntryPolicy {
   using StoredValue = RecordIndexPrefix;
   using Extra = RecordIndexExpiry;
+  // Match the record writer so a digest-only index entry can always resolve
+  // its original bytes through the record's indirect key reference.
+  static constexpr std::size_t kMaxInlineKeyBytes = kInlineKeyMaxBytes;
   static constexpr std::size_t kMaxTailBytes = 4;
 
   static bool HasExtraValue(const RecordLocation& value) noexcept {

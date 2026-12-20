@@ -2636,7 +2636,7 @@ void StorageEngine::Impl::ClearFullSyncCapture(
   // directory. Destroy that arena before restoring the logical credit; doing
   // so preserves the invariant that every consumed byte is either live in an
   // allocator-owned capture structure or available in the session reserve.
-  capture.key_phases_ = ScanHashMap<WorkerStore::FullSyncCapture::KeyPhase>{};
+  capture.key_phases_ = WorkerStore::FullSyncCapture::KeyPhaseMap{};
   decltype(capture.pending_snapshot_keys_){}.swap(
       capture.pending_snapshot_keys_);
   capture.pending_snapshot_cursor_ = 0;
@@ -3561,8 +3561,8 @@ acquire_active_stream:
        previous_entry->has_extra() != has_index_extra ||
        previous_entry->value_.logical_bytes() < index_logical_bytes);
   if (needs_index_allocation &&
-      !index_ptr->CanAllocateEntry(request.key_, !request.key_indirect_,
-                                   has_index_extra, index_logical_bytes)) {
+      !index_ptr->CanAllocateEntry(request.key_, has_index_extra,
+                                   index_logical_bytes)) {
     // The handle's 21-bit page ID is a hard per-worker capacity boundary.
     // Check it after every suspension and before mutating the staging buffer,
     // so exhaustion is reported without leaving a durable record whose index
@@ -3585,7 +3585,7 @@ acquire_active_stream:
   std::optional<MemoryReservation> index_memory_reservation;
   if (needs_index_allocation) {
     const std::size_t allocation_bytes = index_ptr->RequiredAllocationBytes(
-        request.digest_, request.key_, !request.key_indirect_, has_index_extra,
+        request.digest_, request.key_, has_index_extra,
         previous_entry == nullptr, index_logical_bytes);
     if (allocation_bytes != 0) {
       index_memory_reservation = TryReserveMemory(allocation_bytes);
@@ -4093,8 +4093,8 @@ acquire_active_stream:
       }
       inserted_entry = *replaced;
     } else {
-      inserted_entry = index_ptr->InsertNew(request.digest_, request.key_,
-                                            location, !request.key_indirect_);
+      inserted_entry =
+          index_ptr->InsertNew(request.digest_, request.key_, location);
       if (inserted_entry == nullptr) {
         LatchRuntimeFailure(store);
         co_return absl::ResourceExhaustedError(
