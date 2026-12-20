@@ -2866,9 +2866,8 @@ class ScanHashMap {
       const Bucket* bucket = &table.buckets_[hash & BucketMask(table)];
       while (bucket != nullptr) {
         if constexpr (FilterTag) {
-          // Flush receipts already retain the key's tag. Use the same SIMD
-          // filter as key lookup, but still validate a live handle and exact
-          // address: tags collide and holes retain stale fingerprint bytes.
+          // Tags collide and holes retain stale fingerprint bytes. Validate
+          // the live handle and exact address after the SIMD filter.
           for (std::uint32_t matches = MatchingTags(*bucket, tag); matches != 0;
                matches &= matches - 1) {
             const std::size_t slot = std::countr_zero(matches);

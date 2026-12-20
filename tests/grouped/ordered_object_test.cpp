@@ -374,7 +374,7 @@ RecordLocation OrderedLocation(std::uint64_t block, std::uint64_t sequence,
   return RecordLocation(
       block, sequence, 17, expiry, count,
       RecordLocation::PackedMetadata::Encode(
-          kBlockHeaderBytes, 256, 0, true, false, false, false, false, false,
+          kBlockHeaderBytes, 256, 0, false, false, false, false, false,
           RecordKind::kValue, type, expiry != 0, root));
 }
 

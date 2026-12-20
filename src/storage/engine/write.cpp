@@ -43,10 +43,7 @@ absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
     return current;
   }
 
-  // Staged records deliberately keep only the old address bits. Flush proves
-  // bucket membership before recovering a live pointer, so changing
-  // representation is O(1) in the number of pending records. Only the
-  // transaction that owns this key can retain a dereferenceable rollback
+  // Only the transaction owning this key can retain a dereferenceable rollback
   // handle: its exclusive key lock prevents any other transaction or
   // foreground writer from observing the transition. Updating the handle's
   // one current-pointer slot avoids scanning every prior write in a large
@@ -1961,8 +1958,6 @@ StorageEngine::Impl::WriteExtentValueLocked(
             kExtentPayloadBytes, logical_bytes - payload_offset));
     BlockState& state = CreateBlockState(store, reserved->block_id_,
                                          reserved->allocation_epoch_);
-    state.writer_id_ = store.worker_->id();
-    state.layout_worker_count_ = worker_count_;
     state.committed_bytes_ =
         static_cast<std::uint32_t>(kBlockHeaderBytes + payload_bytes);
     // An extent block is written whole right here and never enters the flush
@@ -3316,8 +3311,6 @@ acquire_active_stream:
       const std::uint64_t block_id = allocated->block_id_;
       active_stream() = ActiveBlock{
           .block_id_ = block_id,
-          .writer_id_ = writer_id,
-          .layout_worker_count_ = worker_count_,
           .allocation_epoch_ = allocated->allocation_epoch_,
           .committed_bytes_ = kBlockHeaderBytes,
           .record_count_ = 0,
@@ -3330,8 +3323,6 @@ acquire_active_stream:
       }
       BlockState& state =
           CreateBlockState(store, block_id, active_stream()->allocation_epoch_);
-      state.writer_id_ = writer_id;
-      state.layout_worker_count_ = worker_count_;
       state.committed_bytes_ = kBlockHeaderBytes;
       state.live_bytes_ = 0;
       state.pins_ = 0;
@@ -3637,7 +3628,7 @@ acquire_active_stream:
           static_cast<std::uint32_t>(page.logical_size_),
           RecordLocation::PackedMetadata::Encode(
               offset, static_cast<std::uint32_t>(page.disk_bytes_), writer_id,
-              true, false, request.key_indirect_, false, false, true,
+              false, request.key_indirect_, false, false, true,
               RecordKind::kValue, request.value_type_, false, false));
       offset += page.disk_bytes_;
     }
@@ -3649,8 +3640,8 @@ acquire_active_stream:
         request.expire_at_ms_, static_cast<std::uint32_t>(logical_size),
         RecordLocation::PackedMetadata::Encode(
             record_offset, static_cast<std::uint32_t>(total_disk_bytes),
-            writer_id, true, request.external_, request.key_indirect_, false,
-            false, txid != 0, request.kind_, request.value_type_,
+            writer_id, request.external_, request.key_indirect_, false, false,
+            txid != 0, request.kind_, request.value_type_,
             request.expire_at_ms_ != 0, true));
     const auto prepared = request.group_->prepare_root_(GroupedObjectVersion{
         .root_ = provisional,
@@ -3991,7 +3982,7 @@ acquire_active_stream:
       // against now instead, since their successors' deadlines are unknown.
       RecordLocation::PackedMetadata::Encode(
           record_offset, static_cast<std::uint32_t>(total_disk_bytes),
-          writer_id, true, request.external_, request.key_indirect_,
+          writer_id, request.external_, request.key_indirect_,
           previous.has_value() &&
               (request.relocation_ != nullptr
                    ? previous->shielding()
@@ -4163,9 +4154,9 @@ acquire_active_stream:
       }
     }
   }
-  auto& staged = store.staged_records_[updated.block_id_];
   if ((!request.for_defrag_ || defer_defrag_retirement) && !route_to_commit &&
       previous.has_value()) {
+    auto& staged = store.staged_records_[updated.block_id_];
     if (staged.retired_records_.capacity() == 0)
       store.retired_record_spare_.Take(staged.retired_records_);
     staged.retired_records_.push_back(
@@ -4174,7 +4165,8 @@ acquire_active_stream:
       staged.retired_extents_.push_back(retired_value_extents);
     }
   }
-  if (commit_retirements != nullptr) {
+  if (commit_retirements != nullptr && !commit_retirements->empty()) {
+    auto& staged = store.staged_records_[updated.block_id_];
     if (staged.publication_retirements_.empty()) {
       staged.publication_retirements_ = std::move(*commit_retirements);
     } else {
@@ -4184,21 +4176,6 @@ acquire_active_stream:
           std::make_move_iterator(commit_retirements->end()));
     }
   }
-  if (batch) {
-    for (std::size_t i = 0; i < batch->records_.size(); ++i)
-      staged.identities_.push_back(RecordIdentity{});
-  }
-  staged.identities_.push_back(RecordIdentity{
-      .entry_address_ = reinterpret_cast<std::uintptr_t>(inserted_entry),
-      .index_generation_ = store.index_generations_[request.db_id_],
-      .entry_hash_ = inserted_entry == nullptr
-                         ? 0
-                         : RecordIndex::AddressHash(request.digest_),
-      .partition_id_ =
-          partition_ptr == nullptr ? std::uint16_t{0} : partition_ptr->id_,
-      .db_id_ = request.db_id_,
-      .entry_tag_ = RecordIndex::AddressTag(request.digest_),
-  });
   if (request.tx_ != nullptr && request.tx_->collect_undo_ &&
       inserted_entry != nullptr) {
     TxUndoLog& undo = store.tx_undo_[txid];

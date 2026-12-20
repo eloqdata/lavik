@@ -331,8 +331,8 @@ struct StagingSlot {
   // Stop appending until all dirty bytes and existing readers have drained.
   bool yield_requested_ = false;
   bool archive_marked_ = false;
-  // Bytes already written and fdatasynced. Direct-I/O aligned, so appends
-  // never land in a durable page and a flush only writes the new tail.
+  // Owner-local flush cursor. Starts after the reserved header and advances
+  // alongside BlockState's published record boundary on each successful flush.
   std::uint32_t durable_bytes_ = kBlockHeaderBytes;
   // Current append boundary, including direct-I/O padding inserted by an
   // in-flight flush. Keeping it beside durable_bytes_ lets INFO aggregate
@@ -364,6 +364,21 @@ struct alignas(32) BlockState {
   std::uint64_t allocation_epoch_ = 0;
   std::uint32_t committed_bytes_ = 0;
   std::uint32_t live_bytes_ = 0;
+  // A remote record reader can inspect the prefix without touching owner-local
+  // staging slots. Append and flush may overlap, so only the completed
+  // snapshot advances this boundary. Reset starts a new allocation at zero.
+  std::atomic<std::uint32_t> durable_bytes_{0};
+  void PublishDurableBytes(std::uint32_t bytes) noexcept {
+    assert(bytes >= durable_bytes_.load(std::memory_order_relaxed));
+    assert(bytes <= kStorageBlockBytes);
+    durable_bytes_.store(bytes, std::memory_order_release);
+  }
+  // The caller protects the allocation identity via an index guard or pin,
+  // or validates the epoch on the owner without suspending.
+  bool IsDurable(const RecordLocationCore& location) const noexcept {
+    return location.record_offset() + location.total_disk_bytes() <=
+           durable_bytes_.load(std::memory_order_acquire);
+  }
   static constexpr std::uint32_t kRemoteClosed = std::uint32_t{1} << 31;
   static constexpr std::uint32_t kPinMask = kRemoteClosed - 1;
   std::atomic<std::uint32_t> pins_{kRemoteClosed};
@@ -393,8 +408,6 @@ struct alignas(32) BlockState {
   // Written only by the owner as it claims or releases the block; read by
   // anyone that needs to know where to dispatch. kUnownedBlock means free.
   std::atomic<std::uint16_t> owner_{kUnownedBlock};
-  std::uint16_t writer_id_ = 0;
-  std::uint16_t layout_worker_count_ = 0;
   // Append/flush metadata, retained even if an active block yields its buffer.
   // Zero means no append metadata; ids are 1-based.
   std::uint16_t staging_slot_ = 0;
@@ -423,8 +436,7 @@ struct alignas(32) BlockState {
     live_bytes_ = 0;
     pins_.store(new_owner == kUnownedBlock ? kRemoteClosed : 0,
                 std::memory_order_release);
-    writer_id_ = 0;
-    layout_worker_count_ = 0;
+    durable_bytes_.store(0, std::memory_order_relaxed);
     staging_slot_ = 0;
     allocated_ = false;
     defrag_queued_ = false;
@@ -495,9 +507,9 @@ struct RetiredRecord {
   ExtentManifest dependent_extents_;
   ExtentManifest immediate_extents_;
   std::shared_ptr<const std::vector<ExtentManifest>> extra_dependent_extents_;
-  // New grouped batches carry their retained allocation charge through the
-  // undo, transaction receipt and final flush copies without growing the
-  // ordinary per-staged-record identity.
+  // Grouped batches carry their retained allocation charge through undo,
+  // transaction receipts and final flush without enlarging ordinary
+  // retirements.
   std::shared_ptr<const void> retained_owner_ = nullptr;
 };
 
@@ -620,37 +632,9 @@ struct RelocationSource {
   }
 };
 
-// Address of the index entry associated with a record staged in a block's write
-// buffer, so flush completion can flip a still-current version to on-disk reads
-// without re-hashing the key. The address may outlive either the entry or its
-// owning index: representation changes free entries, while FLUSHDB detaches a
-// whole database population. Generation and bucket-membership checks reject
-// both cases before any Entry is dereferenced.
-struct RecordIdentity {
-  // Stored as address bits because a representation-changing overwrite may
-  // end the Entry lifetime before this physical record's FLUSH completes.
-  // The address is converted back to Entry* only when FindAddress proves a
-  // live bucket slot still owns it.
-  std::uintptr_t entry_address_ = 0;
-  std::uint64_t index_generation_ = 0;
-  // The flush uses the cached bucket hash and owner partition to prove the
-  // address is still a member of the live index.
-  std::uint32_t entry_hash_ = 0;
-  std::uint16_t partition_id_ = 0;
-  std::uint8_t db_id_ = 0;
-  // Reject unrelated bucket slots without resolving their arena handles.
-  // The key digest is immutable across flush.
-  std::uint8_t entry_tag_ = 0;
-};
-
-static_assert(sizeof(RecordIdentity) == 24);
-
-// One block's append tail since the last flush snapshot. The flusher moves
-// this whole batch into its immutable snapshot before writers can append a
-// new tail. Sparse retirement arrays share that durability boundary; they
-// need no per-record back-reference, and fresh inserts pay only for identity.
+// Move the retirements into the immutable flush snapshot before writers
+// can append another tail. Fresh inserts have no retirement bookkeeping.
 struct StagedRecordBatch {
-  std::vector<RecordIdentity> identities_;
   // Until the replacement is durable, the superseded version remains the
   // recoverable copy. Retiring it earlier could free its block and lose data.
   std::vector<StagedRetiredRecord> retired_records_;
@@ -3602,6 +3586,16 @@ class StorageEngine::Impl {
   Task<absl::Status> DrainReplicationPublishQueue(WorkerStore* store);
 
   static StagingSlot* StagingFor(WorkerStore& store, const BlockState& state);
+
+  // Valid record offsets advance monotonically within a block allocation.
+  // A flush preserves buffered pages until the owner returns the slot, but
+  // a rebound buffer only contains records appended since that handoff.
+  static bool HasBufferedRecord(WorkerStore& store, const BlockState& state,
+                                std::uint32_t offset) {
+    if (!state.in_memory_) return false;
+    const auto* slot = StagingFor(store, state);
+    return slot && offset >= slot->buffer_begin_;
+  }
 
   static std::uint16_t AcquireStagingSlot(WorkerStore& store);
 

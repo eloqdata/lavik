@@ -61,8 +61,11 @@ class RecordIndexPrefix {
   static_assert(kStorageBlockBytes / kRecordAlignment - 1 <= kPhysicalMask);
   static_assert((kStorageBlockBytes - kBlockHeaderBytes) / kRecordAlignment <=
                 kPhysicalMask);
-  static constexpr unsigned kInMemoryShift = 20;
-  static constexpr unsigned kExternalShift = 21;
+  static constexpr unsigned kExternalShift = 20;
+  // key_indirect lives alongside the physical offset. Its position in the
+  // contiguous runtime flags is spare in the index during serving. Recovery
+  // borrows it until the checkpoint fallback merge finishes.
+  static constexpr unsigned kCheckpointWinnerShift = 21;
   static constexpr unsigned kShieldingShift = 22;
   static constexpr unsigned kUnclaimedShift = 23;
   static constexpr unsigned kTxTaggedShift = 24;
@@ -70,6 +73,13 @@ class RecordIndexPrefix {
   static constexpr unsigned kHasExpiryShift = 28;
   static constexpr unsigned kGroupedShift = 29;
   static constexpr unsigned kWidthShift = 30;
+  // Copy the other flags with one mask and shift in either direction. A
+  // recovery marker never enters a location, even during in-place updates.
+  static constexpr unsigned kStateShift =
+      RecordLocation::PackedMetadata::kExternalShift - kExternalShift;
+  static constexpr std::uint32_t kStateMask = ((1U << kWidthShift) - 1) &
+                                              ~kPhysicalMask &
+                                              ~(1U << kCheckpointWinnerShift);
 
   RecordIndexPrefix() noexcept = default;
   explicit RecordIndexPrefix(const RecordLocation& value) noexcept
@@ -97,7 +107,9 @@ class RecordIndexPrefix {
   std::uint32_t total_disk_bytes() const noexcept {
     return (metadata_ & kPhysicalMask) * kRecordAlignment;
   }
-  bool in_memory() const noexcept { return Bit(kInMemoryShift); }
+  bool checkpoint_winner() const noexcept {
+    return Bit(kCheckpointWinnerShift);
+  }
   bool external() const noexcept { return Bit(kExternalShift); }
   bool key_indirect() const noexcept { return (block_and_offset_ >> 63) != 0; }
   bool shielding() const noexcept { return Bit(kShieldingShift); }
@@ -118,19 +130,20 @@ class RecordIndexPrefix {
       std::uint16_t owner) const noexcept {
     using Runtime = RecordLocation::PackedMetadata;
     static_assert(Runtime::kOffsetBits == 20 && Runtime::kLengthBits == 20);
-    static_assert(Runtime::kInMemoryShift == 50 &&
-                  Runtime::kKeyIndirectShift == 52);
-    static_assert(Runtime::kShieldingShift == 53 &&
-                  Runtime::kGroupedShift == 60);
+    static_assert(Runtime::kKeyIndirectShift ==
+                  kCheckpointWinnerShift + kStateShift);
+    static_assert(Runtime::kGroupedShift == kGroupedShift + kStateShift);
     assert(owner < kMaxMemoryWorkers);
-    return Runtime(((block_and_offset_ >> 43) & kPhysicalMask) |
-                   (std::uint64_t{metadata_ & kPhysicalMask} << 20) |
-                   (std::uint64_t{owner} << Runtime::kOwnerShift) |
-                   (std::uint64_t{metadata_ & (3U << 20)} << 30) |
-                   ((block_and_offset_ >> 11) & (1ULL << 52)) |
-                   (std::uint64_t{metadata_ & (0xffU << 22)} << 31));
+    return Runtime(
+        ((block_and_offset_ >> 43) & kPhysicalMask) |
+        (std::uint64_t{metadata_ & kPhysicalMask} << 20) |
+        (std::uint64_t{owner} << Runtime::kOwnerShift) |
+        (std::uint64_t{metadata_ & kStateMask} << kStateShift) |
+        (std::uint64_t{key_indirect()} << Runtime::kKeyIndirectShift));
   }
-  void set_in_memory(bool value) noexcept { SetBit(kInMemoryShift, value); }
+  void set_checkpoint_winner(bool value) noexcept {
+    SetBit(kCheckpointWinnerShift, value);
+  }
   void set_shielding(bool value) noexcept { SetBit(kShieldingShift, value); }
   void set_unclaimed(bool value) noexcept { SetBit(kUnclaimedShift, value); }
   void set_tx_tagged(bool value) noexcept { SetBit(kTxTaggedShift, value); }
@@ -164,18 +177,14 @@ class RecordIndexPrefix {
             value.block_id() |
             (std::uint64_t{value.record_offset() / kRecordAlignment} << 43) |
             (std::uint64_t{value.key_indirect()} << 63)) {
-    using Runtime = RecordLocation::PackedMetadata;
     assert(value.logical_size_ <= kLogicalSizeMask);
     assert(logical_bytes >= LogicalBytesFor(value.logical_size_) &&
            logical_bytes <= 4);
-    const std::uint64_t state =
-        value.metadata_.bits_ >> Runtime::kInMemoryShift;
-    // Move only key_indirect beside the physical offset. The remaining ten
-    // state bits leave two bits for the logical-size width in this word.
-    metadata_ = value.total_disk_bytes() / kRecordAlignment |
-                (static_cast<std::uint32_t>(state & 3) << 20) |
-                (static_cast<std::uint32_t>((state >> 3) & 0xff) << 22) |
-                ((logical_bytes - 1) << kWidthShift);
+    metadata_ =
+        value.total_disk_bytes() / kRecordAlignment |
+        (static_cast<std::uint32_t>(value.metadata_.bits_ >> kStateShift) &
+         kStateMask) |
+        ((logical_bytes - 1) << kWidthShift);
   }
 
   bool Bit(unsigned shift) const noexcept {

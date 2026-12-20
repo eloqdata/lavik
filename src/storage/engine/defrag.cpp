@@ -1056,7 +1056,7 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
         block_id, record.mutation_sequence_, record.allocation_epoch_,
         record.expire_at_ms_, static_cast<std::uint32_t>(record.logical_size_),
         RecordLocation::PackedMetadata::Encode(
-            record_offset, record.total_disk_bytes_, store.worker_->id(), false,
+            record_offset, record.total_disk_bytes_, store.worker_->id(),
             record.external_, record.key_indirect_, false, false,
             record.txid_ != 0 && record.kind_ != RecordKind::kTxCommit,
             record.kind_, record.value_type_, record.expire_at_ms_ != 0,

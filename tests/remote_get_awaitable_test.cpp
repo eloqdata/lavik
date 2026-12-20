@@ -57,6 +57,7 @@ class RemoteGetTestPeer : public testing::Test {
     engine.block_state_lookup_.push_back({&block_, 1, 2});
     engine.stores_[0]->files_.push_back(bycorf::FixedFile{});
     block_.Reset(OwnerId(), 7);
+    block_.PublishDurableBytes(kStorageBlockBytes);
     block_.allocated_ = true;
 
     RegisteredBufferPoolOptions options;
@@ -86,8 +87,7 @@ class RemoteGetTestPeer : public testing::Test {
     header_.payload_checksum_ = Crc32c(std::as_bytes(std::span(value_)));
     const auto metadata = RecordLocation::PackedMetadata::Encode(
         kBlockHeaderBytes + 8, header_.total_disk_bytes_, OwnerId(), false,
-        false, false, false, false, false, RecordKind::kValue,
-        ValueType::kString);
+        false, false, false, false, RecordKind::kValue, ValueType::kString);
     ASSERT_NE(
         index_.InsertNew(ComputeDigest(key_), key_,
                          RecordLocation(1, 9, 7, 0, value_.size(), metadata)),
@@ -141,12 +141,13 @@ class RemoteGetTestPeer : public testing::Test {
 
   void Publish(ValueType type, bool grouped = false, bool staged = false,
                bool external = false) {
+    block_.durable_bytes_.store(staged ? kBlockHeaderBytes
+                                       : kStorageBlockBytes);
     header_.value_type_ = type;
     header_.logical_size_ = type == ValueType::kString ? value_.size() : 2;
     const auto metadata = RecordLocation::PackedMetadata::Encode(
-        kBlockHeaderBytes + 8, header_.total_disk_bytes_, OwnerId(), staged,
-        external, false, false, false, false, RecordKind::kValue, type, false,
-        grouped);
+        kBlockHeaderBytes + 8, header_.total_disk_bytes_, OwnerId(), external,
+        false, false, false, false, RecordKind::kValue, type, false, grouped);
     auto writer = index_.CloseAllReaders();
     auto* entry = index_.Find(ComputeDigest(key_), key_);
     ASSERT_NE(entry, nullptr);
@@ -604,6 +605,26 @@ TEST_F(RemoteGetTestPeer, CollectionPayloadsRetainMetadataAndLease) {
     EXPECT_EQ(Pool().available_read_buffers(), 0);
     result.reset();
     EXPECT_EQ(Pool().available_read_buffers(), 1);
+  }
+}
+
+TEST_F(RemoteGetTestPeer, OnlyCompleteRecordsInTheDurablePrefixUseDirectIO) {
+  const auto end = kBlockHeaderBytes + 8 + header_.total_disk_bytes_;
+  block_.Reset(OwnerId(), 7);
+  block_.allocated_ = true;
+  for (auto boundary : {std::size_t{0}, end - 1, end, end + 1}) {
+    block_.PublishDurableBytes(boundary);
+    auto read = Read();
+    if (boundary < end) {
+      ASSERT_TRUE(read.await_ready());
+      EXPECT_FALSE(read.await_resume());
+      EXPECT_EQ(block_.pin_count(), 0);
+    } else {
+      ASSERT_FALSE(read.await_ready());
+      ASSERT_NO_FATAL_FAILURE(Complete(read));
+      auto result = read.await_resume();
+      ASSERT_TRUE(result && result->ok());
+    }
   }
 }
 

@@ -133,8 +133,7 @@ absl::Status StorageEngine::Impl::ApplyRecovery(unsigned target,
     const ActiveBlock& block = recovered.block_;
     BlockState& state =
         CreateBlockState(store, block.block_id_, block.allocation_epoch_);
-    state.writer_id_ = block.writer_id_;
-    state.layout_worker_count_ = block.layout_worker_count_;
+    state.PublishDurableBytes(block.committed_bytes_);
     state.committed_bytes_ = block.committed_bytes_;
     state.allocated_ = true;
     state.kind_ = block.kind_;
@@ -268,10 +267,10 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
     bool candidate_newer =
         found == nullptr || sequence > found->value_.mutation_sequence_;
     if (found && sequence == found->value_.mutation_sequence_) {
-      // During cold merging the in-memory bit marks a validated checkpoint
-      // winner on fallback. Its location takes precedence over physical LSN.
+      // A validated checkpoint winner takes precedence over physical LSN
+      // when fallback encounters a relocated copy of the same version.
       bool compare_lsn =
-          !recovered.checkpoint_snapshot_ && !found->value_.in_memory();
+          !recovered.checkpoint_snapshot_ && !found->value_.checkpoint_winner();
       if (recovered.grouped_root_ && found->value_.grouped()) {
         const auto current_root = store.recovery_.grouped_roots_.find(found);
         if (current_root == store.recovery_.grouped_roots_.end()) {

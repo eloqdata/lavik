@@ -58,13 +58,12 @@ struct RecordLocationCore {
     static constexpr unsigned kOffsetBits = 20;
     static constexpr unsigned kLengthBits = 20;
     static constexpr unsigned kOwnerBits = 10;
-    static constexpr unsigned kStateBits = 11;
-    static constexpr unsigned kReservedBits = 3;
+    static constexpr unsigned kStateBits = 10;
+    static constexpr unsigned kReservedBits = 4;
 
     static constexpr unsigned kLengthShift = kOffsetBits;
     static constexpr unsigned kOwnerShift = kLengthShift + kLengthBits;
-    static constexpr unsigned kInMemoryShift = kOwnerShift + kOwnerBits;
-    static constexpr unsigned kExternalShift = kInMemoryShift + 1;
+    static constexpr unsigned kExternalShift = kOwnerShift + kOwnerBits;
     static constexpr unsigned kKeyIndirectShift = kExternalShift + 1;
     static constexpr unsigned kShieldingShift = kKeyIndirectShift + 1;
     static constexpr unsigned kUnclaimedShift = kShieldingShift + 1;
@@ -89,9 +88,9 @@ struct RecordLocationCore {
 
     static PackedMetadata Encode(std::uint32_t record_offset,
                                  std::uint32_t total_disk_bytes,
-                                 std::uint16_t block_owner, bool in_memory,
-                                 bool external, bool key_indirect,
-                                 bool shielding, bool unclaimed, bool tx_tagged,
+                                 std::uint16_t block_owner, bool external,
+                                 bool key_indirect, bool shielding,
+                                 bool unclaimed, bool tx_tagged,
                                  RecordKind kind, ValueType value_type,
                                  bool has_expiry = false,
                                  bool grouped = false) noexcept {
@@ -115,7 +114,6 @@ struct RecordLocationCore {
            << kLengthShift) |
           (static_cast<std::uint64_t>(block_owner) << kOwnerShift) |
           (static_cast<std::uint64_t>(type_code) << kTypeCodeShift);
-      SetBit(&bits, kInMemoryShift, in_memory);
       SetBit(&bits, kExternalShift, external);
       SetBit(&bits, kKeyIndirectShift, key_indirect);
       SetBit(&bits, kShieldingShift, shielding);
@@ -136,7 +134,6 @@ struct RecordLocationCore {
     std::uint16_t block_owner() const noexcept {
       return static_cast<std::uint16_t>((bits_ >> kOwnerShift) & kOwnerMask);
     }
-    bool in_memory() const noexcept { return Bit(kInMemoryShift); }
     bool external() const noexcept { return Bit(kExternalShift); }
     bool key_indirect() const noexcept { return Bit(kKeyIndirectShift); }
     bool shielding() const noexcept { return Bit(kShieldingShift); }
@@ -154,9 +151,6 @@ struct RecordLocationCore {
                  : static_cast<ValueType>(type_code());
     }
 
-    void set_in_memory(bool value) noexcept {
-      SetBit(&bits_, kInMemoryShift, value);
-    }
     void set_shielding(bool value) noexcept {
       SetBit(&bits_, kShieldingShift, value);
     }
@@ -225,7 +219,7 @@ struct RecordLocationCore {
   // Exact Redis-visible bytes/cardinality.
   std::uint32_t logical_size_ = 0;
   PackedMetadata metadata_ =
-      PackedMetadata::Encode(0, 0, 0, false, false, false, false, false, false,
+      PackedMetadata::Encode(0, 0, 0, false, false, false, false, false,
                              RecordKind::kValue, ValueType::kNone);
 
   std::uint64_t block_id() const noexcept {
@@ -244,7 +238,6 @@ struct RecordLocationCore {
     return metadata_.total_disk_bytes();
   }
   std::uint16_t block_owner() const noexcept { return metadata_.block_owner(); }
-  bool in_memory() const noexcept { return metadata_.in_memory(); }
   bool external() const noexcept { return metadata_.external(); }
   bool key_indirect() const noexcept { return metadata_.key_indirect(); }
   // True while an older, still-unexpired value of this key may survive on
@@ -269,7 +262,6 @@ struct RecordLocationCore {
   RecordKind kind() const noexcept { return metadata_.kind(); }
   ValueType value_type() const noexcept { return metadata_.value_type(); }
 
-  void set_in_memory(bool value) noexcept { metadata_.set_in_memory(value); }
   void set_shielding(bool value) noexcept { metadata_.set_shielding(value); }
   void set_unclaimed(bool value) noexcept { metadata_.set_unclaimed(value); }
   void set_tx_tagged(bool value) noexcept { metadata_.set_tx_tagged(value); }

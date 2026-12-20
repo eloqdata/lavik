@@ -49,7 +49,7 @@ RecordLocation GroupLocation(std::uint64_t block, std::uint64_t seq,
   return RecordLocation(
       block, seq, 17, 0, count,
       RecordLocation::PackedMetadata::Encode(
-          kBlockHeaderBytes, 256, 0, true, external, key_indirect, false, false,
+          kBlockHeaderBytes, 256, 0, external, key_indirect, false, false,
           false, RecordKind::kValue, ValueType::kHash, false, grouped));
 }
 
@@ -584,7 +584,6 @@ TEST(GroupedObjectIndexTest, LookupRequiresPhysicalRootAndPopulationVersion) {
         << change;
   }
   auto flushed = (*object)->version();
-  flushed.root_.set_in_memory(false);
   flushed.root_.set_shielding(true);
   flushed.root_.set_unclaimed(true);
   EXPECT_TRUE(index.Lookup("key", flushed).ok());
@@ -851,8 +850,8 @@ TEST(GroupedObjectIndexTest,
         first.allocation_epoch() + (change_epoch ? 1 : 0), 0,
         second.logical_size_,
         RecordLocation::PackedMetadata::Encode(
-            kBlockHeaderBytes + 256, 256, change_epoch ? 0 : 1, true, false,
-            false, false, false, false, RecordKind::kValue, ValueType::kHash));
+            kBlockHeaderBytes + 256, 256, change_epoch ? 0 : 1, false, false,
+            false, false, false, RecordKind::kValue, ValueType::kHash));
     EXPECT_EQ(Create(std::move(input)).status().code(),
               absl::StatusCode::kDataLoss);
   }
@@ -866,8 +865,8 @@ TEST(GroupedObjectIndexTest, MultipleGroupsCanShareOnePackedRecordsBlock) {
         123, old.mutation_sequence_, old.allocation_epoch(), 0,
         old.logical_size_,
         RecordLocation::PackedMetadata::Encode(
-            kBlockHeaderBytes + i * 256, 256, 0, true, false, false, false,
-            false, false, RecordKind::kValue, ValueType::kHash));
+            kBlockHeaderBytes + i * 256, 256, 0, false, false, false, false,
+            false, RecordKind::kValue, ValueType::kHash));
   }
   auto object = Create(std::move(input));
   ASSERT_TRUE(object.ok()) << object.status();
@@ -1114,8 +1113,8 @@ TEST(GroupedObjectIndexTest, RetiredMarkerCanKeepAnExternalParentKey) {
   auto marker =
       RecordLocation(10, 6, 17, 0, 0,
                      RecordLocation::PackedMetadata::Encode(
-                         kBlockHeaderBytes, 256, 0, true, true, true, false,
-                         false, false, RecordKind::kValue, ValueType::kHash));
+                         kBlockHeaderBytes, 256, 0, true, true, false, false,
+                         false, RecordKind::kValue, ValueType::kHash));
   auto manifest = std::make_shared<const std::vector<ExtentRef>>(
       std::vector<ExtentRef>{{.block_id_ = 20,
                               .allocation_epoch_ = 17,
@@ -1399,7 +1398,7 @@ TEST(GroupedObjectIndexTest,
   version.root_ = RecordLocation(
       1000000, 6, 17, 123456, 100,
       RecordLocation::PackedMetadata::Encode(
-          kBlockHeaderBytes, 256, 0, true, false, false, false, false, false,
+          kBlockHeaderBytes, 256, 0, false, false, false, false, false,
           RecordKind::kValue, ValueType::kHash, true, true));
   auto updated = GroupedObject::PrepareMetadataUpdate(*old, version);
   ASSERT_TRUE(updated.ok()) << updated.status();

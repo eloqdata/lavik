@@ -44,8 +44,6 @@ using IndirectKeyHandle = std::shared_ptr<IndirectKey>;
 
 struct ActiveBlock {
   std::uint64_t block_id_ = 0;
-  std::uint32_t writer_id_ = 0;
-  std::uint32_t layout_worker_count_ = 0;
   std::uint64_t allocation_epoch_ = 0;
   std::uint32_t committed_bytes_ = kBlockHeaderBytes;
   std::uint32_t record_count_ = 0;
