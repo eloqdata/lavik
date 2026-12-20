@@ -387,13 +387,12 @@ TEST(RecordLocationTest, PackedMetadataRoundTripsMaximumValues) {
 
   const RecordLocation::PackedMetadata packed =
       RecordLocation::PackedMetadata::Encode(
-          offset, length, owner, true, true, true, true, true, true,
+          offset, length, owner, true, true, true, true, true,
           RecordKind::kTombstone, ValueType::kNone);
 
   EXPECT_EQ(packed.record_offset(), offset);
   EXPECT_EQ(packed.total_disk_bytes(), length);
   EXPECT_EQ(packed.block_owner(), owner);
-  EXPECT_TRUE(packed.in_memory());
   EXPECT_TRUE(packed.external());
   EXPECT_TRUE(packed.key_indirect());
   EXPECT_TRUE(packed.shielding());
@@ -407,22 +406,19 @@ TEST(RecordLocationTest, PackedMetadataRoundTripsMaximumValues) {
 TEST(RecordLocationTest, PackedMetadataKeepsValueTypeAndMutableFlags) {
   RecordLocation::PackedMetadata packed =
       RecordLocation::PackedMetadata::Encode(
-          kBlockHeaderBytes, AlignRecord(123), 17, false, true, false, false,
-          false, false, RecordKind::kValue, ValueType::kStream);
+          kBlockHeaderBytes, AlignRecord(123), 17, true, false, false, false,
+          false, RecordKind::kValue, ValueType::kStream);
 
   EXPECT_EQ(packed.record_offset(), kBlockHeaderBytes);
   EXPECT_EQ(packed.total_disk_bytes(), AlignRecord(123));
   EXPECT_EQ(packed.block_owner(), 17);
   EXPECT_EQ(packed.kind(), RecordKind::kValue);
   EXPECT_EQ(packed.value_type(), ValueType::kStream);
-  EXPECT_FALSE(packed.in_memory());
   EXPECT_TRUE(packed.external());
 
-  packed.set_in_memory(true);
   packed.set_shielding(true);
   packed.set_unclaimed(true);
   packed.set_tx_tagged(true);
-  EXPECT_TRUE(packed.in_memory());
   EXPECT_TRUE(packed.shielding());
   EXPECT_TRUE(packed.unclaimed());
   EXPECT_TRUE(packed.tx_tagged());
@@ -449,9 +445,8 @@ TEST(RecordLocationTest, GroupedRepresentationSurvivesIndexAndExpiryChanges) {
         const RecordLocation location(
             17, 91, 83, expiry, 1200,
             RecordLocation::PackedMetadata::Encode(
-                kBlockHeaderBytes, 256, 7, true, external, key_indirect, true,
-                false, true, RecordKind::kValue, ValueType::kHash, false,
-                true));
+                kBlockHeaderBytes, 256, 7, external, key_indirect, true, false,
+                true, RecordKind::kValue, ValueType::kHash, false, true));
         auto* entry = index.Find(digest, "grouped-hash");
         if (entry == nullptr) {
           entry = index.InsertNew(digest, "grouped-hash", location);
@@ -462,7 +457,10 @@ TEST(RecordLocationTest, GroupedRepresentationSurvivesIndexAndExpiryChanges) {
         }
         ASSERT_NE(entry, nullptr);
         EXPECT_TRUE(entry->value_.grouped());
-        entry->value_.set_in_memory(false);
+        // A replacement clears the fallback marker. Materialization must
+        // never confuse that marker with the independent indirect-key bit.
+        EXPECT_FALSE(entry->value_.checkpoint_winner());
+        entry->value_.set_checkpoint_winner(true);
         entry->value_.set_tx_tagged(false);
         const auto restored = MaterializePublishedIndexLocation(*entry, state);
         EXPECT_TRUE(restored.grouped());
@@ -473,7 +471,6 @@ TEST(RecordLocationTest, GroupedRepresentationSurvivesIndexAndExpiryChanges) {
         EXPECT_EQ(restored.mutation_sequence_, 91);
         EXPECT_EQ(restored.block_id(), 17);
         EXPECT_EQ(restored.block_owner(), 7);
-        EXPECT_FALSE(restored.in_memory());
         EXPECT_FALSE(restored.tx_tagged());
       }
     }
@@ -493,8 +490,7 @@ TEST(RecordLocationTest, PackedBlockIdentityRoundTripsMaximumValues) {
       std::numeric_limits<std::uint32_t>::max(),
       RecordLocation::PackedMetadata::Encode(
           kBlockHeaderBytes, kRecordAlignment, kMaxMemoryWorkers - 1, false,
-          false, false, false, false, false, RecordKind::kValue,
-          ValueType::kString));
+          false, false, false, false, RecordKind::kValue, ValueType::kString));
 
   EXPECT_EQ(location.block_id(), RecordLocation::kBlockIdMask);
   EXPECT_EQ(location.allocation_epoch(), RecordLocation::kAllocationEpochMask);
@@ -505,7 +501,7 @@ TEST(RecordLocationTest, PackedBlockIdentityRoundTripsMaximumValues) {
 }
 
 static_assert(sizeof(RecordLocation::PackedMetadata) == sizeof(std::uint64_t));
-static_assert(RecordLocation::PackedMetadata::kReservedBits == 3);
+static_assert(RecordLocation::PackedMetadata::kReservedBits == 4);
 static_assert(sizeof(RecordLocationCore) == 32);
 static_assert(sizeof(RecordLocation) == 40);
 static_assert(sizeof(RecordIndexValue) == 24);
@@ -527,7 +523,7 @@ TEST(RecordLocationTest, RemoteMaterializationRejectsReusedBlockByEpoch) {
   constexpr std::uint16_t remote_owner = 3;
   const auto metadata = RecordLocation::PackedMetadata::Encode(
       kBlockHeaderBytes, kRecordAlignment, remote_owner, false, false, false,
-      false, false, false, RecordKind::kValue, ValueType::kString);
+      false, false, RecordKind::kValue, ValueType::kString);
 
   RecordIndex old_index;
   RecordIndex::Entry* old_entry = old_index.InsertNew(
@@ -540,6 +536,7 @@ TEST(RecordLocationTest, RemoteMaterializationRejectsReusedBlockByEpoch) {
 
   BlockState state;
   state.Reset(remote_owner, old_epoch);
+  state.PublishDurableBytes(kStorageBlockBytes);
   state.allocated_ = true;
 
   std::atomic<bool> old_materialized{false};
@@ -548,11 +545,13 @@ TEST(RecordLocationTest, RemoteMaterializationRejectsReusedBlockByEpoch) {
   RecordLocation current_location;
   std::thread remote_reader([&] {
     old_location = MaterializePublishedIndexLocation(old_entry->value_, state);
+    EXPECT_TRUE(state.IsDurable(old_location));
     old_materialized.store(true, std::memory_order_release);
     while (!block_reused.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
     current_location = MaterializePublishedIndexLocation(*new_entry, state);
+    EXPECT_FALSE(state.IsDurable(current_location));
   });
 
   while (!old_materialized.load(std::memory_order_acquire)) {
@@ -587,8 +586,8 @@ TEST(RecordLocationTest, RemoteMaterializationRejectsReusedBlockByEpoch) {
 
 TEST(RecordLocationTest, RecordIndexAllocatesExpirySubtypeOnlyWhenNeeded) {
   const auto metadata = RecordLocation::PackedMetadata::Encode(
-      kBlockHeaderBytes, kRecordAlignment, 0, true, false, false, false, false,
-      false, RecordKind::kValue, ValueType::kString);
+      kBlockHeaderBytes, kRecordAlignment, 0, false, false, false, false, false,
+      RecordKind::kValue, ValueType::kString);
   const Digest digest = ComputeDigest("key");
   RecordIndex index;
 
@@ -640,8 +639,8 @@ TEST(RecordLocationTest, RecordIndexAllocatesExpirySubtypeOnlyWhenNeeded) {
 
 TEST(RecordLocationTest, TxUndoLogRetargetsSharedHandleInConstantTime) {
   const auto metadata = RecordLocation::PackedMetadata::Encode(
-      kBlockHeaderBytes, kRecordAlignment, 0, true, false, false, false, false,
-      true, RecordKind::kValue, ValueType::kString);
+      kBlockHeaderBytes, kRecordAlignment, 0, false, false, false, false, true,
+      RecordKind::kValue, ValueType::kString);
   RecordIndex index;
   RecordIndex::Entry* expiring = index.InsertNew(
       ComputeDigest("key"), "key", RecordLocation(1, 2, 3, 1234, 4, metadata));
@@ -668,8 +667,8 @@ TEST(RecordLocationTest, TxUndoLogRetargetsSharedHandleInConstantTime) {
 
 TEST(RecordLocationTest, TxUndoPrefixRetargetDoesNotRequireAddressCache) {
   const auto metadata = RecordLocation::PackedMetadata::Encode(
-      kBlockHeaderBytes, kRecordAlignment, 0, true, false, false, false, false,
-      true, RecordKind::kValue, ValueType::kString);
+      kBlockHeaderBytes, kRecordAlignment, 0, false, false, false, false, true,
+      RecordKind::kValue, ValueType::kString);
   RecordIndex index;
   auto* first = index.InsertNew(ComputeDigest("key"), "key",
                                 RecordLocation(1, 2, 3, 1234, 4, metadata));
@@ -709,7 +708,7 @@ TEST(RecordLocationTest, IndexKeyMatchingPreservesTailAndCollisionSemantics) {
          {0, 1, 63, 64, 127, 128, 2048, 2049, 8191, 8192}) {
       const bool complete = length <= kInlineKeyMaxBytes;
       const auto packed = RecordLocation::PackedMetadata::Encode(
-          kBlockHeaderBytes, kRecordAlignment, 0, true, false, !complete, false,
+          kBlockHeaderBytes, kRecordAlignment, 0, false, !complete, false,
           false, false, RecordKind::kValue, ValueType::kString);
       RecordIndex index;
       const std::string key(length, '\0');
@@ -751,20 +750,20 @@ TEST(RecordLocationTest, VariableLogicalSizePreservesMetadataAndKeyTail) {
                                                     63, 64, 128, 2048};
   for (const auto size : sizes) {
     for (const auto inline_size : key_sizes) {
-      for (unsigned flags = 0; flags < 512; ++flags) {
-        const bool tombstone = (flags & 128) != 0;
+      for (unsigned flags = 0; flags < 256; ++flags) {
+        const bool tombstone = (flags & 64) != 0;
         const auto type = tombstone ? ValueType::kNone
                                     : static_cast<ValueType>(1 + flags % 6);
-        const std::uint64_t expiry = (flags & 64) ? UINT64_MAX : 0;
-        const bool indirect = flags & 32;
+        const std::uint64_t expiry = (flags & 32) ? UINT64_MAX : 0;
+        const bool indirect = flags & 16;
         const auto key_size =
             indirect ? kInlineKeyMaxBytes + 1 + inline_size : inline_size;
         const auto metadata = RecordLocation::PackedMetadata::Encode(
             kStorageBlockBytes - kRecordAlignment,
-            kStorageBlockBytes - kBlockHeaderBytes, owner, flags & 1, flags & 2,
-            indirect, flags & 4, flags & 8, flags & 16,
+            kStorageBlockBytes - kBlockHeaderBytes, owner, flags & 1, indirect,
+            flags & 2, flags & 4, flags & 8,
             tombstone ? RecordKind::kTombstone : RecordKind::kValue, type,
-            expiry != 0, flags & 256);
+            expiry != 0, flags & 128);
         const RecordLocation expected(RecordLocation::kBlockIdMask, UINT64_MAX,
                                       epoch, expiry, size, metadata);
         const std::string key(key_size, '\xa5');
@@ -782,7 +781,6 @@ TEST(RecordLocationTest, VariableLogicalSizePreservesMetadataAndKeyTail) {
         EXPECT_EQ(actual.total_disk_bytes(), expected.total_disk_bytes());
         EXPECT_EQ(actual.expire_at_ms_, expiry);
         EXPECT_EQ(actual.has_expiry(), expiry != 0);
-        EXPECT_EQ(actual.in_memory(), expected.in_memory());
         EXPECT_EQ(actual.external(), expected.external());
         EXPECT_EQ(actual.key_indirect(), expected.key_indirect());
         EXPECT_EQ(actual.shielding(), expected.shielding());
@@ -836,7 +834,7 @@ TEST(RecordLocationTest, VariableLogicalSizeGrowthAndShrinkPreserveKey) {
   const auto digest = ComputeDigest(key);
   const auto metadata = RecordLocation::PackedMetadata::Encode(
       kBlockHeaderBytes, kRecordAlignment, 0, false, false, false, false, false,
-      false, RecordKind::kValue, ValueType::kString);
+      RecordKind::kValue, ValueType::kString);
   for (const std::uint64_t expiry : {0ULL, 4102444800123ULL}) {
     RecordIndex index;
     auto* entry = index.InsertNew(digest, key,
@@ -880,8 +878,8 @@ TEST(RecordIndexTest, AdmissionUsesLengthVarintAndDigestPayload) {
     RecordIndex index(arena);
     const bool indirect = length > kInlineKeyMaxBytes;
     const auto metadata = RecordLocation::PackedMetadata::Encode(
-        kBlockHeaderBytes, kRecordAlignment, 0, false, false, indirect, false,
-        false, false, RecordKind::kValue, ValueType::kString);
+        kBlockHeaderBytes, kRecordAlignment, 0, false, indirect, false, false,
+        false, RecordKind::kValue, ValueType::kString);
     const RecordLocation location(1, 2, 3, 0, 1, metadata);
     const std::string seed(indirect ? length + 1 : length - 1, 'a');
     ASSERT_NE(index.InsertNew(ComputeDigest(seed), seed, location), nullptr);
@@ -905,7 +903,7 @@ TEST(RecordLocationTest, LogicalWidthAdmissionFailureLeavesOldEntryUsable) {
   const auto digest = ComputeDigest(key);
   const auto metadata = RecordLocation::PackedMetadata::Encode(
       kBlockHeaderBytes, kRecordAlignment, 0, false, false, false, false, false,
-      false, RecordKind::kValue, ValueType::kString);
+      RecordKind::kValue, ValueType::kString);
   auto* entry =
       index.InsertNew(digest, key, RecordLocation(1, 2, 3, 0, 255, metadata));
   ASSERT_NE(entry, nullptr);

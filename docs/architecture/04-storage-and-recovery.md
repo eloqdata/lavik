@@ -105,8 +105,9 @@ staging identity, flush state, and defrag state. Runtime owner and allocation
 epoch form immutable identity after publication. A shared atomic pin word
 protects physical lifetime and closes admission to connection-worker reads
 while maintenance owns the block. The owner is published atomically after
-epoch initialization. Other mutable block fields remain owner-local; remote
-workers submit accounting and maintenance work to that owner.
+epoch initialization. The owner also publishes the durable record boundary
+atomically so readers on other workers can check disk eligibility without
+accessing its staging slots. Accounting and maintenance run on the owner.
 
 Append-stream creation and rollover are single-flight within each stream. A
 writer may release owner-local store state while physical allocation waits,
@@ -736,9 +737,8 @@ Shutdown-checkpoint recovery knows each final population exactly and allocates
 its settled bucket table before installing entries, avoiding intermediate
 rehash tables without changing the steady-state load factor or representation.
 Optional per-key state such as expiration may change an entry's concrete
-representation. Those replacements are owner-serialized, and staged flush,
-coroutine, and transaction-undo state revalidates or retargets its saved entry
-identity before use rather than relying on an object's former lifetime.
+representation. The owner serializes replacements. Suspended readers revalidate
+saved identities, and transaction undo handles follow the replacement entry.
 
 Index growth is failure-atomic. Before appending a record whose publication
 needs a new or replacement entry, storage admits the required entry and table
@@ -993,9 +993,12 @@ or a physical-location race falls back to the original shared-lock path and
 rereads. Transaction-owned reads always use that locked path directly.
 
 Tombstones and expired values are invisible; an expired observation can enqueue
-a bounded active-expiration candidate. A staged location is copied or framed
-from its write buffer. A disk location is read on its physical block owner into
-an aligned lease. `LoadValue` and its single-location `LoadValueLocal` share an
+a bounded active-expiration candidate. A record is eligible for disk I/O when
+its entire byte range lies within the durable prefix of the same block
+allocation. The physical owner can serve any record still present in its
+write buffer, including flushed pages. It rechecks the buffered range and
+the durable boundary after waiting for a read buffer.
+`LoadValue` and its single-location `LoadValueLocal` share an
 awaitable embedded in the caller's task. Local inline reads, including staged
 copies, use that task directly. Buffer contention retains the pool's FIFO
 handoff and schedules an owner-local continuation under the caller's task class;
@@ -1072,6 +1075,13 @@ write the selected block-header slot as the commit marker
 fdatasync
 publish the snapshot as disk-backed and settle retired versions
 ```
+
+Flush completion advances one block boundary to the end of the synchronized
+snapshot. Records appended during I/O remain staged. Flushes retain only
+the retirements belonging to each snapshot and need no index entry addresses
+or per-key updates. Recovery initializes the boundary from the validated
+block header. Reusing a physical block clears it before publishing the new
+allocation.
 
 System-state commits reuse the extent child-before-root rule. A replacement
 catalog body and the complete manifest are written and synchronized first.

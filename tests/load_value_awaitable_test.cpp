@@ -65,6 +65,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     engine.block_state_lookup_.push_back(
         {blocks_.data(), 1, WorkerCount() + 1});
     block_.Reset(0, 7);
+    block_.PublishDurableBytes(kStorageBlockBytes);
     block_.allocated_ = true;
 
     RegisteredBufferPoolOptions options;
@@ -89,6 +90,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
       remote.files_.push_back(bycorf::FixedFile{});
       ASSERT_TRUE(remote.buffers_.Init(remote_worker_, options).ok());
       blocks_[1].Reset(1, 7);
+      blocks_[1].PublishDurableBytes(kStorageBlockBytes);
       blocks_[1].allocated_ = true;
       bycorf::SetThisWorker(0, &cross_core_, &worker_);
     }
@@ -105,7 +107,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     header_.payload_checksum_ = Crc32c(std::as_bytes(std::span(value_)));
     const auto metadata = RecordLocation::PackedMetadata::Encode(
         kBlockHeaderBytes + 8, header_.total_disk_bytes_, 0, false, false,
-        false, false, false, false, RecordKind::kValue, ValueType::kString);
+        false, false, false, RecordKind::kValue, ValueType::kString);
     location_ = RecordLocation(1, 9, 7, 0, value_.size(), metadata);
   }
 
@@ -251,8 +253,8 @@ class LoadValueAwaitableTestPeer : public testing::Test {
   }
   Task<Result> ReadExternalGrouped() {
     const auto metadata = RecordLocation::PackedMetadata::Encode(
-        location_.record_offset(), location_.total_disk_bytes(), 0, false, true,
-        false, false, false, false, RecordKind::kValue, ValueType::kString);
+        location_.record_offset(), location_.total_disk_bytes(), 0, true, false,
+        false, false, false, RecordKind::kValue, ValueType::kString);
     const RecordLocation location(1, 9, 7, 0, value_.size(), metadata);
     auto manifest = std::make_shared<const std::vector<ExtentRef>>(
         std::vector<ExtentRef>{ExtentReference()});
@@ -324,7 +326,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     read.Complete(worker_, bytes == -1 ? read.read_bytes_ : bytes, 0);
   }
   void Stage() {
-    location_.set_in_memory(true);
+    block_.durable_bytes_.store(kBlockHeaderBytes);
     block_.in_memory_ = true;
     if (block_.staging_slot_ == 0) {
       block_.staging_slot_ = Store().staging_slots_.size();
@@ -352,6 +354,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     for (std::size_t i = 0; i < bytes; ++i)
       value_[i] = static_cast<char>(i % 251);
     auto& store = Store();
+    block_.durable_bytes_.store(kBlockHeaderBytes);
     block_.in_memory_ = true;
     if (block_.staging_slot_ == 0) {
       block_.staging_slot_ = store.staging_slots_.size();
@@ -372,7 +375,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     location_ = RecordLocation(
         1, 9, 7, 0, bytes,
         RecordLocation::PackedMetadata::Encode(
-            kBlockHeaderBytes, 256, 0, true, false, false, false, false, false,
+            kBlockHeaderBytes, 256, 0, false, false, false, false, false,
             RecordKind::kValue, ValueType::kString, false, true));
     std::vector<RecoveredOrderedGroup> records;
     std::vector<GroupedRecordLocation> locations;
@@ -405,8 +408,8 @@ class LoadValueAwaitableTestPeer : public testing::Test {
       const RecordLocation physical(
           owner + 1, 9, 7, 0, segment.size(),
           RecordLocation::PackedMetadata::Encode(
-              offset, header.total_disk_bytes_, owner, true, false, false,
-              false, false, false, RecordKind::kValue, ValueType::kString));
+              offset, header.total_disk_bytes_, owner, false, false, false,
+              false, false, RecordKind::kValue, ValueType::kString));
       records.emplace_back(OrderedGroupEntry{.incarnation_ = 17,
                                              .id_ = page.id_,
                                              .previous_ = page.previous_,
@@ -439,6 +442,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
   void PrepareGroupedCollection(ValueType type, std::size_t count) {
     digest_ = ComputeDigest(key_);
     auto& store = Store();
+    block_.durable_bytes_.store(kBlockHeaderBytes);
     block_.in_memory_ = true;
     if (block_.staging_slot_ == 0) {
       block_.staging_slot_ = store.staging_slots_.size();
@@ -449,7 +453,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     location_ = RecordLocation(
         1, 9, 7, 0, count,
         RecordLocation::PackedMetadata::Encode(
-            kBlockHeaderBytes, 256, 0, true, false, false, false, false, false,
+            kBlockHeaderBytes, 256, 0, false, false, false, false, false,
             RecordKind::kValue, type, false, true));
     grouped_payloads_.clear();
     grouped_headers_.clear();
@@ -478,8 +482,8 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     grouped_locations_.emplace_back(
         owner + 1, 9, 7, 0, count,
         RecordLocation::PackedMetadata::Encode(
-            offset, header.total_disk_bytes_, owner, true, false, false, false,
-            false, false, RecordKind::kValue, location_.value_type()));
+            offset, header.total_disk_bytes_, owner, false, false, false, false,
+            false, RecordKind::kValue, location_.value_type()));
     grouped_payloads_.push_back(std::move(payload));
     grouped_headers_.push_back(header);
     ASSERT_NO_FATAL_FAILURE(StageGroupedPage(i));
@@ -886,8 +890,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
           2, old.mutation_sequence_, 7, 0, old.logical_size_,
           RecordLocation::PackedMetadata::Encode(
               old.record_offset(), old.total_disk_bytes(), 1, false, false,
-              false, false, false, false, RecordKind::kValue,
-              old.value_type()));
+              false, false, false, RecordKind::kValue, old.value_type()));
       const auto& header = grouped_headers_[i];
       auto moved = GroupedObject::RelocateGroup(
           grouped_, {header.group_prefix_, header.group_prefix_bits_}, old,
@@ -1027,7 +1030,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
         RecordLocation(1, 9, 7, 0, bytes,
                        RecordLocation::PackedMetadata::Encode(
                            location_.record_offset(), header_.total_disk_bytes_,
-                           0, false, false, false, false, false, false,
+                           0, false, false, false, false, false,
                            RecordKind::kValue, ValueType::kString));
   }
   void InstallRecord(bool corrupt = false, std::size_t truncated_bytes = 0) {
@@ -1051,6 +1054,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     ASSERT_NO_FATAL_FAILURE(InstallDiskImage(std::span(staging.data_, bytes)));
     // Keep the graph and its locations unchanged while evicting its staging
     // image. Every subsequent page must acquire a slot and complete real I/O.
+    block_.PublishDurableBytes(kStorageBlockBytes);
     block_.in_memory_ = false;
     WarmFlightMetadata();
   }
@@ -1500,8 +1504,7 @@ TEST_F(RecordChunkFallbackTest, RelocationRetryReleasesSoleSlot) {
     ASSERT_FALSE(task.done());
     location_.metadata_ = RecordLocation::PackedMetadata::Encode(
         location_.record_offset() + 512, location_.total_disk_bytes(), 0, false,
-        false, false, false, false, false, RecordKind::kValue,
-        ValueType::kString);
+        false, false, false, false, RecordKind::kValue, ValueType::kString);
     Stage();
     IndexLocation();
     held->Reset();
@@ -1750,6 +1753,31 @@ TEST_F(LoadValueAwaitableTestPeer, RecordWithoutCrcWorksOnDiskAndInStaging) {
   EXPECT_EQ(block_.pin_count(), 0);
 }
 
+TEST_F(LoadValueAwaitableTestPeer, FlushedRecordUsesAttachedBufferUntilRebind) {
+  ASSERT_NO_FATAL_FAILURE(Stage());
+  const auto end = location_.record_offset() + location_.total_disk_bytes();
+  block_.PublishDurableBytes(end);
+  {
+    auto read = ReadLocal();
+    ASSERT_TRUE(read.await_ready());
+    ExpectValue(read.await_resume());
+  }
+  // Rebinding the same block preserves the index location and disk prefix.
+  Store().staging_slots_[block_.staging_slot_].buffer_begin_ = end;
+  auto read = ReadLocal();
+  ASSERT_FALSE(read.await_ready());
+  ASSERT_NO_FATAL_FAILURE(Complete(read));
+  ExpectValue(read.await_resume());
+}
+
+TEST_F(LoadValueAwaitableTestPeer, UnflushedRecordCannotFallThroughToDisk) {
+  block_.durable_bytes_.store(kBlockHeaderBytes);
+  auto read = ReadLocal();
+  ASSERT_TRUE(read.await_ready());
+  EXPECT_TRUE(absl::IsInternal(read.await_resume().status()));
+  EXPECT_EQ(block_.pin_count(), 0);
+}
+
 TEST_F(LoadValueAwaitableTestPeer, CompletionTransfersLeaseAndReleasesPin) {
   std::optional<Result> result;
   {
@@ -1840,8 +1868,7 @@ TEST_F(LoadValueAwaitableTestPeer,
   // The new physical record has the same logical mutation and lives in staging.
   location_.metadata_ = RecordLocation::PackedMetadata::Encode(
       location_.record_offset() + 512, location_.total_disk_bytes(), 0, false,
-      false, false, false, false, false, RecordKind::kValue,
-      ValueType::kString);
+      false, false, false, false, RecordKind::kValue, ValueType::kString);
   Stage();
   IndexLocation();
   ASSERT_NO_FATAL_FAILURE(Drain(task));
@@ -2082,6 +2109,7 @@ TEST_F(GroupedStringParallelReadTest,
   EXPECT_EQ(Pool().available_read_buffers(), ReadBufferCount());
 
   ASSERT_NO_FATAL_FAILURE(StageGroupedPage(1));
+  block_.durable_bytes_.store(kBlockHeaderBytes);
   block_.in_memory_ = true;
   auto next = ReadGrouped();
   Start(next);
@@ -2829,8 +2857,8 @@ TEST_F(GroupedCollectionTwoOwnerReadTest,
       2, location_.mutation_sequence_, 7, 0, location_.logical_size_,
       RecordLocation::PackedMetadata::Encode(
           location_.record_offset(), location_.total_disk_bytes(), 1, false,
-          false, false, false, false, false, RecordKind::kValue,
-          ValueType::kStream, false, true));
+          false, false, false, false, RecordKind::kValue, ValueType::kStream,
+          false, true));
   version.root_ = location_;
   auto moved = GroupedObject::RelocateRoot(grouped_, version);
   ASSERT_TRUE(moved.ok()) << moved.status();
@@ -3208,8 +3236,7 @@ TEST_F(TwoOwnerReadFlightTest, BypassSurvivesRelocationToAnotherOwner) {
       location_.expire_at_ms_, location_.logical_size_,
       RecordLocation::PackedMetadata::Encode(
           location_.record_offset(), location_.total_disk_bytes(), 1, false,
-          false, false, false, false, false, RecordKind::kValue,
-          ValueType::kString));
+          false, false, false, false, RecordKind::kValue, ValueType::kString));
   IndexLocation();
   ASSERT_NO_FATAL_FAILURE(Drain(task));
   auto result = std::move(task).TakeResult();
@@ -3262,6 +3289,7 @@ TEST_F(LocalReadFlightTest, StagingAndDefaultConsumersBypassFlights) {
   EXPECT_FALSE(HasFlights());
   EXPECT_EQ(Store().read_flight_eligible_attempts_, 0);
   value->lease_.Reset();
+  block_.PublishDurableBytes(kStorageBlockBytes);
   block_.in_memory_ = false;
   ASSERT_NO_FATAL_FAILURE(InstallRecord());
   auto exclusive = Read();

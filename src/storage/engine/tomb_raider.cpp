@@ -1038,9 +1038,8 @@ Task<absl::Status> StorageEngine::Impl::TombReapLocal(WorkerStore& store,
     }
     const RecordLocation dropped = MaterializeIndexLocation(*entry);
     const ExtentManifest dropped_dependent_extents = ExtentManifest{};
-    // No watcher or replica cares: erasing a tombstone changes nothing a
-    // reader can observe. A staged physical record retains only address bits;
-    // flush completion rejects them after Erase removes the live bucket slot.
+    // Erasing a tombstone changes nothing a watcher or replica can observe.
+    // An outstanding block flush holds no reference to this entry.
     store.external_manifests_.erase(entry);
     const std::size_t logical_key_bytes = entry->logical_key_size();
     const bool erased = partition.indexes_[candidate.db_id_].Erase(entry);

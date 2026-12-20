@@ -359,9 +359,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
 
   if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
     // A validated checkpoint prefix wins ties against relocated copies.
-    // No recovered entry can refer to staging, so borrow the in-memory bit
-    // until its grouped window has merged. Replacement installs a disk location
-    // and clears the marker automatically.
+    // The marker stays private to recovery. Installing a newer location
+    // replaces the prefix and clears the marker automatically.
     for (auto& partition : store.partitions_) {
       for (std::uint8_t db_id = 0; db_id < options_.database_count_; ++db_id) {
         if (!partition.indexes_.Get(db_id)) continue;
@@ -375,8 +374,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
             indirect.push_back(&entry);
             return;
           }
-          assert(!entry.value_.in_memory());
-          entry.value_.set_in_memory(true);
+          assert(!entry.value_.checkpoint_winner());
+          entry.value_.set_checkpoint_winner(true);
         });
         for (auto* entry : indirect) {
           if (entry->value_.kind() == RecordKind::kValue) {
@@ -588,7 +587,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
           consumed.push_back(key);
           if (key.size() > kInlineKeyMaxBytes) return;
           auto* entry = snapshot.index->Find(digest, key);
-          if (!entry || !entry->value_.in_memory() || !entry->value_.grouped())
+          if (!entry || !entry->value_.checkpoint_winner() ||
+              !entry->value_.grouped())
             return;
           RecoveredGroupedRoot root =
               object->is_ordered()
@@ -629,7 +629,7 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
       }
     }
     for (auto& [entry, root] : store.recovery_.grouped_roots_)
-      entry->value_.set_in_memory(false);
+      entry->value_.set_checkpoint_winner(false);
     status = co_await RecoverGroupedObjects(
         store, expire_recovered ? std::optional(recovery_now_ms) : std::nullopt,
         detached_tombstones);
@@ -649,14 +649,14 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     recovery_decisions_ = RecoveryDecisions{};
     recovery_group_counts_.reset();
   }
-  // Every scanner has drained its root batches. Restore the disk-only
-  // invariant before any entry can be materialized for graph or expiry I/O.
+  // Every scanner has drained its root batches. Release the borrowed
+  // marker in all remaining inline entries before publishing the indexes.
   if (checkpoint_load_fell_back_.load(std::memory_order_acquire)) {
     for (auto& partition : store.partitions_) {
       for (std::uint8_t db = 0; db < options_.database_count_; ++db) {
         if (auto* index = partition.indexes_.Get(db)) {
           index->ForEach([](RecordIndex::Entry& entry) {
-            entry.value_.set_in_memory(false);
+            entry.value_.set_checkpoint_winner(false);
           });
         }
       }

@@ -336,8 +336,6 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       if (!decisions_only && !replay) {
         RecoveryBlock recovered{ActiveBlock{
             .block_id_ = block_id,
-            .writer_id_ = block.writer_id_,
-            .layout_worker_count_ = block.layout_worker_count_,
             .allocation_epoch_ = block.allocation_epoch_,
             .committed_bytes_ = block.committed_bytes_,
             .record_count_ = block.record_count_,
@@ -549,7 +547,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
               block_id, record.mutation_sequence_, record.allocation_epoch_, 0,
               record.logical_size_,
               RecordLocation::PackedMetadata::Encode(
-                  record_offset, record.total_disk_bytes_, block_owner, false,
+                  record_offset, record.total_disk_bytes_, block_owner,
                   record.external_, false, false, false, false,
                   RecordKind::kValue, ValueType::kString, false, false));
           const unsigned owner = (id[0] & 0x3fff) % worker_count_;
@@ -801,7 +799,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
                 record.expire_at_ms_,
                 static_cast<std::uint32_t>(record.logical_size_),
                 RecordLocation::PackedMetadata::Encode(
-                    record_offset, record.total_disk_bytes_, block_owner, false,
+                    record_offset, record.total_disk_bytes_, block_owner,
                     record.external_, record.key_indirect_, false, false,
                     record.txid_ != 0, record.kind_, record.value_type_,
                     record.expire_at_ms_ != 0, record.grouped_)),

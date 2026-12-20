@@ -332,7 +332,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     const RecordLocation source(
         1, 1, promotion_blocks_[0].allocation_epoch_, 0, 128,
         RecordLocation::PackedMetadata::Encode(
-            kBlockHeaderBytes, 128, 0, false, false, false, false, false, true,
+            kBlockHeaderBytes, 128, 0, false, false, false, false, true,
             RecordKind::kValue, ValueType::kString));
     return storage_.impl_->PinTxDependencyLocal(Store(0), source);
   }

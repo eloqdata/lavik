@@ -279,8 +279,8 @@ class WriteBufferTestPeer {
       record.location_ = RecordLocation(
           1, sequence, 1, 0, 1,
           RecordLocation::PackedMetadata::Encode(
-              kBlockHeaderBytes, 128, 0, false, false, true, false, false,
-              false, RecordKind::kValue, ValueType::kString));
+              kBlockHeaderBytes, 128, 0, false, true, false, false, false,
+              RecordKind::kValue, ValueType::kString));
     };
     append(unique, 1, 1);
     append(unique, 1, 2);
@@ -315,7 +315,7 @@ class WriteBufferTestPeer {
           1, i + 1, 1, 0, 1,
           RecordLocation::PackedMetadata::Encode(
               kBlockHeaderBytes + i * 128, 128, 0, false, false, false, false,
-              false, false, RecordKind::kValue, ValueType::kString));
+              false, RecordKind::kValue, ValueType::kString));
     }
     auto result = co_await impl.ApplyRecoveryBatches(store, &batches);
     if (!result.ok()) co_return result;
@@ -630,9 +630,11 @@ class WriteBufferTestPeer {
     if (!state->flush_in_progress_)
       co_return absl::DeadlineExceededError("flush snapshot did not start");
 
-    // The first snapshot owns the first version's retirement. This TTL
-    // transition invalidates both saved entry addresses and adds a second
-    // retirement to the same block, beyond that snapshot's durable boundary.
+    if (state->IsDurable(first) || state->IsDurable(second))
+      co_return absl::InternalError(
+          "in-flight flush published its prefix early");
+    // This TTL transition replaces the entry and adds a second retirement
+    // to the same block, beyond the first snapshot's durable boundary.
     wrote = co_await storage.Set(0, key, "third",
                                  {.expire_at_ms_ = UnixTimeMillis() + 60'000});
     if (!wrote.ok()) co_return wrote.status();
@@ -667,7 +669,8 @@ class WriteBufferTestPeer {
         second.total_disk_bytes() + third.total_disk_bytes())
       co_return absl::InternalError(
           "first snapshot settled the wrong retirement batch");
-    if (!index.Find(digest, key)->value_.in_memory())
+    if (!state->IsDurable(first) || !state->IsDurable(second) ||
+        state->IsDurable(third))
       co_return absl::InternalError(
           "first snapshot published an unflushed tail");
 
@@ -675,7 +678,7 @@ class WriteBufferTestPeer {
     status = co_await drain();
     if (!status.ok()) co_return status;
     if (state->live_bytes_ != third.total_disk_bytes() ||
-        index.Find(digest, key)->value_.in_memory())
+        !state->IsDurable(third))
       co_return absl::InternalError(
           "tail snapshot did not settle its replacement");
     co_return absl::OkStatus();
@@ -735,7 +738,7 @@ class WriteBufferTestPeer {
           co_return absl::InternalError(
               "slot pressure discarded an append tail");
         last[stream] = location;
-        // Keep the original staged bit, like an indirect-key handle or a
+        // Retain the original location, like an indirect-key handle or a
         // grouped record. Reused buffers were poisoned below, so this prefix
         // must come from disk even while the new tail remains in memory.
         for (const auto& saved : {first[stream], location}) {
@@ -1554,8 +1557,8 @@ class WriteBufferTestPeer {
       // record; merely changing a temporary RecordLocation epoch has no effect.
       replacement.metadata_ = RecordLocation::PackedMetadata::Encode(
           source.record_offset() + kRecordAlignment, source.total_disk_bytes(),
-          source.block_owner(), false, false, false, source.shielding(), false,
-          false, source.kind(), source.value_type());
+          source.block_owner(), false, false, source.shielding(), false, false,
+          source.kind(), source.value_type());
       auto changed = impl.ReplaceIndexLocation(store, index, entry, digest,
                                                replacement, nullptr);
       if (!changed.ok()) {

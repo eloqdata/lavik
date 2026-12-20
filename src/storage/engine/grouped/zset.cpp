@@ -1811,16 +1811,14 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
   // for another page lock, and both finish before acquiring the ordered X set.
   using Prefetch = std::optional<AdmittedScanPage<LoadedOrderedGroup>>;
   std::array<Prefetch, 2> prefetched;
-  // A retained directory entry can keep its in-memory bit after a flush.
   // Consult only this worker's active staging tail. This is a scheduling
   // hint: the loader still resolves and validates the location under a hold.
   const auto locally_staged = [&](std::uint64_t id) {
     const auto* entry = object->FindGroup({id, 0});
-    if (!entry || !entry->in_memory() || entry->external()) return false;
+    if (!entry || entry->external()) return false;
     const auto* block = FindBlockState(store, entry->block_id());
-    if (!block || !block->in_memory_ || block->freeing_) return false;
-    const auto* staging = StagingFor(store, *block);
-    return staging && entry->record_offset() >= staging->buffer_begin_;
+    return block && !block->freeing_ &&
+           HasBufferedRecord(store, *block, entry->record_offset());
   };
   const bool cross_page =
       *source_id && *destination_id && *source_id != *destination_id;

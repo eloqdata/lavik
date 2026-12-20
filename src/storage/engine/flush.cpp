@@ -377,18 +377,20 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       ++staging_state.header_sequence_;
       const std::uint8_t slot = HeaderSlot(staging_state.header_sequence_);
 
+      // Only this worker's own append streams can have a staging slot.
+      // Recovered blocks are sealed, even if their original layout differed.
       const BlockHeader header{
           .magic_ = kBlockMagic,
           .allocation_epoch_ = state->allocation_epoch_,
           .header_bytes_ = kBlockHeaderBytes,
           .block_bytes_ = kStorageBlockBytes,
-          .writer_id_ = state->writer_id_,
+          .writer_id_ = store->worker_->id(),
           .committed_bytes_ = padded,
           .record_count_ = staging_state.record_count_,
           .max_lsn_ = staging_state.max_lsn_,
           .header_sequence_ = staging_state.header_sequence_,
           .checksum_ = 0,
-          .layout_worker_count_ = state->layout_worker_count_,
+          .layout_worker_count_ = worker_count_,
           .kind_ = state->kind_,
       };
       EncodeBlockHeader(header, std::span<std::byte, kBlockHeaderSlotBytes>(
@@ -410,8 +412,8 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       });
       if (auto found = store->staged_records_.find(block_id);
           found != store->staged_records_.end()) {
-        // Detach identities and retirements together. Appends during this
-        // I/O belong to a later snapshot, even when they reuse this block.
+        // Retire only versions superseded by this snapshot. Appends during
+        // I/O belong to a later snapshot even when they reuse this block.
         pending->staged_records_ = std::move(found->second);
         store->staged_records_.erase(found);
       }
@@ -559,86 +561,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     // header both fdatasync'd above), so the versions they superseded are no
     // longer anyone's durable copy and can leave their blocks' accounting.
     auto& staged = pending->staged_records_;
-    // Retirement depends on this durable snapshot, not on whether its saved
-    // index entries survive overwrites or a population detach. All receipts
-    // here have crossed their publication boundary, so settle them separately
-    // from the index validation below.
     for (const auto& extents : staged.retired_extents_) {
       SpawnExtentReclaim(*store, extents);
     }
-    const auto& identities = staged.identities_;
-    const auto prefetch_index = [&](std::size_t position, bool bucket) {
-      if (position >= identities.size()) return;
-      const auto& future = identities[position];
-      if (future.entry_address_ == 0 ||
-          future.index_generation_ != store->index_generations_[future.db_id_])
-        return;
-      const auto& index =
-          PartitionFor(*store, future.partition_id_).indexes_[future.db_id_];
-      if (bucket)
-        index.PrefetchAddress(future.entry_hash_);
-      else
-        index.PrefetchAddressMetadata();
-    };
-    for (std::size_t position = 0; position < identities.size(); ++position) {
-      // Batch receipts expose independent random lookups. Warm fixed map
-      // metadata first, then its bucket while processing
-      // earlier receipts. All hints stay on the owning worker and retain no
-      // entry pointer; generation, live membership and physical-boundary
-      // checks still follow.
-      prefetch_index(position + 16, false);
-      prefetch_index(position + 8, true);
-      const RecordIdentity& identity = identities[position];
-      if (identity.entry_address_ == 0) {
-        continue;
-      }
-      // FLUSHDB detached the population this entry belongs to. The entry is
-      // either already freed or waiting to be, and nothing reaches it either
-      // way, so it must not be dereferenced.
-      if (identity.index_generation_ !=
-          store->index_generations_[identity.db_id_]) {
-        continue;
-      }
-      // A TTL transition can replace and free the concrete Entry while this
-      // physical record is staged. FindAddress compares integer addresses
-      // with bucket slots; only a still-live member may be inspected below.
-      // Address reuse is harmless because the physical boundary check then
-      // applies to the replacement entry's own location.
-      RecordIndex& index = PartitionFor(*store, identity.partition_id_)
-                               .indexes_[identity.db_id_];
-      auto index_write = index.CloseForValueUpdate(identity.entry_hash_);
-      if (!index_write.ready()) [[unlikely]] {
-        // Keep admission closed across the slow wait. Most flush updates
-        // have no registered reader and need no waiting coroutine.
-        index_write =
-            co_await AwaitIndexValueWrite(index, identity.entry_hash_);
-      }
-      // Detach can run while the reader drain yields. Recheck the population
-      // before resolving the saved integer address into this index.
-      if (identity.index_generation_ !=
-          store->index_generations_[identity.db_id_])
-        continue;
-      RecordIndex::Entry* current_entry = index.FindAddress(
-          identity.entry_address_, identity.entry_hash_, identity.entry_tag_);
-      if (current_entry == nullptr) {
-        continue;
-      }
-      auto& current = current_entry->value_;
-      // The entry may no longer hold the version this identity was staged
-      // for. Matching on block and epoch alone was enough when a block
-      // flushed once: an overwrite necessarily landed in a different block.
-      // With block reuse an overwrite racing this flush lands in the same
-      // block above the snapshot boundary, and marking it flushed would
-      // send readers to disk pages that are still zero. Offsets within one
-      // allocation only grow, so the boundary check identifies stale
-      // versions exactly.
-      if (current.block_id() == pending->block_id_ &&
-          current.record_offset() + current.total_disk_bytes() <=
-              pending->committed_bytes_) {
-        current.set_in_memory(false);
-      }
-    }
-
     if (!staged.retired_records_.empty() ||
         !staged.publication_retirements_.empty()) {
       // Counted before the spawn so the shutdown drain can never observe
@@ -655,6 +580,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       slot->durable_bytes_ = pending->committed_bytes_;
       if (pending->open_archive_marker_) slot->archive_marked_ = true;
     }
+    // Later appends may already be visible through the index. Publish only
+    // the fdatasynced prefix, before waking waiters or releasing the buffer.
+    state->PublishDurableBytes(pending->committed_bytes_);
     state->flush_in_progress_ = false;
     state->flush_queued_ = false;
 

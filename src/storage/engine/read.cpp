@@ -369,10 +369,14 @@ void StorageEngine::Impl::PrepareRemoteRead(RemoteReadAwaitable& result,
   // Cold representations and expiration retain the complete owner state
   // machine (including expiry scheduling and indirect-key collision checks).
   if (entry->value_.grouped() || entry->value_.external() ||
-      entry->value_.in_memory() || entry->value_.value_type() != result.type_ ||
-      IsExpiredNow(*entry))
+      entry->value_.value_type() != result.type_ || IsExpiredNow(*entry))
     return;
-  const RecordLocation location = MaterializeIndexLocation(*entry);
+  auto& block = BlockStateAt(entry->value_.block_id());
+  const RecordLocation location =
+      MaterializePublishedIndexLocation(*entry, block);
+  // Keep staged records on the owner. The index guard protects this
+  // allocation until a payload read acquires its own pin.
+  if (!block.IsDurable(location)) return;
   if (result.metadata_only_) {
     result.ready_.emplace(
         CompactReadValue{.lease_ = {},
@@ -397,7 +401,6 @@ void StorageEngine::Impl::PrepareRemoteRead(RemoteReadAwaitable& result,
                             static_cast<std::uint16_t>(local.worker_->id())))
       return;
   }
-  auto& block = BlockStateAt(location.block_id());
   if (!block.TryRemotePin()) return;
   result.pin_.engine_ = this;
   result.pin_.owns_ = true;
@@ -814,7 +817,7 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
 
     const RecordLocation location = MaterializeIndexLocation(*found);
     if (location.grouped() || location.external() ||
-        location.block_owner() != store.worker_->id() || location.in_memory()) {
+        location.block_owner() != store.worker_->id()) {
       fallbacks.push_back(i);
       continue;
     }
@@ -896,7 +899,7 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
       auto* state = FindBlockState(store, location.block_id());
       if (!state || !state->allocated_ || state->freeing_ ||
           state->allocation_epoch_ != location.allocation_epoch() ||
-          (location.in_memory() && state->in_memory_)) {
+          !state->IsDurable(location)) {
         fallbacks.push_back(candidate.result_index_);
         ++next;
         continue;
@@ -2135,18 +2138,14 @@ void StorageEngine::Impl::LoadValueAwaitable::PrepareLocal() {
       (record_headroom_ + location_.total_disk_bytes() + mask) & ~mask;
   // Bypass callers must not create or probe a registry, even if another read
   // already has a Flight for this record. Admission survives retries and hops.
-  // Probe before taking scarce DMA capacity. A borrowed staging pointer is
-  // used only synchronously; buffer waiting below resolves it again.
+  // Probe only for disk reads. Resolve staging again after any DMA wait.
   auto* candidate = coalesce_
                         ? engine_.FindBlockState(store_, location_.block_id())
                         : nullptr;
-  const auto* staged =
-      candidate && location_.in_memory() && candidate->in_memory_
-          ? engine_.StagingFor(store_, *candidate)
-          : nullptr;
   if (candidate && candidate->allocated_ && !candidate->freeing_ &&
       candidate->allocation_epoch_ == location_.allocation_epoch() &&
-      (!staged || location_.record_offset() < staged->buffer_begin_) &&
+      candidate->IsDurable(location_) &&
+      !HasBufferedRecord(store_, *candidate, location_.record_offset()) &&
       read_bytes_ <= store_.buffers_.read_capacity_bytes()) {
     flights_ = engine_.ReadFlights(store_);
     if (flights_) {
@@ -2205,12 +2204,7 @@ void StorageEngine::Impl::LoadValueAwaitable::PrepareLocal() {
     ready_.emplace(absl::AbortedError("stale index block epoch"));
     return;
   }
-  // Locations retained outside the primary index can keep their staged bit
-  // after a flush. A rebound write buffer contains only its new tail.
-  const auto* staging = location_.in_memory() && state->in_memory_
-                            ? engine_.StagingFor(store_, *state)
-                            : nullptr;
-  if (staging != nullptr && location_.record_offset() >= staging->buffer_begin_)
+  if (HasBufferedRecord(store_, *state, location_.record_offset()))
       [[unlikely]] {
     auto buffer = engine_.StagingBufferFor(store_, *state);
     if (!buffer.data_ ||
@@ -2229,6 +2223,10 @@ void StorageEngine::Impl::LoadValueAwaitable::PrepareLocal() {
       ready_.emplace(payload.status());
     else
       ready_.emplace(FinishRecord(data, *payload, true));
+    return;
+  }
+  if (!state->IsDurable(location_)) [[unlikely]] {
+    ready_.emplace(absl::InternalError("unflushed record outside staging"));
     return;
   }
   if (read_bytes_ > lease_.io_buffer().size_) {
