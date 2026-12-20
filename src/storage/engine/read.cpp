@@ -366,11 +366,27 @@ void StorageEngine::Impl::PrepareRemoteRead(RemoteReadAwaitable& result,
     result.ready_.emplace(absl::NotFoundError(""));
     return;
   }
-  // Cold representations and expiration retain the complete owner state
-  // machine (including expiry scheduling and indirect-key collision checks).
-  if (entry->value_.grouped() || entry->value_.external() ||
-      entry->value_.value_type() != result.type_ || IsExpiredNow(*entry))
+  if (entry->value_.value_type() != result.type_ || IsExpiredNow(*entry))
     return;
+  if (auto* pin = entry->value_.pin()) {
+    // Retain before dropping the stripe. Replies can now outlive a physical
+    // relocation, an unpin, or the whole index. Pending and failed grouped
+    // decisions still go through the owner's version and error checks.
+    if (pin->decision_ &&
+        pin->decision_->state_.load(std::memory_order_acquire) !=
+            GroupedCommitDecision::State::kDurable)
+      return;
+    result.pin_.engine_ = this;
+    result.ready_.emplace(CompactReadValue{
+        .lease_ = result.metadata_only_ ? ReadResultBuffer{}
+                                        : ReadResultBuffer::FromPin(pin),
+        .value_bytes_ =
+            result.metadata_only_ ? 0U : entry->value_.logical_size(),
+        .logical_size_ = entry->value_.logical_size(),
+        .expire_at_ms_ = ExpireAt(*entry)});
+    return;
+  }
+  if (entry->value_.grouped() || entry->value_.external()) return;
   auto& block = BlockStateAt(entry->value_.block_id());
   const RecordLocation location =
       MaterializePublishedIndexLocation(*entry, block);

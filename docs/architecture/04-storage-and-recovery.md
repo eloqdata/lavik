@@ -925,8 +925,12 @@ owns the key. They use the same published-index admission and pin the block
 for payload reads. Closed mutation intents and unsupported representations
 retain the ordinary locked owner path.
 
-A short index reader guard on the key owner protects a complete-key compact
-location snapshot. Payload reads pin the block and validate its allocation
+A short index reader guard on the key owner protects a complete-key snapshot.
+A resident String can transfer a reference to the connection worker under
+this guard, including for grouped roots with a successful decision. Pending
+or failed decisions go to the owner. Immutable replies retain the allocation
+through socket backpressure and disconnect without using read arena capacity.
+For disk reads the worker pins the block and validates its allocation
 identity before dropping the index guard. Only durable, non-grouped,
 non-external records of the expected type whose block owner is also their key
 owner qualify, and the connection worker must have device I/O access. Length

@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resident String bytes follow logical publications but never survive restart."""
 
+import socket
 import sys
 import tempfile
 import time
@@ -84,6 +85,30 @@ def exercise(client):
     assert counts[b"pinned_keys"] == counts[b"pinned_memory_bytes"] == b"0", counts
 
 
+def check_in_flight(client):
+    # A bulk header proves that GET has selected this version. A tiny receive
+    # window keeps the old payload live while another connection overwrites it.
+    key = b"slow"
+    original = b"old!" * (1024 * 1024)
+    check(client, [b"SET", key, original], b"OK")
+    check(client, [PIN, key], 1)
+    drain(client)
+    with socket.socket() as slow:
+        slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        slow.settimeout(30)
+        slow.connect(client.socket.getpeername())
+        with slow.makefile("rb") as stream:
+            slow.sendall(b"*2\r\n$3\r\nGET\r\n$4\r\nslow\r\n")
+            assert stream.readline() == b"$4194304\r\n"
+            check(client, [b"SETRANGE", key, b"0", b"new!"], len(original))
+            check(client, [b"GETRANGE", key, b"0", b"3"], b"new!")
+            check(client, [UNPIN, key], 1)
+            check(client, [b"DEL", key], 1)
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+            assert stream.read(len(original)) == original
+            assert stream.read(2) == b"\r\n"
+
+
 def main():
     support.BINARY = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="lavik-pin-") as directory:
@@ -96,6 +121,7 @@ def main():
             client = CollectionClient(admin.socket.getpeername()[1])
             try:
                 exercise(client)
+                check_in_flight(client)
                 check(client, [b"SET", key, value], b"OK")
                 check(client, [PIN, key], 1)
                 drain(admin)
