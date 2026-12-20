@@ -718,8 +718,17 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
     // Keep key intent but let unrelated writers proceed during disk I/O.
     // No borrowed entry or DMA lease survives into publication.
     const auto extents = ExtentsFor(store, found);
+    auto grouped =
+        location.grouped()
+            ? partition.grouped_objects_[db_id].CurrentForMutation(key)
+            : nullptr;
     unlock.Unlock();
-    {
+    if (grouped) {
+      auto loaded = co_await LoadGroupedStringValue(
+          store, partition, db_id, key, digest, std::move(grouped), false,
+          nullptr, pin.get());
+      if (!loaded.ok()) co_return loaded.status();
+    } else {
       auto loaded = co_await LoadValue(store, partition, db_id, key, digest,
                                        location, extents, nullptr);
       if (!loaded.ok()) co_return loaded.status();

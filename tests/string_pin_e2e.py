@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resident String bytes follow logical publications but never survive restart."""
 
+import os
 import socket
 import sys
 import tempfile
@@ -85,6 +86,68 @@ def exercise(client):
     assert counts[b"pinned_keys"] == counts[b"pinned_memory_bytes"] == b"0", counts
 
 
+def transactions(client):
+    key = b"tx"
+    check(client, [b"SET", key, b"9"], b"OK")
+    check(client, [b"WATCH", key], b"OK")
+    check(client, [PIN, key], 1)
+    assert client.batch([[b"MULTI"], [b"INCR", key], [b"GET", key], [b"EXEC"]])[-1] == [
+        10,
+        b"10",
+    ]
+    check(client, [b"SET", key, b"next", b"GET"], b"10")
+    check(client, [QUERY, key], 1)
+    check(client, [b"SELECT", b"1"], b"OK")
+    check(client, [QUERY, key], 0)
+    check(client, [b"SELECT", b"0"], b"OK")
+    check(client, [QUERY, key], 1)
+    error = client.batch([[b"MULTI"], [UNPIN, key], [b"EXEC"]])[-1]
+    assert isinstance(error[0], RedisError), error
+    check(client, [QUERY, key], 1)
+    check(client, [b"DEL", key], 1)
+
+
+def rollback(client):
+    key = b"original{undo}"
+    value = b"a" * 65536
+    check(client, [b"SET", key, value], b"OK")
+    check(client, [PIN, key], 1)
+    failed = [b"MSET", key, b"replacement", b"fail{undo}", b"x"]
+    assert isinstance(client.batch([failed])[0], RedisError)
+    check(client, [QUERY, key], 1)
+    check(client, [b"GET", key], value)
+    script = b"redis.pcall('MSET',KEYS[1],'replacement',KEYS[2],'x'); return 1"
+    check(client, [b"EVAL", script, b"2", key, b"fail{undo}"], 1)
+    check(client, [QUERY, key], 1)
+    check(client, [b"GET", key], value)
+    check(client, [UNPIN, key], 1)
+    check(client, [b"GET", key], value)
+
+
+def segments(client):
+    key = b"segments"
+    for size in (10, 8192, 8193, 65536):
+        value = b"x" * size
+        check(client, [b"SET", key, value], b"OK")
+        check(client, [PIN, key], 1)
+        check(client, [b"GETBIT", key, b"0"], 0)
+        check(client, [b"SETBIT", key, b"0", b"1"], 0)
+        check(client, [b"GETBIT", key, b"0"], 1)
+        value = b"\xf8" + value[1:]
+        check(client, [b"APPEND", key, b"tail"], size + 4)
+        value += b"tail"
+        check(client, [b"SETRANGE", key, b"8191", b"abc"], max(8194, len(value)))
+        value = value[:8191].ljust(8191, b"\0") + b"abc" + value[8194:]
+        check(client, [b"GETRANGE", key, b"8190", b"8195"], value[8190:8196])
+        check(client, [b"SETRANGE", key, b"99999", b"z"], 100000)
+        value = value.ljust(99999, b"\0") + b"z"
+        check(client, [b"GET", key], value)
+        check(client, [QUERY, key], 1)
+        check(client, [UNPIN, key], 1)
+        check(client, [b"GET", key], value)
+    check(client, [b"DEL", key], 1)
+
+
 def check_in_flight(client):
     # A bulk header proves that GET has selected this version. A tiny receive
     # window keeps the old payload live while another connection overwrites it.
@@ -111,6 +174,9 @@ def check_in_flight(client):
 
 def main():
     support.BINARY = str(Path(sys.argv[1]).resolve())
+    faults = "--faults" in sys.argv
+    if faults:
+        os.environ["LAVIK_FAIL_TX_WRITE"] = "fail{undo}"
     with tempfile.TemporaryDirectory(prefix="lavik-pin-") as directory:
         support.WORKDIR = Path(directory)
         with (support.WORKDIR / "data").open("wb") as file:
@@ -121,6 +187,10 @@ def main():
             client = CollectionClient(admin.socket.getpeername()[1])
             try:
                 exercise(client)
+                transactions(client)
+                if faults:
+                    rollback(client)
+                segments(client)
                 check_in_flight(client)
                 check(client, [b"SET", key, value], b"OK")
                 check(client, [PIN, key], 1)

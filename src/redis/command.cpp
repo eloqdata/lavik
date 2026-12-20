@@ -5165,6 +5165,7 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
         "\r\n\r\n";
   }
   if (wants("memory")) {
+    RefreshMemoryStats();
     RefreshMemoryDiagnostics();
     const MemoryStats memory = GetMemoryStats();
     const double fragmentation =

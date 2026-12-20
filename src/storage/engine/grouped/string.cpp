@@ -215,16 +215,29 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
   const auto first_id = std::min(start, old_size) / kStringGroupBytes + 1;
   const auto last_id =
       count == 0 ? first_id : (start + count - 1) / kStringGroupBytes + 1;
+  // The index can relocate during unlocked preparation. Hold bytes, never
+  // the entry, until the last borrowed slice has been consumed.
+  auto pin = exists && found->value_.pin() ? found->value_.pin()->Retain()
+                                           : PinnedString::Ref{};
   const auto scratch_bytes =
-      grouped ? (last_id - first_id + 2) * (kStringGroupBytes + 512) +
-                    (read_only ? count : 0)
-              : std::max(old_size, new_size) * 2 + 1024;
+      pin && read_only ? count
+      : grouped        ? (last_id - first_id + 2) * (kStringGroupBytes + 512) +
+                             (read_only ? count : 0)
+                       : std::max(old_size, new_size) * 2 + 1024;
   auto admission = TryReserveMemory(scratch_bytes);
   if (!admission) {
     RecordMemoryRejection();
     co_return MemoryLimitError("OOM String segment workspace");
   }
   const auto bit_mask = bit ? 0x80U >> (operation.start_ % 8) : 0;
+  if (pin && read_only) {
+    const auto bytes = pin->view().substr(start, count);
+    if (bit)
+      result.bit_ = (static_cast<unsigned char>(bytes.front()) & bit_mask) != 0;
+    else
+      result.value_.assign(bytes);
+    co_return result;
+  }
   auto apply = [&](std::string& bytes, std::uint64_t base) {
     if (bit) {
       const auto offset = start - base;
@@ -287,7 +300,9 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
     auto read_detail = MakeReadTrace(operation.diagnostics_);
     std::optional<LoadedValue> loaded;
     std::string_view before;
-    if (exists) {
+    if (pin) {
+      before = pin->view();
+    } else if (exists) {
       auto value = co_await LoadValue(store, partition, db_id, key, digest,
                                       location, extents, nullptr,
                                       /*coalesce=*/false, read_detail.get());
@@ -370,7 +385,9 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
         co_await bycorf::Yield(*store.worker_);
       const auto base = (id - 1) * kStringGroupBytes;
       std::string bytes;
-      if (id <= grouped->group_count()) {
+      if (pin && id <= grouped->group_count()) {
+        bytes.assign(pin->view().substr(base, kStringGroupBytes));
+      } else if (id <= grouped->group_count()) {
         auto loaded = co_await LoadOrderedGroupSnapshot(
             store, partition, db_id, key, digest, grouped, id, false, nullptr,
             SortedSetMemberValidation::kVerifyUnique, false,
@@ -413,6 +430,9 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
         if (!valid.ok()) co_return valid;
       }
       if (!plan.changed_) co_return result;
+      // The plan owns every changed page. Drop our read reference so
+      // publication can patch a sole-owner pin in place.
+      pin.reset();
       const auto status = co_await CommitGroupedOrderedMutationLocked(
           store, partition, db_id, key, digest, grouped, std::move(plan),
           location.expire_at_ms_, tx, replication, mutation_precondition,

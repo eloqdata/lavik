@@ -40,7 +40,13 @@ Stream RDB and native receiving also ingest logical records page by page. Both
 ordinary and Debug builds use the same read, mutation, recovery and maintenance
 adapters.
 
-Grouped Strings use fixed 8 KiB byte segments; Hash/Set use a persisted-seed
+Grouped Strings use fixed 8 KiB byte segments. When a String is resident,
+range and bit operations take source slices from its contiguous bytes.
+Publication applies complete changed pages to an exclusively owned allocation
+or prepares a separate version when readers or undo retain the old one.
+The directory and durable writes follow the same segment rules in both cases.
+
+Hash/Set use a persisted-seed
 prefix directory; List uses an ordered-page directory. Sorted Sets combine
 ordered `(score, member)` pages with a prefix directory mapping each member
 to its score. Both directories belong to one object and share its physical

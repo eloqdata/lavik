@@ -4731,12 +4731,14 @@ class StorageEngine::Impl {
   // Assemble checked String segments into the returned lease without
   // retaining decoded pages or a second whole-value image. Admitted readers
   // overlap up to 16 groups per physical owner and join before releasing
-  // output.
+  // output. A private, precharged destination lets PIN materialize directly
+  // into the resident allocation, avoiding another full-size output.
   Task<absl::StatusOr<LoadedValue>> LoadGroupedStringValue(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       GroupedObject::Handle object, bool pinned,
-      ReadLatencyTrace* trace = nullptr);
+      ReadLatencyTrace* trace = nullptr,
+      PinnedString* resident_output = nullptr);
   // Consumes an unstarted preflight encoder with the same snapshot lifetime
   // contract as WriteHashGroupRecordLocked, including across extent IO.
   Task<absl::StatusOr<GroupedRecordLocation>> WriteOrderedGroupRecordLocked(

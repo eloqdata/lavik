@@ -395,7 +395,8 @@ Task<absl::StatusOr<StorageEngine::Impl::LoadedValue>>
 StorageEngine::Impl::LoadGroupedStringValue(
     WorkerStore& store, WorkerStore::PartitionStore& partition,
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    GroupedObject::Handle object, bool pinned, ReadLatencyTrace* trace) {
+    GroupedObject::Handle object, bool pinned, ReadLatencyTrace* trace,
+    PinnedString* resident_output) {
   const auto& directory = object->ordered_directory();
   const auto& root = directory.root();
   if (root.item_count_ == 0 || root.item_count_ > kMaxStringBytes ||
@@ -453,7 +454,8 @@ StorageEngine::Impl::LoadGroupedStringValue(
   // concurrency instead of rejecting a read that can still run serially.
   // No decoded segment strings or second whole-value image coexist here.
   GroupedScratchBudget budget;
-  auto status = budget.AddBytes(AllocatorUsableSizeForRequest(output_bytes));
+  auto status = budget.AddBytes(
+      resident_output ? 0 : AllocatorUsableSizeForRequest(output_bytes));
   if (!status.ok()) co_return status;
   status = budget.AddBytes(page_scratch);
   if (!status.ok()) co_return status;
@@ -473,9 +475,17 @@ StorageEngine::Impl::LoadGroupedStringValue(
     if (!plan->ReserveWindow<std::size_t>(page_scratch)) plan.reset();
   }
 
-  auto buffer = store.buffers_.AllocateReadOutputBuffer(minimum_output);
-  if (!buffer.ok()) co_return buffer.status();
-  const auto output = buffer->io_buffer();
+  ReadBufferLease buffer;
+  bycorf::FixedBuffer output;
+  if (resident_output) {
+    output = {.data_ = reinterpret_cast<std::byte*>(resident_output->data()),
+              .size_ = resident_output->view().size()};
+  } else {
+    auto allocated = store.buffers_.AllocateReadOutputBuffer(minimum_output);
+    if (!allocated.ok()) co_return allocated.status();
+    buffer = std::move(*allocated);
+    output = buffer.io_buffer();
+  }
   if (output.size_ < size)
     co_return absl::ResourceExhaustedError("grouped output buffer too small");
   // Destroy children before their borrowed output, key, view and admission.
@@ -556,11 +566,14 @@ StorageEngine::Impl::LoadGroupedStringValue(
   }
   if (written != size)
     co_return absl::DataLossError("grouped String aggregate mismatch");
+  if (resident_output)
+    co_return LoadedValue{ReadResultBuffer::FromPin(resident_output), 0,
+                          written};
   const auto offset =
-      static_cast<std::size_t>(output.data_ - buffer->bytes().data());
+      static_cast<std::size_t>(output.data_ - buffer.bytes().data());
   if (trace) [[unlikely]]
     trace->decode_done_ns_ = trace->NowNanos();
-  co_return LoadedValue{std::move(*buffer), offset, written};
+  co_return LoadedValue{std::move(buffer), offset, written};
 }
 
 }  // namespace lavik::storage

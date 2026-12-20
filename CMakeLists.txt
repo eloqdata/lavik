@@ -2367,7 +2367,8 @@ endforeach()
     add_test(NAME lavik_string_pin_e2e
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/string_pin_e2e.py
-              $<TARGET_FILE:lavik>)
+              $<TARGET_FILE:lavik>
+              $<$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>:--faults>)
     set_tests_properties(lavik_string_pin_e2e PROPERTIES TIMEOUT 180)
     add_test(NAME lavik_read_flight_e2e
       COMMAND ${Python3_EXECUTABLE}
