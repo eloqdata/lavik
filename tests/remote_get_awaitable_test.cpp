@@ -660,6 +660,57 @@ TEST_F(RemoteGetTestPeer, UnsupportedRepresentationsAndWrongTypeFallBack) {
   }
 }
 
+TEST_F(RemoteGetTestPeer, PinnedStringBypassesDeviceAndSurvivesDetach) {
+  const auto keys = PinnedString::Keys();
+  const auto bytes = PinnedString::Bytes();
+  const auto digest = ComputeDigest(key_);
+  const auto metadata = RecordLocation::PackedMetadata::Encode(
+      kBlockHeaderBytes + 8, header_.total_disk_bytes_, OwnerId(), false, false,
+      false, false, false, RecordKind::kValue, ValueType::kString, false, true);
+  const RecordLocation location(1, 9, 7, 0, value_.size(), metadata);
+  auto decision = std::make_shared<GroupedCommitDecision>(1);
+  {
+    auto writer = index_.CloseAllReaders();
+    RecordIndex::Entry* retired = nullptr;
+    auto* entry =
+        index_.ReplaceValue(index_.Find(digest, key_),
+                            IndexUpdate(location, true), digest, &retired);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_NE(retired, nullptr);
+    index_.DestroyDetached(retired);
+    auto pin = PinnedString::Allocate(value_.size());
+    ASSERT_TRUE(pin);
+    std::memcpy(pin->data(), value_.data(), value_.size());
+    pin->decision_ = decision;
+    entry->value_.SetPin(std::move(pin));
+  }
+  EXPECT_EQ(PinnedString::Keys(), keys + 1);
+  for (auto state : {GroupedCommitDecision::State::kPending,
+                     GroupedCommitDecision::State::kFailed}) {
+    decision->state_.store(state);
+    auto rejected = Read();
+    ASSERT_TRUE(rejected.await_ready());
+    EXPECT_FALSE(rejected.await_resume());
+  }
+  decision->state_.store(GroupedCommitDecision::State::kDurable);
+  {
+    auto read = Read();
+    ASSERT_TRUE(read.await_ready());
+    EXPECT_EQ(block_.pin_count(), 0);
+    EXPECT_EQ(Pool().available_read_buffers(), 1);
+    auto result = read.await_resume();
+    ASSERT_TRUE(result && result->ok());
+    EXPECT_TRUE(result->value().lease_.shared());
+    EXPECT_FALSE(result->value().lease_.retains_read_arena());
+    auto detached = index_.Detach();
+    detached.Clear();
+    EXPECT_EQ(PinnedString::Keys(), keys);
+    EXPECT_GT(PinnedString::Bytes(), bytes);
+    EXPECT_EQ(result->value().view().encoded_, value_);
+  }
+  EXPECT_EQ(PinnedString::Bytes(), bytes);
+}
+
 TEST_F(RemoteGetTestPeer, StringReplyTransfersLeaseWithoutCopying) {
   std::optional<DiskValue> reply;
   {

@@ -11,7 +11,9 @@ import time
 from pathlib import Path
 
 import defrag_payload_e2e as support
+from redis_follower_smoke import process
 from remote_get_e2e import CollectionClient, RedisError, drain
+from replication_observability_e2e import info, wait
 
 PIN = b"LAVIK.PIN"
 UNPIN = b"LAVIK.UNPIN"
@@ -108,6 +110,15 @@ def transactions(client):
 
 
 def rollback(client):
+    key = b"encode-failure"
+    check(client, [b"SET", key, b"original"], b"OK")
+    check(client, [PIN, key], 1)
+    assert isinstance(client.batch([[b"SETRANGE", key, b"1", b"edit"]])[0], RedisError)
+    check(client, [QUERY, key], 1)
+    check(client, [b"GET", key], b"original")
+    check(client, [UNPIN, key], 1)
+    check(client, [b"GET", key], b"original")
+
     key = b"original{undo}"
     value = b"a" * 65536
     check(client, [b"SET", key, value], b"OK")
@@ -172,11 +183,42 @@ def check_in_flight(client):
             assert stream.read(2) == b"\r\n"
 
 
+def replication(binary, root):
+    with process(binary, root / "source", "source") as (source, port, _):
+        for key in ["key", "pinned"]:
+            assert source.call("SET", key, "x" * 60000) == "OK"
+        assert source.call("LAVIK.PIN", "pinned") == 1
+        with process(binary, root / "target", "target", workers=1) as (target, _, _):
+            assert target.call("READONLY") == "OK"
+            assert target.call("LAVIK.REPLICAOF", "127.0.0.1", port) == "OK"
+            wait(
+                "fullsync",
+                lambda: info(target).get("lavik_replication_last_full_result")
+                == "success",
+            )
+            assert target.call("GET", "pinned") == "x" * 60000
+            assert target.call("LAVIK.ISPINNED", "pinned") == 0
+            assert target.call("LAVIK.PIN", "key") == 1
+            assert source.call("LAVIK.ISPINNED", "key") == 0
+            assert source.call("SETRANGE", "key", 8191, "12345") == 60000
+            wait(
+                "replicated partial write",
+                lambda: target.call("GETRANGE", "key", 8191, 8195) == "12345",
+            )
+            assert target.call("LAVIK.ISPINNED", "key") == 1
+            assert source.call("SET", "key", "ok") == "OK"
+            wait("replicated overwrite", lambda: target.call("GET", "key") == "ok")
+            assert target.call("LAVIK.ISPINNED", "key") == 1
+            assert source.call("DEL", "key") == 1
+            wait("replicated delete", lambda: target.call("LAVIK.ISPINNED", "key") == 0)
+
+
 def main():
     support.BINARY = str(Path(sys.argv[1]).resolve())
     faults = "--faults" in sys.argv
     if faults:
         os.environ["LAVIK_FAIL_TX_WRITE"] = "fail{undo}"
+        os.environ["LAVIK_FAIL_INLINE_COMPACT_ENCODE_KEY"] = "encode-failure"
     with tempfile.TemporaryDirectory(prefix="lavik-pin-") as directory:
         support.WORKDIR = Path(directory)
         with (support.WORKDIR / "data").open("wb") as file:
@@ -197,11 +239,18 @@ def main():
                 drain(admin)
             finally:
                 client.close()
-        with support.server(2) as (admin, _):
+        # First restart uses record replay. Leave another pin live through
+        # a clean shutdown and verify the checkpoint path independently.
+        with support.server(2, checkpoint=True) as (admin, _):
+            check(admin, [QUERY, key], b"0")
+            check(admin, [b"GET", key], value)
+            check(admin, [PIN, key], b"1")
+        with support.server(2, checkpoint=True) as (admin, _):
             check(admin, [QUERY, key], b"0")
             check(admin, [b"GET", key], value)
             check(admin, [PIN, key], b"1")
             check(admin, [b"GET", key], value)
+        replication(support.BINARY, support.WORKDIR)
 
 
 if __name__ == "__main__":

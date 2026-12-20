@@ -80,7 +80,7 @@ class Client:
 
 
 @contextlib.contextmanager
-def server(workers, *, paused=False, flush_size_kb=None):
+def server(workers, *, paused=False, flush_size_kb=None, checkpoint=False):
     p, m = free_ports()
     args = [
         BINARY,
@@ -95,7 +95,7 @@ def server(workers, *, paused=False, flush_size_kb=None):
         "--max-memory=1G",
         # Corruption checks require CRCs on records written before each restart.
         "--record-crc",
-        "--no-shutdown-checkpoint",
+        "--shutdown-checkpoint" if checkpoint else "--no-shutdown-checkpoint",
         "--flush-max-ms=10",
         "--log-dir=" + str(WORKDIR / ("logs-" + str(workers))),
     ]
