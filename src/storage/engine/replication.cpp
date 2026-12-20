@@ -2028,7 +2028,9 @@ Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecordsLocked(
           .external_ = true,
           .key_indirect_ = key_indirect,
       };
-      written = co_await WriteRecordLocked(store, record_write, *extents);
+      written =
+          co_await WriteRecordLocked(store, record_write, *extents, nullptr,
+                                     nullptr, nullptr, nullptr, applied.value_);
       if (!written.ok()) {
         SpawnExtentReclaim(store, *extents);
       }

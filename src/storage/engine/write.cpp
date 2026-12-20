@@ -31,10 +31,13 @@ namespace lavik::storage {
 
 absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
     WorkerStore& store, RecordIndex& index, RecordIndex::Entry* entry,
-    const Digest& digest, const RecordLocation& location, TxUndoLog* tx_undo) {
+    const Digest& digest, const RecordLocation& location, TxUndoLog* tx_undo,
+    bool add_pin_slot) {
   RecordIndex::Entry* replaced = nullptr;
-  RecordIndex::Entry* current =
-      index.ReplaceValue(entry, location, digest, &replaced);
+  RecordIndex::Entry* current = index.ReplaceValue(
+      entry,
+      IndexUpdate(location, add_pin_slot || entry->value_.has_pin_slot()),
+      digest, &replaced);
   if (current == nullptr) {
     return absl::ResourceExhaustedError(
         "record index entry capacity exhausted");
@@ -65,6 +68,7 @@ absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
   move_pointer_key(store.recovery_.external_keys_);
   move_pointer_key(store.recovery_.grouped_roots_);
 
+  if (auto* pin = replaced->value_.pin()) current->value_.SetPin(pin->Retain());
   index.DestroyDetached(replaced);
   return current;
 }
@@ -1405,6 +1409,9 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       co_return restored.status();
     }
     current = *restored;
+    if (current->value_.has_pin_slot()) {
+      current->value_.SetPin(std::move(entry.previous_pin_));
+    }
     // An old physical winner may have been classified as obsolete by an
     // earlier Tx promotion scan. Its pages can belong to different physical
     // owners, so invalidate their runtime scan proofs before completing this
@@ -2363,7 +2370,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     };
     status = co_await WriteRecordLocked(
         store, record_write, *extents, std::move(commit_retirements), trace,
-        nullptr, tx ? &persistent_predecessor : nullptr);
+        nullptr, tx ? &persistent_predecessor : nullptr, value);
     if (!status.ok()) {
       store.worker_->Spawn(ReclaimExtents(&store, *extents));
     }
@@ -2888,7 +2895,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
     std::shared_ptr<const std::vector<ExtentRef>> extents,
     std::unique_ptr<std::vector<RetiredRecord>> commit_retirements,
     SetLatencyTrace* trace, DeferredCommitBatch* deferred_batch,
-    bool* persistent_predecessor) {
+    bool* persistent_predecessor, std::string_view external_payload) {
   auto private_trace =
       !trace && request.tx_ ? MakeSetTrace(request.tx_->diagnostics_) : nullptr;
   if (!trace) trace = private_trace.get();
@@ -3546,6 +3553,11 @@ acquire_active_stream:
   const bool has_index_extra = request.expire_at_ms_ != 0;
   const unsigned index_logical_bytes = RecordIndexPrefix::LogicalBytesFor(
       static_cast<std::uint32_t>(logical_size));
+  const auto index_tail_bytes =
+      index_logical_bytes +
+      (previous_entry && previous_entry->value_.has_pin_slot()
+           ? sizeof(PinnedString*)
+           : 0);
   const bool needs_index_allocation =
       index_ptr != nullptr &&
       (previous_entry == nullptr ||
@@ -3553,7 +3565,7 @@ acquire_active_stream:
        previous_entry->value_.logical_bytes() < index_logical_bytes);
   if (needs_index_allocation &&
       !index_ptr->CanAllocateEntry(request.key_, has_index_extra,
-                                   index_logical_bytes)) {
+                                   index_tail_bytes)) {
     // The handle's 21-bit page ID is a hard per-worker capacity boundary.
     // Check it after every suspension and before mutating the staging buffer,
     // so exhaustion is reported without leaving a durable record whose index
@@ -3577,7 +3589,7 @@ acquire_active_stream:
   if (needs_index_allocation) {
     const std::size_t allocation_bytes = index_ptr->RequiredAllocationBytes(
         request.digest_, request.key_, has_index_extra,
-        previous_entry == nullptr, index_logical_bytes);
+        previous_entry == nullptr, index_tail_bytes);
     if (allocation_bytes != 0) {
       index_memory_reservation = TryReserveMemory(allocation_bytes);
       if (!index_memory_reservation.has_value()) {
@@ -3742,6 +3754,46 @@ acquire_active_stream:
   // FinalizeRoot requires exclusive ownership of its unpublished builder.
   // These temporary const aliases were used only for fallible preparation.
   replacement_grouped.reset();
+  // The closed stripe excludes new readers. Prepare replacement residency
+  // before touching staging, then publish alongside the root without yielding.
+  // A physical relocation keeps the same logical bytes and decision.
+  auto* old_pin = previous_entry ? previous_entry->value_.pin() : nullptr;
+  PinnedString::Ref next_pin;
+  PinnedString::Ref undo_pin;
+  const bool update_pin = old_pin && !request.for_defrag_;
+  if (update_pin) {
+    if (request.tx_ && request.tx_->collect_undo_) undo_pin = old_pin->Retain();
+    if (request.value_type_ == ValueType::kString &&
+        !IsExpiredNow(*previous_entry)) {
+      if (request.external_ && external_payload.size() != logical_size)
+        co_return absl::InternalError("missing external String after-image");
+      next_pin = PinnedString::Allocate(logical_size);
+      if (!next_pin) {
+        RecordMemoryRejection();
+        co_return MemoryLimitError("OOM updating pinned string");
+      }
+      if (grouped_root) {
+        // TTL-only writes have no pages. Changed pages are complete after-
+        // images and include every byte of any newly allocated suffix.
+        auto before = old_pin->view().substr(0, logical_size);
+        std::memcpy(next_pin->data(), before.data(), before.size());
+        auto covered = before.size();
+        for (const auto& page : request.group_->string_pages_) {
+          const auto offset = (page.id_ - 1) * kStringGroupBytes;
+          const auto bytes = OrderedStringBytes(page);
+          if (!page.id_ || page.id_ > 1 + logical_size / kStringGroupBytes ||
+              offset > covered || bytes.size() > logical_size - offset)
+            co_return absl::DataLossError("invalid pinned String page");
+          std::memcpy(next_pin->data() + offset, bytes.data(), bytes.size());
+          covered = std::max(covered, offset + bytes.size());
+        }
+        if (covered != logical_size)
+          co_return absl::DataLossError("incomplete pinned String");
+        next_pin->decision_ =
+            request.tx_ ? request.tx_->grouped_decision_ : nullptr;
+      }
+    }
+  }
   // Assign the physical tie-breaker only after the final suspension/retry.
   // In particular, GC may publish the old value while a foreground replay
   // write waits for allocation. Reserving this LSN before that wait would let
@@ -3861,6 +3913,12 @@ acquire_active_stream:
       staging.data_ + record_offset + record_header_bytes;
   if (!request.value_.empty()) {
     std::memcpy(payload_output, request.value_.data(), request.value_.size());
+  }
+  if (next_pin && !grouped_root && logical_size) {
+    const void* source = request.external_
+                             ? static_cast<const void*>(external_payload.data())
+                             : payload_output;
+    std::memcpy(next_pin->data(), source, logical_size);
   }
   assert(request.relocation_ == nullptr ||
          !request.relocation_->verified_payload_checksum_.has_value() ||
@@ -4083,6 +4141,7 @@ acquire_active_stream:
         co_return replaced.status();
       }
       inserted_entry = *replaced;
+      if (update_pin) inserted_entry->value_.SetPin(std::move(next_pin));
     } else {
       inserted_entry =
           index_ptr->InsertNew(request.digest_, request.key_, location);
@@ -4188,6 +4247,7 @@ acquire_active_stream:
     undo.entries_.push_back(TxUndoEntry{
         .entry_handle_ = *entry_handle,
         .previous_ = previous,
+        .previous_pin_ = std::move(undo_pin),
         .previous_extents_ = previous_extents,
         .previous_grouped_ = previous_grouped,
         .previous_dependency_pinned_ = dependency_pinned,

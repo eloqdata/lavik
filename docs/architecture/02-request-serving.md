@@ -273,10 +273,19 @@ fall back to the owner, while EXEC/Lua and multi-key operations keep their
 transactional paths. The shared admission and physical lifetime contract is
 specified in [Storage reads and pins](04-storage-and-recovery.md#reads-and-pins).
 
+`LAVIK.PIN key` and `LAVIK.UNPIN key` change instance-local String residency.
+They return one for a change and zero for a missing key or unchanged state.
+PIN rejects other value types with WRONGTYPE. `LAVIK.ISPINNED key` returns
+one only for a live resident String. These owner-routed commands are excluded
+from scripts and transactions. They have no keyspace or replication effects.
+`INFO MEMORY` reports attached `pinned_keys` and `pinned_memory_bytes` for
+resident allocations, including versions still retained by replies or undo.
+Index storage remains accounted through the entry arena.
+
 MGET acquires all requested keys in one shared-lock transaction and preserves
 their argument positions in the assembled reply. Each participating shard
-passes its local keys to `StorageEngine::BatchGetLocked`. Ordinary-size compact
-on-disk values use bounded waves on the submitting worker, joining matching
+passes its local keys to `StorageEngine::BatchGetLocked`. Resident Strings copy directly into their result positions. Ordinary-size
+compact on-disk values use bounded waves on the submitting worker, joining matching
 physical reads before acquiring another arena range. The wave bounds logical
 entries as well as arena usage because shared followers need no new range.
 One completion barrier covers both producers and followers; each entry then

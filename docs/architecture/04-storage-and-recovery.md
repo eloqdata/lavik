@@ -889,6 +889,15 @@ without borrowing write slots or allocating fallback scan buffers.
 
 ### Reads and pins
 
+Explicit String residency is local to a running instance. The key owner
+loads and verifies the full logical value and revalidates its population and
+version before attaching one contiguous allocation to the index. It charges
+the allocation to the worker's normal memory budget until the last reference
+is released. Undo retains the previous version. String replacement and TTL
+changes preserve residency, while unpinning, deletion, expiry cleanup and
+type changes release it. Physical relocation preserves the attached bytes.
+Neither replication nor persistence carries the residency choice.
+
 Ordinary disk reads use only the startup read arena on both backends. A full
 record or extent uses an exact aligned range when one is immediately available;
 otherwise it streams through smaller chunks. Chunk acquisition reduces its
