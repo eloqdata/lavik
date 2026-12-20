@@ -34,6 +34,7 @@
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/worker.h"
 #include "lavik/fault_injection.h"
+#include "lavik/storage/detail/pinned_string.h"
 #include "lavik/storage/format.h"
 #include "spdlog/spdlog.h"
 
@@ -79,6 +80,15 @@ void ReadBufferLease::Reset() noexcept {
   release_token_ = 0;
 }
 
+ReadResultBuffer ReadResultBuffer::FromPin(PinnedString* pin) noexcept {
+  ReadResultBuffer result;
+  result.data_ =
+      reinterpret_cast<const std::byte*>(pin->Retain().release()->data());
+  result.size_ = pin->view().size();
+  result.return_ticket_ = kSharedBit;
+  return result;
+}
+
 ReadBufferLease ReadResultBuffer::TakeExclusive() noexcept {
   if (!pool_ || shared()) return {};
   // All arena and heap-output leases use the pool's immutable framing margins.
@@ -95,12 +105,21 @@ ReadBufferLease ReadResultBuffer::TakeExclusive() noexcept {
 
 std::optional<ReadResultBuffer> ReadResultBuffer::CloneOnOwner()
     const noexcept {
-  if (!pool_ || !shared()) return std::nullopt;
+  if (!valid() || !shared()) return std::nullopt;
+  if (!pool_) return FromPin(PinnedString::FromPayload(data_));
   return pool_->CloneSharedRead(*this);
 }
 
 void ReadResultBuffer::Reset() noexcept {
-  if (!pool_) return;
+  if (!pool_) {
+    // A nonempty handle without a pool owns one contiguous pin reference.
+    if (data_)
+      PinnedString::Release{}(
+          PinnedString::FromPayload(std::exchange(data_, nullptr)));
+    size_ = 0;
+    return_ticket_ = 0;
+    return;
+  }
   auto* pool = std::exchange(pool_, nullptr);
   // Arena tokens occupy the low 31 bits. Keep their original direct return
   // path, without constructing and destroying a temporary mutable lease.

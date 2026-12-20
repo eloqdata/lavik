@@ -678,7 +678,10 @@ own fixed-width values with their logical-size tail included. An update keeps
 its entry identity while its existing representation has room. Width growth
 or an expiry subtype change replaces the entry. The append path admits
 replacement memory and handle capacity before publishing the write;
-pointer-keyed side state follows the replacement.
+pointer-keyed side state follows the replacement. A primary entry can also
+reserve a pointer after the logical size for a resident String. Its presence
+bit is private to the index. Checkpoint fallback uses the inactive Tomb Raider
+round mark to break ties and clears it before serving.
 
 Runtime key digests use one operating-system-seeded SipHash key shared by all
 workers and do not affect Redis-slot routing. A cold recovery chooses a fresh

@@ -869,6 +869,39 @@ TEST(RecordLocationTest, VariableLogicalSizeGrowthAndShrinkPreserveKey) {
   }
 }
 
+TEST(RecordIndexTest,
+     OptionalPinSlotSurvivesMaskedWritesAndNeverEntersMetadata) {
+  const std::string key = "pinned";
+  const auto digest = ComputeDigest(key);
+  for (const auto expiry : {0ULL, 999ULL}) {
+    for (const auto size : {0U, 256U, 65536U, 16777216U}) {
+      RecordIndex index;
+      const auto metadata = RecordLocation::PackedMetadata::Encode(
+          kBlockHeaderBytes, kRecordAlignment, 0, false, false, false, false,
+          false, RecordKind::kValue, ValueType::kString, expiry != 0);
+      RecordLocation location(1, 2, 3, expiry, size, metadata);
+      auto* entry = index.InsertNew(digest, key, location);
+      ASSERT_NE(entry, nullptr);
+      EXPECT_FALSE(entry->value_.has_pin_slot());
+      RecordIndex::Entry* old = nullptr;
+      entry =
+          index.ReplaceValue(entry, IndexUpdate(location, true), digest, &old);
+      ASSERT_NE(entry, nullptr);
+      ASSERT_NE(old, nullptr);
+      index.DestroyDetached(old);
+      EXPECT_TRUE(entry->value_.has_pin_slot());
+      EXPECT_EQ(entry->value_.pin(), nullptr);
+      EXPECT_FALSE(entry->value_.MaterializeMetadata(0).key_indirect());
+      location.logical_size_ = 0;
+      entry->assign(location);
+      EXPECT_TRUE(entry->value_.has_pin_slot());
+      EXPECT_EQ(entry->value_.pin(), nullptr);
+      EXPECT_EQ(entry->key(), key);
+      EXPECT_EQ(index.Find(digest, key), entry);
+    }
+  }
+}
+
 TEST(RecordIndexTest, AdmissionUsesLengthVarintAndDigestPayload) {
   // A one-page arena cannot switch size classes while an entry is live.
   // With a one-byte value size and length, a 74-byte key fits exactly in
