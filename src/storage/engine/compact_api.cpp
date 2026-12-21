@@ -351,6 +351,14 @@ Task<absl::Status> StorageEngine::Impl::ExecuteCompactLocked(
   }
   std::optional<LoadedValue> loaded;
   std::optional<CompactValueView> view;
+  if (exists && found->value_.pin()) {
+    auto* pin = found->value_.pin();
+    loaded.emplace(LoadedValue{.lease_ = ReadResultBuffer::FromPin(pin),
+                               .value_bytes_ = pin->view().size()});
+    view = CompactValueView{.encoded_ = pin->view(),
+                            .logical_size_ = location.logical_size_,
+                            .expire_at_ms_ = location.expire_at_ms_};
+  }
   if (read_only || unlocked_compact_write || unlocked_create) {
     // Keep only copied physical identity and owned read buffers across IO.
     // The caller's key hold excludes logical writes, but not GC relocation.
@@ -367,7 +375,7 @@ Task<absl::Status> StorageEngine::Impl::ExecuteCompactLocked(
     auto paused = co_await PauseCompactWriteForTest(*store.worker_, key);
     if (!paused.ok()) co_return paused;
   });
-  if (exists) {
+  if (exists && !loaded) {
     auto value =
         co_await LoadValue(store, partition, db_id, key, digest, location,
                            extents, nullptr, read_only, read_trace.get());

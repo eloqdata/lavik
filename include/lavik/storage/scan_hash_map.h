@@ -2413,6 +2413,9 @@ class ScanHashMap {
 
   void DestroyEntry(Entry* entry, EntryHandle handle) noexcept {
     assert(entry != nullptr && handle != 0 && arena_ != nullptr);
+    if constexpr (requires { EntryPolicy::Destroy(entry->value_); }) {
+      EntryPolicy::Destroy(entry->value_);
+    }
     if (entry->has_extra()) {
       static_cast<ExtendedEntry*>(entry)->~ExtendedEntry();
     } else {

@@ -653,6 +653,7 @@ struct StagedRecordBatch {
 struct TxUndoEntry {
   std::uint32_t entry_handle_ = 0;
   std::optional<RecordLocation> previous_;
+  PinnedString::Ref previous_pin_{};
   ExtentManifest previous_extents_;
   GroupedObject::Handle previous_grouped_ = nullptr;
   bool previous_dependency_pinned_ = false;
@@ -2918,6 +2919,8 @@ class StorageEngine::Impl {
   Task<bool> KeyLive(std::uint8_t db_id, std::string_view key,
                      const Digest& digest);
 
+  Task<absl::StatusOr<bool>> StringPin(std::uint8_t db_id, std::string_view key,
+                                       PinAction action);
   Task<bool> Exists(std::uint8_t db_id, std::string_view key);
 
   // Caller holds the key lock (shared); see GetLocked.
@@ -4601,6 +4604,8 @@ class StorageEngine::Impl {
     // newly written ids happen to match a subset of the old directory.
     std::uint64_t root_incarnation_ = 0;
     PreparedGroupBatch* batch_ = nullptr;
+    // Complete String page after-images borrowed through root publication.
+    std::span<const OrderedGroupSnapshot> string_pages_{};
   };
 
   struct GroupMutationWrite {
@@ -4726,12 +4731,14 @@ class StorageEngine::Impl {
   // Assemble checked String segments into the returned lease without
   // retaining decoded pages or a second whole-value image. Admitted readers
   // overlap up to 16 groups per physical owner and join before releasing
-  // output.
+  // output. A private, precharged destination lets PIN materialize directly
+  // into the resident allocation, avoiding another full-size output.
   Task<absl::StatusOr<LoadedValue>> LoadGroupedStringValue(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       GroupedObject::Handle object, bool pinned,
-      ReadLatencyTrace* trace = nullptr);
+      ReadLatencyTrace* trace = nullptr,
+      PinnedString* resident_output = nullptr);
   // Consumes an unstarted preflight encoder with the same snapshot lifetime
   // contract as WriteHashGroupRecordLocked, including across extent IO.
   Task<absl::StatusOr<GroupedRecordLocation>> WriteOrderedGroupRecordLocked(
@@ -4798,7 +4805,8 @@ class StorageEngine::Impl {
       std::unique_ptr<std::vector<RetiredRecord>> commit_retirements = nullptr,
       SetLatencyTrace* trace = nullptr,
       DeferredCommitBatch* deferred_batch = nullptr,
-      bool* persistent_predecessor = nullptr);
+      bool* persistent_predecessor = nullptr,
+      std::string_view external_payload = {});
 
   Task<absl::StatusOr<LocalIndirectKeyHandle>> EnsureIndirectKey(
       WorkerStore& store, std::string_view key, const Digest& digest,
@@ -4827,7 +4835,7 @@ class StorageEngine::Impl {
   absl::StatusOr<RecordIndex::Entry*> ReplaceIndexLocation(
       WorkerStore& store, RecordIndex& index, RecordIndex::Entry* entry,
       const Digest& digest, const RecordLocation& location,
-      TxUndoLog* tx_undo = nullptr);
+      TxUndoLog* tx_undo = nullptr, bool add_pin_slot = false);
 
   void SealAppendStream(WorkerStore& store, std::optional<ActiveBlock>& active);
   void RequestBufferReturn(WorkerStore& store, BlockState& state,

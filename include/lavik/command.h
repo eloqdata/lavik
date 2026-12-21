@@ -387,6 +387,9 @@ enum class CommandKind {
   kLatency,
   kTombRaider,
   kDefrag,
+  kPin,
+  kUnpin,
+  kIsPinned,
   kUnknown,
   kCount,
 };

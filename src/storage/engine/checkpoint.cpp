@@ -332,7 +332,7 @@ absl::StatusOr<RecordLocation> LoadLocation(const CheckpointLocation& loc,
       loc.block, loc.sequence, loc.epoch, loc.expiry, loc.size,
       RecordLocation::PackedMetadata::Encode(
           loc.offset, loc.bytes, loc.owner, loc.flags & 1, loc.flags & 2,
-          loc.flags & 4, loc.flags & 8, false,
+          loc.flags & 4, /*unclaimed=*/false, false,
           tombstone ? RecordKind::kTombstone : RecordKind::kValue,
           static_cast<ValueType>(loc.type), loc.expiry != 0, loc.flags & 16));
 }
@@ -2572,7 +2572,7 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
             RecordLocation::PackedMetadata::Encode(
                 record_offset, total_disk_bytes, block_owner, external,
                 key_indirect, (flags & kShielding) != 0,
-                (flags & kUnclaimed) != 0, false, kind, value_type));
+                /*unclaimed=*/false, false, kind, value_type));
         auto& partition = PartitionFor(store, partition_id);
         if (!partition.indexes_.Get(db_id)) {
           return absl::InternalError(

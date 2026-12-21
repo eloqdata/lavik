@@ -85,6 +85,7 @@
 #include "lavik/resp.h"
 #include "lavik/session.h"
 #include "lavik/slowlog.h"
+#include "lavik/storage/detail/pinned_string.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/format.h"
 #include "lavik/tx/transaction.h"
@@ -4628,6 +4629,21 @@ Task<CommandReply> ExecuteStorageCommand(
       co_return reply;
     }
 
+    case CommandKind::kPin:
+    case CommandKind::kUnpin:
+    case CommandKind::kIsPinned: {
+      using Action = storage::StorageEngine::PinAction;
+      const auto action = request.kind_ == CommandKind::kPin ? Action::kPin
+                          : request.kind_ == CommandKind::kUnpin
+                              ? Action::kUnpin
+                              : Action::kQuery;
+      const auto result =
+          co_await g_storage->StringPin(request.db_id_, args[1], action);
+      reply.encoded_ = result.ok()
+                           ? IntegerReply(reply_builder, *result ? 1 : 0)
+                           : AppendStorageError(reply_builder, result.status());
+      co_return reply;
+    }
     case CommandKind::kType: {
       auto metadata = co_await g_storage->ReadKeyMetadata(
           request.db_id_, args[1], request.latency_trace_);
@@ -5149,6 +5165,7 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
         "\r\n\r\n";
   }
   if (wants("memory")) {
+    RefreshMemoryStats();
     RefreshMemoryDiagnostics();
     const MemoryStats memory = GetMemoryStats();
     const double fragmentation =
@@ -5157,6 +5174,10 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
             : static_cast<double>(memory.rss_bytes_) /
                   static_cast<double>(memory.committed_bytes_);
     info += "# Memory\r\n";
+    info +=
+        "pinned_keys:" + std::to_string(storage::PinnedString::Keys()) + "\r\n";
+    info += "pinned_memory_bytes:" +
+            std::to_string(storage::PinnedString::Bytes()) + "\r\n";
     info += "used_memory:" + std::to_string(memory.used_bytes_) + "\r\n";
     info +=
         "used_memory_human:" + HumanReadableMemory(memory.used_bytes_) + "\r\n";
@@ -5629,6 +5650,12 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
                                CommandErrorReasonForStatus(value.status()));
     }
 
+    case CommandKind::kPin:
+    case CommandKind::kUnpin:
+    case CommandKind::kIsPinned:
+      co_return EncodeCommandRejection(
+          "ERR pin commands are not allowed inside transactions",
+          CommandErrorReason::kPermission);
     case CommandKind::kType: {
       auto metadata = co_await g_storage->ReadKeyMetadataLocked(
           db_id, args[1], digest, request.latency_trace_);
@@ -13945,6 +13972,9 @@ Task<CommandReply> ExecuteCommandBody(
     case CommandKind::kPExpireTime:
     case CommandKind::kDump:
     case CommandKind::kRestore:
+    case CommandKind::kPin:
+    case CommandKind::kUnpin:
+    case CommandKind::kIsPinned:
     case CommandKind::kType: {
       const std::size_t key_arg = request.spec_ ? request.spec_->first_key_ : 1;
       if (key_arg != 0 && args.size() > key_arg) {

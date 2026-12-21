@@ -764,7 +764,8 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedOrderedMutationLocked(
       },
       .changed_groups_ = written_ids,
       .root_incarnation_ = plan.root_.incarnation_,
-      .batch_ = prepared_publication ? &prepared_batch : nullptr};
+      .batch_ = prepared_publication ? &prepared_batch : nullptr,
+      .string_pages_ = plan.writes_};
   GroupMutationWrite mutation{.sequence_ = sequence, .root_ = &root_write};
   LAVIK_FAULT_INJECT(if (prepared_publication &&
                          LAVIK_FAULT_MATCHES("LAVIK_GROUP_PREPARE_PAUSE_KEY",

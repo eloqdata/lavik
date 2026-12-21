@@ -2017,6 +2017,12 @@ class StorageEngine {
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
       OnlineLatencyTrace* diagnostics = nullptr);
+  enum class PinAction { kPin, kUnpin, kQuery };
+  // Owner-only, process-local String residency. Returns whether the request
+  // changed residency, or current residency for kQuery. Never replicated.
+  bycorf::Task<absl::StatusOr<bool>> StringPin(std::uint8_t db_id,
+                                               std::string_view key,
+                                               PinAction action);
   bycorf::Task<bool> Exists(std::uint8_t db_id, std::string_view key);
 
   // Pre-locked variants for the transaction layer. The caller must already

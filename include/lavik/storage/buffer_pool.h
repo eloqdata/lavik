@@ -42,6 +42,8 @@ struct RemoteWork;
 
 namespace lavik::storage {
 
+class PinnedString;
+
 inline constexpr std::size_t kMiB = 1024 * 1024;
 inline constexpr std::size_t kKiB = 1024;
 
@@ -165,6 +167,8 @@ static_assert(sizeof(ReadBufferLease) == 32);
 class ReadResultBuffer {
  public:
   ReadResultBuffer() = default;
+  // Retain an immutable pin for a response without consuming a DMA ticket.
+  static ReadResultBuffer FromPin(PinnedString* pin) noexcept;
   // Keep ownership-only moves visible across result wrappers. Empty
   // intermediates need neither a release call nor an out-of-line destructor.
   [[gnu::always_inline]] ReadResultBuffer(ReadBufferLease&& lease) noexcept
@@ -184,7 +188,7 @@ class ReadResultBuffer {
   [[gnu::always_inline]] ReadResultBuffer& operator=(
       ReadResultBuffer&& other) noexcept {
     if (this != &other) {
-      if (pool_) Reset();
+      if (data_) Reset();
       pool_ = std::exchange(other.pool_, nullptr);
       data_ = std::exchange(other.data_, nullptr);
       size_ = other.size_;
@@ -194,7 +198,7 @@ class ReadResultBuffer {
     return *this;
   }
   [[gnu::always_inline]] ~ReadResultBuffer() {
-    if (pool_) Reset();
+    if (data_) Reset();
   }
 
   bool valid() const noexcept { return data_ != nullptr; }
@@ -203,8 +207,9 @@ class ReadResultBuffer {
   // Heap assembly outputs do not; mutators must detach arena-backed views
   // before awaiting another operation that may need the same arena.
   bool retains_read_arena() const noexcept {
-    return valid() && (shared() || (return_ticket_ &
-                                    ReadBufferLease::kOutputTokenBit) == 0);
+    return pool_ && valid() &&
+           (shared() ||
+            (return_ticket_ & ReadBufferLease::kOutputTokenBit) == 0);
   }
   std::span<const std::byte> bytes() const noexcept { return {data_, size_}; }
   // Checked writable view for exclusive framing. Shared handles always return

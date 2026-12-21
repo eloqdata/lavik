@@ -30,6 +30,39 @@
 
 #include "../src/storage/engine/recovery/allocator.h"
 #include "../src/storage/engine/recovery/budget.h"
+#include "lavik/storage/buffer_pool.h"
+#include "lavik/storage/detail/pinned_string.h"
+
+TEST(MemoryTest, StringPinAdmissionAndForeignFinalRelease) {
+  using lavik::storage::PinnedString;
+  using lavik::storage::ReadResultBuffer;
+  ASSERT_TRUE(lavik::InitMemoryLimit(64ULL << 20, 1).ok());
+  lavik::BindMemoryAccountingShard(0);
+  lavik::RefreshMemoryStats();
+  const auto before = lavik::GetMemoryStats().used_bytes_;
+  const auto pinned = PinnedString::Bytes();
+  auto pin = PinnedString::Allocate(4096);
+  ASSERT_TRUE(pin);
+  EXPECT_GT(PinnedString::Bytes(), pinned + 4096);
+  EXPECT_FALSE(PinnedString::Allocate(64ULL << 20));
+  auto first = ReadResultBuffer::FromPin(pin.get());
+  auto second = first.CloneOnOwner();
+  ASSERT_TRUE(second);
+  EXPECT_FALSE(first.retains_read_arena());
+  EXPECT_TRUE(first.exclusive_bytes().empty());
+  pin.reset();
+  first.Reset();
+  lavik::RefreshMemoryStats();
+  EXPECT_EQ(lavik::GetMemoryStats().used_bytes_ - before,
+            PinnedString::Bytes() - pinned);
+  std::thread release(
+      [result = std::move(*second)]() mutable { result.Reset(); });
+  release.join();
+  lavik::RefreshMemoryStats();
+  EXPECT_EQ(PinnedString::Bytes(), pinned);
+  EXPECT_EQ(lavik::GetMemoryStats().used_bytes_, before);
+  lavik::BindMemoryAccountingShard(lavik::kMaxMemoryWorkers);
+}
 
 TEST(MemoryTest, RetainedAdmissionLeavesTenPercentOutsideRetainedState) {
   constexpr std::uint64_t kInitialLimit = 1024ULL * 1024 * 1024;

@@ -366,11 +366,27 @@ void StorageEngine::Impl::PrepareRemoteRead(RemoteReadAwaitable& result,
     result.ready_.emplace(absl::NotFoundError(""));
     return;
   }
-  // Cold representations and expiration retain the complete owner state
-  // machine (including expiry scheduling and indirect-key collision checks).
-  if (entry->value_.grouped() || entry->value_.external() ||
-      entry->value_.value_type() != result.type_ || IsExpiredNow(*entry))
+  if (entry->value_.value_type() != result.type_ || IsExpiredNow(*entry))
     return;
+  if (auto* pin = entry->value_.pin()) {
+    // Retain before dropping the stripe. Replies can now outlive a physical
+    // relocation, an unpin, or the whole index. Pending and failed grouped
+    // decisions still go through the owner's version and error checks.
+    if (pin->decision_ &&
+        pin->decision_->state_.load(std::memory_order_acquire) !=
+            GroupedCommitDecision::State::kDurable)
+      return;
+    result.pin_.engine_ = this;
+    result.ready_.emplace(CompactReadValue{
+        .lease_ = result.metadata_only_ ? ReadResultBuffer{}
+                                        : ReadResultBuffer::FromPin(pin),
+        .value_bytes_ =
+            result.metadata_only_ ? 0U : entry->value_.logical_size(),
+        .logical_size_ = entry->value_.logical_size(),
+        .expire_at_ms_ = ExpireAt(*entry)});
+    return;
+  }
+  if (entry->value_.grouped() || entry->value_.external()) return;
   auto& block = BlockStateAt(entry->value_.block_id());
   const RecordLocation location =
       MaterializePublishedIndexLocation(*entry, block);
@@ -650,6 +666,131 @@ StorageEngine::RemoteReadAwaitable::await_resume() {
                           !optimistic, optimistic);
 }
 
+Task<absl::StatusOr<bool>> StorageEngine::StringPin(std::uint8_t db_id,
+                                                    std::string_view key,
+                                                    PinAction action) {
+  return impl_->StringPin(db_id, key, action);
+}
+
+Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
+                                                          std::string_view key,
+                                                          PinAction action) {
+  if (db_id >= options_.database_count_)
+    co_return absl::InvalidArgumentError("invalid logical database");
+  const auto digest = ComputeDigest(key);
+  auto hold = co_await tx::CurrentTxShard().AcquireKey(
+      db_id, tx::FingerprintOf(digest),
+      action == PinAction::kQuery ? tx::LockMode::kShared
+                                  : tx::LockMode::kExclusive,
+      RedisSlot(key));
+  auto& store = CurrentStore();
+  auto& partition = PartitionForKey(store, key);
+  co_await store.store_state_mutex_.Lock();
+  UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
+  auto* index = partition.indexes_.Get(db_id);
+  if (!index) co_return false;
+  auto resolved = co_await FindVerifiedEntry(store, *index, digest, key);
+  if (!resolved.ok()) co_return resolved.status();
+  auto* found = *resolved;
+  if (!found || found->value_.kind() != RecordKind::kValue) co_return false;
+  if (IsExpiredNow(*found)) {
+    QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
+    co_return false;
+  }
+  const auto readable = ValidateGroupedRead(partition, db_id, key, found);
+  if (!readable.ok()) co_return readable;
+  if (action == PinAction::kQuery) co_return found->value_.pin() != nullptr;
+  if (action == PinAction::kPin &&
+      found->value_.value_type() != ValueType::kString)
+    co_return WrongTypeError();
+  if ((action == PinAction::kPin) == (found->value_.pin() != nullptr))
+    co_return false;
+
+  const auto snapshot = CaptureCompactWriteSnapshot(store, partition, db_id);
+  const auto location = MaterializeIndexLocation(*found);
+  PinnedString::Ref pin;
+  if (action == PinAction::kPin) {
+    pin = PinnedString::Allocate(location.logical_size_);
+    if (!pin) {
+      RecordMemoryRejection();
+      co_return MemoryLimitError("OOM pinned string exceeds maxmemory");
+    }
+    // Keep key intent but let unrelated writers proceed during disk I/O.
+    // No borrowed entry or DMA lease survives into publication.
+    const auto extents = ExtentsFor(store, found);
+    auto grouped =
+        location.grouped()
+            ? partition.grouped_objects_[db_id].CurrentForMutation(key)
+            : nullptr;
+    unlock.Unlock();
+    if (grouped) {
+      auto loaded = co_await LoadGroupedStringValue(
+          store, partition, db_id, key, digest, std::move(grouped), false,
+          nullptr, pin.get());
+      if (!loaded.ok()) co_return loaded.status();
+    } else {
+      auto loaded = co_await LoadValue(store, partition, db_id, key, digest,
+                                       location, extents, nullptr);
+      if (!loaded.ok()) co_return loaded.status();
+      const auto bytes = loaded->value();
+      if (bytes.size() != location.logical_size_)
+        co_return absl::DataLossError("pinned string length mismatch");
+      if (!bytes.empty()) std::memcpy(pin->data(), bytes.data(), bytes.size());
+    }
+    co_await store.store_state_mutex_.Lock();
+    unlock.Adopt();
+  }
+  if (partition.indexes_.Get(db_id) != index) co_return false;
+  auto guard = co_await AwaitIndexWrite(*index, digest);
+  resolved = co_await FindVerifiedEntry(store, *index, digest, key);
+  if (!resolved.ok()) co_return resolved.status();
+  found = *resolved;
+  // GC may have relocated the record. Only the same logical version in
+  // the same population can inherit the bytes we just loaded.
+  if (!found || store.index_generations_[db_id] != snapshot.index_generation_ ||
+      EffectiveRecordDbEpoch(partition, db_id) != snapshot.db_epoch_ ||
+      partition.replication_epoch_ != snapshot.replication_epoch_ ||
+      found->value_.mutation_sequence_ != location.mutation_sequence_ ||
+      found->value_.value_type() != ValueType::kString ||
+      IsExpiredNow(*found) ||
+      found->value_.logical_size() != location.logical_size_ ||
+      found->value_.grouped() != location.grouped())
+    co_return false;
+  if (!pin) {
+    if (!found->value_.pin()) co_return false;
+    found->value_.SetPin({});
+    co_return true;
+  }
+  if (found->value_.pin()) co_return false;
+  if (found->value_.grouped()) {
+    auto status = ValidateGroupedRead(partition, db_id, key, found);
+    if (!status.ok()) co_return status;
+    pin->decision_ = partition.grouped_objects_[db_id]
+                         .CurrentForMutation(key)
+                         ->version()
+                         .decision_;
+  }
+  if (!found->value_.has_pin_slot()) {
+    const auto current = MaterializeIndexLocation(*found);
+    const auto tail =
+        RecordIndexEntryPolicy::TailBytesFor(IndexUpdate(current, true));
+    if (!index->CanAllocateEntry(key, current.has_expiry(), tail))
+      co_return absl::ResourceExhaustedError("record index capacity exhausted");
+    auto reservation = TryReserveMemory(index->RequiredAllocationBytes(
+        digest, key, current.has_expiry(), false, tail));
+    if (!reservation) {
+      RecordMemoryRejection();
+      co_return MemoryLimitError("OOM pinned index entry exceeds maxmemory");
+    }
+    auto replaced = ReplaceIndexLocation(store, *index, found, digest, current,
+                                         nullptr, true);
+    if (!replaced.ok()) co_return replaced.status();
+    found = *replaced;
+  }
+  found->value_.SetPin(std::move(pin));
+  co_return true;
+}
+
 Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     ReadLatencyTrace* trace, std::optional<std::uint16_t> routed_partition_id) {
@@ -732,6 +873,9 @@ Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
     }
 
     lookup_scope.End();
+    if (auto* pin = found->value_.pin())
+      co_return DiskValue(ReadResultBuffer::FromPin(pin), 0,
+                          pin->view().size());
     auto loaded = co_await LoadValue(
         store, partition, db_id, key, digest, MaterializeIndexLocation(*found),
         ExtentsFor(store, found), nullptr, /*coalesce=*/true, trace);
@@ -799,6 +943,14 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
       continue;
     }
     if (found == nullptr || found->value_.kind() == RecordKind::kTombstone) {
+      continue;
+    }
+    if (auto* pin = found->value_.pin(); pin && !IsExpired(*found, now_ms)) {
+      auto status = ValidateGroupedRead(partition, db_id, request.key_, found);
+      if (!status.ok())
+        results[i] = status;
+      else
+        results[i] = std::optional<std::string>(std::in_place, pin->view());
       continue;
     }
     if (found->value_.grouped()) {

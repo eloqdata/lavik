@@ -25,6 +25,7 @@
 #include <type_traits>
 
 #include "lavik/memory.h"
+#include "lavik/storage/detail/pinned_string.h"
 #include "lavik/storage/detail/record_location.h"
 #include "lavik/storage/format.h"
 #include "lavik/storage/scan_hash_map.h"
@@ -62,10 +63,9 @@ class RecordIndexPrefix {
   static_assert((kStorageBlockBytes - kBlockHeaderBytes) / kRecordAlignment <=
                 kPhysicalMask);
   static constexpr unsigned kExternalShift = 20;
-  // key_indirect lives alongside the physical offset. Its position in the
-  // contiguous runtime flags is spare in the index during serving. Recovery
-  // borrows it until the checkpoint fallback merge finishes.
-  static constexpr unsigned kCheckpointWinnerShift = 21;
+  // key_indirect lives alongside the physical offset. Its former bit
+  // describes an optional pointer immediately after the logical size.
+  static constexpr unsigned kPinSlotShift = 21;
   static constexpr unsigned kShieldingShift = 22;
   static constexpr unsigned kUnclaimedShift = 23;
   static constexpr unsigned kTxTaggedShift = 24;
@@ -74,12 +74,11 @@ class RecordIndexPrefix {
   static constexpr unsigned kGroupedShift = 29;
   static constexpr unsigned kWidthShift = 30;
   // Copy the other flags with one mask and shift in either direction. A
-  // recovery marker never enters a location, even during in-place updates.
+  // pin slot never enters a location, even during in-place updates.
   static constexpr unsigned kStateShift =
       RecordLocation::PackedMetadata::kExternalShift - kExternalShift;
-  static constexpr std::uint32_t kStateMask = ((1U << kWidthShift) - 1) &
-                                              ~kPhysicalMask &
-                                              ~(1U << kCheckpointWinnerShift);
+  static constexpr std::uint32_t kStateMask =
+      ((1U << kWidthShift) - 1) & ~kPhysicalMask & ~(1U << kPinSlotShift);
 
   RecordIndexPrefix() noexcept = default;
   explicit RecordIndexPrefix(const RecordLocation& value) noexcept
@@ -107,8 +106,27 @@ class RecordIndexPrefix {
   std::uint32_t total_disk_bytes() const noexcept {
     return (metadata_ & kPhysicalMask) * kRecordAlignment;
   }
-  bool checkpoint_winner() const noexcept {
-    return Bit(kCheckpointWinnerShift);
+  // Tomb Raider starts after recovery has cleared all fallback markers.
+  // Its per-round scratch bit is always reset when loading checkpoints.
+  bool checkpoint_winner() const noexcept { return unclaimed(); }
+  bool has_pin_slot() const noexcept { return Bit(kPinSlotShift); }
+  PinnedString* pin() const noexcept {
+    if (!has_pin_slot()) return nullptr;
+    PinnedString* ptr;
+    std::memcpy(&ptr, logical_data() + logical_bytes(), sizeof(ptr));
+    return ptr;
+  }
+  // Requires exclusive stripe ownership. Keep an empty slot on unpin so
+  // releasing memory and undoing a deletion never need another allocation.
+  void SetPin(PinnedString::Ref next) noexcept {
+    auto* ptr = next.release();
+    PinnedString::Ref old(pin());
+    if (old.get() == ptr) return;
+    assert(has_pin_slot());
+    std::memcpy(const_cast<std::byte*>(logical_data()) + logical_bytes(), &ptr,
+                sizeof(ptr));
+    if (!old) PinnedString::keys_.fetch_add(1, std::memory_order_relaxed);
+    if (!ptr) PinnedString::keys_.fetch_sub(1, std::memory_order_relaxed);
   }
   bool external() const noexcept { return Bit(kExternalShift); }
   bool key_indirect() const noexcept { return (block_and_offset_ >> 63) != 0; }
@@ -130,8 +148,7 @@ class RecordIndexPrefix {
       std::uint16_t owner) const noexcept {
     using Runtime = RecordLocation::PackedMetadata;
     static_assert(Runtime::kOffsetBits == 20 && Runtime::kLengthBits == 20);
-    static_assert(Runtime::kKeyIndirectShift ==
-                  kCheckpointWinnerShift + kStateShift);
+    static_assert(Runtime::kKeyIndirectShift == kPinSlotShift + kStateShift);
     static_assert(Runtime::kGroupedShift == kGroupedShift + kStateShift);
     assert(owner < kMaxMemoryWorkers);
     return Runtime(
@@ -141,9 +158,7 @@ class RecordIndexPrefix {
         (std::uint64_t{metadata_ & kStateMask} << kStateShift) |
         (std::uint64_t{key_indirect()} << Runtime::kKeyIndirectShift));
   }
-  void set_checkpoint_winner(bool value) noexcept {
-    SetBit(kCheckpointWinnerShift, value);
-  }
+  void set_checkpoint_winner(bool value) noexcept { set_unclaimed(value); }
   void set_shielding(bool value) noexcept { SetBit(kShieldingShift, value); }
   void set_unclaimed(bool value) noexcept { SetBit(kUnclaimedShift, value); }
   void set_tx_tagged(bool value) noexcept { SetBit(kTxTaggedShift, value); }
@@ -159,7 +174,9 @@ class RecordIndexPrefix {
     std::memcpy(&word, logical_tail, sizeof(word));
     word = (word & ~mask) | value.logical_size_;
     std::memcpy(logical_tail, &word, sizeof(word));
+    const bool slot = has_pin_slot();
     *this = RecordIndexPrefix(value, logical_bytes());
+    SetBit(kPinSlotShift, slot);
   }
 
  private:
@@ -167,6 +184,14 @@ class RecordIndexPrefix {
   friend class ScanHashMap;
   friend struct RecordIndexEntryPolicy;
   friend class RecordIndexValue;
+  // Destruction returns the entire arena slot. Avoid writing to the tail
+  // of an entry that can no longer be observed.
+  void DestroyPin() noexcept {
+    if (auto* ptr = pin()) {
+      PinnedString::keys_.fetch_sub(1, std::memory_order_relaxed);
+      PinnedString::Release{}(ptr);
+    }
+  }
   RecordIndexPrefix(const RecordIndexPrefix&) = default;
   RecordIndexPrefix& operator=(const RecordIndexPrefix&) = default;
 
@@ -247,13 +272,22 @@ struct alignas(4) RecordIndexExpiry {
 };
 static_assert(sizeof(RecordIndexExpiry) == 8);
 
+// Borrowed only while constructing or updating a primary index entry.
+struct IndexUpdate {
+  IndexUpdate(const RecordLocation& value, bool slot = false) noexcept
+      : location_(value), pin_slot_(slot) {}
+  operator const RecordLocation&() const noexcept { return location_; }
+  const RecordLocation& location_;
+  bool pin_slot_;
+};
+
 struct RecordIndexEntryPolicy {
   using StoredValue = RecordIndexPrefix;
   using Extra = RecordIndexExpiry;
   // Match the record writer so a digest-only index entry can always resolve
   // its original bytes through the record's indirect key reference.
   static constexpr std::size_t kMaxInlineKeyBytes = kInlineKeyMaxBytes;
-  static constexpr std::size_t kMaxTailBytes = 4;
+  static constexpr std::size_t kMaxTailBytes = 4 + sizeof(PinnedString*);
 
   static bool HasExtraValue(const RecordLocation& value) noexcept {
     return value.expire_at_ms_ != 0;
@@ -261,25 +295,35 @@ struct RecordIndexEntryPolicy {
   static bool HasExtraStored(const StoredValue& value) noexcept {
     return value.has_expiry();
   }
-  static std::size_t TailBytesFor(const RecordLocation& value) noexcept {
-    return StoredValue::LogicalBytesFor(value.logical_size_);
+  static std::size_t TailBytesFor(const IndexUpdate& update) noexcept {
+    return StoredValue::LogicalBytesFor(update.location_.logical_size_) +
+           update.pin_slot_ * sizeof(PinnedString*);
   }
   static std::size_t TailBytes(const StoredValue& value) noexcept {
-    return value.logical_bytes();
+    return value.logical_bytes() + value.has_pin_slot() * sizeof(PinnedString*);
   }
   static bool CanAssign(const StoredValue& stored,
-                        const RecordLocation& value) noexcept {
-    return TailBytesFor(value) <= TailBytes(stored);
+                        const IndexUpdate& update) noexcept {
+    return (!update.pin_slot_ || stored.has_pin_slot()) &&
+           StoredValue::LogicalBytesFor(update.location_.logical_size_) <=
+               stored.logical_bytes();
   }
   // Must precede writing the key tail. A four-byte load at offset 20 or 28
   // stays within the arena's minimum 32-byte, eight-byte-rounded allocation.
   // Initialize all four bytes, including any bytes later used by key metadata,
   // so subsequent masked loads never read uninitialized padding.
-  static void InitializeTail(StoredValue*, const RecordLocation& value,
+  static void InitializeTail(StoredValue* stored, const IndexUpdate& update,
                              std::byte* tail) noexcept {
     static_assert(std::endian::native == std::endian::little);
+    const auto& value = update.location_;
     std::memcpy(tail, &value.logical_size_, sizeof(value.logical_size_));
+    if (update.pin_slot_) {
+      stored->SetBit(StoredValue::kPinSlotShift, true);
+      PinnedString* ptr = nullptr;
+      std::memcpy(tail + stored->logical_bytes(), &ptr, sizeof(ptr));
+    }
   }
+  static void Destroy(StoredValue& stored) noexcept { stored.DestroyPin(); }
   static StoredValue Store(const RecordLocation& value) noexcept {
     return StoredValue(value);
   }
@@ -308,7 +352,7 @@ struct RecordIndexEntryPolicy {
 // table at least this large makes hash & 31 a stable stripe across resizing;
 // auxiliary and grouped-object maps retain their owner-only layout.
 using RecordIndex =
-    ScanHashMap<RecordLocation, std::numeric_limits<std::uint32_t>::digits,
+    ScanHashMap<IndexUpdate, std::numeric_limits<std::uint32_t>::digits,
                 RecordIndexEntryPolicy, 32>;
 
 static_assert(static_cast<std::uint8_t>(ValueType::kStream) < (1U << 3));
