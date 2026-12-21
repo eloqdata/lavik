@@ -679,8 +679,9 @@ its entry identity while its existing representation has room. Width growth
 or an expiry subtype change replaces the entry. The append path admits
 replacement memory and handle capacity before publishing the write;
 pointer-keyed side state follows the replacement. A primary entry can also
-reserve a pointer after the logical size for a resident String. Its presence
-bit is private to the index. Checkpoint fallback uses the inactive Tomb Raider
+reserve a slot after the logical size for a resident String. The slot holds
+inline bytes or a reference to a separate allocation. Its presence bit is
+private to the index. Checkpoint fallback uses the inactive Tomb Raider
 round mark to break ties and clears it before serving.
 
 Runtime key digests use one operating-system-seeded SipHash key shared by all
@@ -891,11 +892,13 @@ without borrowing write slots or allocating fallback scan buffers.
 
 Explicit String residency is local to a running instance. The key owner
 loads and verifies the full logical value and revalidates its population and
-version before attaching one contiguous allocation to the index. It charges
-the allocation to the worker's normal memory budget until the last reference
-is released. Undo retains the previous version. String replacement and TTL
-changes preserve residency, while unpinning, deletion, expiry cleanup and
-type changes release it. Physical relocation preserves the attached bytes.
+version before publishing it in the index. Small ungrouped Strings can reside
+entirely in the entry arena. Other Strings use one contiguous allocation
+charged to the worker's normal memory budget until the last reference is
+released. Undo copies inline bytes or retains the previous allocation.
+String replacement and TTL changes preserve residency, while unpinning,
+deletion, expiry cleanup and type changes release it. Physical relocation
+preserves the attached bytes.
 Neither replication nor persistence carries the residency choice.
 
 Ordinary disk reads use only the startup read arena on both backends. A full
@@ -926,10 +929,12 @@ for payload reads. Closed mutation intents and unsupported representations
 retain the ordinary locked owner path.
 
 A short index reader guard on the key owner protects a complete-key snapshot.
-A resident String can transfer a reference to the connection worker under
-this guard, including for grouped roots with a successful decision. Pending
-or failed decisions go to the owner. Immutable replies retain the allocation
-through socket backpressure and disconnect without using read arena capacity.
+Under this guard the connection worker copies inline String bytes into the
+reply or retains the resident allocation. Grouped roots require a successful
+decision. Pending or failed decisions go to the owner. Both reply forms
+survive index replacement and socket backpressure without using read arena
+capacity.
+
 For disk reads the worker pins the block and validates its allocation
 identity before dropping the index guard. Only durable, non-grouped,
 non-external records of the expected type whose block owner is also their key

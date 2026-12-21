@@ -278,9 +278,10 @@ They return one for a change and zero for a missing key or unchanged state.
 PIN rejects other value types with WRONGTYPE. `LAVIK.ISPINNED key` returns
 one only for a live resident String. These owner-routed commands are excluded
 from scripts and transactions. They have no keyspace or replication effects.
-`INFO MEMORY` reports attached `pinned_keys` and `pinned_memory_bytes` for
-resident allocations, including versions still retained by replies or undo.
-Index storage remains accounted through the entry arena.
+In `INFO MEMORY`, `pinned_keys` counts all attached pins. Inline values
+are accounted through the index entry arena. `pinned_memory_bytes` counts
+separate resident allocations, including versions still retained by replies
+or undo.
 
 MGET acquires all requested keys in one shared-lock transaction and preserves
 their argument positions in the assembled reply. Each participating shard

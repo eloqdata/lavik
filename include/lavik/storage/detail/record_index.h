@@ -64,7 +64,7 @@ class RecordIndexPrefix {
                 kPhysicalMask);
   static constexpr unsigned kExternalShift = 20;
   // key_indirect lives alongside the physical offset. Its former bit
-  // describes an optional pointer immediately after the logical size.
+  // describes an optional Pin slot immediately after the logical size.
   static constexpr unsigned kPinSlotShift = 21;
   static constexpr unsigned kShieldingShift = 22;
   static constexpr unsigned kUnclaimedShift = 23;
@@ -110,23 +110,25 @@ class RecordIndexPrefix {
   // Its per-round scratch bit is always reset when loading checkpoints.
   bool checkpoint_winner() const noexcept { return unclaimed(); }
   bool has_pin_slot() const noexcept { return Bit(kPinSlotShift); }
-  PinnedString* pin() const noexcept {
-    if (!has_pin_slot()) return nullptr;
-    PinnedString* ptr;
-    std::memcpy(&ptr, logical_data() + logical_bytes(), sizeof(ptr));
-    return ptr;
+  PinSlot pin() const noexcept {
+    PinSlot slot;
+    if (has_pin_slot())
+      std::memcpy(&slot, logical_data() + logical_bytes(), sizeof(slot));
+    return slot;
   }
   // Requires exclusive stripe ownership. Keep an empty slot on unpin so
   // releasing memory and undoing a deletion never need another allocation.
   void SetPin(PinnedString::Ref next) noexcept {
-    auto* ptr = next.release();
-    PinnedString::Ref old(pin());
-    if (old.get() == ptr) return;
     assert(has_pin_slot());
-    std::memcpy(const_cast<std::byte*>(logical_data()) + logical_bytes(), &ptr,
-                sizeof(ptr));
-    if (!old) PinnedString::keys_.fetch_add(1, std::memory_order_relaxed);
-    if (!ptr) PinnedString::keys_.fetch_sub(1, std::memory_order_relaxed);
+    PinnedString::Ref old(pin());
+    const auto slot = next.release();
+    std::memcpy(const_cast<std::byte*>(logical_data()) + logical_bytes(), &slot,
+                sizeof(slot));
+    if (bool(old) == bool(slot)) return;
+    if (slot)
+      PinnedString::keys_.fetch_add(1, std::memory_order_relaxed);
+    else
+      PinnedString::keys_.fetch_sub(1, std::memory_order_relaxed);
   }
   bool external() const noexcept { return Bit(kExternalShift); }
   bool key_indirect() const noexcept { return (block_and_offset_ >> 63) != 0; }
@@ -187,9 +189,8 @@ class RecordIndexPrefix {
   // Destruction returns the entire arena slot. Avoid writing to the tail
   // of an entry that can no longer be observed.
   void DestroyPin() noexcept {
-    if (auto* ptr = pin()) {
+    if (PinnedString::Ref old{pin()}) {
       PinnedString::keys_.fetch_sub(1, std::memory_order_relaxed);
-      PinnedString::Release{}(ptr);
     }
   }
   RecordIndexPrefix(const RecordIndexPrefix&) = default;
@@ -287,7 +288,7 @@ struct RecordIndexEntryPolicy {
   // Match the record writer so a digest-only index entry can always resolve
   // its original bytes through the record's indirect key reference.
   static constexpr std::size_t kMaxInlineKeyBytes = kInlineKeyMaxBytes;
-  static constexpr std::size_t kMaxTailBytes = 4 + sizeof(PinnedString*);
+  static constexpr std::size_t kMaxTailBytes = 4 + sizeof(PinSlot);
 
   static bool HasExtraValue(const RecordLocation& value) noexcept {
     return value.expire_at_ms_ != 0;
@@ -297,10 +298,10 @@ struct RecordIndexEntryPolicy {
   }
   static std::size_t TailBytesFor(const IndexUpdate& update) noexcept {
     return StoredValue::LogicalBytesFor(update.location_.logical_size_) +
-           update.pin_slot_ * sizeof(PinnedString*);
+           update.pin_slot_ * sizeof(PinSlot);
   }
   static std::size_t TailBytes(const StoredValue& value) noexcept {
-    return value.logical_bytes() + value.has_pin_slot() * sizeof(PinnedString*);
+    return value.logical_bytes() + value.has_pin_slot() * sizeof(PinSlot);
   }
   static bool CanAssign(const StoredValue& stored,
                         const IndexUpdate& update) noexcept {
@@ -319,8 +320,8 @@ struct RecordIndexEntryPolicy {
     std::memcpy(tail, &value.logical_size_, sizeof(value.logical_size_));
     if (update.pin_slot_) {
       stored->SetBit(StoredValue::kPinSlotShift, true);
-      PinnedString* ptr = nullptr;
-      std::memcpy(tail + stored->logical_bytes(), &ptr, sizeof(ptr));
+      const PinSlot empty{};
+      std::memcpy(tail + stored->logical_bytes(), &empty, sizeof(empty));
     }
   }
   static void Destroy(StoredValue& stored) noexcept { stored.DestroyPin(); }

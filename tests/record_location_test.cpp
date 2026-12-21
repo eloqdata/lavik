@@ -890,12 +890,26 @@ TEST(RecordIndexTest,
       ASSERT_NE(old, nullptr);
       index.DestroyDetached(old);
       EXPECT_TRUE(entry->value_.has_pin_slot());
-      EXPECT_EQ(entry->value_.pin(), nullptr);
+      EXPECT_FALSE(entry->value_.pin());
       EXPECT_FALSE(entry->value_.MaterializeMetadata(0).key_indirect());
       location.logical_size_ = 0;
       entry->assign(location);
       EXPECT_TRUE(entry->value_.has_pin_slot());
-      EXPECT_EQ(entry->value_.pin(), nullptr);
+      EXPECT_FALSE(entry->value_.pin());
+
+      // Narrow logical sizes use a masked word store that overlaps the
+      // start of the slot. Even its first payload bytes must survive.
+      location.logical_size_ = PinSlot::kInlineMax;
+      entry->assign(location);
+      auto pin = PinnedString::Allocate(location.logical_size_);
+      const std::string value(PinSlot::kInlineMax, '\xff');
+      std::memcpy(pin.data(), value.data(), value.size());
+      entry->value_.SetPin(std::move(pin));
+      entry->assign(location);
+      const auto stored = entry->value_.pin();
+      ASSERT_TRUE(stored.is_inline());
+      EXPECT_EQ(stored.view(), value);
+      EXPECT_FALSE(entry->value_.MaterializeMetadata(0).key_indirect());
       EXPECT_EQ(entry->key(), key);
       EXPECT_EQ(index.Find(digest, key), entry);
     }

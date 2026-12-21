@@ -68,7 +68,8 @@ absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
   move_pointer_key(store.recovery_.external_keys_);
   move_pointer_key(store.recovery_.grouped_roots_);
 
-  if (auto* pin = replaced->value_.pin()) current->value_.SetPin(pin->Retain());
+  if (auto pin = replaced->value_.pin())
+    current->value_.SetPin(PinnedString::Ref::Retain(pin));
   index.DestroyDetached(replaced);
   return current;
 }
@@ -241,9 +242,9 @@ Task<absl::StatusOr<SetResult>> StorageEngine::Impl::SetWithLockState(
     if (found->value_.value_type() != ValueType::kString) {
       co_return WrongTypeError();
     }
-    if (auto* pin = found->value_.pin()) {
+    if (auto pin = found->value_.pin()) {
       result.old_value_.emplace(ReadResultBuffer::FromPin(pin), 0,
-                                pin->view().size());
+                                pin.view().size());
     } else {
       auto read_detail = MakeReadTrace(trace ? trace->diagnostics_ : nullptr);
       auto loaded = co_await LoadValue(store, partition, db_id, key, digest,
@@ -387,9 +388,9 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
   }
   auto read_detail = MakeReadTrace(diagnostics);
   absl::StatusOr<LoadedValue> loaded;
-  if (auto* pin = found->value_.pin()) {
+  if (auto pin = found->value_.pin()) {
     loaded = LoadedValue{.lease_ = ReadResultBuffer::FromPin(pin),
-                         .value_bytes_ = pin->view().size()};
+                         .value_bytes_ = pin.view().size()};
   } else {
     loaded = co_await LoadValue(store, partition, db_id, key, digest, previous,
                                 ExtentsFor(store, found), nullptr,
@@ -1316,10 +1317,10 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       auto restore_pin = [&] {
         auto* restored = undo.Current(entry.entry_handle_);
         if (!restored->value_.has_pin_slot()) return;
-        if (entry.previous_pin_) {
-          entry.previous_pin_->decision_ = restored->value_.grouped()
-                                               ? compensation->grouped_decision_
-                                               : nullptr;
+        if (auto* heap = entry.previous_pin_.heap()) {
+          heap->decision_ = restored->value_.grouped()
+                                ? compensation->grouped_decision_
+                                : nullptr;
         }
         restored->value_.SetPin(std::move(entry.previous_pin_));
       };
@@ -1344,7 +1345,7 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       std::string_view restored_payload;
       std::optional<LoadedValue> restored;
       if (entry.previous_pin_) {
-        restored_payload = entry.previous_pin_->view();
+        restored_payload = entry.previous_pin_.view();
       } else if (entry.previous_.has_value() &&
                  entry.previous_->kind() == RecordKind::kValue) {
         auto loaded = co_await LoadValue(
@@ -3603,9 +3604,8 @@ acquire_active_stream:
       static_cast<std::uint32_t>(logical_size));
   const auto index_tail_bytes =
       index_logical_bytes +
-      (previous_entry && previous_entry->value_.has_pin_slot()
-           ? sizeof(PinnedString*)
-           : 0);
+      (previous_entry && previous_entry->value_.has_pin_slot() ? sizeof(PinSlot)
+                                                               : 0);
   const bool needs_index_allocation =
       index_ptr != nullptr &&
       (previous_entry == nullptr ||
@@ -3805,13 +3805,15 @@ acquire_active_stream:
   // The closed stripe excludes new readers. Prepare replacement residency
   // before touching staging, then publish alongside the root without yielding.
   // A physical relocation keeps the same logical bytes and decision.
-  auto* old_pin = previous_entry ? previous_entry->value_.pin() : nullptr;
+  const auto old_pin =
+      previous_entry ? previous_entry->value_.pin() : PinSlot{};
   PinnedString::Ref undo_pin;
   PinnedString::Ref next_pin;
   bool reuse_pin = false;
   const bool update_pin = old_pin && !request.for_defrag_;
   if (update_pin) {
-    if (request.tx_ && request.tx_->collect_undo_) undo_pin = old_pin->Retain();
+    if (request.tx_ && request.tx_->collect_undo_)
+      undo_pin = PinnedString::Ref::Retain(old_pin);
     if (!request.replacement_undo_ &&
         request.value_type_ == ValueType::kString &&
         !IsExpiredNow(*previous_entry)) {
@@ -3819,22 +3821,25 @@ acquire_active_stream:
         co_return absl::InternalError("missing external String after-image");
       if (grouped_root) {
         auto status = ValidatePinnedPages(request.group_->string_pages_,
-                                          old_pin->view().size(), logical_size);
+                                          old_pin.view().size(), logical_size);
         if (!status.ok()) co_return status;
       }
       // Never mutate an outstanding reply or rollback version. Return large
       // excess capacity on shrink instead of retaining a former large String.
-      reuse_pin = old_pin->unique() && logical_size <= old_pin->capacity() &&
-                  old_pin->capacity() <= 2 * logical_size + 64;
+      auto* heap = old_pin.heap();
+      reuse_pin = heap &&
+                  !PinnedString::CanInline(logical_size, grouped_root) &&
+                  heap->unique() && logical_size <= heap->capacity() &&
+                  heap->capacity() <= 2 * logical_size + 64;
       if (!reuse_pin) {
-        next_pin = PinnedString::Allocate(logical_size);
+        next_pin = PinnedString::Allocate(logical_size, grouped_root);
         if (!next_pin) {
           RecordMemoryRejection();
           co_return MemoryLimitError("OOM updating pinned string");
         }
         if (grouped_root) {
-          auto before = old_pin->view().substr(0, logical_size);
-          std::memcpy(next_pin->data(), before.data(), before.size());
+          auto before = old_pin.view().substr(0, logical_size);
+          std::memcpy(next_pin.data(), before.data(), before.size());
         }
       }
     }
@@ -4183,13 +4188,14 @@ acquire_active_stream:
       if (update_pin) {
         // No bytes in the old version change until the complete write has
         // passed staging, encoding and index replacement.
-        auto* target = reuse_pin ? old_pin : next_pin.get();
-        if (target) {
-          if (reuse_pin) target->Resize(logical_size);
+        if (reuse_pin || next_pin) {
+          auto* heap = reuse_pin ? old_pin.heap() : next_pin.heap();
+          if (reuse_pin) heap->Resize(logical_size);
+          char* target = reuse_pin ? heap->data() : next_pin.data();
           if (grouped_root) {
             for (const auto& page : request.group_->string_pages_) {
               const auto bytes = OrderedStringBytes(page);
-              std::memcpy(target->data() + (page.id_ - 1) * kStringGroupBytes,
+              std::memcpy(target + (page.id_ - 1) * kStringGroupBytes,
                           bytes.data(), bytes.size());
             }
           } else if (logical_size) {
@@ -4197,9 +4203,10 @@ acquire_active_stream:
                 request.external_
                     ? static_cast<const void*>(external_payload.data())
                     : payload_output;
-            std::memcpy(target->data(), source, logical_size);
+            std::memcpy(target, source, logical_size);
           }
-          target->decision_ = grouped_root && request.tx_
+          if (heap)
+            heap->decision_ = grouped_root && request.tx_
                                   ? request.tx_->grouped_decision_
                                   : nullptr;
         }

@@ -17,17 +17,61 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <new>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 #include "lavik/memory.h"
 
 namespace lavik::storage {
 struct GroupedCommitDecision;
+class PinnedString;
+
+// A copy of the unaligned index word. Zero is detached, an aligned pointer
+// borrows a heap version, and an odd first byte encodes an inline length.
+// Keep the length with the bytes: undo and index replacement can hold a
+// previous version after the entry's logical size has already changed.
+class PinSlot {
+ public:
+  static constexpr std::size_t kInlineMax = sizeof(std::uintptr_t) - 1;
+  PinSlot() = default;
+  explicit PinSlot(PinnedString* ptr) noexcept
+      : word_(reinterpret_cast<std::uintptr_t>(ptr)) {
+    assert(ptr && !is_inline());
+  }
+  static PinSlot Inline(std::size_t size) noexcept {
+    static_assert(std::endian::native == std::endian::little);
+    assert(size <= kInlineMax);
+    PinSlot slot;
+    slot.word_ = (size << 1) | 1;
+    return slot;
+  }
+  explicit operator bool() const noexcept { return word_ != 0; }
+  bool is_inline() const noexcept { return (word_ & 1) != 0; }
+  PinnedString* heap() const noexcept {
+    return !word_ || is_inline() ? nullptr
+                                 : reinterpret_cast<PinnedString*>(word_);
+  }
+  // Inline views borrow this copy of the slot. Heap views require index
+  // protection or an owned reference for their entire lifetime.
+  std::string_view view() const& noexcept;
+  std::string_view view() const&& = delete;
+  char* inline_data() noexcept {
+    assert(is_inline());
+    return reinterpret_cast<char*>(&word_) + 1;
+  }
+
+ private:
+  std::uintptr_t word_ = 0;
+};
+static_assert(sizeof(PinSlot) == sizeof(PinnedString*));
+static_assert(std::is_trivially_copyable_v<PinSlot>);
 
 // A published string is immutable while any reader or undo record holds it.
 // Acquire a reference under index protection before escaping the guard. The
@@ -47,45 +91,60 @@ class PinnedString final {
   class Ref {
    public:
     Ref() = default;
-    Ref(Ref&&) noexcept = default;
-    Ref& operator=(Ref&&) noexcept = default;
-    Ref(const Ref& other) noexcept {
-      if (other) *this = other->Retain();
+    Ref(Ref&& other) noexcept : slot_(other.release()) {}
+    Ref(const Ref& other) noexcept : Ref(Retain(other.slot_)) {}
+    Ref& operator=(Ref other) noexcept {
+      std::swap(slot_, other.slot_);
+      return *this;
     }
-    Ref& operator=(const Ref& other) noexcept { return *this = Ref(other); }
-    explicit operator bool() const noexcept { return bool(ptr_); }
-    PinnedString* operator->() const noexcept { return get(); }
-    PinnedString* get() const noexcept { return ptr_.get(); }
-    void reset() noexcept { ptr_.reset(); }
+    ~Ref() { reset(); }
+    // Snapshot a borrowed slot while its index guard is still held.
+    static Ref Retain(PinSlot slot) noexcept {
+      if (auto* ptr = slot.heap())
+        ptr->refs_.fetch_add(1, std::memory_order_relaxed);
+      return Ref(slot);
+    }
+    explicit operator bool() const noexcept { return bool(slot_); }
+    PinSlot get() const noexcept { return slot_; }
+    PinnedString* heap() const noexcept { return slot_.heap(); }
+    std::string_view view() const& noexcept { return slot_.view(); }
+    std::string_view view() const&& = delete;
+    char* data() noexcept {
+      return slot_.is_inline() ? slot_.inline_data() : heap()->data();
+    }
+    void reset() noexcept {
+      if (auto* ptr = release().heap()) Release{}(ptr);
+    }
 
    private:
     friend class PinnedString;
     friend class RecordIndexPrefix;
     friend class ReadResultBuffer;
-    explicit Ref(PinnedString* pin) noexcept : ptr_(pin) {}
-    PinnedString* release() noexcept { return ptr_.release(); }
-    std::unique_ptr<PinnedString, Release> ptr_;
+    explicit Ref(PinSlot slot) noexcept : slot_(slot) {}
+    PinSlot release() noexcept { return std::exchange(slot_, {}); }
+    PinSlot slot_;
   };
 
-  // Reserve one allocation for the header and the allocator-rounded payload.
+  // Grouped roots also carry a publication decision, even for a short value.
+  static bool CanInline(std::uint32_t size, bool grouped) noexcept {
+    return !grouped && size <= PinSlot::kInlineMax;
+  }
+  // Inline bytes are already charged to the index arena. Reserve separate
+  // memory only for the header and rounded payload of a heap version.
   // The caller initializes the complete byte range before publishing it.
-  static Ref Allocate(std::uint32_t size) noexcept {
+  static Ref Allocate(std::uint32_t size, bool grouped = false) noexcept {
+    if (CanInline(size, grouped)) return Ref(PinSlot::Inline(size));
     const auto request = sizeof(PinnedString) + size;
     const auto bytes = AllocatorUsableSizeForRequest(request);
     auto reservation = TryReserveMemory(bytes);
     if (!reservation) return {};
     void* storage = ::operator new(bytes, std::nothrow);
     if (!storage) return {};
-    Ref pin(new (storage) PinnedString);
+    auto* pin = new (storage) PinnedString;
     pin->size_ = size;
     pin->charge_.Adopt(&*reservation, bytes);
     bytes_.fetch_add(bytes, std::memory_order_relaxed);
-    return pin;
-  }
-
-  Ref Retain() noexcept {
-    refs_.fetch_add(1, std::memory_order_relaxed);
-    return Ref(this);
+    return Ref(PinSlot(pin));
   }
   bool unique() const noexcept {
     return refs_.load(std::memory_order_acquire) == 1;
@@ -123,5 +182,13 @@ class PinnedString final {
   std::uint32_t size_ = 0;
   RetainedMemoryCharge charge_;
 };
+
+static_assert(alignof(PinnedString) >= 2);
+
+inline std::string_view PinSlot::view() const& noexcept {
+  assert(word_);
+  if (!is_inline()) return heap()->view();
+  return {reinterpret_cast<const char*>(&word_) + 1, (word_ & 0xff) >> 1};
+}
 
 }  // namespace lavik::storage

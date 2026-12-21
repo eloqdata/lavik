@@ -567,8 +567,8 @@ StorageEngine::Impl::LoadGroupedStringValue(
   if (written != size)
     co_return absl::DataLossError("grouped String aggregate mismatch");
   if (resident_output)
-    co_return LoadedValue{ReadResultBuffer::FromPin(resident_output), 0,
-                          written};
+    co_return LoadedValue{ReadResultBuffer::FromPin(PinSlot(resident_output)),
+                          0, written};
   const auto offset =
       static_cast<std::size_t>(output.data_ - buffer.bytes().data());
   if (trace) [[unlikely]]

@@ -351,13 +351,15 @@ Task<absl::Status> StorageEngine::Impl::ExecuteCompactLocked(
   }
   std::optional<LoadedValue> loaded;
   std::optional<CompactValueView> view;
-  if (exists && found->value_.pin()) {
-    auto* pin = found->value_.pin();
+  if (auto pin = exists ? found->value_.pin() : PinSlot{}; pin) {
     loaded.emplace(LoadedValue{.lease_ = ReadResultBuffer::FromPin(pin),
-                               .value_bytes_ = pin->view().size()});
-    view = CompactValueView{.encoded_ = pin->view(),
-                            .logical_size_ = location.logical_size_,
-                            .expire_at_ms_ = location.expire_at_ms_};
+                               .value_bytes_ = pin.view().size()});
+    // The callback can run after the index guard and this slot copy expire.
+    const auto bytes = loaded->value();
+    view = CompactValueView{
+        .encoded_ = {reinterpret_cast<const char*>(bytes.data()), bytes.size()},
+        .logical_size_ = location.logical_size_,
+        .expire_at_ms_ = location.expire_at_ms_};
   }
   if (read_only || unlocked_compact_write || unlocked_create) {
     // Keep only copied physical identity and owned read buffers across IO.
