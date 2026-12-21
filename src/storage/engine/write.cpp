@@ -1317,10 +1317,12 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       auto restore_pin = [&] {
         auto* restored = undo.Current(entry.entry_handle_);
         if (!restored->value_.has_pin_slot()) return;
-        if (auto* heap = entry.previous_pin_.heap()) {
-          heap->decision_ = restored->value_.grouped()
-                                ? compensation->grouped_decision_
-                                : nullptr;
+        if (auto* heap = entry.previous_pin_.heap(); heap && heap->grouped()) {
+          // Compensation can restore the saved bytes as an ordinary record.
+          // Keep the allocation layout but drop the old root's decision.
+          heap->decision() = restored->value_.grouped()
+                                 ? compensation->grouped_decision_
+                                 : nullptr;
         }
         restored->value_.SetPin(std::move(entry.previous_pin_));
       };
@@ -3827,7 +3829,7 @@ acquire_active_stream:
       // Never mutate an outstanding reply or rollback version. Return large
       // excess capacity on shrink instead of retaining a former large String.
       auto* heap = old_pin.heap();
-      reuse_pin = heap &&
+      reuse_pin = heap && heap->grouped() == grouped_root &&
                   !PinnedString::CanInline(logical_size, grouped_root) &&
                   heap->unique() && logical_size <= heap->capacity() &&
                   heap->capacity() <= 2 * logical_size + 64;
@@ -4198,6 +4200,8 @@ acquire_active_stream:
               std::memcpy(target + (page.id_ - 1) * kStringGroupBytes,
                           bytes.data(), bytes.size());
             }
+            heap->decision() =
+                request.tx_ ? request.tx_->grouped_decision_ : nullptr;
           } else if (logical_size) {
             const void* source =
                 request.external_
@@ -4205,10 +4209,6 @@ acquire_active_stream:
                     : payload_output;
             std::memcpy(target, source, logical_size);
           }
-          if (heap)
-            heap->decision_ = grouped_root && request.tx_
-                                  ? request.tx_->grouped_decision_
-                                  : nullptr;
         }
         if (!reuse_pin) inserted_entry->value_.SetPin(std::move(next_pin));
       }

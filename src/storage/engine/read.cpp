@@ -373,8 +373,8 @@ void StorageEngine::Impl::PrepareRemoteRead(RemoteReadAwaitable& result,
     // relocation, an unpin, or the whole index. Pending and failed grouped
     // decisions still go through the owner's version and error checks.
     if (auto* heap = pin.heap();
-        heap && heap->decision_ &&
-        heap->decision_->state_.load(std::memory_order_acquire) !=
+        heap && heap->grouped() && heap->decision() &&
+        heap->decision()->state_.load(std::memory_order_acquire) !=
             GroupedCommitDecision::State::kDurable)
       return;
     result.pin_.engine_ = this;
@@ -765,10 +765,10 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
   if (found->value_.grouped()) {
     auto status = ValidateGroupedRead(partition, db_id, key, found);
     if (!status.ok()) co_return status;
-    pin.heap()->decision_ = partition.grouped_objects_[db_id]
-                                .CurrentForMutation(key)
-                                ->version()
-                                .decision_;
+    pin.heap()->decision() = partition.grouped_objects_[db_id]
+                                 .CurrentForMutation(key)
+                                 ->version()
+                                 .decision_;
   }
   if (!found->value_.has_pin_slot()) {
     const auto current = MaterializeIndexLocation(*found);

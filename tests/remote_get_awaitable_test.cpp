@@ -737,7 +737,7 @@ TEST_F(RemoteGetTestPeer, PinnedStringBypassesDeviceAndSurvivesDetach) {
     auto pin = PinnedString::Allocate(value_.size(), /*grouped=*/true);
     ASSERT_TRUE(pin);
     std::memcpy(pin.data(), value_.data(), value_.size());
-    pin.heap()->decision_ = decision;
+    pin.heap()->decision() = decision;
     entry->value_.SetPin(std::move(pin));
   }
   EXPECT_EQ(PinnedString::Keys(), keys + 1);
