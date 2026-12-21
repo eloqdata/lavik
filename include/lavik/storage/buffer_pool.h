@@ -42,7 +42,7 @@ struct RemoteWork;
 
 namespace lavik::storage {
 
-class PinnedString;
+class PinSlot;
 
 inline constexpr std::size_t kMiB = 1024 * 1024;
 inline constexpr std::size_t kKiB = 1024;
@@ -162,13 +162,14 @@ static_assert(sizeof(ReadBufferLease) == 32);
 
 // Move-only result ownership. An exclusive result allows in-place framing or
 // recovery of its DMA lease; a shared result never exposes writable bytes.
-// Shared handles carry distinct return tickets. Only the buffer owner changes
-// their reference state; foreign destruction sends its ticket to that owner.
+// Shared arena handles carry distinct return tickets. Resident strings use
+// the same immutable reply path with a retained reference or copied bytes.
 class ReadResultBuffer {
  public:
   ReadResultBuffer() = default;
-  // Retain an immutable pin for a response without consuming a DMA ticket.
-  static ReadResultBuffer FromPin(PinnedString* pin) noexcept;
+  // Snapshot the slot before releasing its index guard. An inline reply
+  // owns its bytes across moves and never borrows the index entry.
+  static ReadResultBuffer FromPin(PinSlot pin) noexcept;
   // Keep ownership-only moves visible across result wrappers. Empty
   // intermediates need neither a release call nor an out-of-line destructor.
   [[gnu::always_inline]] ReadResultBuffer(ReadBufferLease&& lease) noexcept
@@ -201,7 +202,7 @@ class ReadResultBuffer {
     if (data_) Reset();
   }
 
-  bool valid() const noexcept { return data_ != nullptr; }
+  bool valid() const noexcept { return data_ != nullptr || shared(); }
   bool shared() const noexcept { return (return_ticket_ & kSharedBit) != 0; }
   // Shared results and exclusive DMA ranges both retain finite arena capacity.
   // Heap assembly outputs do not; mutators must detach arena-backed views
@@ -211,7 +212,11 @@ class ReadResultBuffer {
            (shared() ||
             (return_ticket_ & ReadBufferLease::kOutputTokenBit) == 0);
   }
-  std::span<const std::byte> bytes() const noexcept { return {data_, size_}; }
+  std::span<const std::byte> bytes() const noexcept {
+    if (!data_ && shared())
+      return {reinterpret_cast<const std::byte*>(&return_ticket_), size_};
+    return {data_, size_};
+  }
   // Checked writable view for exclusive framing. Shared handles always return
   // an empty span, including in release builds; ownership stays in this handle.
   std::span<std::byte> exclusive_bytes() noexcept {
@@ -220,7 +225,7 @@ class ReadResultBuffer {
                : std::span<std::byte>{const_cast<std::byte*>(data_), size_};
   }
   const std::byte* io_data() const noexcept {
-    return data_ ? data_ + headroom_ : nullptr;
+    return data_ ? data_ + headroom_ : bytes().data();
   }
   // Returns empty for a shared result, leaving that result untouched.
   ReadBufferLease TakeExclusive() noexcept;
@@ -238,7 +243,8 @@ class ReadResultBuffer {
   std::uint32_t size_ = 0;
   std::uint32_t headroom_ = 0;
   // Exclusive: the original 32-bit arena/output token. Shared: generation,
-  // slot and distinct consumer bit. No pointer tagging or union aliasing.
+  // slot and distinct consumer bit. A shared result without a data pointer
+  // holds up to seven inline bytes below kSharedBit, including empty values.
   std::uint64_t return_ticket_ = 0;
 };
 

@@ -660,6 +660,62 @@ TEST_F(RemoteGetTestPeer, UnsupportedRepresentationsAndWrongTypeFallBack) {
   }
 }
 
+TEST_F(RemoteGetTestPeer, InlinePinCopiesReplyBeforeIndexDetach) {
+  const auto keys = PinnedString::Keys();
+  const auto bytes = PinnedString::Bytes();
+  const auto digest = ComputeDigest(key_);
+  value_ = std::string("\x00\x01\x80\xff\x00\x00\xff", 7);
+  block_.durable_bytes_.store(kBlockHeaderBytes);
+  const auto metadata = RecordLocation::PackedMetadata::Encode(
+      kBlockHeaderBytes + 8, header_.total_disk_bytes_, OwnerId(), false, false,
+      false, false, false, RecordKind::kValue, ValueType::kString);
+  const RecordLocation location(1, 9, 7, 0, value_.size(), metadata);
+  {
+    auto writer = index_.CloseAllReaders();
+    auto* old = index_.Find(digest, key_);
+    RecordIndex::Entry* retired = nullptr;
+    auto* entry =
+        index_.ReplaceValue(old, IndexUpdate(location, true), digest, &retired);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(retired, old);
+    index_.DestroyDetached(retired);
+    auto pin = PinnedString::Allocate(value_.size());
+    ASSERT_TRUE(pin.get().is_inline());
+    std::memcpy(pin.data(), value_.data(), value_.size());
+    entry->value_.SetPin(std::move(pin));
+  }
+  EXPECT_EQ(PinnedString::Keys(), keys + 1);
+  EXPECT_EQ(PinnedString::Bytes(), bytes);
+  DiskValue reply;
+  {
+    auto read = Read();
+    ASSERT_TRUE(read.await_ready());
+    auto result = read.await_resume();
+    ASSERT_TRUE(result && result->ok());
+    auto detached = index_.Detach();
+    detached.Clear();
+    EXPECT_EQ(PinnedString::Keys(), keys);
+    EXPECT_EQ(block_.pin_count(), 0);
+    EXPECT_EQ(Pool().available_read_buffers(), 1);
+    auto& buffer = result->value().lease_;
+    EXPECT_TRUE(buffer.shared());
+    EXPECT_FALSE(buffer.retains_read_arena());
+    auto clone = buffer.CloneOnOwner();
+    ASSERT_TRUE(clone);
+    EXPECT_NE(clone->bytes().data(), buffer.bytes().data());
+    buffer.Reset();
+    EXPECT_FALSE(buffer.valid());
+    buffer = std::move(*clone);
+    EXPECT_FALSE(clone->valid());
+    auto encoded = std::move(result->value()).IntoDiskValue();
+    ASSERT_TRUE(encoded.ok()) << encoded.status();
+    reply = std::move(*encoded);
+  }
+  std::string wire;
+  reply.AppendNetworkBytes(wire);
+  EXPECT_EQ(wire, "$7\r\n" + value_ + "\r\n");
+}
+
 TEST_F(RemoteGetTestPeer, PinnedStringBypassesDeviceAndSurvivesDetach) {
   const auto keys = PinnedString::Keys();
   const auto bytes = PinnedString::Bytes();
@@ -678,10 +734,10 @@ TEST_F(RemoteGetTestPeer, PinnedStringBypassesDeviceAndSurvivesDetach) {
     ASSERT_NE(entry, nullptr);
     ASSERT_NE(retired, nullptr);
     index_.DestroyDetached(retired);
-    auto pin = PinnedString::Allocate(value_.size());
+    auto pin = PinnedString::Allocate(value_.size(), /*grouped=*/true);
     ASSERT_TRUE(pin);
-    std::memcpy(pin->data(), value_.data(), value_.size());
-    pin->decision_ = decision;
+    std::memcpy(pin.data(), value_.data(), value_.size());
+    pin.heap()->decision_ = decision;
     entry->value_.SetPin(std::move(pin));
   }
   EXPECT_EQ(PinnedString::Keys(), keys + 1);

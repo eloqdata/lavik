@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
@@ -80,12 +81,22 @@ void ReadBufferLease::Reset() noexcept {
   release_token_ = 0;
 }
 
-ReadResultBuffer ReadResultBuffer::FromPin(PinnedString* pin) noexcept {
+ReadResultBuffer ReadResultBuffer::FromPin(PinSlot pin) noexcept {
   ReadResultBuffer result;
-  result.data_ =
-      reinterpret_cast<const std::byte*>(pin->Retain().release()->data());
-  result.size_ = pin->view().size();
   result.return_ticket_ = kSharedBit;
+  const auto bytes = pin.view();
+  result.size_ = bytes.size();
+  if (pin.is_inline()) {
+    static_assert(std::endian::native == std::endian::little);
+    static_assert(PinSlot::kInlineMax < sizeof(result.return_ticket_));
+    std::memcpy(&result.return_ticket_, bytes.data(), bytes.size());
+  } else {
+    // Transfer the retained reference to Reset(), which recovers its
+    // allocation header from the payload address.
+    auto retained = PinnedString::Ref::Retain(pin);
+    result.data_ =
+        reinterpret_cast<const std::byte*>(retained.release().heap()->data());
+  }
   return result;
 }
 
@@ -106,13 +117,20 @@ ReadBufferLease ReadResultBuffer::TakeExclusive() noexcept {
 std::optional<ReadResultBuffer> ReadResultBuffer::CloneOnOwner()
     const noexcept {
   if (!valid() || !shared()) return std::nullopt;
-  if (!pool_) return FromPin(PinnedString::FromPayload(data_));
+  if (!data_) {
+    ReadResultBuffer copy;
+    copy.return_ticket_ = return_ticket_;
+    copy.size_ = size_;
+    return copy;
+  }
+  if (!pool_) return FromPin(PinSlot(PinnedString::FromPayload(data_)));
   return pool_->CloneSharedRead(*this);
 }
 
 void ReadResultBuffer::Reset() noexcept {
   if (!pool_) {
-    // A nonempty handle without a pool owns one contiguous pin reference.
+    // Only heap pins have a reference to release. Inline copies own no
+    // resources.
     if (data_)
       PinnedString::Release{}(
           PinnedString::FromPayload(std::exchange(data_, nullptr)));

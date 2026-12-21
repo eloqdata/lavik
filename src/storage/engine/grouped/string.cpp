@@ -217,8 +217,8 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
       count == 0 ? first_id : (start + count - 1) / kStringGroupBytes + 1;
   // The index can relocate during unlocked preparation. Hold bytes, never
   // the entry, until the last borrowed slice has been consumed.
-  auto pin = exists && found->value_.pin() ? found->value_.pin()->Retain()
-                                           : PinnedString::Ref{};
+  auto pin = exists ? PinnedString::Ref::Retain(found->value_.pin())
+                    : PinnedString::Ref{};
   const auto scratch_bytes =
       pin && read_only ? count
       : grouped        ? (last_id - first_id + 2) * (kStringGroupBytes + 512) +
@@ -231,7 +231,7 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
   }
   const auto bit_mask = bit ? 0x80U >> (operation.start_ % 8) : 0;
   if (pin && read_only) {
-    const auto bytes = pin->view().substr(start, count);
+    const auto bytes = pin.view().substr(start, count);
     if (bit)
       result.bit_ = (static_cast<unsigned char>(bytes.front()) & bit_mask) != 0;
     else
@@ -301,7 +301,7 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
     std::optional<LoadedValue> loaded;
     std::string_view before;
     if (pin) {
-      before = pin->view();
+      before = pin.view();
     } else if (exists) {
       auto value = co_await LoadValue(store, partition, db_id, key, digest,
                                       location, extents, nullptr,
@@ -386,7 +386,7 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
       const auto base = (id - 1) * kStringGroupBytes;
       std::string bytes;
       if (pin && id <= grouped->group_count()) {
-        bytes.assign(pin->view().substr(base, kStringGroupBytes));
+        bytes.assign(pin.view().substr(base, kStringGroupBytes));
       } else if (id <= grouped->group_count()) {
         auto loaded = co_await LoadOrderedGroupSnapshot(
             store, partition, db_id, key, digest, grouped, id, false, nullptr,

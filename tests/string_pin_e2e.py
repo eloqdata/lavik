@@ -46,7 +46,8 @@ def exercise(client):
     check(client, [PIN, key], 1)
     check(client, [PIN, key], 0)
     check(client, [b"GET", key], b"")
-    for size in (1, 255, 256, 8192, 65537, 1024 * 1024, 128):
+    assert memory(client)[b"pinned_memory_bytes"] == b"0"
+    for size in (*range(1, 9), 7, 0, 255, 256, 8192, 65537, 1024 * 1024, 7, 128):
         value = (b"a\x00cd" * ((size + 3) // 4))[:size]
         check(client, [b"SET", key, value], b"OK")
         check(client, [QUERY, key], 1)
@@ -58,7 +59,10 @@ def exercise(client):
         check(client, [QUERY, key], 1)
         counts = memory(client)
         assert counts[b"pinned_keys"] == b"1", counts
-        assert int(counts[b"pinned_memory_bytes"]) >= size
+        if size <= 7:
+            assert counts[b"pinned_memory_bytes"] == b"0", counts
+        else:
+            assert int(counts[b"pinned_memory_bytes"]) >= size
     check(client, [UNPIN, key], 1)
     check(client, [UNPIN, key], 0)
     check(client, [b"GET", key], value)
@@ -97,7 +101,8 @@ def transactions(client):
         10,
         b"10",
     ]
-    check(client, [b"SET", key, b"next", b"GET"], b"10")
+    check(client, [b"SET", key, b"12345678", b"GET"], b"10")
+    check(client, [b"SET", key, b"next", b"GET"], b"12345678")
     check(client, [QUERY, key], 1)
     check(client, [b"SELECT", b"1"], b"OK")
     check(client, [QUERY, key], 0)
@@ -120,24 +125,31 @@ def rollback(client):
     check(client, [b"GET", key], b"original")
 
     key = b"original{undo}"
-    value = b"a" * 65536
-    check(client, [b"SET", key, value], b"OK")
-    check(client, [PIN, key], 1)
-    failed = [b"MSET", key, b"replacement", b"fail{undo}", b"x"]
-    assert isinstance(client.batch([failed])[0], RedisError)
-    check(client, [QUERY, key], 1)
-    check(client, [b"GET", key], value)
-    script = b"redis.pcall('MSET',KEYS[1],'replacement',KEYS[2],'x'); return 1"
-    check(client, [b"EVAL", script, b"2", key, b"fail{undo}"], 1)
-    check(client, [QUERY, key], 1)
-    check(client, [b"GET", key], value)
-    check(client, [UNPIN, key], 1)
-    check(client, [b"GET", key], value)
+    # Both direct undo and the compensating append in a script must restore
+    # the original representation even after crossing the inline boundary.
+    for value, replacement in (
+        (b"a" * 65536, b"replacement"),
+        (b"1234567", b"12345678"),
+        (b"12345678", b""),
+        (b"", b"1234567"),
+    ):
+        check(client, [b"SET", key, value], b"OK")
+        check(client, [PIN, key], 1)
+        failed = [b"MSET", key, replacement, b"fail{undo}", b"x"]
+        assert isinstance(client.batch([failed])[0], RedisError)
+        check(client, [QUERY, key], 1)
+        check(client, [b"GET", key], value)
+        script = b"redis.pcall('MSET',KEYS[1],ARGV[1],KEYS[2],'x'); return 1"
+        check(client, [b"EVAL", script, b"2", key, b"fail{undo}", replacement], 1)
+        check(client, [QUERY, key], 1)
+        check(client, [b"GET", key], value)
+        check(client, [UNPIN, key], 1)
+        check(client, [b"GET", key], value)
 
 
 def segments(client):
     key = b"segments"
-    for size in (10, 8192, 8193, 65536):
+    for size in (3, 7, 10, 8192, 8193, 65536):
         value = b"x" * size
         check(client, [b"SET", key, value], b"OK")
         check(client, [PIN, key], 1)
@@ -234,6 +246,8 @@ def main():
                     rollback(client)
                 segments(client)
                 check_in_flight(client)
+                check(client, [b"SET", b"tiny", b"\0" * 7], b"OK")
+                check(client, [PIN, b"tiny"], 1)
                 check(client, [b"SET", key, value], b"OK")
                 check(client, [PIN, key], 1)
                 drain(admin)
@@ -242,10 +256,16 @@ def main():
         # First restart uses record replay. Leave another pin live through
         # a clean shutdown and verify the checkpoint path independently.
         with support.server(2, checkpoint=True) as (admin, _):
+            check(admin, [QUERY, b"tiny"], b"0")
+            check(admin, [b"GET", b"tiny"], b"\0" * 7)
+            check(admin, [PIN, b"tiny"], b"1")
             check(admin, [QUERY, key], b"0")
             check(admin, [b"GET", key], value)
             check(admin, [PIN, key], b"1")
         with support.server(2, checkpoint=True) as (admin, _):
+            check(admin, [QUERY, b"tiny"], b"0")
+            check(admin, [b"GET", b"tiny"], b"\0" * 7)
+            check(admin, [PIN, b"tiny"], b"1")
             check(admin, [QUERY, key], b"0")
             check(admin, [b"GET", key], value)
             check(admin, [PIN, key], b"1")
