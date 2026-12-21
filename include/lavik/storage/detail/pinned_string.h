@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "lavik/memory.h"
+#include "lavik/storage/format.h"
 
 namespace lavik::storage {
 struct GroupedCommitDecision;
@@ -77,13 +78,24 @@ static_assert(std::is_trivially_copyable_v<PinSlot>);
 // Acquire a reference under index protection before escaping the guard. The
 // last release can run on the worker that sent the response.
 class PinnedString final {
+  // Only grouped allocations have a Decision immediately before the header.
+  // Both layouts keep the header adjacent to the payload so a reply can
+  // recover it after the index entry has gone away.
+  using Decision = std::shared_ptr<GroupedCommitDecision>;
+
  public:
   struct Release {
     void operator()(PinnedString* pin) const noexcept {
       if (pin->refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         bytes_.fetch_sub(pin->charge_.bytes(), std::memory_order_relaxed);
+        void* storage = pin;
+        if (pin->grouped()) {
+          auto* prefix = &pin->decision();
+          storage = prefix;
+          std::destroy_at(prefix);
+        }
         pin->~PinnedString();
-        ::operator delete(pin);
+        ::operator delete(storage);
       }
     }
   };
@@ -129,19 +141,23 @@ class PinnedString final {
   static bool CanInline(std::uint32_t size, bool grouped) noexcept {
     return !grouped && size <= PinSlot::kInlineMax;
   }
-  // Inline bytes are already charged to the index arena. Reserve separate
-  // memory only for the header and rounded payload of a heap version.
+  // Inline bytes are already charged to the index arena. Charge a heap
+  // version as one allocation including any decision prefix and rounding.
   // The caller initializes the complete byte range before publishing it.
   static Ref Allocate(std::uint32_t size, bool grouped = false) noexcept {
     if (CanInline(size, grouped)) return Ref(PinSlot::Inline(size));
-    const auto request = sizeof(PinnedString) + size;
+    if (size > kMaxBitmapBytes) return {};
+    static_assert(sizeof(Decision) % alignof(PinnedString) == 0);
+    const auto prefix = grouped ? sizeof(Decision) : 0;
+    const auto request = prefix + sizeof(PinnedString) + size;
     const auto bytes = AllocatorUsableSizeForRequest(request);
     auto reservation = TryReserveMemory(bytes);
     if (!reservation) return {};
     void* storage = ::operator new(bytes, std::nothrow);
     if (!storage) return {};
-    auto* pin = new (storage) PinnedString;
-    pin->size_ = size;
+    if (grouped) new (storage) Decision;
+    auto* pin = new (static_cast<std::byte*>(storage) + prefix)
+        PinnedString(size, grouped);
     pin->charge_.Adopt(&*reservation, bytes);
     bytes_.fetch_add(bytes, std::memory_order_relaxed);
     return Ref(PinSlot(pin));
@@ -149,17 +165,23 @@ class PinnedString final {
   bool unique() const noexcept {
     return refs_.load(std::memory_order_acquire) == 1;
   }
+  // The layout is fixed even when the grouped root has no pending decision.
+  bool grouped() const noexcept { return grouped_; }
   std::size_t capacity() const noexcept {
-    return charge_.bytes() - sizeof(*this);
+    return charge_.bytes() - sizeof(*this) - (grouped() ? sizeof(Decision) : 0);
   }
   // Requires drained readers and sole ownership, including undo records.
   void Resize(std::uint32_t size) noexcept {
-    assert(unique() && size <= capacity());
+    assert(unique() && size <= capacity() && size <= kMaxBitmapBytes);
     size_ = size;
   }
-  // Access only under the index stripe. Foreign readers can check a grouped
-  // root decision without touching the owner-local directory.
-  std::shared_ptr<GroupedCommitDecision> decision_;
+  // Only grouped pins have this slot. After publication, access it under
+  // the index stripe so foreign readers can bypass the owner-local directory.
+  Decision& decision() noexcept {
+    assert(grouped());
+    return *reinterpret_cast<Decision*>(reinterpret_cast<std::byte*>(this) -
+                                        sizeof(Decision));
+  }
   char* data() noexcept { return reinterpret_cast<char*>(this + 1); }
   std::string_view view() noexcept { return {data(), size_}; }
   static PinnedString* FromPayload(const std::byte* data) noexcept {
@@ -174,12 +196,15 @@ class PinnedString final {
 
  private:
   friend class RecordIndexPrefix;
-  PinnedString() = default;
+  PinnedString(std::uint32_t size, bool grouped) noexcept
+      : size_(size), grouped_(grouped) {}
   ~PinnedString() = default;
   // Closed-over replies keep bytes charged even after the key is detached.
   static inline std::atomic<std::uint64_t> keys_{0}, bytes_{0};
   std::atomic<std::uint32_t> refs_{1};
-  std::uint32_t size_ = 0;
+  static_assert(kMaxBitmapBytes < (1U << 31));
+  std::uint32_t size_ : 31;
+  const std::uint32_t grouped_ : 1;
   RetainedMemoryCharge charge_;
 };
 

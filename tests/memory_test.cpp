@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,7 +32,48 @@
 #include "../src/storage/engine/recovery/allocator.h"
 #include "../src/storage/engine/recovery/budget.h"
 #include "lavik/storage/buffer_pool.h"
+#include "lavik/storage/detail/grouped/commit.h"
 #include "lavik/storage/detail/pinned_string.h"
+
+TEST(MemoryTest, GroupedStringPinPrefixAccountingAndLifetime) {
+  using lavik::storage::GroupedCommitDecision;
+  using lavik::storage::PinnedString;
+  using lavik::storage::ReadResultBuffer;
+  ASSERT_TRUE(lavik::InitMemoryLimit(64ULL << 20, 1).ok());
+  const auto before = PinnedString::Bytes();
+  constexpr auto header =
+      sizeof(lavik::RetainedMemoryCharge) + 2 * sizeof(std::uint32_t);
+  EXPECT_EQ(sizeof(PinnedString), header);
+  for (bool grouped : {false, true}) {
+    auto pin = PinnedString::Allocate(8, grouped);
+    ASSERT_NE(pin.heap(), nullptr);
+    EXPECT_EQ(pin.heap()->grouped(), grouped);
+    const auto overhead =
+        header + (grouped ? sizeof(std::shared_ptr<GroupedCommitDecision>) : 0);
+    const auto bytes = lavik::AllocatorUsableSizeForRequest(overhead + 8);
+    EXPECT_EQ(PinnedString::Bytes() - before, bytes);
+    EXPECT_EQ(pin.heap()->capacity(), bytes - overhead);
+    std::weak_ptr<GroupedCommitDecision> decision;
+    if (grouped) {
+      EXPECT_FALSE(pin.heap()->decision());
+      pin.heap()->decision() = std::make_shared<GroupedCommitDecision>(1);
+      decision = pin.heap()->decision();
+    }
+    pin.heap()->Resize(7);
+    EXPECT_EQ(pin.heap()->grouped(), grouped);
+    std::memcpy(pin.data(), "payload", 7);
+    auto reply = ReadResultBuffer::FromPin(pin.get());
+    pin.reset();
+    ASSERT_EQ(reply.bytes().size(), 7);
+    EXPECT_EQ(std::memcmp(reply.bytes().data(), "payload", 7), 0);
+    if (grouped) EXPECT_FALSE(decision.expired());
+    std::thread release(
+        [reply = std::move(reply)]() mutable { reply.Reset(); });
+    release.join();
+    EXPECT_TRUE(decision.expired());
+    EXPECT_EQ(PinnedString::Bytes(), before);
+  }
+}
 
 TEST(MemoryTest, StringPinAdmissionAndForeignFinalRelease) {
   using lavik::storage::PinnedString;

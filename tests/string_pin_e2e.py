@@ -47,7 +47,22 @@ def exercise(client):
     check(client, [PIN, key], 0)
     check(client, [b"GET", key], b"")
     assert memory(client)[b"pinned_memory_bytes"] == b"0"
-    for size in (*range(1, 9), 7, 0, 255, 256, 8192, 65537, 1024 * 1024, 7, 128):
+    # Cross the grouped boundary in both directions with nearly equal sizes
+    # so spare allocator capacity alone would allow reusing the wrong layout.
+    for size in (
+        *range(1, 9),
+        7,
+        0,
+        255,
+        256,
+        8191,
+        8192,
+        8191,
+        65537,
+        1024 * 1024,
+        7,
+        128,
+    ):
         value = (b"a\x00cd" * ((size + 3) // 4))[:size]
         check(client, [b"SET", key, value], b"OK")
         check(client, [QUERY, key], 1)
