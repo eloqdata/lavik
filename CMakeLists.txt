@@ -47,7 +47,7 @@ set(LAVIK_MARCH "native" CACHE STRING
   "Value passed to -march for optimized local builds (empty disables it)")
 option(LAVIK_ENABLE_CROSS_CORE_HOP_COUNT "Count cross-core SubmitTaskTo transfers (test builds only)" OFF)
 option(LAVIK_KERNEL_BYPASS
-  "Include DPDK networking and SPDK storage (selected independently at startup)"
+  "Include DPDK networking and SPDK storage in the data server"
   OFF)
 option(LAVIK_ENABLE_TEST_FAULTS
   "Enable deterministic Data fault injection in test builds"
@@ -178,9 +178,14 @@ endif()
 # pinned third-party headers.
 include_directories(SYSTEM
   "${LAVIK_BYCORF_SOURCE_DIR}/third_party/abseil")
-target_compile_definitions(bycorf PUBLIC
-  BYCORF_ENABLE_SUBMIT_TASK_COUNT=$<BOOL:${LAVIK_ENABLE_CROSS_CORE_HOP_COUNT}>
-)
+set(LAVIK_RUNTIME_TARGETS bycorf)
+if (LAVIK_KERNEL_BYPASS)
+  list(APPEND LAVIK_RUNTIME_TARGETS bycorf_kernel)
+endif()
+foreach(runtime IN LISTS LAVIK_RUNTIME_TARGETS)
+  target_compile_definitions(${runtime} PUBLIC
+    BYCORF_ENABLE_SUBMIT_TASK_COUNT=$<BOOL:${LAVIK_ENABLE_CROSS_CORE_HOP_COUNT}>)
+endforeach()
 
 if (NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mimalloc/CMakeLists.txt)
   message(FATAL_ERROR
@@ -400,23 +405,35 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(lavik_control_transport STATIC
-  src/cluster/control_transport.cpp
-)
+function(lavik_add_control_transport target runtime)
+  add_library(${target} STATIC
+    src/cluster/control_transport.cpp
+  )
+  target_include_directories(${target} PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  target_compile_features(${target} PUBLIC cxx_std_23)
+  target_link_libraries(${target} PUBLIC
+    lavik::control_protocol
+    ${runtime}
+    absl::status
+    absl::statusor
+  )
+  if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(${target} PRIVATE
+      -Wall -Wextra -Wpedantic)
+  endif()
+endfunction()
+
+lavik_add_control_transport(lavik_control_transport bycorf::core)
 add_library(lavik::control_transport ALIAS lavik_control_transport)
-target_include_directories(lavik_control_transport PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
-target_compile_features(lavik_control_transport PUBLIC cxx_std_23)
-target_link_libraries(lavik_control_transport PUBLIC
-  lavik::control_protocol
-  bycorf::core
-  absl::status
-  absl::statusor
-)
-if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-  target_compile_options(lavik_control_transport PRIVATE
-    -Wall -Wextra -Wpedantic)
+
+# Control transport uses Worker and TcpStream directly. Compile it against the
+# same Bycorf layouts as its consumer, sharing it when both use kernel I/O.
+if (LAVIK_KERNEL_BYPASS)
+  lavik_add_control_transport(lavik_meta_transport bycorf::kernel)
+else()
+  add_library(lavik_meta_transport ALIAS lavik_control_transport)
 endif()
 
 add_library(lavik_module
@@ -633,13 +650,16 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     set(LAVIK_OPT_TARGETS
         absl_crc_internal
         absl_crc32c
-        bycorf
+        ${LAVIK_RUNTIME_TARGETS}
         bycorf_rpc
         lavik_control_protocol
         lavik_control_transport
         lavik_lease_clock
         lavik_module
         lavik)
+    if (LAVIK_KERNEL_BYPASS)
+      list(APPEND LAVIK_OPT_TARGETS lavik_meta_transport)
+    endif()
     foreach(target IN LISTS LAVIK_OPT_TARGETS)
       target_compile_options(${target} PRIVATE ${LAVIK_OPT_COMPILE_OPTIONS})
     endforeach()
@@ -706,28 +726,34 @@ set(LAVIK_META_CORE_SOURCES
   src/meta/raft.cpp
   src/meta/metrics.cpp
 )
-add_library(lavik_meta_core STATIC ${LAVIK_META_CORE_SOURCES})
-target_include_directories(lavik_meta_core PUBLIC
-  ${LAVIK_GENERATED_INCLUDE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
-target_link_libraries(lavik_meta_core PUBLIC
-  lavik_resp_protocol
-  OpenSSL::Crypto
-  lavik_meta_admin
-  lavik::lease_clock
-  lavik::control_transport
-  lavik::control_protocol
-  lavik_raft
-  bycorf::core
-)
-if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-  target_compile_options(lavik_meta_core PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+function(lavik_add_meta_core target transport)
+  add_library(${target} STATIC ${LAVIK_META_CORE_SOURCES})
+  target_include_directories(${target} PUBLIC
+    ${LAVIK_GENERATED_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  target_link_libraries(${target} PUBLIC
+    lavik_resp_protocol
+    OpenSSL::Crypto
+    lavik_meta_admin
+    lavik::lease_clock
+    ${transport}
+    lavik::control_protocol
+    lavik_raft
+  )
+  if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endfunction()
+
+lavik_add_meta_core(lavik_meta_core lavik_meta_transport)
 
 add_executable(lavik-meta
   app/lavik_meta.cpp
 )
+# Bycorf checks this constraint against transitive runtime dependencies at
+# generation time, including when Data and Meta are built in the same tree.
+set_property(TARGET lavik-meta PROPERTY BYCORF_KERNEL_BYPASS OFF)
 target_include_directories(lavik-meta PRIVATE
   ${LAVIK_GENERATED_INCLUDE_DIR}
 )
@@ -1026,8 +1052,15 @@ if (BUILD_TESTING)
     tests/meta_state_machine_test.cpp
     tests/meta_stores_test.cpp
   )
+  # The contract tests also link Data. Every translation unit in this process
+  # must use the same Bycorf ABI, including the Meta side of the contract.
+  if (LAVIK_KERNEL_BYPASS)
+    lavik_add_meta_core(lavik_meta_test_core lavik::control_transport)
+  else()
+    add_library(lavik_meta_test_core ALIAS lavik_meta_core)
+  endif()
   target_link_libraries(lavik_meta_tests PRIVATE
-    lavik_meta_core
+    lavik_meta_test_core
     lavik_module
     GTest::gtest_main
   )

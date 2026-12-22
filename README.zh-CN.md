@@ -153,6 +153,7 @@ lavik --version
 Nightly 使用 `nightly` 作为文件名中的版本，保持下载 URL 稳定。
 压缩包中的 `VERSION` 和 `REVISION` 文件标识构建所用源码。
 两个版本的可执行文件名称相同：`lavik`、`lavik-meta` 和 `lavik-ctl`。
+只有标准包中的 `lavik` 包含 DPDK 和 SPDK。两种包中的 `lavik-meta` 均使用内核 TCP 和 io_uring。
 Minimal 会以配置错误拒绝 `--network=dpdk` 和 `--storage=spdk`；
 `--network=kernel` 和 `--storage=uring` 仍可使用。
 
@@ -200,7 +201,7 @@ SPDK 模式需要可由 SPDK 访问的 NVMe 设备。设备绑定、hugepage 配
 
 在 Ubuntu 24.04（x86_64 或 ARM64）上，先安装 Git 和 CA 证书。
 下方的 Lavik 依赖安装脚本会安装与发行版 CI 一致的 GCC 13，并覆盖
-[Bycorf 的 Ubuntu 基础依赖](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#ubuntu-2404-prerequisites)。
+[Bycorf 的 Ubuntu 基础依赖](https://github.com/eloqdata/bycorf/blob/c0c871d74f974e5f8742f98cb8b0f0d0dd68a4bd/README.md#ubuntu-2404-prerequisites)。
 Lavik 会直接编译子模块中锁定版本的 Bycorf，无需单独克隆或编译 Bycorf。
 
 首次构建时，Meta 需要联网下载 `raft/go.mod` 指定的 Go 工具链和模块，已有缓存时可离线使用。

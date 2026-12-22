@@ -154,7 +154,9 @@ After installing, continue to [Quick Start](#quick-start).
 Nightly uses `nightly` as the filename version so download URLs stay stable.
 The archive's `VERSION` and `REVISION` files identify the source build.
 Executable names are the same in both variants: `lavik`, `lavik-meta`, and
-`lavik-ctl`. Minimal rejects `--network=dpdk` and `--storage=spdk` with a
+`lavik-ctl`. Only the standard package's `lavik` binary includes DPDK and
+SPDK. Both packages use kernel TCP and io_uring for `lavik-meta`.
+Minimal rejects `--network=dpdk` and `--storage=spdk` with a
 configuration error; `--network=kernel` and `--storage=uring` remain available.
 
 Neither CI variant uses `-march=native`. On x86, the standard package requires
@@ -209,7 +211,7 @@ conservative CPU targets used by portable release packages.
 
 On Ubuntu 24.04 (x86_64 or ARM64), start with Git and CA certificates.
 The Lavik installer below installs GCC 13, as used by release CI, and covers
-[Bycorf's Ubuntu prerequisites](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#ubuntu-2404-prerequisites).
+[Bycorf's Ubuntu prerequisites](https://github.com/eloqdata/bycorf/blob/c0c871d74f974e5f8742f98cb8b0f0d0dd68a4bd/README.md#ubuntu-2404-prerequisites).
 Lavik builds the pinned Bycorf submodule directly. You can skip the
 standalone Bycorf clone and build steps.
 
