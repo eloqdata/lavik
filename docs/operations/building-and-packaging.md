@@ -168,7 +168,7 @@ Both modes include Bycorf's base dependencies. Follow the
 submodules. Lavik configures Bycorf as part of its own CMake build.
 
 For a manual installation, start with the pinned
-[Bycorf prerequisites](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#ubuntu-2404-prerequisites).
+[Bycorf prerequisites](https://github.com/eloqdata/bycorf/blob/c0c871d74f974e5f8742f98cb8b0f0d0dd68a4bd/README.md#ubuntu-2404-prerequisites).
 Use a C++23 compiler, CMake 3.20 or newer, Ninja, Git, GNU Make and the
 OpenSSL headers and static libraries. The default io_uring build uses Make
 to compile liburing. The Lavik installer also provides `pkg-config`, `python3`,
@@ -209,11 +209,11 @@ set bypass to `OFF` by default on every run, so pass the `ON` override each time
 you reconfigure a bypass build. `cmake --build` does not accept CMake `-D`
 options.
 
-`LAVIK_KERNEL_BYPASS` defaults to `OFF`: Lavik and `lavik-meta` build
-with kernel networking and io_uring and do not configure or link DPDK, SPDK or
-the private FreeBSD stack. Set `-DLAVIK_KERNEL_BYPASS=ON` to include both
-bypass capabilities. Lavik sets `BYCORF_KERNEL_BYPASS` from this single
-option, including when reconfiguring an existing build directory.
+`LAVIK_KERNEL_BYPASS` defaults to `OFF`. Set `-DLAVIK_KERNEL_BYPASS=ON` to
+include DPDK networking and SPDK storage in `lavik`. The same build produces
+`lavik-meta` with kernel TCP and io_uring only. It links neither the bypass
+libraries nor the private FreeBSD stack. For a Meta-only build, leave bypass
+disabled to skip configuring the Data server's bypass dependencies.
 
 This configures `LAVIK_MARCH=native`, including Bycorf, mimalloc, and the
 Abseil CRC translation units used by the durable storage format. The latter is
@@ -328,7 +328,7 @@ bypass support:
 ./scripts/install_build_deps.sh --with-bypass
 ```
 
-This covers [Bycorf's DPDK/SPDK prerequisites](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#optional-dpdk-and-spdk-backends),
+This covers [Bycorf's DPDK/SPDK prerequisites](https://github.com/eloqdata/bycorf/blob/c0c871d74f974e5f8742f98cb8b0f0d0dd68a4bd/README.md#optional-dpdk-and-spdk-backends),
 including Clang 18 for the FreeBSD stack and `python3-jinja2` and
 `python3-tabulate` for SPDK's RPC generator. For standard release packages it also
 installs `libibverbs-dev`, `libnl-3-dev` and `libnl-route-3-dev` alongside
@@ -845,7 +845,7 @@ binary still starts with kernel TCP and io_uring; select `--network=dpdk`
 and/or `--storage=spdk` to activate those capabilities.
 
 Standard packages retain TAP, ring and virtio and add the NetVSC, MANA and
-mlx5 poll-mode drivers for Azure. See [Bycorf's Azure setup](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#azure-accelerated-networking)
+mlx5 poll-mode drivers for Azure. See [Bycorf's Azure setup](https://github.com/eloqdata/bycorf/blob/c0c871d74f974e5f8742f98cb8b0f0d0dd68a4bd/README.md#azure-accelerated-networking)
 for the driver list and device requirements. The package selects these drivers explicitly
 and sets `BYCORF_DPDK_STATIC_DEPS=ON` even if the build directory previously
 disabled it. Local bypass builds also default to static NUMA and UUID, with

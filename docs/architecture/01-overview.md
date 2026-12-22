@@ -37,9 +37,12 @@ accepts synchronous submissions from application threads.
 Network and storage backends are independently selected at startup and remain
 fixed for the process lifetime, including storage preparation before workers
 start. The default build includes only Linux TCP and io_uring. The opt-in
-`LAVIK_KERNEL_BYPASS` build includes DPDK and SPDK together; it does not
-activate them. Startup defaults remain Linux TCP and io_uring, including for
-the Meta control plane. Each worker owns one io_uring shared by kernel
+`LAVIK_KERNEL_BYPASS` build adds DPDK and SPDK to the Data runtime. Data
+still defaults to Linux TCP and io_uring. Meta always links the kernel-only
+Bycorf runtime. The control transport must be compiled against the same
+runtime as its consumer because the backend configuration affects Bycorf
+worker layouts.
+Each worker owns one io_uring shared by kernel
 network/storage I/O, timers and wakeups. Its `NetBackend` and `StorageBackend`
 adapters borrow that ring and independently encapsulate network and storage
 backend selection; the DPDK adapter also borrows it. The worker initializes the
