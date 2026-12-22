@@ -141,6 +141,7 @@ def native_notices(notices, root, bypass):
         "bycorf/NOTICE",
         "bycorf/third_party/abseil/LICENSE",
         "third_party/mimalloc/LICENSE",
+        "third_party/libxml2/Copyright",
         "bycorf/third_party/liburing/LICENSE",
         "third_party/valkey/COPYING",
         "scripts/licenses/spdlog-LICENSE",
@@ -159,6 +160,12 @@ def native_notices(notices, root, bypass):
         "bycorf/third_party/spdlog",
         "bycorf/include/bycorf/runtime/concurrentqueue.h",
     ]
+    # Some libxml2 sources carry separate attribution (see its Copyright).
+    sources.append("third_party/libxml2/include")
+    sources.extend(
+        str(path.relative_to(root))
+        for path in sorted((root / "third_party/libxml2").glob("*.c"))
+    )
     if bypass:
         required += [
             "bycorf/third_party/freebsd/COPYRIGHT",

@@ -173,6 +173,9 @@ requires `IORING_SETUP_DEFER_TASKRUN`, introduced in Linux 6.1, with no fallback
 to older kernels. This is the API compatibility floor, not a tested-kernel
 matrix; see [Kernel requirements](docs/operations/building-and-packaging.md#kernel-requirements).
 
+Current source builds link a bundled libxml2 statically.
+The following runtime requirements describe v0.7.0.
+
 The official x86_64 and ARM64 builds of `lavik`, `lavik-meta`, and `lavik-ctl`
 require **glibc 2.38 or newer**. If the loader reports `GLIBC_2.38 not found`,
 check the glibc version where the binary runs (inside the container for
@@ -217,7 +220,7 @@ sudo apt-get install -y git gcc-14 g++-14
 git clone https://github.com/eloqdata/lavik.git
 cd lavik
 ./scripts/install_build_deps.sh
-git submodule update --init bycorf third_party/mimalloc
+git submodule update --init bycorf third_party/mimalloc third_party/libxml2
 git -C bycorf submodule update --init third_party/liburing third_party/abseil
 
 CC=gcc-14 CXX=g++-14 ./scripts/configure_release.sh

@@ -169,6 +169,8 @@ Minimal 会以配置错误拒绝 `--network=dpdk` 和 `--storage=spdk`；
 这是 API 兼容性的最低要求，并非已测试的内核矩阵；参见
 [内核要求](docs/operations/building-and-packaging.md#kernel-requirements)。
 
+当前源码构建时会静态链接内置的 libxml2。以下运行时依赖适用于 v0.7.0。
+
 官方 x86_64 和 ARM64 发行包中的 `lavik`、`lavik-meta` 和 `lavik-ctl` 均要求
 **glibc 2.38 或更高版本**。如果启动时报 `GLIBC_2.38 not found`，请检查程序运行环境的
 glibc 版本。使用容器时，在容器内检查。两个版本的 `lavik` 还需要 `libxml2.so.2`。
@@ -209,7 +211,7 @@ sudo apt-get install -y git gcc-14 g++-14
 git clone https://github.com/eloqdata/lavik.git
 cd lavik
 ./scripts/install_build_deps.sh
-git submodule update --init bycorf third_party/mimalloc
+git submodule update --init bycorf third_party/mimalloc third_party/libxml2
 git -C bycorf submodule update --init third_party/liburing third_party/abseil
 
 CC=gcc-14 CXX=g++-14 ./scripts/configure_release.sh

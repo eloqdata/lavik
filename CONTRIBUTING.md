@@ -32,7 +32,7 @@ requirements, other build options, sanitizers, and DPDK/SPDK setup.
 git clone https://github.com/eloqdata/lavik.git
 cd lavik
 ./scripts/install_build_deps.sh
-git submodule update --init bycorf third_party/mimalloc
+git submodule update --init bycorf third_party/mimalloc third_party/libxml2
 git -C bycorf submodule update --init third_party/liburing third_party/abseil
 
 ./scripts/configure_debug.sh

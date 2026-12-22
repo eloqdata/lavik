@@ -137,6 +137,7 @@ kernel on the host. Switching to Minimal leaves the glibc requirement unchanged.
 [Lavik Admin's SSH deployment preflight](lavik-admin.md#prepare-ssh-hosts-and-create-a-cluster)
 checks the same glibc minimum on each remote target.
 
+The following shared library requirements apply to v0.7.0.
 Both variants of `lavik` require `libxml2.so.2` (`libxml2` on Ubuntu 24.04).
 The standard package additionally needs `libnuma1` and `libuuid1` on Ubuntu.
 
@@ -209,8 +210,13 @@ important because Abseil compiles its hardware CRC engine only when the target
 exposes the required instruction macros; leaving those translation units at
 the compiler baseline silently selects its generic table implementation.
 
-The S3 and Azure Blob clients require the libxml2 development headers (Ubuntu
-package `libxml2-dev`) to parse listing responses.
+The S3 and Azure Blob clients parse UTF-8 listing responses with the pinned
+`third_party/libxml2` submodule. Both package variants build the thread-safe
+tree parser statically. Hosts running these builds need no system libxml2.
+Update the submodule and rebuild the binaries to pick up parser fixes.
+Standard package builds isolate pkg-config from optional host libraries
+such as libarchive, which can introduce a shared libxml2 dependency. Use
+a clean build tree if packaging detects one from an earlier configuration.
 
 OpenSSL is linked statically, so the resulting executable does not depend on
 `libssl.so` or `libcrypto.so`. The build machine still needs the OpenSSL
@@ -321,7 +327,7 @@ Initialize the required dependencies explicitly; SPDK uses Bycorf's direct DPDK
 submodule, so its nested DPDK checkout is not needed:
 
 ```bash
-git submodule update --init bycorf third_party/mimalloc
+git submodule update --init bycorf third_party/mimalloc third_party/libxml2
 git -C bycorf submodule update --init third_party/liburing third_party/abseil \
   third_party/spdk third_party/dpdk
 git -C bycorf/third_party/spdk submodule update --init isa-l isa-l-crypto
@@ -734,7 +740,7 @@ portable path when that system binary is unavailable.
 ```
 
 The packaging script builds `lavik`, `lavik-meta`, and `lavik-ctl` in Release
-mode, statically links OpenSSL plus the GNU C++/compiler runtimes, strips staged
+mode, statically links libxml2, OpenSSL and the GNU C++/compiler runtimes, strips staged
 copies, verifies each executable's linkage and `--help`, stages Lavik Admin
 with its launcher and Node runtime, and writes a versioned archive and `.tar.gz.sha256` file under `dist/`. The checksum uses a
 relative archive name so `sha256sum --check *.sha256` works after downloading.

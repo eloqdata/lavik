@@ -67,7 +67,7 @@ jobs:
 
       - name: Initialize pinned dependencies
         run: |
-          git submodule update --init bycorf third_party/mimalloc
+          git submodule update --init bycorf third_party/mimalloc third_party/libxml2
           git -C bycorf submodule update --init third_party/liburing third_party/abseil
 
       - name: Initialize bypass dependencies
@@ -119,6 +119,7 @@ jobs:
           "$package_dir/runtime/bin/node" --check "$package_dir/admin/server.mjs"
           # Functional suites run in CI's Admin jobs; check the shipped runtime here.
           "$package_dir/runtime/bin/node" ../admin/test/package-smoke.mjs "$package_dir"
+          grep -Fq 'third_party/libxml2/Copyright' "$package_dir/THIRD_PARTY_NOTICES"
           grep -Fq 'Upstream-Name: OpenSSL' "$package_dir/THIRD_PARTY_NOTICES"
           grep -Fq 'go.etcd.io/raft/v3@' "$package_dir/THIRD_PARTY_NOTICES"
           if [[ "$LAVIK_PACKAGE_KERNEL_BYPASS" == ON ]]; then

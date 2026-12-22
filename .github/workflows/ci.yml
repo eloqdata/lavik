@@ -125,13 +125,13 @@ jobs:
       - name: Initialize runtime dependencies
         # Public gitlinks are identical to the tested commit, including fork PRs.
         run: |
-          git submodule update --init --depth 1 bycorf third_party/mimalloc
+          git submodule update --init --depth 1 bycorf third_party/mimalloc third_party/libxml2
           git -C bycorf submodule update --init --depth 1 third_party/abseil third_party/liburing
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang-18 cmake ninja-build ccache libssl-dev libxml2-dev openssl \
+            build-essential clang-18 cmake ninja-build ccache libssl-dev openssl \
             python3 python3-venv curl tcl zstd
       - name: Check CI runner and bundle regressions
         run: python3 -m unittest discover -s tests -p 'test_ci_*.py'
