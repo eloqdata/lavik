@@ -433,9 +433,9 @@ BitFieldResult ApplyUnsignedBitField(std::uint64_t old,
         value = old - decrement;
       }
     }
-  } else if (operation.operand_ < 0) {
-    overflow = true;
   } else {
+    // Redis reads a SET operand as unsigned, so a negative one lies above the
+    // field's range and saturates to the maximum.
     value = static_cast<std::uint64_t>(operation.operand_);
     if (value > maximum) overflow = above = true;
   }

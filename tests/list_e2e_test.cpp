@@ -5448,6 +5448,18 @@ TEST(CollectionE2eTest, StringCommandsRecover) {
     EXPECT_EQ(client.Command({"BITFIELD", "field", "OVERFLOW", "SAT", "INCRBY",
                               "u4", "0", "1"}),
               "*1\r\n:15");
+    // Redis reads an unsigned SET operand as unsigned: a negative one is above
+    // the range, not below it.
+    EXPECT_EQ(
+        client.Command({"BITFIELD", "field-sat", "OVERFLOW", "SAT", "SET", "u8",
+                        "0",        "-1",        "SET",      "u63", "8",   "-1",
+                        "GET",      "u8",        "0",        "GET", "u63", "8",
+                        "INCRBY",   "u8",        "0",        "-256"}),
+        "*5\r\n:0\r\n:0\r\n:255\r\n:9223372036854775807\r\n:0");
+    EXPECT_EQ(client.Command({"BITFIELD", "field-sat", "OVERFLOW", "FAIL",
+                              "SET", "u8", "0", "-1", "OVERFLOW", "WRAP", "SET",
+                              "u8", "0", "-2", "GET", "u8", "0"}),
+              "*3\r\n$-1\r\n:0\r\n:254");
     EXPECT_EQ(client.Command({"BITFIELD", "field", "SET", "i12", "4", "-2",
                               "GET", "i12", "4"}),
               "*2\r\n:0\r\n:-2");
