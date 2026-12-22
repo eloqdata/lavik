@@ -664,30 +664,6 @@ Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
                             absl::StrCat("ERR ", parsed.status().message())));
   }
   const MultiPopShape shape = std::move(*parsed);
-  struct SnapshotAttemptGuard {
-    bool snapshot_active_ = false;
-    bool order_active_ = false;
-    ~SnapshotAttemptGuard() {
-      if (snapshot_active_) EndSnapshotTransaction();
-      if (order_active_) EndReplicationTransactionOrder();
-    }
-  } snapshot_attempt;
-  if (!request.replication_origin_ && request.spec_ != nullptr &&
-      (request.spec_->flags_ & kCmdMayBlock) != 0 &&
-      g_storage->ReplicationLogActive()) {
-    while (!TryBeginReplicationTransactionOrder()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) co_return Built(StorageError(builder, waited));
-    }
-    snapshot_attempt.order_active_ = true;
-    while (!TryBeginSnapshotTransaction()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) co_return Built(StorageError(builder, waited));
-    }
-    snapshot_attempt.snapshot_active_ = true;
-  }
   tx::Transaction transaction(request.latency_trace_);
   for (std::size_t argument : shape.key_args_) {
     transaction.AddKey(
