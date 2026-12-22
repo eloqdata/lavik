@@ -213,6 +213,41 @@ TEST(LuaEvalTest, ErrorTextCannotForgeReplies) {
   EXPECT_EQ(RunScript("return redis.error_reply('a\\r\\n+OK')"), "-a  +OK\r\n");
 }
 
+TEST(LuaEvalTest, NumberArgumentsUseRedisSpelling) {
+  const std::vector<std::string> no_arguments;
+  constexpr std::pair<std::string_view, std::string_view> kNumbers[] = {
+      {"100000", "100000"},
+      {"1e15", "1000000000000000"},
+      {"-1e18", "-1000000000000000000"},
+      {"2^53-1", "9007199254740991"},
+      {"2^62", "4611686018427387904"},
+      {"2^63", "9223372036854776000"},
+      {"1e21", "1e+21"},
+      {"3.0", "3"},
+      {"-0.0", "0"},
+      {"0.1", "0.1"},
+      {"0.1+0.2", "0.30000000000000004"},
+      {"0.00001", "0.00001"},
+      {"1.5e-9", "1.5e-9"},
+      {"-1234567.891", "-1234567.891"},
+      {"1.7976931348623157e308", "1.7976931348623157e+308"},
+      {"5e-324", "5e-324"},
+      {"1/0", "inf"},
+      {"-1/0", "-inf"},
+  };
+  for (const auto& [number, text] : kNumbers) {
+    auto execution = lavik::LuaExecution::Create(
+        "return redis.call('ECHO', " + std::string(number) + ")", no_arguments,
+        no_arguments);
+    ASSERT_TRUE(execution.ok());
+    const auto step = (*execution)->Start(false);
+    ASSERT_TRUE(step.call_.has_value());
+    EXPECT_EQ(step.call_->args_[1], text) << number;
+  }
+  EXPECT_EQ(RunScript("return {double=100000}"), "$6\r\n100000\r\n");
+  EXPECT_EQ(RunScript("return {double=-0.0}"), "$2\r\n-0\r\n");
+}
+
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   const std::vector<std::string> keys{std::string("key\0suffix", 10)};
   for (std::size_t size : {64, 4096}) {

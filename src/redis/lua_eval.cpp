@@ -1612,18 +1612,13 @@ struct LuaExecution::Impl {
         call.args_.reserve(static_cast<std::size_t>(count - 1));
         for (int i = 2; i <= count; ++i) {
           if (lua_type(state_, i) == LUA_TNUMBER) {
-            // Lua 5.1's lua_tolstring uses a precision-losing format. Redis
-            // uses a shortest round-trippable conversion so integer-valued
-            // doubles such as 2^53-1 remain exact command arguments.
-            char buffer[128];
-            const auto formatted =
-                std::to_chars(buffer, buffer + sizeof(buffer),
-                              static_cast<double>(lua_tonumber(state_, i)));
-            if (formatted.ec != std::errc{}) {
-              valid = false;
-              break;
-            }
-            call.args_.push_back(std::string_view(buffer, formatted.ptr));
+            // Lua 5.1's lua_tolstring uses a precision-losing format, and
+            // commands that take integers do not accept an exponent. Use
+            // Redis's spelling. Adding zero turns -0 into 0, as Redis does for
+            // arguments but not for replies.
+            std::array<char, kMaximumFormattedDoubleBytes> buffer;
+            call.args_.push_back(
+                FormatDoubleTo(lua_tonumber(state_, i) + 0.0, buffer));
           } else {
             std::size_t size = 0;
             const char* value = lua_tolstring(state_, i, &size);
