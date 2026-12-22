@@ -734,7 +734,14 @@ class LuaWorkerRuntime {
     OpenLibrary(state, "struct", luaopen_struct);
     OpenLibrary(state, "cmsgpack", luaopen_cmsgpack);
     OpenLibrary(state, "bit", luaopen_bit);
-    for (const char* unsafe : {"dofile", "loadfile", "print"}) {
+    // newproxy() is the only way for a script to attach a __gc finalizer. Lua
+    // runs finalizers with hooks disabled, out of reach of the time limit and
+    // SCRIPT KILL, and possibly during a later script. getfenv() and setfenv()
+    // reach the environments of any function on the call stack and of the
+    // current thread, which later scripts share even though the global table
+    // itself is read-only.
+    for (const char* unsafe :
+         {"dofile", "loadfile", "print", "newproxy", "getfenv", "setfenv"}) {
       lua_pushnil(state);
       lua_setglobal(state, unsafe);
     }
@@ -812,10 +819,6 @@ class LuaWorkerRuntime {
     if (found == scripts_.end()) return false;
     lua_rawgeti(root_, LUA_REGISTRYINDEX, found->second.registry_ref_);
     lua_xmove(root_, thread, 1);
-    // A script may call setfenv on itself. Restore the protected worker-global
-    // environment before every invocation of the cached closure.
-    lua_pushvalue(thread, LUA_GLOBALSINDEX);
-    (void)lua_setfenv(thread, -2);
     return true;
   }
 
