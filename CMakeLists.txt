@@ -442,6 +442,7 @@ add_library(lavik_module
   src/config.cpp
   src/logging.cpp
   src/storage/buffer_pool.cpp
+  src/storage/data_file_lock.cpp
   src/storage/engine.cpp
   src/storage/engine/alloc.cpp
   src/storage/engine/backup.cpp
@@ -1961,6 +1962,7 @@ if (BUILD_TESTING)
     tests/control_transport_test.cpp
     tests/cross_core_active_sender_test.cpp
     tests/cross_worker_mutex_test.cpp
+    tests/data_file_lock_test.cpp
     tests/device_affinity_test.cpp
     tests/foreign_executor_test.cpp
     tests/grouped/hash_test.cpp
@@ -2027,7 +2029,7 @@ if (BUILD_TESTING)
       LABELS dpdk SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
   endif()
   target_link_libraries(lavik_unit_tests
-    PRIVATE lavik::module GTest::gtest_main
+    PRIVATE lavik::module lavik_test_support GTest::gtest_main
   )
   target_include_directories(lavik_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/redis
@@ -2067,6 +2069,10 @@ endforeach()
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_ack_e2e.py
               $<TARGET_FILE:lavik>)
     set_tests_properties(lavik_native_ack_e2e PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    add_test(NAME lavik_data_file_lock_e2e
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data_file_lock_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_data_file_lock_e2e PROPERTIES TIMEOUT 120)
     find_program(LAVIK_REDIS_SERVER_EXECUTABLE redis-server)
     find_program(LAVIK_REDIS_CLI_EXECUTABLE redis-cli)
     # Lavik's io_uring runtime is Linux-only, and this test provisions its

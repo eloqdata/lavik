@@ -86,10 +86,17 @@ class RecordImage {
     WriteAt(fd_, page, 0);
   }
   ~RecordImage() {
-    if (fd_ >= 0) ::close(fd_);
+    CloseFile();
     if (!path_.empty()) ::unlink(path_.c_str());
   }
   const std::string& path() const { return path_; }
+
+  // A server refuses a data file that is open for writing elsewhere. The next
+  // access of a member function opens it again.
+  void CloseFile() const {
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = -1;
+  }
 
   // Model a different physical-owner assignment without changing the logical
   // checkpoint shard, allocation identity, or any record bytes. Two-worker
@@ -99,7 +106,8 @@ class RecordImage {
     std::size_t changed = 0;
     std::array<std::byte, kBlockHeaderBytes> bytes{};
     for (std::uint64_t id = DataBlockBegin(kBlocks); id < kBlocks; ++id) {
-      Check(::pread(fd_, bytes.data(), bytes.size(), id * kStorageBlockBytes) ==
+      Check(::pread(File(), bytes.data(), bytes.size(),
+                    id * kStorageBlockBytes) ==
                 static_cast<ssize_t>(bytes.size()),
             "block header read failed");
       BlockHeader header;
@@ -111,12 +119,12 @@ class RecordImage {
       ++header.header_sequence_;
       std::array<std::byte, kDirectIoAlignment> page{};
       EncodeBlockHeader(header, page);
-      WriteAt(fd_, page, id * kStorageBlockBytes);
-      WriteAt(fd_, page, id * kStorageBlockBytes + kDirectIoAlignment);
+      WriteAt(File(), page, id * kStorageBlockBytes);
+      WriteAt(File(), page, id * kStorageBlockBytes + kDirectIoAlignment);
       ++changed;
     }
     Check(changed != 0, "no foreground blocks to reassign");
-    Check(::fsync(fd_) == 0, "block owner reassignment sync failed");
+    Check(::fsync(File()) == 0, "block owner reassignment sync failed");
   }
 
   void CorruptLastCheckpointObjectChunk() {
@@ -124,7 +132,8 @@ class RecordImage {
     std::uint32_t payload_bytes = 0;
     std::array<std::byte, kBlockHeaderBytes> bytes{};
     for (std::uint64_t id = DataBlockBegin(kBlocks); id < kBlocks; ++id) {
-      Check(::pread(fd_, bytes.data(), bytes.size(), id * kStorageBlockBytes) ==
+      Check(::pread(File(), bytes.data(), bytes.size(),
+                    id * kStorageBlockBytes) ==
                 static_cast<ssize_t>(bytes.size()),
             "checkpoint header read failed");
       BlockHeader header;
@@ -132,7 +141,7 @@ class RecordImage {
           header.kind_ != BlockKind::kCheckpointIndex)
         continue;
       std::array<std::byte, 64> chunk{};
-      Check(::pread(fd_, chunk.data(), chunk.size(),
+      Check(::pread(File(), chunk.data(), chunk.size(),
                     id * kStorageBlockBytes + kBlockHeaderBytes) ==
                 static_cast<ssize_t>(chunk.size()),
             "checkpoint chunk read failed");
@@ -150,10 +159,11 @@ class RecordImage {
     const std::uint64_t offset =
         selected * kStorageBlockBytes + kBlockHeaderBytes + payload_bytes - 1;
     std::byte byte{};
-    Check(::pread(fd_, &byte, 1, offset) == 1, "checkpoint byte read failed");
+    Check(::pread(File(), &byte, 1, offset) == 1,
+          "checkpoint byte read failed");
     byte ^= std::byte{1};
-    WriteAt(fd_, std::span(&byte, 1), offset);
-    Check(::fsync(fd_) == 0, "checkpoint corruption sync failed");
+    WriteAt(File(), std::span(&byte, 1), offset);
+    Check(::fsync(File()) == 0, "checkpoint corruption sync failed");
   }
 
   void Root(std::string_view key, const GroupedHashRoot& root,
@@ -297,8 +307,8 @@ class RecordImage {
         };
         std::array<std::byte, kDirectIoAlignment> page{};
         EncodeBlockHeader(header, page);
-        WriteAt(fd_, page, LocalBlockOffset(id));
-        WriteAt(fd_, bytes, LocalBlockOffset(id) + kBlockHeaderBytes);
+        WriteAt(File(), page, LocalBlockOffset(id));
+        WriteAt(File(), bytes, LocalBlockOffset(id) + kBlockHeaderBytes);
         extents.push_back(ref);
         offset += count;
       }
@@ -371,7 +381,7 @@ class RecordImage {
   void RestoreLegacyTransactionHeader() {
     const auto& block = records_.at(BlockKind::kTransaction);
     std::array<std::byte, kBlockHeaderBytes> header{};
-    Check(::pread(fd_, header.data(), header.size(),
+    Check(::pread(File(), header.data(), header.size(),
                   LocalBlockOffset(block.block_id_)) ==
               static_cast<ssize_t>(header.size()),
           "reading reactivated transaction header failed");
@@ -383,18 +393,18 @@ class RecordImage {
     // the checkpoint's complete live graph or its allocation bitmap.
     std::array<std::byte, kDirectIoAlignment> page{};
     EncodeBlockHeader(block.header_, page);
-    WriteAt(fd_, page, LocalBlockOffset(block.block_id_));
-    WriteAt(fd_, block.payload_,
+    WriteAt(File(), page, LocalBlockOffset(block.block_id_));
+    WriteAt(File(), block.payload_,
             LocalBlockOffset(block.block_id_) + kBlockHeaderBytes);
-    Check(::fdatasync(fd_) == 0, "syncing legacy transaction header failed");
+    Check(::fdatasync(File()) == 0, "syncing legacy transaction header failed");
   }
 
   void Finish() {
     for (auto& [tx, block] : records_) {
       std::array<std::byte, kDirectIoAlignment> page{};
       EncodeBlockHeader(block.header_, page);
-      WriteAt(fd_, page, LocalBlockOffset(block.block_id_));
-      WriteAt(fd_, block.payload_,
+      WriteAt(File(), page, LocalBlockOffset(block.block_id_));
+      WriteAt(File(), block.payload_,
               LocalBlockOffset(block.block_id_) + kBlockHeaderBytes);
     }
     std::vector<std::byte> bitmap(ScanBitmapBytes(kBlocks));
@@ -403,14 +413,14 @@ class RecordImage {
     }
     std::array<std::byte, kDirectIoAlignment> page{};
     EncodeMetadataPage(MetadataPageKind::kScanBitmap, 0, 1, bitmap, page);
-    WriteAt(fd_, page, kScanBitmapMetadataOffset);
-    Check(::fdatasync(fd_) == 0, "syncing private recovery image failed");
+    WriteAt(File(), page, kScanBitmapMetadataOffset);
+    Check(::fdatasync(File()) == 0, "syncing private recovery image failed");
   }
 
   void ChangeExtentOrdinal(const ExtentRef& extent) {
     std::array<std::byte, kBlockHeaderBytes> bytes{};
     const auto offset = LocalBlockOffset(extent.block_id_);
-    Check(::pread(fd_, bytes.data(), bytes.size(), offset) ==
+    Check(::pread(File(), bytes.data(), bytes.size(), offset) ==
               static_cast<ssize_t>(bytes.size()),
           "reading extent header failed");
     BlockHeader header{};
@@ -419,17 +429,17 @@ class RecordImage {
     ++header.header_sequence_;
     std::array<std::byte, kDirectIoAlignment> page{};
     EncodeBlockHeader(header, page);
-    WriteAt(fd_, page, offset);
-    Check(::fdatasync(fd_) == 0, "syncing extent header failed");
+    WriteAt(File(), page, offset);
+    Check(::fdatasync(File()) == 0, "syncing extent header failed");
   }
 
   void CorruptExtentBody(const ExtentRef& extent) {
     // Corrupt a non-prefix extent without changing either copy of its CRC.
     // Startup must read all extents, not stop after obtaining the envelope.
     const std::array<std::byte, 1> bad{std::byte{0xff}};
-    WriteAt(fd_, bad,
+    WriteAt(File(), bad,
             LocalBlockOffset(extent.block_id_) + kBlockHeaderBytes + 37);
-    Check(::fdatasync(fd_) == 0, "syncing extent corruption failed");
+    Check(::fdatasync(File()) == 0, "syncing extent corruption failed");
   }
 
   void FreeExtents(std::span<const ExtentRef> extents) {
@@ -437,7 +447,7 @@ class RecordImage {
     for (const ExtentRef& extent : extents) {
       allocated_.erase(
           std::find(allocated_.begin(), allocated_.end(), extent.block_id_));
-      WriteAt(fd_, empty, LocalBlockOffset(extent.block_id_));
+      WriteAt(File(), empty, LocalBlockOffset(extent.block_id_));
     }
     std::vector<std::byte> bitmap(ScanBitmapBytes(kBlocks));
     for (const auto id : allocated_) {
@@ -445,8 +455,8 @@ class RecordImage {
     }
     std::array<std::byte, kDirectIoAlignment> page{};
     EncodeMetadataPage(MetadataPageKind::kScanBitmap, 0, 2, bitmap, page);
-    WriteAt(fd_, page, kScanBitmapMetadataOffset);
-    Check(::fdatasync(fd_) == 0, "syncing reclaimed fixture extents failed");
+    WriteAt(File(), page, kScanBitmapMetadataOffset);
+    Check(::fdatasync(File()) == 0, "syncing reclaimed fixture extents failed");
   }
 
  private:
@@ -504,8 +514,16 @@ class RecordImage {
     ++block.header_.record_count_;
     block.header_.max_lsn_ = std::max(block.header_.max_lsn_, record.lsn_);
   }
+  int File() const {
+    if (fd_ < 0) {
+      fd_ = ::open(path_.c_str(), O_RDWR | O_CLOEXEC);
+      Check(fd_ >= 0, "opening private recovery image failed");
+    }
+    return fd_;
+  }
+
   const std::uint64_t kBlocks;
-  int fd_ = -1;
+  mutable int fd_ = -1;
   std::string path_;
   std::uint64_t lsn_ = 0;
   std::vector<std::uint64_t> allocated_;
@@ -538,6 +556,7 @@ class ChildServer {
     ::close(listener);
     log_ = image.path() + ".log";
     dump_ = image.path() + ".rdb";
+    image.CloseFile();
     pid_ = ::fork();
     Check(pid_ >= 0, "fork failed");
     if (pid_ == 0) {

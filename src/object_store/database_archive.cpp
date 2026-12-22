@@ -75,6 +75,8 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   if (!fresh && !current.ok()) return current.status();
   status = CheckArchivePaths(paths);
   if (!status.ok()) return status;
+  status = storage.LockDataFiles();
+  if (!status.ok()) return status;
   if (fresh) {
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
