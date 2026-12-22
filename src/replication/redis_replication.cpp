@@ -1536,8 +1536,8 @@ auto ReplicationManager::ReplicationGroup::ValidateRedisSourceCommand(
     return absl::InvalidArgumentError(
         "Redis replication command has no routable key");
   }
-  for (std::uint16_t index = keys->first_; index <= keys->last_;
-       index = static_cast<std::uint16_t>(index + keys->step_)) {
+  for (std::size_t index = keys->first_; index <= keys->last_;
+       index += keys->step_) {
     const std::uint16_t slot = storage::RedisSlot(request.args_[index]);
     if (!source->slots_.test(slot)) {
       return absl::FailedPreconditionError(
