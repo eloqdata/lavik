@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
@@ -75,9 +76,12 @@ class FunctionCatalog {
   // Requires the Function operation guard. Dump and replication-event limits
   // are checked before cross-worker compilation. The returned complete catalog
   // is invisible until commit; any worker compile or metadata mismatch aborts
-  // every hidden runtime before returning an error.
+  // every hidden runtime before returning an error. load_limit applies to
+  // libraries new to this process; pass nullopt for a catalog that the
+  // replication source or this node's own durable state already accepted.
   bycorf::Task<absl::StatusOr<StagedCatalog>> StageCompleteCatalog(
-      std::vector<LuaFunctionLibrary> target);
+      std::vector<LuaFunctionLibrary> target,
+      std::optional<std::chrono::milliseconds> load_limit);
   // Publishes only the durable dump/root. Runtime visibility is unchanged on
   // failure, so the staged catalog remains abortable. Client mutations pass
   // their Group precondition for the first root write; startup and trusted

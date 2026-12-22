@@ -95,7 +95,9 @@ std::vector<LuaFunctionLibrary> FunctionCatalog::LibrariesFromCodes(
 }
 
 bycorf::Task<absl::StatusOr<FunctionCatalog::StagedCatalog>>
-FunctionCatalog::StageCompleteCatalog(std::vector<LuaFunctionLibrary> target) {
+FunctionCatalog::StageCompleteCatalog(
+    std::vector<LuaFunctionLibrary> target,
+    std::optional<std::chrono::milliseconds> load_limit) {
   if (storage_ == nullptr) {
     co_return absl::FailedPreconditionError(
         "Function catalog storage is not initialized");
@@ -131,8 +133,8 @@ FunctionCatalog::StageCompleteCatalog(std::vector<LuaFunctionLibrary> target) {
   std::optional<std::vector<LuaFunctionLibrary>> canonical;
   unsigned staged_workers = 0;
   for (; staged_workers < storage_->worker_count(); ++staged_workers) {
-    auto stage = [codes]() {
-      return StageCompleteLuaFunctionCatalogLocally(codes);
+    auto stage = [codes, load_limit]() {
+      return StageCompleteLuaFunctionCatalogLocally(codes, load_limit);
     };
     absl::StatusOr<std::vector<LuaFunctionLibrary>> result =
         staged_workers == bycorf::ThisWorker().id_
@@ -250,7 +252,8 @@ bycorf::Task<absl::Status> FunctionCatalog::RecoverAtStartup() {
     co_return absl::InternalError(
         "durable Function catalog is not a valid FUNCTION DUMP");
   }
-  auto staged = co_await StageCompleteCatalog(LibrariesFromCodes(*decoded));
+  auto staged =
+      co_await StageCompleteCatalog(LibrariesFromCodes(*decoded), std::nullopt);
   if (!staged.ok()) co_return staged.status();
   co_return co_await CommitStagedCatalog(std::move(*staged),
                                          (**recovered).token_, false);
@@ -258,8 +261,8 @@ bycorf::Task<absl::Status> FunctionCatalog::RecoverAtStartup() {
 
 bycorf::Task<absl::Status> FunctionCatalog::ReplaceFromLibraryCodes(
     const std::vector<std::string>& library_codes) {
-  auto staged =
-      co_await StageCompleteCatalog(LibrariesFromCodes(library_codes));
+  auto staged = co_await StageCompleteCatalog(LibrariesFromCodes(library_codes),
+                                              std::nullopt);
   if (!staged.ok()) co_return staged.status();
   auto token = co_await MakeStagedCatalogDurable(*staged);
   if (!token.ok()) {
@@ -271,8 +274,8 @@ bycorf::Task<absl::Status> FunctionCatalog::ReplaceFromLibraryCodes(
 
 bycorf::Task<absl::Status> FunctionCatalog::ValidateLibraryCodes(
     const std::vector<std::string>& library_codes) {
-  auto staged =
-      co_await StageCompleteCatalog(LibrariesFromCodes(library_codes));
+  auto staged = co_await StageCompleteCatalog(LibrariesFromCodes(library_codes),
+                                              std::nullopt);
   if (!staged.ok()) co_return staged.status();
   co_await AbortStagedCatalog(&*staged);
   co_return absl::OkStatus();

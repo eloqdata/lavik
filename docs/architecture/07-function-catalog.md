@@ -61,7 +61,10 @@ catalog while holding the Function guard. Every worker receives a new hidden
 runtime containing the ordinary script cache plus all target Function
 libraries. Compilation, registration, flags, descriptions, and resulting
 metadata must agree on every worker. Any failure destroys all hidden runtimes
-and leaves the visible and durable catalog unchanged.
+and leaves the visible and durable catalog unchanged. A library that a client
+submits must finish its top-level code within a wall-clock limit. The limit
+does not apply to libraries that were accepted before: those already installed,
+and catalogs from startup recovery, replication or RDB.
 
 A successful primary mutation follows one commit order:
 
