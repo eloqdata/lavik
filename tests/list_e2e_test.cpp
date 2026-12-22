@@ -2457,6 +2457,32 @@ TEST(ListE2eTest, SortsCollectionsAndStoresResultsAtomically) {
             BulkArray({"a", "b", "c"}));
   EXPECT_EQ(client.Command({"SORT", "missing", "STORE", "stored"}), ":0");
   EXPECT_EQ(client.Command({"EXISTS", "stored"}), ":0");
+  // The destination is also read through a pattern, so its lock is upgraded.
+  EXPECT_EQ(client.Command({"SORT", "ids", "BY", "weight_*", "GET", "weight_*",
+                            "STORE", "weight_b"}),
+            ":3");
+  EXPECT_EQ(client.Command({"LRANGE", "weight_b", "0", "-1"}),
+            BulkArray({"1", "2", "3"}));
+
+  // Every element names its own weight and label keys, across all workers.
+  constexpr int kManyPatternKeys = 1500;
+  std::vector<std::string> many_ids{"RPUSH", "many-ids"};
+  std::vector<std::string> many_values{"MSET"};
+  std::string many_sorted = "*" + std::to_string(2 * kManyPatternKeys);
+  for (int i = 0; i < kManyPatternKeys; ++i) {
+    const std::string id = std::to_string(i);
+    many_ids.push_back(id);
+    many_values.insert(many_values.end(), {"many-weight-" + id, "-" + id,
+                                           "many-label-" + id, "label-" + id});
+    const std::string expected = std::to_string(kManyPatternKeys - 1 - i);
+    many_sorted += "\r\n" + Bulk(expected) + "\r\n" + Bulk("label-" + expected);
+  }
+  EXPECT_EQ(client.Command({many_ids.begin(), many_ids.end()}),
+            ":" + std::to_string(kManyPatternKeys));
+  EXPECT_EQ(client.Command({many_values.begin(), many_values.end()}), "+OK");
+  EXPECT_EQ(client.Command({"SORT", "many-ids", "BY", "many-weight-*", "GET",
+                            "#", "GET", "many-label-*"}),
+            many_sorted);
 
   EXPECT_EQ(client.Command({"SET", "wrong-type", "value"}), "+OK");
   EXPECT_EQ(client.Command({"SORT", "wrong-type"}),
