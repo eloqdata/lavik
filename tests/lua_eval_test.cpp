@@ -256,6 +256,61 @@ TEST(LuaEvalTest, ReplyIsTheFirstReturnedValue) {
   EXPECT_EQ(RunScript("return"), "$-1\r\n");
 }
 
+TEST(LuaEvalTest, RedisCallOutsideTheMainThreadIsAnError) {
+  const std::vector<std::string> no_arguments;
+  for (const std::string_view script : {
+           "local ok, e = pcall(redis.call, 'PING') return tostring(ok) .. e",
+           "local ok, e = pcall(function() return redis.pcall('PING') end) "
+           "return tostring(ok) .. e",
+           "local ok, e = coroutine.resume(coroutine.create(function() "
+           "return redis.call('PING') end)) return tostring(ok) .. e",
+           "local ok, e = coroutine.resume(coroutine.create(function() "
+           "return redis.pcall('PING') end)) return tostring(ok) .. e",
+           "return (string.gsub('a', 'a', function() "
+           "return redis.call('PING') end))",
+           "local t = {2, 1} table.sort(t, function(a, b) "
+           "redis.call('PING') return a < b end) return t",
+           "return setmetatable({}, {__index = function() "
+           "return redis.call('PING') end}).x",
+       }) {
+    auto execution =
+        lavik::LuaExecution::Create(script, no_arguments, no_arguments);
+    ASSERT_TRUE(execution.ok());
+    const auto step = (*execution)->Start(false);
+    EXPECT_FALSE(step.call_.has_value()) << script;
+    EXPECT_NE(step.reply_.find("redis commands cannot run inside a coroutine"),
+              std::string::npos)
+        << script << " -> " << step.reply_;
+  }
+}
+
+// Past the slow-script threshold the hook wants to yield, but cannot inside
+// pcall or a coroutine. The command that follows must still reach the host.
+TEST(LuaEvalTest, SlowUnyieldableCodeDoesNotDropTheNextCommand) {
+  struct ThresholdReset {
+    std::uint64_t threshold_ = lavik::LuaScriptBusyThresholdMs();
+    ~ThresholdReset() { lavik::SetLuaScriptBusyThresholdMs(threshold_); }
+  } reset;
+  lavik::SetLuaScriptBusyThresholdMs(1);
+  const std::vector<std::string> no_arguments;
+  for (const std::string_view call :
+       {"pcall(spin)", "coroutine.resume(coroutine.create(spin))",
+        "coroutine.wrap(function() pcall(spin) end)()"}) {
+    auto execution = lavik::LuaExecution::Create(
+        "local function spin() for i=1,10000000 do end end " +
+            std::string(call) + " return redis.call('ECHO', 'x')",
+        no_arguments, no_arguments);
+    ASSERT_TRUE(execution.ok());
+    auto step = (*execution)->Start(false);
+    while (step.scheduler_yield_) {
+      step = (*execution)->ResumeAfterSchedulerYield();
+    }
+    ASSERT_TRUE(step.call_.has_value()) << call << " -> " << step.reply_;
+    EXPECT_EQ(step.call_->args_[0], "ECHO");
+    EXPECT_EQ((*execution)->Resume("$1\r\nx\r\n").reply_, "$1\r\nx\r\n");
+  }
+}
+
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   const std::vector<std::string> keys{std::string("key\0suffix", 10)};
   for (std::size_t size : {64, 4096}) {

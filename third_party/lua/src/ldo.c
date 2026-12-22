@@ -441,6 +441,12 @@ LUA_API int lua_resume (lua_State *L, int nargs) {
 }
 
 
+/* As in Lua 5.3: tells whether lua_yield would yield or raise an error. */
+LUA_API int lua_isyieldable (lua_State *L) {
+  return L->nCcalls <= L->baseCcalls;
+}
+
+
 LUA_API int lua_yield (lua_State *L, int nresults) {
   luai_userstateyield(L, nresults);
   lua_lock(L);

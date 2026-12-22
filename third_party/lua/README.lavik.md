@@ -37,6 +37,8 @@ extensions. Lavik carries these local source adjustments:
   `5d01ddfe7b5f875c1954fa05edeb84229a852004`.
 - `ldebug.c` does not pass an error raised inside a hook to the message handler
   of `xpcall`. The handler would run with hooks off, out of reach of a kill.
+- `lua_isyieldable` in `ldo.c` reports whether `lua_yield` can succeed, like the
+  function of that name in Lua 5.3.
 
 It also carries these security fixes from later Valkey releases, which an update
 to that release or a newer one replaces:
