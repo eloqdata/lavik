@@ -554,6 +554,56 @@ void TestConcurrentFunctionsAndNewScripts(std::uint16_t port) {
          "FUNCTION DELETE lock_order");
 }
 
+// Lua keeps hooks per thread. The slow-script threshold and SCRIPT KILL must
+// still reach a script that spreads its work over nested coroutines, and the
+// hook must not yield out of a coroutine into the script itself.
+void TestScriptLimitsCoverCoroutines(RespClient& client, std::uint16_t port) {
+  Expect(client.Command({"CONFIG", "SET", "lua-time-limit", "10"}), "+OK",
+         "coroutine script threshold");
+  RespClient script = Connect(port);
+  // The nested loops never end, and each one outlives any single coroutine.
+  script.SendCommand(
+      {"EVAL",
+       "local function spin() while true do end end "
+       "local function mid() while true do "
+       "coroutine.resume(coroutine.create(spin)) end end "
+       "while true do coroutine.resume(coroutine.create(mid)) end",
+       "0"});
+  // The script keeps its own worker, so probe through several connections:
+  // the kernel spreads them over the workers.
+  const auto poll = [&](const std::vector<std::string_view>& command,
+                        std::string_view expected) {
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    std::string reply;
+    while (std::chrono::steady_clock::now() < deadline) {
+      try {
+        RespClient probe = Connect(port, 200ms);
+        reply = probe.Command(command);
+        if (reply.find(expected) != std::string::npos) return;
+      } catch (const std::exception& error) {
+        reply = error.what();
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    Fail(std::string(command[0]) + " on a coroutine script: last reply '" +
+         reply + "'");
+  };
+  poll({"PING"}, "BUSY");
+  poll({"SCRIPT", "KILL"}, "+OK");
+  ExpectContains(script.ReadPush(), "Script killed by user",
+                 "SCRIPT KILL reaches nested coroutines");
+  // The threshold passes while the inner coroutine runs. Its only yields must
+  // be the ones the script wrote.
+  Expect(client.Command({"EVAL",
+                         "local work = coroutine.wrap(function() for i=1,3 do "
+                         "for j=1,3000000 do end coroutine.yield(i) end end) "
+                         "return {work(), work(), work()}",
+                         "0"}),
+         "*3\r\n:1\r\n:2\r\n:3", "slow coroutine keeps its own yields");
+  Expect(client.Command({"CONFIG", "SET", "lua-time-limit", "5000"}), "+OK",
+         "restore script threshold");
+}
+
 std::string ReadFile(const std::string& path) {
   std::ifstream input(path);
   return std::string(std::istreambuf_iterator<char>(input),
@@ -1089,6 +1139,7 @@ int main(int argc, char** argv) {
     TestReadOnlyScriptReads(client);
     TestConcurrentFunctionsAndNewScripts(port);
     TestCachedScriptsDuringCatalogChange(port, hold_path, log_path);
+    TestScriptLimitsCoverCoroutines(client, port);
 
     // Persistent workers must not let one invocation alter shared libraries
     // or globals for later scripts.
