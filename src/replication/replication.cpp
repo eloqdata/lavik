@@ -151,6 +151,12 @@ absl::StatusOr<std::vector<std::uint64_t>> DecodeAppliedVector(
   std::vector<std::uint64_t> result;
   if (encoded == "?") return result;
   while (!encoded.empty()) {
+    // Peers send this before the handshake checks them, and no topology has
+    // more flows. Stop here instead of storing every item they list.
+    if (result.size() == cluster::control::kMaxCandidateFlows) {
+      return absl::InvalidArgumentError(
+          "replication Applied vector has too many flows");
+    }
     const std::size_t separator = encoded.find(',');
     const std::string_view item = encoded.substr(0, separator);
     std::uint64_t cursor = 0;
