@@ -89,6 +89,30 @@ TEST(LuaEvalTest, CatalogSwapKeepsSuspendedExecutionRuntimeAlive) {
   EXPECT_EQ(new_step.reply_, "$3\r\nnew\r\n");
 }
 
+TEST(LuaEvalTest, FunctionLoadLimitCannotBeCaught) {
+  LuaCatalogReset reset;
+  // The loops are finite so that a limit that can be caught shows up as a
+  // successful load instead of a hang. In the last case nothing after the
+  // caught error starts a new line.
+  for (const std::string_view body :
+       {"for i=1,50 do pcall(spin) end\n",
+        "for i=1,50 do coroutine.resume(coroutine.create(spin)) end\n",
+        "for i=1,50 do pcall(pcall, spin) end\n",
+        "for i=1,50 do xpcall(spin, spin) end\n", "pcall(spin) "}) {
+    const std::vector<std::string> catalog{
+        "#!lua name=slow_load\n"
+        "local function spin() for i=1,300000000 do end end\n" +
+        std::string(body) +
+        "redis.register_function('slow_load', function() return 1 end)"};
+    const auto staged = lavik::StageCompleteLuaFunctionCatalogLocally(catalog);
+    ASSERT_FALSE(staged.ok()) << body;
+    EXPECT_NE(staged.status().message().find(
+                  "FUNCTION LOAD exceeded the maximum execution time"),
+              std::string_view::npos)
+        << staged.status();
+  }
+}
+
 TEST(LuaEvalTest, UnpackRejectsOverflowingRanges) {
   for (const std::string_view range :
        {"-2, 2147483647", "0, 2147483647", "-2147483648, -2",
