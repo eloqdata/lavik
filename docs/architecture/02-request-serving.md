@@ -464,7 +464,13 @@ even when a script yields to execute a command on another owner. The persistent
 global table and its lookup metatable are recursively read-only; reads of
 absent globals fail instead of returning nil, matching the Redis sandbox and
 preventing scripts from probing disabled libraries. Ordinary commands do not
-take this worker-local Lua gate. Once an invocation exceeds
+take this worker-local Lua gate. An invocation holds its database admission
+and declared keys before it waits for the worker's VM. A newly compiled script
+is published to every worker under the process-wide Function guard while its
+invocation owns the VM, so nothing may wait for a VM while it holds that guard.
+`FCALL` needs both to resolve a Function and waits for neither while it holds
+the other; a catalog change therefore does not hold up cached scripts. Once an
+invocation exceeds
 `lua-time-limit`, however, a process-wide busy flag makes ordinary non-replay
 commands return `BUSY`; the matching `SCRIPT KILL` or `FUNCTION KILL` and
 `FUNCTION STATS` bypass the ordinary execution gates and remain admissible.
