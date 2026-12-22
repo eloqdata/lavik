@@ -113,6 +113,11 @@ checks these requirements on each target host.
 Run `getconf GNU_LIBC_VERSION` on the target host and see the
 [platform requirements](#release-hardware-and-platform-requirements).
 
+For the browser UI, download `lavik-admin-<version>-linux-<arch>.tar.gz`
+for the management machine and [start Admin](docs/operations/lavik-admin.md#start-from-a-release).
+It includes Node.js and `lavik-ctl`. Older releases such as v0.7.0 bundle Admin
+in the server archive.
+
 To install the minimal v0.7.0 release on Ubuntu 24.04, run the following commands.
 
 ```bash
@@ -281,7 +286,9 @@ bypass dependency and submodule steps above.
 The archive contains `lavik`, `lavik-meta`, `lavik-ctl`, `LICENSE`, and notices
 under `dist/`. Without the bypass option, packaging builds the `minimal` variant. Main-branch
 [Ubuntu release CI](.github/workflows/release.yml) builds both variants for
-x86_64 and ARM64. Download the four archives and their SHA-256 files from
+x86_64 and ARM64. Use `./scripts/package_release.sh --with-admin` to also
+build a separate Admin archive alongside the minimal server. Download the
+four server archives, two Admin archives and their SHA-256 files from
 [Nightly](https://github.com/eloqdata/lavik/releases/tag/nightly), which is
 updated after successful builds of the latest main. CI artifacts are also
 retained for 30 days.
@@ -363,7 +370,7 @@ Useful references:
 - [Documentation index](docs/README.md)
 - [Architecture](docs/architecture/README.md)
 - [Operations](docs/operations/README.md)
-- [Lavik Admin](docs/operations/lavik-admin.md): bundled browser and CLI workspace
+- [Lavik Admin](docs/operations/lavik-admin.md): browser and CLI workspace
   for SSH cluster setup, version selection, multi-cluster monitoring, follower
   resizing, and key browsing
 - [Prometheus metrics](docs/operations/metrics.md)

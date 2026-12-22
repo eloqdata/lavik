@@ -34,7 +34,6 @@ class QuickstartDownload(unittest.TestCase):
                 "lavik": b"#!/bin/sh\necho --meta-seed\n",
                 "lavik-meta": b"#!/bin/sh\nexit 0\n",
                 "lavik-ctl": b"#!/bin/sh\nexit 0\n",
-                "runtime/bin/node": b"#!/bin/sh\nexit 0\n",
                 "REVISION": b"test-revision\n",
                 "VERSION": b"nightly\n",
             }.items():
@@ -158,12 +157,13 @@ class QuickstartDownload(unittest.TestCase):
             (self.release / "current/REVISION").read_text(), "test-revision\n"
         )
         self.assertIn("Verified Lavik nightly", result.stdout)
+        self.assertFalse((self.release / "current/runtime").exists())
         result = self.run_download()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Reusing Lavik", result.stdout)
         self.assertEqual(self.attempts, 3, "retained release must not contact GitHub")
 
-    def test_packaged_binaries_install_without_any_network_request(self):
+    def test_legacy_bundle_installs_without_any_network_request(self):
         bundled = self.root / "bundled"
         bundled.mkdir()
         with tarfile.open(
@@ -174,6 +174,11 @@ class QuickstartDownload(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(archive.extractfile(member).read())
                 target.chmod(member.mode)
+        # Older workspaces staged Node along with their server executables.
+        runtime = bundled / "runtime/bin"
+        runtime.mkdir(parents=True)
+        (runtime / "node").write_bytes(b"#!/bin/sh\nexit 0\n")
+        (runtime / "node").chmod(0o755)
         self.env["LAVIK_QUICKSTART_VERSION"] = "bundled"
         result = self.run_download()
         self.assertEqual(result.returncode, 0, result.stderr)

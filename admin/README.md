@@ -31,7 +31,7 @@ connection profiles, cluster creation, replica resizing, recovery, and Docker
 verification. The [architecture](../docs/architecture/11-admin.md) explains
 ownership and the shared database boundary.
 
-Start the Admin already included in an extracted release:
+From the extracted `lavik-admin-<version>-linux-<arch>` directory, run
 
 ```sh
 ./lavik-admin
@@ -39,11 +39,11 @@ Start the Admin already included in an extracted release:
 
 From this checkout, use `./admin/lavik-admin`. Open the printed URL and choose
 **Create cluster → Try a demo cluster**. With Docker Desktop or Docker Engine
-and Compose v2 running on the same computer, the button uses the packaged Linux binaries (or downloads a verified matching
-release), starts three Meta and three Data containers, creates
+and Compose v2 running on the same computer, the button downloads and verifies the minimal
+server package for Docker’s architecture, starts three Meta and three Data containers, creates
 `demo-cluster`, and connects it to this Admin. Progress, errors and retry appear
 in the browser. No source checkout, build tools, pasted manifest or second Admin
-container is needed. Linux releases bundle Node; macOS needs Node.js 24.15+.
+container is needed. Linux Admin packages bundle Node; macOS needs Node.js 24.15+.
 See the [local demo guide](quickstart/README.md) for prerequisites and recovery.
 
 Production setup reviews SSH host preparation, node placement, optional SPDK

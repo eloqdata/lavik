@@ -21,14 +21,12 @@ The [release Docker images](../../deploy/docker/README.md) package the published
 and cluster targets, with a release-specific primary/follower Compose example
 and a local verification script.
 
-The optional [Lavik Admin service](lavik-admin.md) is included in all release
-archives, including nightly, and has a separate Docker package. It can deploy
-new clusters over SSH or connect to existing Meta and Data. Its own process
-does not run io_uring. The [Admin Docker quick start](../../admin/quickstart/README.md)
-downloads a checksummed minimal release and its bundled Node runtime; its runtime
-image installs only OS tools and does not compile Lavik. Release archives include
-the local-demo runtime assets so the running Admin can start the six demo nodes
-from its browser without a source checkout or another Admin container.
+The optional [Lavik Admin service](lavik-admin.md) ships in a
+[separate archive](#standalone-lavik-admin) for each architecture. It can deploy
+clusters over SSH or connect to existing Meta and Data. Admin itself does not
+run io_uring. The [Docker demo](../../admin/quickstart/README.md) downloads a
+checksummed minimal server package and uses a runtime image with Node.js to
+run the in-container client. It requires no source checkout or second Admin.
 
 ## Kernel requirements
 
@@ -637,7 +635,7 @@ All registered CTest, native large-List/Hash, >1 GiB RDB, and vendored Valkey TC
 coverage runs on both architectures; there is no separate reduced PR tier.
 
 Independent `Admin tests (amd64)` and `Admin tests (arm64)` jobs run the
-JavaScript and Python remote-helper suites with Node 24.15.0 and Python 3.12,
+JavaScript, remote-helper and demo download suites with Node 24.15.0 and Python 3.12,
 without building Lavik. Release packaging checks the archived Admin assets,
 launcher and runtime, and runs the packaged-service smoke test; it does not
 run the source functional suites. To run those locally with the same tools:
@@ -645,6 +643,7 @@ run the source functional suites. To run those locally with the same tools:
 ```bash
 node --test admin/test/*.test.mjs
 python3 admin/test/remote_test.py
+python3 admin/test/quickstart_download_test.py
 ```
 
 The shared Meta failover and recovery fault matrices run in Cluster mode.
@@ -756,8 +755,8 @@ portable path when that system binary is unavailable.
 
 The packaging script builds `lavik`, `lavik-meta`, and `lavik-ctl` in Release
 mode, statically links libxml2, OpenSSL and the GNU C++/compiler runtimes, strips staged
-copies, verifies each executable's linkage and `--help`, stages Lavik Admin
-with its launcher and Node runtime, and writes a versioned archive and `.tar.gz.sha256` file under `dist/`. The checksum uses a
+copies, verifies each executable's linkage and `--help`, and writes a versioned
+server archive and `.tar.gz.sha256` file under `dist/`. The checksum uses a
 relative archive name so `sha256sum --check *.sha256` works after downloading.
 The archive carries `LICENSE` (the shared Apache-2.0 text) and
 `THIRD_PARTY_NOTICES`, which includes the project's `NOTICE`, upstream
@@ -836,7 +835,7 @@ CC=gcc-13 CXX=g++-13 LAVIK_PACKAGE_KERNEL_BYPASS=ON ./scripts/package_release.sh
 ```
 
 This produces a `lavik-<version>-linux-<arch>.tar.gz` archive containing
-the same three applications plus Lavik Admin. Without this environment
+the same three server and client executables. Without this environment
 variable the default is `OFF`, producing `lavik-<version>-linux-<arch>-minimal.tar.gz`. The script sets
 the CMake option explicitly to prevent a previous build directory's setting
 from leaking into the package. A standard
@@ -878,12 +877,11 @@ executables in either package variant.
 push to `main` or a `v*` tag and can also be started with `workflow_dispatch`.
 It builds on
 native `ubuntu-24.04` (x86_64) and `ubuntu-24.04-arm` (aarch64) runners using
-GCC 13, producing four packages: both variants for both architectures.
-Each job checks the license files, all three executables, and the packaged
-Admin launcher after extracting the archive. It runs Admin regression tests,
-an authenticated launcher smoke test, and kernel/io_uring SET/GET and recovery
-checks on disposable files, then uploads the archive and checksum as an
-Actions artifact for 30 days.
+GCC 13. Each job verifies the extracted server archive, checks that Admin and
+Node are absent, and runs kernel/io_uring SET/GET and recovery checks. The two
+minimal jobs also build and extract the standalone Admin archive, compare its
+client and metadata to the server package, and run an authenticated launcher
+smoke test. Actions retains the archives and checksums for 30 days.
 CI calls `scripts/package_release.sh` directly with the selected variant and
 `LAVIK_PACKAGE_VERSION=nightly` for branch builds or `LAVIK_PACKAGE_TAG` for
 version tags; tar creation, license inclusion, executable
@@ -891,7 +889,7 @@ checks and checksums are shared with local packaging.
 
 After all four jobs succeed on `main`, a separate job updates the
 [nightly prerelease](https://github.com/eloqdata/lavik/releases/tag/nightly).
-It verifies all four archives and checksums before replacing the eight assets,
+It verifies all six archives and checksums before replacing the twelve assets,
 moves the `nightly` tag to the built commit, and records that commit in the
 release notes. Stable asset names keep download links unchanged:
 
@@ -900,6 +898,8 @@ lavik-nightly-linux-x86_64.tar.gz
 lavik-nightly-linux-x86_64-minimal.tar.gz
 lavik-nightly-linux-aarch64.tar.gz
 lavik-nightly-linux-aarch64-minimal.tar.gz
+lavik-admin-nightly-linux-x86_64.tar.gz
+lavik-admin-nightly-linux-aarch64.tar.gz
 ```
 
 Each archive has a matching `.tar.gz.sha256` asset. A failed build does not
@@ -910,11 +910,17 @@ branches upload Actions artifacts without updating nightly. The publication
 jobs alone have `contents: write`; they use the workflow's `GITHUB_TOKEN`.
 No scheduled build is needed: a push to main triggers the replacement.
 
-### Bundled Lavik Admin
+### Standalone Lavik Admin
 
-`scripts/package_admin.sh` stages an explicit list of runtime modules, browser
-assets, the fixed SSH helper, `lavik-admin`, and `LAVIK-ADMIN.md` into each
-release directory. It downloads Node.js 24.15.0 for the native Linux
+Run `./scripts/package_release.sh --with-admin` to build the minimal server
+and `lavik-admin-<version>-linux-<arch>.tar.gz` together. Each archive gets
+its own checksum. Only minimal builds accept this option so that the local
+`lavik-ctl` uses the portable CPU baseline. Admin copies the stripped client,
+version, revision, license and conservative notices from the minimal package.
+
+`scripts/package_admin.sh` stages the launcher, browser, demo and monitoring
+assets, SSH helper and `LAVIK-ADMIN.md` in the Admin directory. It downloads
+Node.js 24.15.0 for the native Linux
 architecture from nodejs.org, verifies the architecture-specific SHA-256 pinned
 in the script, and includes its complete upstream license in both
 `runtime/LICENSE` and `THIRD_PARTY_NOTICES`. Updating Node requires updating
@@ -941,7 +947,7 @@ git push origin v0.1.0-beta.1
 ```
 
 Both annotated and lightweight tags are supported. All four package jobs must
-succeed before the workflow creates a GitHub Release for that tag with four
+succeed before the workflow creates a GitHub Release for that tag with six
 archives and their checksums. For example, the standard x86_64 archive is
 `lavik-v0.1.0-beta.1-linux-x86_64.tar.gz`; its executables report
 `0.1.0-beta.1` with `--version`. Release notes include the source commit,

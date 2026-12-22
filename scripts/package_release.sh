@@ -48,6 +48,12 @@ case "$KERNEL_BYPASS" in
     exit 1
     ;;
 esac
+# Only the minimal job produces Admin for each architecture. Its local client
+# must run on the same CPU baseline as the minimal server.
+if [[ $# -gt 1 || ( $# -eq 1 && ( $1 != --with-admin || $KERNEL_BYPASS == ON ) ) ]]; then
+  echo "Usage: package_release.sh [--with-admin] (Admin requires the minimal build)" >&2
+  exit 1
+fi
 # Minimal passes an explicit empty cache value instead of inheriting CMake's
 # native default or a previous build directory's CPU target. Bypass also
 # needs the instruction set required by DPDK's inline headers.
@@ -109,7 +115,6 @@ if [[ ! "$PACKAGE_VERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
 fi
 PACKAGE_NAME=lavik-$PACKAGE_VERSION-linux-$PACKAGE_ARCH$PACKAGE_VARIANT
 STAGE_DIR=$BUILD_DIR/$PACKAGE_NAME
-ARCHIVE=$OUTPUT_DIR/$PACKAGE_NAME.tar.gz
 APPS=(lavik lavik-meta lavik-ctl)
 
 bypass_options=()
@@ -185,14 +190,30 @@ python3 "$REPO_ROOT/scripts/package_notices.py" \
   --build-dir "$BUILD_DIR" --output "$STAGE_DIR/THIRD_PARTY_NOTICES"
 printf '%s\n' "$VERSION" >"$STAGE_DIR/VERSION"
 printf '%s\n' "$REVISION" >"$STAGE_DIR/REVISION"
-bash "$REPO_ROOT/scripts/package_admin.sh" "$STAGE_DIR"
 
 cmake -E make_directory "$OUTPUT_DIR"
-tar -C "$BUILD_DIR" -czf "$ARCHIVE" "$PACKAGE_NAME"
-# Relative archive names make downloaded checksum files usable as-is.
-(cd "$OUTPUT_DIR" && sha256sum "$PACKAGE_NAME.tar.gz" >"$PACKAGE_NAME.tar.gz.sha256")
+write_archive() {
+  local name=$1
+  tar -C "$BUILD_DIR" -czf "$OUTPUT_DIR/$name.tar.gz" "$name"
+  # Relative archive names make downloaded checksum files usable as-is.
+  (cd "$OUTPUT_DIR" && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256")
+  echo "Release package: $OUTPUT_DIR/$name.tar.gz"
+  cat "$OUTPUT_DIR/$name.tar.gz.sha256"
+}
+write_archive "$PACKAGE_NAME"
 
-echo "Release package: $ARCHIVE"
+if [[ ${1:-} == --with-admin ]]; then
+  admin_name=lavik-admin-$PACKAGE_VERSION-linux-$PACKAGE_ARCH
+  admin_dir=$BUILD_DIR/$admin_name
+  cmake -E remove_directory "$admin_dir"
+  cmake -E make_directory "$admin_dir"
+  # Direct connections use the local client. Keep its release metadata and
+  # conservative native notices, but never append Node notices to the server.
+  cp "$STAGE_DIR"/{lavik-ctl,LICENSE,THIRD_PARTY_NOTICES,VERSION,REVISION} "$admin_dir/"
+  LAVIK_PACKAGE_ARCH=$PACKAGE_ARCH bash "$REPO_ROOT/scripts/package_admin.sh" "$admin_dir"
+  write_archive "$admin_name"
+fi
+
 if [[ -n "$PACKAGE_MARCH" ]]; then
   echo "CPU baseline: -march=$PACKAGE_MARCH"
 else
@@ -207,4 +228,3 @@ for app in "${APPS[@]}"; do
   echo "$app:"
   ldd "$STAGE_DIR/$app"
 done
-cat "$ARCHIVE.sha256"

@@ -2,7 +2,8 @@
 
 # Start with Lavik Admin
 
-This archive includes Lavik Admin, `lavik`, `lavik-meta`, and `lavik-ctl`.
+This archive includes Lavik Admin and the local `lavik-ctl` client.
+Admin downloads server packages for the target machines during deployment.
 On Linux, the Admin launcher uses the included Node.js runtime. On macOS,
 install Node.js 24.15 or newer; the same launcher runs Admin locally and
 installs Linux binaries on your hosts over SSH. No npm installation is needed.
@@ -22,12 +23,12 @@ Stopping Admin does not stop your clusters.
 
 Start Docker Desktop on macOS, or Docker Engine with Compose v2 on Linux.
 In Admin choose **Create cluster → Try a demo cluster**. The button checks Docker,
-prepares its runtime image, installs the included Linux Lavik binaries, starts
+prepares its runtime image, downloads and verifies the minimal server archive, starts
 three Meta voters and three Data nodes, and creates `demo-cluster`. The browser
 shows progress and retryable errors, then offers **Open demo dashboard**.
 The Admin you already started remains the only Admin; no source checkout or
-separate setup command is needed. If the package binaries do not match Docker’s
-architecture, Admin downloads and verifies a matching nightly release instead.
+separate setup command is needed. The download matches Docker’s architecture
+and uses this Admin release’s tag, or nightly for a development build.
 
 Allow about 3 GiB for Data files plus release/runtime storage. Docker must run
 Linux containers with io_uring support (Linux 6.1+). Use a local Docker context;

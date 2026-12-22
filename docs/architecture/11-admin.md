@@ -166,8 +166,9 @@ uses the cluster's exact release, then hands its existing job identity to the
 native replica-add workflow. Old releases lacking the membership revision and
 idempotency APIs permit setup and inspection but not Admin resize/failover.
 
-All Linux release archive variants include the same Admin sources, browser
-assets, launcher, a checksummed Node runtime, and its notices. The launcher
+Admin ships separately from both server variants. Each Linux Admin archive
+carries the launcher, browser and demo assets, a checksummed Node runtime,
+and the minimal build's `lavik-ctl` for direct connections. The launcher
 keeps mutable workspace state outside the extracted archive. On macOS it uses
 an installed compatible Node runtime. The cross-platform launcher CLI and
 `lavik-ctl` share the private fleet socket protocol.
@@ -240,9 +241,10 @@ and are retained in its private workspace. The package has no dependency on the
 repository, and only six node containers remain after setup. The running Admin
 is neither copied nor started in Docker by this flow.
 
-The installer prefers an allowlisted copy of the extracted package’s Linux
-executables when their ELF architecture matches the Docker engine. Otherwise it
-downloads and verifies an architecture-matched nightly archive. Runtime
+For new demos, the plan records the Admin release tag or nightly for development
+builds. The installer verifies the minimal server archive for Docker's architecture
+against its published checksum. The image provides Node for the RESP client.
+Older plans retain their staged bundles and original release volumes. Runtime
 compatibility is checked inside Docker; the chosen bytes remain in a read-only
 runtime volume and later setup does not switch their source. Meta commands execute its `lavik-ctl`
 inside a Meta container; bounded RESP requests execute inside the selected Data
@@ -271,7 +273,7 @@ existing cluster. Existing-cluster discovery is read-only and retains tested
 connection inputs behind an expiring server token before catalog registration;
 registration never initializes or replaces Meta state. The local-demo button starts
 the retained Docker workflow directly and displays progress, errors and explicit
-retry. Release packages include its Dockerfile, launcher scripts, manifest template,
+retry. Admin packages include its Dockerfile, launcher scripts, manifest template,
 and container-side RESP client alongside the browser assets.
 
 The browser uses HTTP-only, SameSite session cookies with finite lifetime.

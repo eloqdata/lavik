@@ -21,6 +21,9 @@ while IFS= read -r asset; do
 done < "$repo/deploy/monitoring/runtime-files.txt"
 # The demo button uses only packaged runtime inputs, never a source checkout.
 mkdir -p "$stage/admin/quickstart"
+# Only published tags can be resolved on GitHub. A local git-describe version
+# may look like a prerelease tag, so never infer a download URL from VERSION.
+printf '%s\n' "${LAVIK_PACKAGE_TAG:-nightly}" > "$stage/admin/quickstart/release"
 for asset in Dockerfile download.sh start.sh cluster.toml client.mjs; do
   install -m 0644 "$repo/admin/quickstart/$asset" "$stage/admin/quickstart/$asset"
 done

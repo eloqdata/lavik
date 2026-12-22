@@ -111,6 +111,10 @@ Linux 6.1 或更新版本。通过 [Lavik Admin](docs/operations/lavik-admin.md#
 可在目标主机上运行 `getconf GNU_LIBC_VERSION` 检查版本。
 详见[平台要求](#release-hardware-and-platform-requirements)。
 
+如需浏览器管理界面，请按管理机架构下载 `lavik-admin-<version>-linux-<arch>.tar.gz`，
+解压后[启动 Admin](docs/operations/lavik-admin.md#start-from-a-release)。Admin 包自带
+Node.js 和 `lavik-ctl`。v0.7.0 等旧版本的服务端包已包含 Admin。
+
 以下命令在 Ubuntu 24.04 上安装 v0.7.0 minimal 发行包。
 
 ```bash
@@ -266,7 +270,8 @@ sudo install -m 0755 build/lavik build/lavik-meta build/lavik-ctl /usr/local/bin
 压缩包包含 `lavik`、`lavik-meta`、`lavik-ctl`、`LICENSE` 和相关声明，输出到 `dist/`。
 不启用内核旁路选项时，打包生成 `minimal` 版本。主分支的
 [Ubuntu 发行版 CI](.github/workflows/release.yml) 为 x86_64 和 ARM64 构建两个版本。
-四个压缩包及其 SHA-256 文件可从
+运行 `./scripts/package_release.sh --with-admin` 可在生成 minimal 服务端包的同时生成独立的 Admin 包。
+四个服务端包、两个 Admin 包及其 SHA-256 文件可从
 [Nightly](https://github.com/eloqdata/lavik/releases/tag/nightly) 下载，
 主分支最新代码构建成功后会更新 Nightly。CI 产物也会保留 30 天。
 
@@ -340,7 +345,7 @@ Lavik 支持 RESP2/RESP3 客户端及[核心特性](#highlights)中描述的 Red
 - [文档索引](docs/README.md)
 - [架构](docs/architecture/README.md)
 - [运维](docs/operations/README.md)
-- [Lavik Admin](docs/operations/lavik-admin.md)：随附的浏览器和 CLI 工作空间，
+- [Lavik Admin](docs/operations/lavik-admin.md)：浏览器和 CLI 工作空间，
   用于通过 SSH 配置集群、选择版本、监控多个集群、调整副本数量和浏览键
 - [Prometheus 指标](docs/operations/metrics.md)
 - [网络 IRQ 亲和性调优](docs/operations/irq-affinity-tuning.md)

@@ -48,8 +48,8 @@ ssh -V
 
 If you need a checkout, clone `https://github.com/eloqdata/lavik.git` and enter
 its directory first. This guide uses the source launcher
-`./admin/lavik-admin`; it does not depend on an older downloaded release
-already containing Admin. Future bundled releases use `./lavik-admin`.
+`./admin/lavik-admin`. The [standalone Admin archive](lavik-admin.md#start-from-a-release)
+provides `./lavik-admin`.
 
 Give Docker Desktop sufficient capacity for three Data processes and Meta.
 For this lab, 4 CPUs, 8 GiB RAM, and at least 6 GiB free Docker disk space are
