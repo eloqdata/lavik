@@ -1076,15 +1076,19 @@ absl::StatusOr<std::string_view> BuildLcsReply(std::string_view a,
   if (a.size() >= UINT32_MAX - 1 || b.size() >= UINT32_MAX - 1) {
     return absl::OutOfRangeError("String too long for LCS");
   }
+  // Every mode visits rows * columns cells without yielding, so the size of the
+  // full table also bounds the work. LEN needs only two rows of memory but must
+  // respect the same limit, or it can hold the worker for hours.
+  const std::uint64_t rows = a.size() + 1;
+  const std::uint64_t columns = b.size() + 1;
+  if (rows > storage::kMaxStringBytes / sizeof(std::uint32_t) / columns) {
+    return absl::ResourceExhaustedError(
+        "Insufficient memory, transient memory for LCS exceeds "
+        "proto-max-bulk-len");
+  }
   if (options.length_only_) {
     if (b.size() > a.size()) std::swap(a, b);
     const std::size_t row_cells = b.size() + 1;
-    if (row_cells > std::numeric_limits<std::size_t>::max() / 2 ||
-        row_cells * 2 > storage::kMaxStringBytes / sizeof(std::uint32_t)) {
-      return absl::ResourceExhaustedError(
-          "Insufficient memory, transient memory for LCS exceeds "
-          "proto-max-bulk-len");
-    }
     std::vector<std::uint32_t> previous;
     std::vector<std::uint32_t> current;
     try {
@@ -1105,18 +1109,7 @@ absl::StatusOr<std::string_view> BuildLcsReply(std::string_view a,
     }
     return IntegerReply(builder, previous.back());
   }
-  const std::uint64_t rows = a.size() + 1;
-  const std::uint64_t columns = b.size() + 1;
-  if (rows > std::numeric_limits<std::size_t>::max() / columns) {
-    return absl::ResourceExhaustedError(
-        "Insufficient memory, failed allocating transient memory for LCS");
-  }
   const std::size_t cells = static_cast<std::size_t>(rows * columns);
-  if (cells > storage::kMaxStringBytes / sizeof(std::uint32_t)) {
-    return absl::ResourceExhaustedError(
-        "Insufficient memory, transient memory for LCS exceeds "
-        "proto-max-bulk-len");
-  }
   std::vector<std::uint32_t> table;
   try {
     table.assign(cells, 0);
