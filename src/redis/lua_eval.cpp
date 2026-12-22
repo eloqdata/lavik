@@ -1577,10 +1577,11 @@ struct LuaExecution::Impl {
         }
         ReplyBuilder builder(client_resp_version_);
         std::vector<LuaErrorCount> errors;
+        // The reply is the first returned value; further ones are ignored.
         if (lua_gettop(state_) == 0)
           builder.AppendNull();
         else
-          AppendLuaValue(state_, -1, &builder, run_control_.resp_version_, 0,
+          AppendLuaValue(state_, 1, &builder, run_control_.resp_version_, 0,
                          &errors);
         auto outcome = builder.outcome();
         if (outcome.result_ == CommandResult::kFailed)
