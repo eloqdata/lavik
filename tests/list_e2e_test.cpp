@@ -5213,6 +5213,21 @@ TEST(CollectionE2eTest, StringCommandsRecover) {
                   Bulk("len") + "\r\n:3");
     EXPECT_EQ(client.Command({"LCS", cross_a, cross_a}), Bulk("abcXYZ"));
     EXPECT_EQ(client.Command({"LCS", "missing-a", "missing-b"}), Bulk(""));
+    // LEN keeps two rows but visits as many cells as the other modes, so all of
+    // them refuse the same rows * columns product.
+    EXPECT_EQ(client.Command({"SETRANGE", "lcs-long", "16383", "x"}), ":16384");
+    EXPECT_EQ(client.Command({"SETRANGE", "lcs-short", "8190", "y"}), ":8191");
+    EXPECT_EQ(client.Command({"SET", "lcs-tiny", "x"}), "+OK");
+    EXPECT_EQ(client.Command({"LCS", "lcs-long", "lcs-tiny", "LEN"}), ":1");
+    for (const auto& [first, second] :
+         {std::pair{"lcs-long", "lcs-short"}, {"lcs-short", "lcs-long"}}) {
+      const std::string too_large =
+          "-ERR Insufficient memory, transient memory for LCS exceeds "
+          "proto-max-bulk-len";
+      EXPECT_EQ(client.Command({"LCS", first, second}), too_large);
+      EXPECT_EQ(client.Command({"LCS", first, second, "IDX"}), too_large);
+      EXPECT_EQ(client.Command({"LCS", first, second, "LEN"}), too_large);
+    }
     EXPECT_EQ(client.Command({"RPUSH", "not-string", "x"}), ":1");
     EXPECT_EQ(client.Command({"LCS", "not-string", cross_b}),
               "-ERR The specified keys must contain string values");
