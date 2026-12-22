@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -183,6 +184,80 @@ TEST(LuaEvalTest, ErrorProvenanceRequiresBooleanAndTransportIsBounded) {
   EXPECT_EQ(step.reply_, ":1\r\n");
   ASSERT_EQ(step.errors_.size(), 1);
   EXPECT_EQ(step.errors_[0].count_, 1000);
+}
+
+std::string Repeat(std::string_view text, int count) {
+  std::string repeated;
+  for (int i = 0; i < count; ++i) repeated.append(text);
+  return repeated;
+}
+
+// One container kind nested by wrapping `t` again and again. Each level adds
+// prefix_ before and suffix_ after the encoding of the level inside it.
+struct NestedShape {
+  std::string_view wrap_;
+  std::string_view resp2_prefix_;
+  std::string_view resp3_prefix_;
+  std::string_view suffix_;
+};
+
+constexpr NestedShape kNestedShapes[] = {
+    {"{t}", "*1\r\n", "*1\r\n", ""},
+    {"{map={a=t}}", "*2\r\n$1\r\na\r\n", "%1\r\n$1\r\na\r\n", ""},
+    {"{map={[t]='v'}}", "*2\r\n", "%1\r\n", "$1\r\nv\r\n"},
+    {"{set={[t]=true}}", "*1\r\n", "~1\r\n", ""},
+};
+
+TEST(LuaEvalTest, NestedTablesConvertUpToTheDepthLimit) {
+  constexpr int kDepthLimit = 128;
+  const std::vector<std::string> no_arguments;
+  for (const NestedShape& shape : kNestedShapes) {
+    const std::string script = "local t='x'; for i=1,tonumber(ARGV[1]) do t=" +
+                               std::string(shape.wrap_) + " end; return t";
+    for (const auto version :
+         {lavik::RespVersion::k2, lavik::RespVersion::k3}) {
+      const std::string_view prefix = version == lavik::RespVersion::k2
+                                          ? shape.resp2_prefix_
+                                          : shape.resp3_prefix_;
+      for (const int depth : {1, 12, 24, 60, kDepthLimit, kDepthLimit + 1}) {
+        SCOPED_TRACE(std::string(shape.wrap_) + " depth " +
+                     std::to_string(depth));
+        const std::vector<std::string> argv{std::to_string(depth)};
+        auto execution =
+            lavik::LuaExecution::Create(script, no_arguments, argv, version);
+        ASSERT_TRUE(execution.ok());
+        const std::string reply = (*execution)->Start(false).reply_;
+        if (depth > kDepthLimit) {
+          // Scalars next to the innermost container are too deep as well.
+          EXPECT_TRUE(reply.starts_with(prefix));
+          EXPECT_NE(reply.find("-ERR Lua reply has too many nested levels"),
+                    std::string::npos);
+          continue;
+        }
+        EXPECT_EQ(reply, Repeat(prefix, depth) + "$1\r\nx\r\n" +
+                             Repeat(shape.suffix_, depth));
+      }
+    }
+  }
+}
+
+TEST(LuaEvalTest, NestedCommandRepliesConvertUpToTheDepthLimit) {
+  constexpr int kDepthLimit = 128;
+  const std::vector<std::string> no_arguments;
+  for (const NestedShape& shape : kNestedShapes) {
+    for (const int depth : {1, 12, 24, 60, kDepthLimit}) {
+      SCOPED_TRACE(std::string(shape.wrap_) + " depth " +
+                   std::to_string(depth));
+      const std::string reply = Repeat(shape.resp3_prefix_, depth) +
+                                "$1\r\nx\r\n" + Repeat(shape.suffix_, depth);
+      auto execution = lavik::LuaExecution::Create(
+          "redis.setresp(3); return redis.call('PING')", no_arguments,
+          no_arguments, lavik::RespVersion::k3);
+      ASSERT_TRUE(execution.ok());
+      ASSERT_TRUE((*execution)->Start(false).call_.has_value());
+      EXPECT_EQ((*execution)->Resume(reply).reply_, reply);
+    }
+  }
 }
 
 }  // namespace

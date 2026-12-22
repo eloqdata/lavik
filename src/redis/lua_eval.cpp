@@ -1019,6 +1019,11 @@ absl::Status PushRespValue(lua_State* state, std::string_view encoded,
   if (depth > kMaxReplyDepth || *position >= encoded.size()) {
     return absl::InvalidArgumentError("invalid RESP reply");
   }
+  // Every open container keeps its table, and a map also its wrapper and key,
+  // on the stack while its elements are parsed.
+  if (lua_checkstack(state, LUA_MINSTACK) == 0) {
+    return absl::ResourceExhaustedError("reached lua stack limit");
+  }
   const char type = encoded[(*position)++];
   std::string_view line;
   switch (type) {
@@ -1305,6 +1310,13 @@ void AppendLuaValue(lua_State* state, int index, ReplyBuilder* builder,
       return;
     }
     case LUA_TTABLE: {
+      // A map keeps four slots in use while its key is converted. Nothing else
+      // reserves them: this runs in the host, not inside a Lua C function, so
+      // each nesting level has to grow the stack itself.
+      if (lua_checkstack(state, LUA_MINSTACK) == 0) {
+        append_error("ERR reached lua stack limit");
+        return;
+      }
       RawGetField(state, index, "err");
       if (lua_type(state, -1) == LUA_TSTRING) {
         std::size_t size = 0;
