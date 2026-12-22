@@ -192,15 +192,18 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   for (const std::string& key : keys) {
     const tx::LockFp fingerprint =
         tx::FingerprintOf(storage::ComputeDigest(key));
+    const std::uint16_t slot = storage::RedisSlot(key);
     bool duplicate = false;
-    for (const tx::KeyRef& lock : locks) {
+    for (tx::KeyRef& lock : locks) {
       if (lock.db_ == db_id && lock.fp_ == fingerprint) {
+        if (lock.slot_ != slot) lock.slot_ = storage::kLogicalStorageShards;
         duplicate = true;
         break;
       }
     }
     if (!duplicate) {
-      locks.push_back(tx::KeyRef{fingerprint, tx::LockMode::kExclusive, db_id});
+      locks.push_back(
+          tx::KeyRef{fingerprint, tx::LockMode::kExclusive, db_id, slot});
     }
   }
   TraceSpanScope key_wait(diagnostics, TraceStage::kKeyLock);
