@@ -8397,10 +8397,17 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
   }
 
   std::vector<ExecKey> command_keys;
-  command_keys.reserve(keys->count());
+  command_keys.reserve(keys->count() + 1);
   std::uint32_t slot = 0;
-  for (std::size_t index = keys->first_; index <= keys->last_;
-       index += keys->step_) {
+  // The key view of a sorted-set aggregation covers only its sources, so the
+  // destination that precedes them is added here.
+  const bool zset_aggregate_store =
+      command.kind_ == CommandKind::kZDiffStore ||
+      command.kind_ == CommandKind::kZInterStore ||
+      command.kind_ == CommandKind::kZUnionStore;
+  for (std::size_t index = zset_aggregate_store ? 1 : keys->first_;
+       index <= keys->last_;
+       index = index < keys->first_ ? keys->first_ : index + keys->step_) {
     if (!IsDeclaredLuaKey(declared_keys, command.args_[index])) {
       co_return EncodeCommandRejection(
           "ERR Script attempted to access an undeclared key",
