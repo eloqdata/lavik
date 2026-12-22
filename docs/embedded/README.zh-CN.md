@@ -27,6 +27,11 @@ limitations under the License.
 
 先确认 Linux 环境满足[内核要求](../operations/building-and-packaging.md#kernel-requirements)，
 并按[本地构建说明](../operations/building-and-packaging.md#local-builds)安装依赖。
+嵌入式目标无需 Go。在 Ubuntu 24.04 上可运行
+`./scripts/install_build_deps.sh --without-go`。如需 SPDK，给安装脚本加上
+`--with-bypass`，初始化[额外子模块](../operations/building-and-packaging.md#experimental-dpdk-networking)，
+并在配置示例时传入 `-DLAVIK_KERNEL_BYPASS=ON`。
+
 在仓库根目录编译[示例程序](../../examples/embedded/main.cpp)，
 在支持直接 I/O 的文件系统上为它新建一个数据文件。
 
@@ -48,7 +53,7 @@ build/example/embedded_example "$data_file"
 `my_app` 后加入以下两行。该目标会继承 Lavik 的 C++23 编译要求。
 
 ```cmake
-add_subdirectory(vendor/lavik)
+add_subdirectory(vendor/lavik EXCLUDE_FROM_ALL)
 target_link_libraries(my_app PRIVATE lavik::embedded)
 ```
 

@@ -175,14 +175,16 @@ to compile liburing. The Lavik installer also provides `pkg-config`, `python3`,
 `golang-go`, `curl` and `xz-utils` for building and packaging. On other
 distributions, install the equivalent packages.
 
-Every Lavik configuration includes the Meta targets and requires the Go
-toolchain pinned by `raft/go.mod` (currently 1.26.8), CGO, and the configured C
-compiler. The Ubuntu installer includes a Go bootstrap compiler; Go
-automatically downloads the pinned toolchain and checksummed modules on first
-configuration/build. CMake sets `GOTOOLCHAIN` to the exact version for
-configuration, archive builds and tests, including when the local Go launcher
-is newer. CI uses `actions/setup-go` with that same module file. No etcd
-submodule or running etcd service is required. Offline builders must
+For an embedded application, `lavik` or `lavik-ctl`, pass `--without-go` to
+the installer and build only the desired targets. This works with either
+value of `LAVIK_KERNEL_BYPASS`. A full build includes `lavik-meta`.
+
+Building Meta's Raft archive requires CGO and the configured C compiler.
+The archive, Go client fixtures and Go tests select and verify the Go toolchain
+pinned by `raft/go.mod` (currently 1.26.8) when they run. The installer includes
+a Go launcher by default. The first Go invocation may download the toolchain
+and checksummed modules. CI uses `actions/setup-go` with the same module
+file. No etcd service or submodule is required. Offline builders must
 prepopulate the Go toolchain/module caches. Set
 `-DLAVIK_GO_EXECUTABLE=/path/to/go` to select the Go launcher.
 
@@ -301,7 +303,7 @@ With the source checkout and its submodules available under `vendor/lavik`,
 a C++ application can consume the embedded target in its CMake project:
 
 ```cmake
-add_subdirectory(vendor/lavik)
+add_subdirectory(vendor/lavik EXCLUDE_FROM_ALL)
 target_link_libraries(my_app PRIVATE lavik::embedded)
 ```
 

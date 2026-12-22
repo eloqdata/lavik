@@ -28,6 +28,11 @@ threads. Use a logical database ID on each call to separate keyspaces.
 
 On Linux, follow the [kernel requirements](../operations/building-and-packaging.md#kernel-requirements)
 and [local build prerequisites](../operations/building-and-packaging.md#local-builds).
+The embedded target needs no Go toolchain. On Ubuntu 24.04 you can run
+`./scripts/install_build_deps.sh --without-go`. For SPDK, add `--with-bypass`,
+initialize the [extra submodules](../operations/building-and-packaging.md#experimental-dpdk-networking)
+and pass `-DLAVIK_KERNEL_BYPASS=ON` when configuring the example.
+
 From the repository root, build the [example](../../examples/embedded/main.cpp)
 and give it a fresh file on a filesystem that supports direct I/O.
 
@@ -50,7 +55,7 @@ lines after defining your executable target `my_app`. The target inherits the
 C++23 requirement from Lavik.
 
 ```cmake
-add_subdirectory(vendor/lavik)
+add_subdirectory(vendor/lavik EXCLUDE_FROM_ALL)
 target_link_libraries(my_app PRIVATE lavik::embedded)
 ```
 

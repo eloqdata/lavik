@@ -277,18 +277,13 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(lavik_meta_admin PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-find_program(LAVIK_GO_EXECUTABLE NAMES go REQUIRED)
-# go.mod's toolchain directive only upgrades an older launcher. Select the
-# exact version for configuration, builds and tests even with a newer Go.
-set(LAVIK_GO_TOOLCHAIN go1.26.8)
-execute_process(COMMAND ${CMAKE_COMMAND} -E env GOTOOLCHAIN=${LAVIK_GO_TOOLCHAIN}
-    ${LAVIK_GO_EXECUTABLE} env GOVERSION
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/raft
-  OUTPUT_VARIABLE LAVIK_GO_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
-  COMMAND_ERROR_IS_FATAL ANY)
-if (NOT LAVIK_GO_VERSION STREQUAL LAVIK_GO_TOOLCHAIN)
-  message(FATAL_ERROR "Meta requires ${LAVIK_GO_TOOLCHAIN}; found ${LAVIK_GO_VERSION}")
+# Keep the launcher in the cache for packaging. Resolve it at build/test time
+# so a parent project can consume lavik::embedded without installing Go.
+if (NOT LAVIK_GO_EXECUTABLE)
+  set(LAVIK_GO_EXECUTABLE go CACHE STRING "Go launcher for Meta and Go tests" FORCE)
 endif()
+set(LAVIK_GO_RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_go.sh")
+set(LAVIK_GO_COMMAND GOTOOLCHAIN=go1.26.8 "${LAVIK_GO_RUNNER}" "${LAVIK_GO_EXECUTABLE}")
 file(GLOB_RECURSE LAVIK_RAFT_GO_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/raft/*.go ${CMAKE_CURRENT_SOURCE_DIR}/raft/*.h)
 set(LAVIK_RAFT_ARCHIVE ${CMAKE_CURRENT_BINARY_DIR}/liblavik_raft.a)
@@ -298,11 +293,10 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 add_custom_command(OUTPUT ${LAVIK_RAFT_ARCHIVE}
   COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 CC=${CMAKE_C_COMPILER}
-    GOTOOLCHAIN=${LAVIK_GO_TOOLCHAIN}
-    ${LAVIK_GO_EXECUTABLE} build -mod=readonly ${LAVIK_RAFT_BUILD_TAGS} -buildmode=c-archive
+    ${LAVIK_GO_COMMAND} build -mod=readonly ${LAVIK_RAFT_BUILD_TAGS} -buildmode=c-archive
     -o ${LAVIK_RAFT_ARCHIVE} ./bridge
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/raft
-  DEPENDS ${LAVIK_RAFT_GO_SOURCES} raft/go.mod raft/go.sum
+  DEPENDS ${LAVIK_GO_RUNNER} ${LAVIK_RAFT_GO_SOURCES} raft/go.mod raft/go.sum
     include/lavik/meta/raft_bridge.h
   VERBATIM)
 add_custom_target(lavik_raft_archive DEPENDS ${LAVIK_RAFT_ARCHIVE})
@@ -977,8 +971,7 @@ if (BUILD_TESTING)
 
   add_test(NAME meta_raft.go
     COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 CC=${CMAKE_C_COMPILER}
-      GOTOOLCHAIN=${LAVIK_GO_TOOLCHAIN}
-      ${LAVIK_GO_EXECUTABLE} test -mod=readonly -race -count=1 ./...)
+      ${LAVIK_GO_COMMAND} test -mod=readonly -race -count=1 ./...)
   set_tests_properties(meta_raft.go PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/raft
     LABELS "meta;raft" TIMEOUT 180 RUN_SERIAL TRUE)
@@ -1691,11 +1684,10 @@ if (BUILD_TESTING)
         "${CMAKE_CURRENT_BINARY_DIR}/cluster-client-go/cluster-client-go")
       add_custom_command(OUTPUT ${cluster_client_go_bin}
         COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=0
-          GOTOOLCHAIN=${LAVIK_GO_TOOLCHAIN}
-          ${LAVIK_GO_EXECUTABLE} build -mod=readonly
+          ${LAVIK_GO_COMMAND} build -mod=readonly
           -o ${cluster_client_go_bin} .
         WORKING_DIRECTORY ${cluster_client_go_dir}
-        DEPENDS ${cluster_client_go_dir}/main.go
+        DEPENDS ${LAVIK_GO_RUNNER} ${cluster_client_go_dir}/main.go
                 ${cluster_client_go_dir}/go.mod
                 ${cluster_client_go_dir}/go.sum
         VERBATIM)
@@ -1705,11 +1697,10 @@ if (BUILD_TESTING)
       set(import_client_go_bin "${CMAKE_CURRENT_BINARY_DIR}/import-client-go")
       add_custom_command(OUTPUT ${import_client_go_bin}
         COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=0
-          GOTOOLCHAIN=${LAVIK_GO_TOOLCHAIN}
-          ${LAVIK_GO_EXECUTABLE} build -mod=readonly
+          ${LAVIK_GO_COMMAND} build -mod=readonly
           -o ${import_client_go_bin} ./import-check
         WORKING_DIRECTORY ${cluster_client_go_dir}
-        DEPENDS ${cluster_client_go_dir}/import-check/main.go
+        DEPENDS ${LAVIK_GO_RUNNER} ${cluster_client_go_dir}/import-check/main.go
                 ${cluster_client_go_dir}/go.mod ${cluster_client_go_dir}/go.sum
         VERBATIM)
       add_custom_target(lavik_import_client_go ALL DEPENDS ${import_client_go_bin})
@@ -1718,10 +1709,9 @@ if (BUILD_TESTING)
       set(sentinel_client_go_bin "${CMAKE_CURRENT_BINARY_DIR}/sentinel-client-go")
       add_custom_command(OUTPUT ${sentinel_client_go_bin}
         COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=0
-          GOTOOLCHAIN=${LAVIK_GO_TOOLCHAIN}
-          ${LAVIK_GO_EXECUTABLE} build -mod=readonly -o ${sentinel_client_go_bin} .
+          ${LAVIK_GO_COMMAND} build -mod=readonly -o ${sentinel_client_go_bin} .
         WORKING_DIRECTORY ${sentinel_client_go_dir}
-        DEPENDS ${sentinel_client_go_dir}/main.go ${sentinel_client_go_dir}/go.mod
+        DEPENDS ${LAVIK_GO_RUNNER} ${sentinel_client_go_dir}/main.go ${sentinel_client_go_dir}/go.mod
                 ${sentinel_client_go_dir}/go.sum
         VERBATIM)
       add_custom_target(lavik_sentinel_client_go ALL DEPENDS ${sentinel_client_go_bin})

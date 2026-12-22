@@ -6,24 +6,27 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/install_build_deps.sh [--with-bypass] [--dry-run]
+Usage: ./scripts/install_build_deps.sh [--with-bypass] [--without-go] [--dry-run]
 
 Install Ubuntu 24.04 build packages for Lavik, lavik-meta, and lavik-ctl.
   --with-bypass  Include DPDK/SPDK and the private FreeBSD stack's build tools.
+  --without-go   Skip Go for embedded, data server or CLI builds.
   --dry-run      Print the apt commands without changing the system.
   -h, --help    Show this help.
 
-Run as your normal user; only apt uses sudo when needed. This script installs
-system packages, not Git submodules. The Go bootstrap compiler downloads the
-exact toolchain pinned by raft/go.mod when Meta is configured. See README.md for the complete build steps.
+Run as your normal user. Only apt uses sudo when needed. Initialize Git
+submodules separately as described in README.md. Building Meta downloads
+the toolchain pinned by raft/go.mod unless it is already cached.
 EOF
 }
 
 with_bypass=false
+with_go=true
 dry_run=false
 for arg in "$@"; do
   case "$arg" in
     --with-bypass) with_bypass=true ;;
+    --without-go) with_go=false ;;
     --dry-run) dry_run=true ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
@@ -46,8 +49,11 @@ fi
 
 packages=(
   build-essential gcc-13 g++-13 cmake ninja-build git
-  pkg-config python3 libssl-dev golang-go curl ca-certificates xz-utils
+  pkg-config python3 libssl-dev curl ca-certificates xz-utils
 )
+if "$with_go"; then
+  packages+=(golang-go)
+fi
 if "$with_bypass"; then
   packages+=(
     clang-18 meson python3-pyelftools python3-dev

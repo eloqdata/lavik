@@ -40,9 +40,8 @@ cmake --build build_debug --parallel
 ```
 
 The dependency installer uses sudo for apt when needed; pass `--dry-run` to
-preview its commands. The first configuration/build downloads the Go toolchain
-and modules pinned by `raft/go.mod` for the always-built Meta targets, so
-network access is needed unless the caches are already populated.
+preview its commands. The first Meta build downloads the Go toolchain and
+modules pinned by `raft/go.mod` unless they are already cached.
 
 The Debug build enables tests and produces `build_debug/lavik`,
 `build_debug/lavik-meta`, and `build_debug/lavik-ctl`. After editing, rebuild
