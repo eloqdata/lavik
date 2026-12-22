@@ -1297,9 +1297,12 @@ before the publication-order slot, like other multi-participant writes. It relea
 the slot as soon as every participant marker is queued rather than holding it
 across storage I/O. Database-control publication uses the same ordering boundary:
 `FLUSH` acquires it before closing database gates, while a full-sync cut closes
-and drains snapshot-transaction admission before database gates. These gates
-do not have one global acquisition order, so the remaining hold-and-wait risk
-is documented under [current limitations](#invariants-failures-and-current-limitations).
+and drains snapshot-transaction admission before database gates. Every command,
+including each attempt of a blocking one, therefore enters them in one order:
+publisher admission, the publication-order slot, snapshot-transaction admission,
+database admission, key locks. Waiting for an earlier gate while holding a later
+one would keep these drains from finishing. A command returns the two transaction
+gates while its database is closed, because they serve every database.
 
 ## Redis interoperability
 
@@ -1574,12 +1577,9 @@ connection metrics.
   closes immediately, every flow is cancelled and joined, and a standalone
   target selects a fresh all-flow FULL; a cluster target discards the ready
   proof and waits for a fresh directive identity.
-- The global publication-order slot has no fairness deadline. `MSET` can still
-  acquire database admission before snapshot-transaction admission, other
-  multi-shard paths can acquire database admission before the order slot, and
-  `FLUSH` acquires the order slot before draining database gates. These inverse
-  orders still admit hold-and-wait cycles, so replication is not documented as
-  deadlock-free.
+- The global publication-order slot has no fairness deadline, so one slow holder
+  delays every later cross-worker write. A read-only `EXEC` with pattern keys
+  needs the slot and every database at once and retries both without waiting.
 - Redis PSYNC cursors and native continuation cursors do not survive restart.
   Durable target data does not imply crash-resumable replication history.
 - A Meta-managed `ReplicationGroup`, its reset capability, and its ready token

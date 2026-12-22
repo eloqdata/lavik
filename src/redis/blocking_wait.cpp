@@ -891,6 +891,35 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
     bool active_ = true;
   };
 
+  // The order in which FLUSH and FULLSYNC_CUT drain them: publication order,
+  // snapshot transactions, databases. Entering a transaction gate while
+  // admitted to the database would block both drains for good.
+  class AttemptTransactionGates {
+   public:
+    AttemptTransactionGates() = default;
+    AttemptTransactionGates(const AttemptTransactionGates&) = delete;
+    AttemptTransactionGates& operator=(const AttemptTransactionGates&) = delete;
+    ~AttemptTransactionGates() { Release(); }
+
+    bool TryEnter() noexcept {
+      if (!order_active_) order_active_ = TryBeginReplicationTransactionOrder();
+      if (order_active_ && !snapshot_active_) {
+        snapshot_active_ = TryBeginSnapshotTransaction();
+      }
+      return snapshot_active_;
+    }
+    void Release() noexcept {
+      if (snapshot_active_) EndSnapshotTransaction();
+      if (order_active_) EndReplicationTransactionOrder();
+      snapshot_active_ = false;
+      order_active_ = false;
+    }
+
+   private:
+    bool order_active_ = false;
+    bool snapshot_active_ = false;
+  };
+
   std::unique_ptr<BlockingWaitHandle> waiter;
   std::optional<TraceSpanScope> wake_resume;
   // Blocking waits outlive the admission that accepted them. The
@@ -922,7 +951,16 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       }
     } cascade_completion{attempt_cascade};
 
-    while (!TryBeginCommandDbOperation(request.db_id_)) {
+    AttemptTransactionGates transaction_gates;
+    for (;;) {
+      const bool needs_transaction_gates =
+          !request.replication_origin_ && g_storage->ReplicationLogActive();
+      if (!needs_transaction_gates || transaction_gates.TryEnter()) {
+        if (TryBeginCommandDbOperation(request.db_id_)) break;
+        // The gates serve all databases; do not keep them while this one is
+        // closed.
+        transaction_gates.Release();
+      }
       // A FULL/backup cut can delay the first key lookup without making the
       // key unavailable. Only a registered waiter has observed an empty key;
       // its timeout may end this admission wait without another attempt.
@@ -975,8 +1013,9 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       co_return timeout_reply();
     }
 
+    gate.Release();
+    transaction_gates.Release();
     if (!waiter) {
-      gate.Release();
       auto registered = co_await RegisterBlockingWait(
           request.db_id_, std::move(specs), client_id, deadline);
       if (!registered.ok()) co_return status_reply(registered.status());
@@ -984,7 +1023,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       continue;  // closes the unavailable-check/register race
     }
 
-    gate.Release();
     const auto wait_start = bycorf::ReadCycleCounter();
     TraceSpanScope blocking(request.latency_trace_, TraceStage::kBlockingWait);
     const BlockingWakeReason woke = co_await WaitForBlockingReady(*waiter);
