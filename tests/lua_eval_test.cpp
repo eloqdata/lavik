@@ -156,6 +156,12 @@ TEST(LuaEvalTest, SandboxHidesFinalizersAndEnvironments) {
   }
 }
 
+TEST(LuaEvalTest, ErrorTextCannotForgeReplies) {
+  EXPECT_EQ(RunScript("error('a\\r\\n+OK')"),
+            "-ERR Error running script: user_script:1: a  +OK\r\n");
+  EXPECT_EQ(RunScript("return redis.error_reply('a\\r\\n+OK')"), "-a  +OK\r\n");
+}
+
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   const std::vector<std::string> keys{std::string("key\0suffix", 10)};
   for (std::size_t size : {64, 4096}) {
