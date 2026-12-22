@@ -21,6 +21,7 @@
 #include <compare>
 #include <concepts>
 #include <cstddef>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -241,7 +242,11 @@ class CommandArgs {
   void ResizeLast(std::size_t length) {
     if (length > bytes.max_size() - args.back().offset)
       throw std::length_error("client argument storage is too large");
-    bytes.resize(args.back().offset + length);
+    const std::size_t size = args.back().offset + length;
+    if (size > bytes.capacity()) [[unlikely]]
+      GrowBytes(size);
+    else
+      bytes.resize(size);
     args.back().length = length;
   }
   std::span<char> MutableLast() {
@@ -277,6 +282,23 @@ class CommandArgs {
   }
   friend bool operator==(const CommandArgs& a, const CommandArgs& b) {
     return std::ranges::equal(a, b);
+  }
+
+ private:
+  // Equivalent to bytes.resize(size) when that must reallocate. InlinedVector
+  // relocates elements one at a time and relies on the optimizer to turn the
+  // loop into a block copy; the LTO release build instead keeps one function
+  // call per byte, which dominates multi-megabyte arguments. Reserving from an
+  // empty vector yields exactly the requested capacity, so the growth factor
+  // and what a connection may retain stay the same. InlinedVector cannot leave
+  // elements uninitialized, so the old part is zeroed before the copy; that
+  // costs little next to the copy itself.
+  [[gnu::noinline]] void GrowBytes(std::size_t size) {
+    decltype(bytes) grown;
+    grown.reserve(std::max(size, 2 * bytes.capacity()));
+    grown.resize(size);
+    std::memcpy(grown.data(), bytes.data(), bytes.size());
+    bytes = std::move(grown);
   }
 };
 

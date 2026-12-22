@@ -18,12 +18,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <forward_list>
 #include <limits>
 #include <ranges>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -746,6 +749,86 @@ TEST(RespParserTest, DirectBulkReadsUseBoundedWindowsForMultiMegabytePayloads) {
   ASSERT_EQ(parsed.command_.args_.size(), 1);
   EXPECT_EQ(parsed.command_.args_[0], body);
   EXPECT_TRUE(parser.idle());
+}
+
+TEST(RespParserTest, LargeMiddleArgumentSurvivesRepeatedGrowth) {
+  // Binary bytes with CRLF pairs, some of which cross commits and growths.
+  std::string body(5 * 1024 * 1024 + 7, '\0');
+  for (std::size_t i = 0; i < body.size(); ++i) body[i] = i * 31 % 251;
+  for (std::size_t i = 4095; i + 1 < body.size(); i += 4096)
+    body.replace(i, 2, "\r\n");
+  const std::string header =
+      "*4\r\n$3\r\nSET\r\n$1\r\nk\r\n$" + std::to_string(body.size()) + "\r\n";
+  RespCommandParser parser;
+  ASSERT_EQ(parser.Parse(header + body.substr(0, 1)).state_,
+            RespParseState::kNeedMoreData);
+  constexpr std::array<std::size_t, 5> commits{1, 4095, 4096, 65537, 1 << 20};
+  std::size_t position = 1;
+  for (std::size_t round = 0;; ++round) {
+    if (parser.BulkReadBuffer().empty()) {
+      const auto bytes = parser.BulkReadReservationSize();
+      if (bytes == 0) break;  // The short rest goes through Parse.
+      ASSERT_TRUE(parser.PrepareBulkRead(bytes).ok());
+    }
+    const auto window = parser.BulkReadBuffer();
+    ASSERT_FALSE(window.empty());
+    const auto count = std::min(window.size(), commits[round % commits.size()]);
+    std::memcpy(window.data(), body.data() + position, count);
+    ASSERT_TRUE(parser.CommitBulkRead(count).ok());
+    position += count;
+  }
+  ASSERT_GT(position, 4 * 1024 * 1024);
+  auto parsed = parser.Parse(body.substr(position) + "\r\n$2\r\nNX\r\n");
+  ASSERT_EQ(parsed.state_, RespParseState::kOk) << parsed.status_;
+  const auto& args = parsed.command_.args_;
+  ASSERT_EQ(args.size(), 4);
+  EXPECT_EQ(args[0], "SET");
+  EXPECT_EQ(args[1], "k");
+  EXPECT_TRUE(args[2] == body);
+  EXPECT_EQ(args[3], "NX");
+}
+
+TEST(CommandArgsTest, ResizeLastKeepsBytesAndGrowthPolicy) {
+  const auto fill = [](std::span<char> bytes, std::size_t from) {
+    for (std::size_t i = from; i < bytes.size(); ++i) bytes[i] = i % 251;
+  };
+  CommandArgsStorage args;
+  args.push_back("first");
+  args.push_back("");
+  std::size_t length = 0;
+  // Inline, inline to heap, within capacity, by the growth factor, and to a
+  // size beyond it.
+  for (const std::size_t next :
+       {100, 251, 252, 400, 1000, 5000, 5001, 1 << 21}) {
+    SCOPED_TRACE(next);
+    const auto capacity = args.bytes.capacity();
+    const auto* data = args.bytes.data();
+    args.ResizeLast(next);
+    const auto size = next + 5;
+    if (size <= capacity) {
+      EXPECT_EQ(args.bytes.data(), data);
+      EXPECT_EQ(args.bytes.capacity(), capacity);
+    } else {
+      EXPECT_EQ(args.bytes.capacity(), std::max(size, 2 * capacity));
+    }
+    ASSERT_EQ(args.bytes.size(), size);
+    ASSERT_EQ(args.size(), 2);
+    EXPECT_EQ(args[0], "first");
+    ASSERT_EQ(args[1].size(), next);
+    for (std::size_t i = 0; i < length; ++i)
+      ASSERT_EQ(args[1][i], static_cast<char>(i % 251)) << i;
+    // As with InlinedVector::resize, new bytes are zero.
+    EXPECT_EQ(args[1].find_first_not_of('\0', length), std::string_view::npos);
+    fill(args.MutableLast(), length);
+    length = next;
+  }
+  const auto capacity = args.bytes.capacity();
+  args.ResizeLast(3);
+  EXPECT_EQ(args.bytes.capacity(), capacity);
+  EXPECT_EQ(args[1], std::string_view("\0\1\2", 3));
+  EXPECT_THROW(args.ResizeLast(args.bytes.max_size()), std::length_error);
+  EXPECT_EQ(args[0], "first");
+  EXPECT_EQ(args[1], std::string_view("\0\1\2", 3));
 }
 
 TEST(RespParserTest, DirectBulkReadsAllowPartialCommitsAndParseFallback) {
