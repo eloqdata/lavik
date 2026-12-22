@@ -377,6 +377,17 @@ class ReplyBuilder {
   std::uint64_t excluded_execution_ticks_ = 0;
 };
 
+// Scientific double conversion needs at most 17 significant digits; shortest
+// fixed conversion is no longer than that scientific representation. Redis's
+// notation rules can add at most seven zeroes to scientific digits. Including
+// signs and punctuation, 32 bytes covers either form in the caller's buffer.
+inline constexpr std::size_t kMaximumFormattedDoubleBytes = 32;
+
+// Spells a double as Redis 7.2 does in replies and command arguments. The
+// result points into output or to static text.
+std::string_view FormatDoubleTo(
+    double value, std::span<char, kMaximumFormattedDoubleBytes> output);
+
 std::string EncodeSimpleString(std::string_view value);
 std::string EncodeBulkString(std::string_view value);
 std::string EncodeNullBulkString();
