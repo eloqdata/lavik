@@ -3448,7 +3448,9 @@ Task<EncodedCommandReply> ExecuteStreamReadLocked(
     const CommandRequest& request, std::span<const StreamExecKey> keys,
     std::vector<storage::TxShardWrites>& tx_writes, ReplyChunkSource* chunks) {
   ReplyBuilder builder(request.resp_version_);
-  CommandReply reply = co_await ExecuteRead(request, builder, keys, &tx_writes);
+  // Read-only scripts pass no receipts; do not index the empty vector.
+  CommandReply reply = co_await ExecuteRead(
+      request, builder, keys, tx_writes.empty() ? nullptr : &tx_writes);
   std::string encoded(reply.encoded_);
   if (reply.continuation_) {
     if (chunks)
