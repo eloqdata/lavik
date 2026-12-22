@@ -49,8 +49,6 @@ option(LAVIK_ENABLE_CROSS_CORE_HOP_COUNT "Count cross-core SubmitTaskTo transfer
 option(LAVIK_KERNEL_BYPASS
   "Include DPDK networking and SPDK storage (selected independently at startup)"
   OFF)
-option(LAVIK_STATIC_BYPASS_DEPS
-  "Link the standard package's NUMA, UUID and Azure RDMA libraries statically" OFF)
 option(LAVIK_ENABLE_TEST_FAULTS
   "Enable deterministic Data fault injection in test builds"
   OFF)
@@ -174,10 +172,6 @@ if (EXISTS "${LAVIK_BYCORF_SOURCE_DIR}/CMakeLists.txt")
   add_subdirectory("${LAVIK_BYCORF_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/bycorf")
 else()
   message(FATAL_ERROR "bycorf submodule not found; run git submodule update --init --recursive")
-endif()
-if (LAVIK_KERNEL_BYPASS AND LAVIK_STATIC_BYPASS_DEPS)
-  include(cmake/StaticBypass.cmake)
-  lavik_link_static_bypass()
 endif()
 # Root targets consume Abseil through several Bycorf interfaces. Preserve
 # first-party pedantic warnings without reporting GNU extensions inside the

@@ -279,7 +279,7 @@ def system_notices(notices, cache):
         run(cxx, f"-print-file-name={name}") for name in ("libstdc++.a", "libgcc.a")
     ]
     if cache["LAVIK_KERNEL_BYPASS"] == "ON":
-        archives.extend(cache["LAVIK_BYPASS_ARCHIVES"].split(";"))
+        archives.extend(cache["BYCORF_DPDK_STATIC_ARCHIVES"].split(";"))
     packages = set()
     for archive in archives:
         path = Path(archive)

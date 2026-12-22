@@ -757,8 +757,8 @@ archives. Standard packages additionally include DPDK/SPDK and FreeBSD notices
 and the copyright files for the Ubuntu packages owning the static NUMA,
 UUID, rdma-core and libnl archives. To rebuild with replacement libraries,
 install the corresponding development archives and run the standard packaging
-command in a fresh build tree. The `LAVIK_<name>_ARCHIVE` entries in
-`CMakeCache.txt` record the archives used for linking and notice collection.
+command in a fresh build tree. The `BYCORF_DPDK_STATIC_ARCHIVES` entry in
+`CMakeCache.txt` records the archives used for linking and notice collection.
 The collector conservatively retains notices within enabled dependency trees;
 it is not an inventory of individual objects retained by the linker.
 Required notice inputs must be present or packaging fails. Packaging uses
@@ -834,10 +834,11 @@ and/or `--storage=spdk` to activate those capabilities.
 
 Standard packages retain TAP, ring and virtio and add the NetVSC, MANA and
 mlx5 poll-mode drivers for Azure. The package selects these drivers explicitly
-and enables `LAVIK_STATIC_BYPASS_DEPS`. An ordinary local bypass build keeps
-Bycorf's driver defaults. The MANA and mlx5 userspace providers are built into
-the executable. The host still needs kernel drivers for its hardware and
-access to the matching RDMA devices. NetVSC uses the VMBus driver and needs
+and sets `BYCORF_DPDK_STATIC_DEPS=ON` even if the build directory previously
+disabled it. Local bypass builds also default to static NUMA and UUID, with
+Bycorf's virtual drivers. Use `-DBYCORF_DPDK_STATIC_DEPS=OFF` for local system
+linkage. Standard packages embed the MANA and mlx5 userspace providers.
+The host still needs kernel drivers and access to the matching RDMA devices. NetVSC uses the VMBus driver and needs
 `uio_hv_generic` for a device assigned to DPDK. Select an interface dedicated
 to the user-space stack and keep the management interface on kernel TCP.
 

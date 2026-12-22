@@ -119,6 +119,8 @@ if [[ "$KERNEL_BYPASS" == ON ]]; then
   drivers=net/tap,net/ring,net/virtio,bus/vmbus,net/netvsc
   drivers+=,bus/auxiliary,common/mlx5,net/mlx5,net/mana
   bypass_options+=("-DBYCORF_DPDK_DRIVERS=$drivers")
+  # Override cached opt-outs in a build directory reused for packaging.
+  bypass_options+=(-DBYCORF_DPDK_STATIC_DEPS=ON)
   # SPDK's makefile otherwise defaults to -march=native independently of
   # Lavik's CMake flags. Its supported override also reaches recursive makes.
   export TARGET_ARCHITECTURE=${PACKAGE_MARCH:-$BYPASS_MARCH}
@@ -138,7 +140,6 @@ cmake -S "$REPO_ROOT" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_TESTING=OFF \
   -DLAVIK_KERNEL_BYPASS="$KERNEL_BYPASS" \
-  -DLAVIK_STATIC_BYPASS_DEPS="$KERNEL_BYPASS" \
   "${bypass_options[@]}" \
   -DLAVIK_ENABLE_OPT=ON \
   -DLAVIK_MARCH="$PACKAGE_MARCH" \
