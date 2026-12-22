@@ -645,6 +645,15 @@ int main(int argc, char** argv) {
     ExpectContains(client.Command({"FUNCTION", "RESTORE", "broken"}),
                    "DUMP payload version or checksum are wrong",
                    "FUNCTION RESTORE invalid payload");
+    // Each entry is an LZF string of one byte that claims to hold 512 MiB. The
+    // stated size alone must be enough to refuse it.
+    std::string oversized;
+    for (int i = 0; i < 3; ++i)
+      oversized += std::string("\xf5\xc3\x01\x80\x20\0\0\0\0", 9);
+    oversized += std::string("\x0b\0\0\0\0\0\0\0\0\0", 10);
+    ExpectContains(client.Command({"FUNCTION", "RESTORE", oversized}),
+                   "Function catalog dump exceeds the 1 GiB limit",
+                   "FUNCTION RESTORE expanded size");
 
     constexpr std::string_view transaction_library =
         "#!lua name=transaction_library\n"
