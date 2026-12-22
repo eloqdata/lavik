@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -242,12 +243,14 @@ void CreateDataFile(const std::string& path, std::uint64_t bytes) {
   if (allocated != 0 || close_error != 0) Fail("failed to size data file");
 }
 
-RespClient Connect(std::uint16_t port) {
+RespClient Connect(std::uint16_t port,
+                   std::chrono::milliseconds reply_timeout = 30s) {
   const auto deadline = std::chrono::steady_clock::now() + 20s;
   while (std::chrono::steady_clock::now() < deadline) {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) Fail("client socket failed");
-    timeval timeout{.tv_sec = 30, .tv_usec = 0};
+    timeval timeout{.tv_sec = reply_timeout / 1s,
+                    .tv_usec = (reply_timeout % 1s) / 1us};
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     sockaddr_in address{};
@@ -489,10 +492,119 @@ void TestReadOnlyScriptReads(RespClient& client) {
          "FUNCTION DELETE ro_reads");
 }
 
+// FCALL needs the worker's Lua VM and the process-wide Function guard, and so
+// do scripts that are compiled for the first time. If any path takes the two
+// in another order, a handful of concurrent calls stops every worker and the
+// client's receive timeout fails the test.
+void TestConcurrentFunctionsAndNewScripts(std::uint16_t port) {
+  constexpr std::size_t kClients = 16;
+  constexpr int kCalls = 100;
+  RespClient admin = Connect(port);
+  constexpr std::string_view kLibrary =
+      "#!lua name=lock_order\n"
+      "redis.register_function('lock_order_incr', function(keys, args) "
+      "return redis.call('INCRBY', keys[1], args[1]) end)";
+  Expect(admin.Command({"FUNCTION", "LOAD", kLibrary}), Bulk("lock_order"),
+         "FUNCTION LOAD lock_order");
+  const auto run = [&](std::size_t id) {
+    RespClient client = Connect(port);
+    const std::string key = "lock-order:" + std::to_string(id);
+    for (int call = 1; call <= kCalls; ++call) {
+      const std::string unique =
+          std::to_string(id) + "*1000000+" + std::to_string(call);
+      const std::string result =
+          ":" + std::to_string(id * 1000000 + static_cast<std::size_t>(call));
+      switch (id % 4) {
+        case 0:
+        case 1:
+          Expect(client.Command({"FCALL", "lock_order_incr", "1", key, "1"}),
+                 ":" + std::to_string(call), "concurrent FCALL");
+          break;
+        case 2:
+          Expect(client.Command({"EVAL", "return " + unique, "1", key}), result,
+                 "concurrent first-time EVAL");
+          break;
+        case 3:
+          ExpectContains(client.Command({"SCRIPT", "LOAD", "return " + unique}),
+                         "$40\r\n", "concurrent SCRIPT LOAD");
+          break;
+      }
+      if (id == 0 && call % 10 == 0) {
+        Expect(client.Command({"FUNCTION", "LOAD", "REPLACE", kLibrary}),
+               Bulk("lock_order"), "concurrent FUNCTION LOAD REPLACE");
+      }
+    }
+  };
+  std::vector<std::exception_ptr> failures(kClients);
+  std::vector<std::thread> threads;
+  for (std::size_t id = 0; id < kClients; ++id) {
+    threads.emplace_back([&, id] {
+      try {
+        run(id);
+      } catch (...) {
+        failures[id] = std::current_exception();
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  for (const std::exception_ptr& failure : failures) {
+    if (failure) std::rethrow_exception(failure);
+  }
+  Expect(admin.Command({"FUNCTION", "DELETE", "lock_order"}), "+OK",
+         "FUNCTION DELETE lock_order");
+}
+
 std::string ReadFile(const std::string& path) {
   std::ifstream input(path);
   return std::string(std::istreambuf_iterator<char>(input),
                      std::istreambuf_iterator<char>());
+}
+
+// Names the file that holds a catalog change, and with it the Function guard,
+// while it exists. Without test faults in the server nothing is held and this
+// test only checks the replies.
+constexpr char kCatalogHoldVariable[] =
+    "LAVIK_FUNCTION_CATALOG_BEFORE_STAGE_HOLD_FILE";
+
+// FCALLs that wait for a catalog change must leave the VMs to cached scripts.
+void TestCachedScriptsDuringCatalogChange(std::uint16_t port,
+                                          const std::string& hold_path,
+                                          const std::string& log_path) {
+  constexpr std::size_t kClients = 16;
+  constexpr std::string_view kScript = "return ARGV[1]";
+  constexpr std::string_view kLibrary =
+      "#!lua name=held\n"
+      "redis.register_function('held', function() return 1 end)";
+  RespClient admin = Connect(port);
+  Expect(admin.Command({"FUNCTION", "LOAD", kLibrary}), Bulk("held"),
+         "FUNCTION LOAD held");
+  Expect(admin.Command({"EVAL", kScript, "0", "cached"}), Bulk("cached"),
+         "cache the script");
+  std::ofstream(hold_path).close();
+  admin.SendCommand({"FUNCTION", "LOAD", "REPLACE", kLibrary});
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (ReadFile(log_path).find(kCatalogHoldVariable) == std::string::npos &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  // The kernel spreads the connections over the workers.
+  std::vector<RespClient> functions;
+  for (std::size_t i = 0; i < kClients; ++i) {
+    functions.push_back(Connect(port));
+    functions.back().SendCommand({"FCALL", "held", "0"});
+  }
+  std::this_thread::sleep_for(100ms);
+  for (std::size_t i = 0; i < kClients; ++i) {
+    Expect(Connect(port, 5s).Command({"EVAL", kScript, "0", "cached"}),
+           Bulk("cached"), "cached EVAL during a catalog change");
+  }
+  (void)::unlink(hold_path.c_str());
+  Expect(admin.ReadPush(), Bulk("held"), "held FUNCTION LOAD");
+  for (RespClient& function : functions) {
+    Expect(function.ReadPush(), ":1", "FCALL after the catalog change");
+  }
+  Expect(admin.Command({"FUNCTION", "DELETE", "held"}), "+OK",
+         "FUNCTION DELETE held");
 }
 
 }  // namespace
@@ -507,8 +619,10 @@ int main(int argc, char** argv) {
       lavik::test::TestDataPath("lavik-multiexec-" + suffix + ".data");
   const std::string log_path =
       lavik::test::TestDataPath("lavik-multiexec-" + suffix + ".log");
+  const std::string hold_path = data_path + ".hold";
   (void)::unlink(data_path.c_str());
   (void)::unlink(log_path.c_str());
+  (void)::setenv(kCatalogHoldVariable, hold_path.c_str(), 1);
 
   int exit_code = 0;
   try {
@@ -973,6 +1087,8 @@ int main(int argc, char** argv) {
     }
 
     TestReadOnlyScriptReads(client);
+    TestConcurrentFunctionsAndNewScripts(port);
+    TestCachedScriptsDuringCatalogChange(port, hold_path, log_path);
 
     // Persistent workers must not let one invocation alter shared libraries
     // or globals for later scripts.

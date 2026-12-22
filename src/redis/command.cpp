@@ -8778,12 +8778,6 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
 
   const bool source_kind = IsEvalSourceKind(request.kind_);
   const bool function_kind = IsFCallCommand(request);
-  std::unique_ptr<FunctionCatalogOperationGuard> function_catalog_guard;
-  if (function_kind) {
-    const auto started = bycorf::ReadCycleCounter();
-    function_catalog_guard = co_await AcquireFunctionCatalogOperation();
-    *admission_ticks += bycorf::ReadCycleCounter() - started;
-  }
   std::string_view script;
   std::string sha;
   if (source_kind) {
@@ -8800,10 +8794,25 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
   const auto declared_keys = request.args_.View().subspan(key_begin, key_count);
   const std::size_t argv_begin = 3 + key_count;
   const auto script_argv = request.args_.View().subspan(argv_begin);
-  const auto vm_wait_started = bycorf::ReadCycleCounter();
+  const auto admission_started = bycorf::ReadCycleCounter();
+  std::unique_ptr<FunctionCatalogOperationGuard> function_catalog_guard;
+  while (function_kind && function_catalog_guard == nullptr) {
+    // Never wait for the VM while holding the Function guard: an uncached EVAL
+    // owns its VM when it takes the guard to publish the compiled script, so
+    // the two would deadlock. Do not wait for the guard while owning the VM
+    // either, because a catalog change would then hold up cached scripts too.
+    while (g_lua_execution_active) {
+      TraceSpanScope admission(request.latency_trace_,
+                               TraceStage::kAdmissionWait);
+      co_await Yield(*ThisWorker().self_);
+    }
+    function_catalog_guard = co_await AcquireFunctionCatalogOperation();
+    if (g_lua_execution_active) function_catalog_guard.reset();
+  }
+  // A Function finds the VM idle here, so it does not suspend with the guard.
   (void)co_await BeginLuaExecution(request.latency_trace_);
-  *admission_ticks += bycorf::ReadCycleCounter() - vm_wait_started;
   LuaExecutionGuard lua_execution;
+  *admission_ticks += bycorf::ReadCycleCounter() - admission_started;
   TraceSpanScope script_prepare(request.latency_trace_,
                                 TraceStage::kScriptPrepare);
   const bool source_cached =
