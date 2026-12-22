@@ -137,6 +137,7 @@ struct StagedLuaLibrary {
 struct FunctionLoadContext {
   StagedLuaLibrary* library_ = nullptr;
   std::chrono::steady_clock::time_point deadline_;
+  bool limit_exceeded_ = false;
 };
 
 void RawGetField(lua_State* state, int table, const char* field);
@@ -708,6 +709,9 @@ absl::StatusOr<std::pair<std::string, std::string>> ParseLibraryMetadata(
   return std::pair{std::move(*name), std::string("LUA")};
 }
 
+constexpr char kFunctionLoadError[] =
+    "FUNCTION LOAD exceeded the maximum execution time";
+
 void FunctionLoadInstructionHook(lua_State* state, lua_Debug*) {
   lua_pushlightuserdata(state, &g_function_load_registry_key);
   lua_rawget(state, LUA_REGISTRYINDEX);
@@ -715,8 +719,12 @@ void FunctionLoadInstructionHook(lua_State* state, lua_Debug*) {
   lua_pop(state, 1);
   if (context != nullptr && context->library_ != nullptr &&
       std::chrono::steady_clock::now() >= context->deadline_) {
-    (void)luaL_error(state,
-                     "FUNCTION LOAD exceeded the maximum execution time");
+    // As for a kill: pcall can catch this error, so raise it again at every
+    // following line until the whole library has unwound. The rest of the
+    // current line may still finish, so record the failure as well.
+    context->limit_exceeded_ = true;
+    lua_sethook(state, FunctionLoadInstructionHook, LUA_MASKLINE, 0);
+    (void)luaL_error(state, kFunctionLoadError);
   }
 }
 
@@ -900,8 +908,9 @@ class LuaWorkerRuntime {
     lua_pushlightuserdata(root_, &g_function_load_registry_key);
     lua_pushnil(root_);
     lua_rawset(root_, LUA_REGISTRYINDEX);
-    if (executed != 0) {
-      const std::string error = LuaError(root_);
+    if (executed != 0 || context.limit_exceeded_) {
+      const std::string error =
+          executed != 0 ? LuaError(root_) : std::string(kFunctionLoadError);
       lua_settop(root_, base);
       ReleaseStaged(staged.get());
       return absl::InvalidArgumentError(error);
