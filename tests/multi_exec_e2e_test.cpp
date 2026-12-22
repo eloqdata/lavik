@@ -413,6 +413,82 @@ std::string BulkPayload(std::string_view reply) {
   return std::string(reply.substr(separator + 2));
 }
 
+// Read-only scripts run without write receipts, unlike EVAL and unlike any
+// script queued in MULTI. Every multi-key read family must answer the same
+// through each read-only entry point.
+void TestReadOnlyScriptReads(RespClient& client) {
+  constexpr std::string_view kScript = "return redis.call(unpack(ARGV))";
+  const std::string sha =
+      BulkPayload(client.Command({"SCRIPT", "LOAD", kScript}));
+  Expect(client.Command(
+             {"FUNCTION", "LOAD",
+              "#!lua name=ro_reads\n"
+              "redis.register_function{function_name='ro_reads', "
+              "callback=function(keys, args) return redis.call(unpack(args)) "
+              "end, flags={'no-writes'}}"}),
+         Bulk("ro_reads"), "FUNCTION LOAD ro_reads");
+  Expect(client.Command({"MSET", "ro:s1", "abc", "ro:s2", "abd"}), "+OK",
+         "read-only script strings");
+  Expect(client.Command({"SADD", "ro:t1", "m"}), ":1", "read-only script set");
+  Expect(client.Command({"SADD", "ro:t2", "m"}), ":1", "read-only script set");
+  Expect(client.Command({"ZADD", "ro:z1", "1", "m"}), ":1",
+         "read-only script sorted set");
+  Expect(client.Command({"ZADD", "ro:z2", "2", "m"}), ":1",
+         "read-only script sorted set");
+  Expect(client.Command({"RPUSH", "ro:l", "b", "a"}), ":2",
+         "read-only script list");
+  Expect(client.Command({"XADD", "ro:x1", "1-1", "f", "v"}), Bulk("1-1"),
+         "read-only script stream");
+  Expect(client.Command({"XADD", "ro:x2", "2-1", "f", "v"}), Bulk("2-1"),
+         "read-only script stream");
+
+  const std::vector<std::vector<std::string_view>> reads{
+      {"GET", "ro:s1"},
+      {"MGET", "ro:s1"},
+      {"MGET", "ro:s1", "ro:s2", "ro:none"},
+      {"EXISTS", "ro:s1"},
+      {"EXISTS", "ro:s1", "ro:s2", "ro:none"},
+      {"TOUCH", "ro:s1"},
+      {"TOUCH", "ro:s1", "ro:s2", "ro:none"},
+      {"LCS", "ro:s1", "ro:s2"},
+      {"SDIFF", "ro:t1", "ro:none"},
+      {"SINTER", "ro:t1", "ro:t2"},
+      {"SINTERCARD", "2", "ro:t1", "ro:t2"},
+      {"SUNION", "ro:t1", "ro:t2"},
+      {"ZDIFF", "2", "ro:z1", "ro:none"},
+      {"ZINTER", "2", "ro:z1", "ro:z2"},
+      {"ZINTERCARD", "2", "ro:z1", "ro:z2"},
+      {"ZUNION", "2", "ro:z1", "ro:z2"},
+      {"SORT_RO", "ro:l", "ALPHA"},
+      {"XREAD", "STREAMS", "ro:x1", "0"},
+      {"XREAD", "STREAMS", "ro:x1", "ro:x2", "0", "0"},
+  };
+  const auto invoke = [&](std::string_view command, std::string_view body,
+                          const std::vector<std::string_view>& read) {
+    std::vector<std::string_view> request{
+        command, body,    "10",    "ro:s1", "ro:s2", "ro:none", "ro:t1",
+        "ro:t2", "ro:z1", "ro:z2", "ro:l",  "ro:x1", "ro:x2"};
+    request.insert(request.end(), read.begin(), read.end());
+    return client.Command(request);
+  };
+  for (const auto& read : reads) {
+    const std::string operation = "read-only script " + std::string(read[0]);
+    const std::string expected = invoke("EVAL", kScript, read);
+    if (expected.starts_with('-')) Fail(operation + " reference " + expected);
+    Expect(invoke("EVAL_RO", kScript, read), expected, operation);
+    Expect(invoke("EVALSHA_RO", sha, read), expected, operation);
+    Expect(invoke("FCALL_RO", "ro_reads", read), expected, operation);
+  }
+  ExpectContains(invoke("EVAL_RO", kScript, {"MSET", "ro:s1", "x"}),
+                 "Write commands are not allowed from read-only scripts",
+                 "read-only script MSET");
+  Expect(client.Command({"DEL", "ro:s1", "ro:s2", "ro:t1", "ro:t2", "ro:z1",
+                         "ro:z2", "ro:l", "ro:x1", "ro:x2"}),
+         ":9", "read-only script cleanup");
+  Expect(client.Command({"FUNCTION", "DELETE", "ro_reads"}), "+OK",
+         "FUNCTION DELETE ro_reads");
+}
+
 std::string ReadFile(const std::string& path) {
   std::ifstream input(path);
   return std::string(std::istreambuf_iterator<char>(input),
@@ -886,6 +962,8 @@ int main(int argc, char** argv) {
                           "0", value}),
           Bulk(value), "EVALSHA reuses worker registry closure");
     }
+
+    TestReadOnlyScriptReads(client);
 
     // Persistent workers must not let one invocation alter shared libraries
     // or globals for later scripts.
