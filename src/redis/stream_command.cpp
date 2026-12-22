@@ -1657,6 +1657,37 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
   co_return result;
 }
 
+// Fails like a delivery from `key` would when the key has another type or lacks
+// the group, without touching the group.
+Task<absl::Status> CheckReadGroupLocal(
+    std::uint8_t db_id, std::string_view key, std::string_view group_name,
+    const std::optional<storage::Digest>& locked_digest,
+    OnlineLatencyTrace* diagnostics) {
+  auto callback = [&](std::optional<storage::CompactValueView> value)
+      -> absl::StatusOr<storage::CompactValueUpdate> {
+    if (!value)
+      return absl::NotFoundError("NOGROUP No such key or consumer group");
+    auto stream = Decode(value);
+    if (!stream.ok()) return stream.status();
+    if (!FindGroup(&*stream, group_name))
+      return absl::NotFoundError("NOGROUP No such consumer group");
+    return NoChange();
+  };
+  storage::CompactAccessOptions access;
+  access.diagnostics_ = diagnostics;
+  access.stream_group_ =
+      storage::StreamGroupAccess{.group_ = std::string(group_name)};
+  if (!locked_digest) {
+    co_return co_await g_storage->ExecuteCompact(
+        db_id, key, storage::ValueType::kStream, /*read_only=*/true, callback,
+        0, nullptr, nullptr, std::move(access));
+  }
+  co_return co_await g_storage->ExecuteCompactLocked(
+      db_id, key, *locked_digest, storage::ValueType::kStream,
+      /*read_only=*/true, callback, nullptr, 0, nullptr, nullptr,
+      std::move(access));
+}
+
 Task<CommandReply> ExecuteRead(
     const CommandRequest& request, ReplyBuilder& builder,
     std::span<const StreamExecKey> locked_keys = {},
@@ -1839,6 +1870,34 @@ Task<CommandReply> ExecuteRead(
               "LAVIK_STREAM_AFTER_AUTHORITY_HOLD_FILE");
           if (!paused.ok()) co_return paused;
         });
+      }
+      // A delivery moves the group past its messages, and NOACK keeps no record
+      // of them. Reject a bad stream before an earlier one has delivered
+      // messages that the error reply would then drop.
+      for (std::size_t k = 0; group_read && key_count > 1 && k < key_count;
+           ++k) {
+        const std::string_view key = a[first_key + k];
+        const auto locked_key =
+            std::find_if(locked_keys.begin(), locked_keys.end(),
+                         [&](const StreamExecKey& candidate) {
+                           return candidate.arg_ == first_key + k;
+                         });
+        std::optional<storage::Digest> locked_digest;
+        if (locked_key != locked_keys.end())
+          locked_digest = locked_key->digest_;
+        const unsigned owner =
+            locked_digest ? locked_key->owner_ : g_storage->OwnerForKey(key);
+        auto check = [&] {
+          return CheckReadGroupLocal(request.db_id_, key, group_name,
+                                     locked_digest, request.latency_trace_);
+        };
+        absl::Status checked;
+        if (owner == bycorf::ThisWorker().id_) {
+          checked = co_await check();
+        } else {
+          checked = co_await bycorf::SubmitTaskTo(owner, check);
+        }
+        if (!checked.ok()) co_return checked;
       }
       for (std::size_t k = 0; k < key_count; ++k) {
         std::string key(a[first_key + k]);

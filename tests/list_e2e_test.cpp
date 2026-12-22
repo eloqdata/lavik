@@ -5031,6 +5031,47 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
         client.Command({"XREADGROUP", "GROUP", "mixed", "reader", "STREAMS",
                         "history-empty", "history-data", "0", "0"}),
         mixed_history);
+
+    // A stream that cannot be read must fail the command before an earlier
+    // stream delivers: with NOACK those messages would be gone for good.
+    EXPECT_EQ(client.Command({"XADD", "history-data", "2-0", "f", "next"}),
+              Bulk("2-0"));
+    EXPECT_EQ(client.Command({"XADD", "no-group-stream", "1-0", "f", "v"}),
+              Bulk("1-0"));
+    for (const std::string bad :
+         {"no-group-stream", "missing-stream", "type-list"}) {
+      SCOPED_TRACE(bad);
+      const std::string error =
+          bad == "type-list" ? "-WRONGTYPE" : "-NOGROUP No such";
+      EXPECT_TRUE(
+          client
+              .Command({"XREADGROUP", "GROUP", "mixed", "reader", "NOACK",
+                        "STREAMS", "history-data", bad, ">", ">"})
+              .starts_with(error));
+      EXPECT_TRUE(client
+                      .Command({"XREADGROUP", "GROUP", "mixed", "reader",
+                                "BLOCK", "1000", "NOACK", "STREAMS",
+                                "history-data", bad, ">", ">"})
+                      .starts_with(error));
+      EXPECT_TRUE(
+          client
+              .Command({"EVAL",
+                        "return redis.call('XREADGROUP','GROUP','mixed',"
+                        "'reader','NOACK','STREAMS',KEYS[1],KEYS[2],'>','>')",
+                        "2", "history-data", bad})
+              .starts_with(error));
+      EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+      EXPECT_EQ(
+          client.Command({"XREADGROUP", "GROUP", "mixed", "reader", "NOACK",
+                          "STREAMS", "history-data", bad, ">", ">"}),
+          "+QUEUED");
+      EXPECT_TRUE(client.Command({"EXEC"}).starts_with("*1\r\n" + error));
+    }
+    EXPECT_EQ(client.Command({"XREADGROUP", "GROUP", "mixed", "reader", "NOACK",
+                              "STREAMS", "history-data", ">"}),
+              "*1\r\n*2\r\n" + Bulk("history-data") + "\r\n*1\r\n*2\r\n" +
+                  Bulk("2-0") + "\r\n*2\r\n" + Bulk("f") + "\r\n" +
+                  Bulk("next"));
     const auto mixed_started = std::chrono::steady_clock::now();
     EXPECT_EQ(client.Command({"XREADGROUP", "GROUP", "mixed", "reader", "BLOCK",
                               "1000", "STREAMS", "history-empty",
