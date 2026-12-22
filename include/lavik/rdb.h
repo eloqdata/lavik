@@ -137,6 +137,10 @@ std::string EncodeFunctionLibraryEntry(std::string_view code);
 std::optional<std::size_t> FunctionDumpEncodedSize(
     std::span<const std::string> libraries) noexcept;
 std::string EncodeFunctionDump(std::span<const std::string> libraries);
+// Returns the memory DecodeFunctionDump would allocate, read from the lengths
+// in the payload without expanding compressed sources. Does not check the
+// CRC64.
+absl::StatusOr<std::size_t> MeasureFunctionDump(std::string_view payload);
 absl::StatusOr<std::vector<std::string>> DecodeFunctionDump(
     std::string_view payload);
 
