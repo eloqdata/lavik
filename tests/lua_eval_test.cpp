@@ -105,6 +105,15 @@ TEST(LuaEvalTest, UnpackRejectsOverflowingRanges) {
       ":3\r\n");
 }
 
+TEST(LuaEvalTest, LongBracketDelimitersParse) {
+  EXPECT_EQ(RunScript("return [[a]]"), "$1\r\na\r\n");
+  EXPECT_EQ(RunScript("return [==[a]=]]]==]"), "$5\r\na]=]]\r\n");
+  EXPECT_EQ(RunScript("--[==[ x ]] ]==] return ({7})[1]"), ":7\r\n");
+  EXPECT_EQ(RunScript("--[== not a long comment\nreturn 1"), ":1\r\n");
+  EXPECT_NE(RunScript("return [==a]==]").find("invalid long string delimiter"),
+            std::string::npos);
+}
+
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   const std::vector<std::string> keys{std::string("key\0suffix", 10)};
   for (std::size_t size : {64, 4096}) {
