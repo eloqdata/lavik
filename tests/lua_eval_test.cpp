@@ -136,6 +136,26 @@ TEST(LuaEvalTest, BitTohexAcceptsTheSmallestWidth) {
   EXPECT_EQ(RunScript("return bit.tohex(65535, -4)"), "$4\r\nFFFF\r\n");
 }
 
+TEST(LuaEvalTest, SandboxHidesFinalizersAndEnvironments) {
+  LuaCatalogReset reset;
+  for (const std::string name : {"newproxy", "getfenv", "setfenv"}) {
+    const std::string expected = "nonexistent global variable '" + name + "'";
+    EXPECT_NE(RunScript("return " + name + "(0)").find(expected),
+              std::string::npos)
+        << name;
+    // The top level of a library runs on the thread that all later scripts of
+    // the worker derive from.
+    const std::vector<std::string> catalog{
+        "#!lua name=sandbox\n" + name +
+        "(0, {})\n"
+        "redis.register_function('sandbox', function() return 1 end)"};
+    const auto staged = lavik::StageCompleteLuaFunctionCatalogLocally(catalog);
+    ASSERT_FALSE(staged.ok()) << name;
+    EXPECT_NE(staged.status().message().find(expected), std::string_view::npos)
+        << staged.status();
+  }
+}
+
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   const std::vector<std::string> keys{std::string("key\0suffix", 10)};
   for (std::size_t size : {64, 4096}) {
