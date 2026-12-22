@@ -194,44 +194,53 @@ SPDK 模式需要可由 SPDK 访问的 NVMe 设备。设备绑定、hugepage 配
 
 #### 构建前提
 
-常规 io_uring 构建需要：
+在 Ubuntu 24.04（x86_64 或 ARM64）上，先安装 Git 和 CA 证书。
+下方的 Lavik 依赖安装脚本会安装与发行版 CI 一致的 GCC 13，并覆盖
+[Bycorf 的 Ubuntu 基础依赖](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#ubuntu-2404-prerequisites)。
+Lavik 会直接编译子模块中锁定版本的 Bycorf，无需单独克隆或编译 Bycorf。
 
-- 启用 io_uring 的 Linux 6.1 或更新版本（发行包面向 `x86_64` 和 `aarch64`）
-- CMake 3.26 或更新版本（随附的 Meta 依赖要求）
-- C++23 编译器（下方命令使用 GCC 14）
-- Ninja、Git，以及 OpenSSL 开发头文件和静态库；可选的内核旁路依赖还需要 GNU Make
-
-在 Ubuntu 24.04 上，先安装 Git 和 GCC 14：
+首次构建时，Meta 需要联网下载 `raft/go.mod` 指定的 Go 工具链和模块，已有缓存时可离线使用。
+手动安装依赖请参阅[本地构建指南](docs/operations/building-and-packaging.md#local-builds)。
+运行 Lavik 需要 Linux 6.1 或更新版本，并启用 io_uring。
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git gcc-14 g++-14
+sudo apt-get install -y git ca-certificates
 ```
 
-#### 编译与安装
+#### 获取源码和公共子模块
 
 ```bash
 git clone https://github.com/eloqdata/lavik.git
 cd lavik
-./scripts/install_build_deps.sh
 git submodule update --init bycorf third_party/mimalloc third_party/libxml2
 git -C bycorf submodule update --init third_party/liburing third_party/abseil
-
-CC=gcc-14 CXX=g++-14 ./scripts/configure_release.sh
-cmake --build build --target lavik lavik-meta lavik-ctl --parallel
-sudo install -m 0755 build/lavik build/lavik-meta build/lavik-ctl /usr/local/bin/
 ```
 
-依赖安装脚本与发行版 CI 共用，支持 Ubuntu 24.04 上的 x86_64 和 ARM64；
-`--dry-run` 可查看将安装的软件包而不执行安装。
-上述命令构建内核 TCP/io_uring 版本。若要在本地构建中加入 DPDK/SPDK，
-在同一个源码目录中继续执行：
+#### 选择构建方式
+
+在下方两种配置中任选一种。可在安装脚本后加 `--dry-run` 预览软件包清单。
+
+**内核 TCP 和 io_uring**
+
+```bash
+./scripts/install_build_deps.sh
+CC=gcc-13 CXX=g++-13 ./scripts/configure_release.sh
+```
+
+**内核 TCP 和 io_uring，另含 DPDK/SPDK 支持**。`--with-bypass` 会安装基础依赖和
+[Bycorf 所需的额外依赖](docs/operations/building-and-packaging.md#experimental-dpdk-networking)。
 
 ```bash
 ./scripts/install_build_deps.sh --with-bypass
 git -C bycorf submodule update --init third_party/spdk third_party/dpdk
 git -C bycorf/third_party/spdk submodule update --init isa-l isa-l-crypto
-CC=gcc-14 CXX=g++-14 ./scripts/configure_release.sh -DLAVIK_KERNEL_BYPASS=ON
+CC=gcc-13 CXX=g++-13 ./scripts/configure_release.sh -DLAVIK_KERNEL_BYPASS=ON
+```
+
+#### 编译与安装
+
+```bash
 cmake --build build --target lavik lavik-meta lavik-ctl --parallel
 sudo install -m 0755 build/lavik build/lavik-meta build/lavik-ctl /usr/local/bin/
 ```
@@ -249,8 +258,10 @@ sudo install -m 0755 build/lavik build/lavik-meta build/lavik-ctl /usr/local/bin
 ./scripts/package_release.sh
 ```
 
-安装内核旁路依赖后，使用 `LAVIK_PACKAGE_KERNEL_BYPASS=ON ./scripts/package_release.sh`
-生成支持 DPDK/SPDK 的标准包。
+本地旁路构建默认启用 TAP、ring 和 virtio。若还需要 Azure 的 NetVSC、MANA 和 mlx5 驱动，
+请在安装旁路依赖并初始化相关子模块后，运行
+`LAVIK_PACKAGE_KERNEL_BYPASS=ON ./scripts/package_release.sh`
+生成[标准包](docs/operations/building-and-packaging.md#standard-packages-and-main-branch-ci)。
 
 压缩包包含 `lavik`、`lavik-meta`、`lavik-ctl`、`LICENSE` 和相关声明，输出到 `dist/`。
 不启用内核旁路选项时，打包生成 `minimal` 版本。主分支的

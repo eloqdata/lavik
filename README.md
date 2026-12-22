@@ -202,45 +202,57 @@ conservative CPU targets used by portable release packages.
 
 #### Build prerequisites
 
-The standard io_uring build requires:
+On Ubuntu 24.04 (x86_64 or ARM64), start with Git and CA certificates.
+The Lavik installer below installs GCC 13, as used by release CI, and covers
+[Bycorf's Ubuntu prerequisites](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#ubuntu-2404-prerequisites).
+Lavik builds the pinned Bycorf submodule directly. You can skip the
+standalone Bycorf clone and build steps.
 
-- Linux 6.1 or newer with io_uring enabled (`x86_64` and `aarch64` are the release-package targets)
-- CMake 3.26 or newer (required by the bundled Meta dependency)
-- a C++23 compiler (the commands below use GCC 14)
-- Ninja, Git, and OpenSSL development headers/static libraries; GNU Make is
-  additionally required by the optional bypass dependencies
-
-On Ubuntu 24.04, install Git and GCC 14:
+The first build needs network access to download the Go toolchain and
+modules pinned by `raft/go.mod` for Meta unless they are already cached.
+For manual package installation, see [Local builds](docs/operations/building-and-packaging.md#local-builds).
+Running Lavik requires Linux 6.1 or newer with io_uring enabled.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git gcc-14 g++-14
+sudo apt-get install -y git ca-certificates
 ```
 
-#### Compile and install
+#### Check out Lavik and its dependencies
 
 ```bash
 git clone https://github.com/eloqdata/lavik.git
 cd lavik
-./scripts/install_build_deps.sh
 git submodule update --init bycorf third_party/mimalloc third_party/libxml2
 git -C bycorf submodule update --init third_party/liburing third_party/abseil
-
-CC=gcc-14 CXX=g++-14 ./scripts/configure_release.sh
-cmake --build build --target lavik lavik-meta lavik-ctl --parallel
-sudo install -m 0755 build/lavik build/lavik-meta build/lavik-ctl /usr/local/bin/
 ```
 
-The dependency installer is shared with release CI. It supports Ubuntu 24.04
-on x86_64 and ARM64; `--dry-run` shows the packages without installing them.
-The commands above build with kernel TCP/io_uring. To include DPDK/SPDK in a
-local build, run these additional commands in the same checkout:
+#### Configure one build
+
+Choose one of the following configurations. Add `--dry-run` to the
+installer command to preview its package list.
+
+**Kernel TCP and io_uring**
+
+```bash
+./scripts/install_build_deps.sh
+CC=gcc-13 CXX=g++-13 ./scripts/configure_release.sh
+```
+
+**Kernel TCP and io_uring with optional DPDK/SPDK**. The `--with-bypass`
+installer includes the base packages and the
+[additional Bycorf dependencies](docs/operations/building-and-packaging.md#experimental-dpdk-networking).
 
 ```bash
 ./scripts/install_build_deps.sh --with-bypass
 git -C bycorf submodule update --init third_party/spdk third_party/dpdk
 git -C bycorf/third_party/spdk submodule update --init isa-l isa-l-crypto
-CC=gcc-14 CXX=g++-14 ./scripts/configure_release.sh -DLAVIK_KERNEL_BYPASS=ON
+CC=gcc-13 CXX=g++-13 ./scripts/configure_release.sh -DLAVIK_KERNEL_BYPASS=ON
+```
+
+#### Compile and install
+
+```bash
 cmake --build build --target lavik lavik-meta lavik-ctl --parallel
 sudo install -m 0755 build/lavik build/lavik-meta build/lavik-ctl /usr/local/bin/
 ```
@@ -260,9 +272,11 @@ To create a portable archive for the current architecture, run:
 ./scripts/package_release.sh
 ```
 
-After installing the bypass dependencies, use
-`LAVIK_PACKAGE_KERNEL_BYPASS=ON ./scripts/package_release.sh` for a standard
-archive with DPDK/SPDK support.
+The local bypass build defaults to TAP, ring and virtio. For a
+[standard archive](docs/operations/building-and-packaging.md#standard-packages-and-main-branch-ci)
+that also includes Azure NetVSC, MANA and mlx5 drivers, run
+`LAVIK_PACKAGE_KERNEL_BYPASS=ON ./scripts/package_release.sh` after the
+bypass dependency and submodule steps above.
 
 The archive contains `lavik`, `lavik-meta`, `lavik-ctl`, `LICENSE`, and notices
 under `dist/`. Without the bypass option, packaging builds the `minimal` variant. Main-branch

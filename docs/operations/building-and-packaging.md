@@ -163,10 +163,19 @@ used by release CI:
 ```
 
 The script invokes `sudo` only for apt when needed. Add `--dry-run` to inspect
-the commands without changing the system. It does not initialize Git
-submodules; follow the complete source checkout steps in the
-[README](../../README.md#build-from-source). Other distributions require
-manual installation of equivalent dependencies.
+the package list. Use `--with-bypass` for [DPDK/SPDK](#experimental-dpdk-networking)
+or a [standard release package](#standard-packages-and-main-branch-ci).
+Both modes include Bycorf's base dependencies. Follow the
+[Lavik checkout steps](../../README.md#build-from-source) to initialize the
+submodules. Lavik configures Bycorf as part of its own CMake build.
+
+For a manual installation, start with the pinned
+[Bycorf prerequisites](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#ubuntu-2404-prerequisites).
+Use a C++23 compiler, CMake 3.20 or newer, Ninja, Git, GNU Make and the
+OpenSSL headers and static libraries. The default io_uring build uses Make
+to compile liburing. The Lavik installer also provides `pkg-config`, `python3`,
+`golang-go`, `curl` and `xz-utils` for building and packaging. On other
+distributions, install the equivalent packages.
 
 Every Lavik configuration includes the Meta targets and requires the Go
 toolchain pinned by `raft/go.mod` (currently 1.26.8), CGO, and the configured C
@@ -319,11 +328,13 @@ bypass support:
 ./scripts/install_build_deps.sh --with-bypass
 ```
 
-This includes the native build tools and SPDK's RPC generator dependencies,
-`python3-jinja2` and `python3-tabulate`, without relying on preinstalled packages
-on a developer machine or CI image. For standard release packages it also
+This covers [Bycorf's DPDK/SPDK prerequisites](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#optional-dpdk-and-spdk-backends),
+including Clang 18 for the FreeBSD stack and `python3-jinja2` and
+`python3-tabulate` for SPDK's RPC generator. For standard release packages it also
 installs `libibverbs-dev`, `libnl-3-dev` and `libnl-route-3-dev` alongside
 `libnuma-dev` and `uuid-dev` for their static archives.
+Installing these packages leaves the local DPDK driver selection at TAP,
+ring and virtio. For Azure, see [standard packages](#standard-packages-and-main-branch-ci).
 
 The pinned Bycorf includes an optional FreeBSD/DPDK IPv4 TCP backend for
 AArch64 and x86-64. The default network backend remains Linux TCP/io_uring.
@@ -833,7 +844,8 @@ binary still starts with kernel TCP and io_uring; select `--network=dpdk`
 and/or `--storage=spdk` to activate those capabilities.
 
 Standard packages retain TAP, ring and virtio and add the NetVSC, MANA and
-mlx5 poll-mode drivers for Azure. The package selects these drivers explicitly
+mlx5 poll-mode drivers for Azure. See [Bycorf's Azure setup](https://github.com/eloqdata/bycorf/blob/b89e86521672b67ae96ad1879384c2160cd2753f/README.md#azure-accelerated-networking)
+for the driver list and device requirements. The package selects these drivers explicitly
 and sets `BYCORF_DPDK_STATIC_DEPS=ON` even if the build directory previously
 disabled it. Local bypass builds also default to static NUMA and UUID, with
 Bycorf's virtual drivers. Use `-DBYCORF_DPDK_STATIC_DEPS=OFF` for local system
