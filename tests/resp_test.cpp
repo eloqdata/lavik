@@ -534,6 +534,80 @@ TEST(RespParserTest, EnforcesConfiguredQueryBufferLimitAcrossFragments) {
             "client request exceeds the query buffer limit");
 }
 
+TEST(RespParserTest, BulkRunsResumeAtEverySplitAcrossMixedArguments) {
+  const std::string binary("a\r\n\0b", 5);
+  const std::string large(257, 'v');
+  const std::string request =
+      "*10\r\n$3\r\nCMD\r\n$0\r\n\r\n$5\r\n" + binary + "\r\n$257\r\n" + large +
+      "\r\n+str\r\n$1\r\nx\r\n=5\r\ntxt:y\r\n#t\r\n$1\r\nz\r\n$0\r\n\r\n";
+  const auto pipeline = request + "*1\r\n$4\r\nPING\r\n";
+  const CommandArgs expected{"CMD", "",  binary, large, "str",
+                             "x",   "y", "1",    "z",   ""};
+  CommandArgsStorage storage;
+  for (std::size_t cut = 0; cut < request.size(); ++cut) {
+    SCOPED_TRACE(cut);
+    RespCommandParser parser(request.size(), &storage);
+    auto first = parser.Parse(std::string_view(pipeline).substr(0, cut));
+    ASSERT_EQ(first.state_, RespParseState::kNeedMoreData);
+    ASSERT_LE(first.consumed_, cut);
+    auto rest =
+        parser.Parse(std::string_view(pipeline).substr(first.consumed_));
+    ASSERT_EQ(rest.state_, RespParseState::kOk) << rest.status_;
+    EXPECT_EQ(first.consumed_ + rest.consumed_, request.size());
+    EXPECT_EQ(rest.command_.args_, expected);
+    EXPECT_EQ(&rest.command_.args_.Get(), &storage);
+    EXPECT_TRUE(parser.idle());
+  }
+}
+
+TEST(RespParserTest, BulkRunKeepsErrorOffsetsAfterCompletePrefix) {
+  const std::string prefix = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n";
+  const std::string request = prefix + "$10\r\n0123456789\r\n";
+  // A header CRLF and a contiguous payload are charged as units. The
+  // incremental terminator reports the first byte that exceeds the limit.
+  for (auto [budget, consumed] : {std::pair{0u, 1u},
+                                  {2u, 3u},
+                                  {3u, 5u},
+                                  {9u, 15u},
+                                  {15u, 16u},
+                                  {16u, 17u}}) {
+    SCOPED_TRACE(budget);
+    RespCommandParser parser(prefix.size() + budget);
+    auto parsed = parser.Parse(request);
+    ASSERT_EQ(parsed.state_, RespParseState::kError);
+    EXPECT_TRUE(absl::IsResourceExhausted(parsed.status_));
+    EXPECT_EQ(parsed.consumed_, prefix.size() + consumed);
+  }
+  RespCommandParser parser;
+  auto malformed = parser.Parse(prefix + "$1\r\nv\rX");
+  EXPECT_EQ(malformed.status_.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(malformed.consumed_, prefix.size() + 6);
+  parser.Reset();
+  auto huge = parser.Parse(prefix + "$536870913\r\n");
+  EXPECT_EQ(huge.status_.code(), absl::StatusCode::kOutOfRange);
+  EXPECT_EQ(huge.consumed_, prefix.size() + 12);
+}
+
+TEST(RespParserTest, BulkRunResumesAfterDirectReadIntoMiddleArgument) {
+  const std::string prefix = "*4\r\n$3\r\nSET\r\n$1\r\nk\r\n$32768\r\nxyz";
+  const std::string suffix = "\r\n$2\r\nNX\r\n";
+  const std::string tail(32765, 'a');
+  RespCommandParser parser(prefix.size() + tail.size() + suffix.size());
+  auto first = parser.Parse(prefix);
+  ASSERT_EQ(first.state_, RespParseState::kNeedMoreData);
+  EXPECT_EQ(first.consumed_, prefix.size());
+  ASSERT_EQ(parser.BulkReadReservationSize(), tail.size());
+  ASSERT_TRUE(parser.PrepareBulkRead(tail.size()).ok());
+  auto window = parser.BulkReadBuffer();
+  ASSERT_EQ(window.size(), tail.size());
+  std::memcpy(window.data(), tail.data(), tail.size());
+  ASSERT_TRUE(parser.CommitBulkRead(tail.size()).ok());
+  auto rest = parser.Parse(suffix);
+  ASSERT_EQ(rest.state_, RespParseState::kOk) << rest.status_;
+  EXPECT_EQ(rest.consumed_, suffix.size());
+  EXPECT_EQ(rest.command_.args_, (CommandArgs{"SET", "k", "xyz" + tail, "NX"}));
+}
+
 TEST(RespParserTest, ResumesAtEverySplitOfAMultidigitLength) {
   const std::string header = "*1\r\n$1024\r\n";
   const std::string value(1024, 'v');
