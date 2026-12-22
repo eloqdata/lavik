@@ -130,6 +130,12 @@ TEST(LuaEvalTest, BasicTypeMetatablesAreReadOnly) {
   EXPECT_EQ(RunScript("return tostring(('x').foo)"), "$3\r\nnil\r\n");
 }
 
+TEST(LuaEvalTest, BitTohexAcceptsTheSmallestWidth) {
+  EXPECT_EQ(RunScript("return bit.tohex(65535, -2147483648)"),
+            "$8\r\n0000FFFF\r\n");
+  EXPECT_EQ(RunScript("return bit.tohex(65535, -4)"), "$4\r\nFFFF\r\n");
+}
+
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   const std::vector<std::string> keys{std::string("key\0suffix", 10)};
   for (std::size_t size : {64, 4096}) {
