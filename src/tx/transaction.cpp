@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include "bycorf/runtime/worker.h"
+#include "lavik/tx/lock_set.h"
 #include "lavik/tx/tx_shard.h"
 
 namespace lavik::tx {
@@ -42,52 +43,46 @@ void Transaction::AddKey(unsigned owner, std::uint8_t db,
 
 void Transaction::Seal() {
   assert(!keys_.empty());
-  // Group keys by owner, preserving argument order within each shard.
+  // Number the shards in first-seen order and turn each key's owner into its
+  // shard index. Distinct owners are bounded by the worker count.
   absl::InlinedVector<std::uint16_t, 4> distinct;
-  for (std::uint16_t owner : owners_) {
-    if (std::find(distinct.begin(), distinct.end(), owner) == distinct.end()) {
-      distinct.push_back(owner);
-    }
+  for (std::uint16_t& owner : owners_) {
+    const auto found = std::find(distinct.begin(), distinct.end(), owner);
+    const std::size_t shard = found - distinct.begin();
+    if (found == distinct.end()) distinct.push_back(owner);
+    owner = static_cast<std::uint16_t>(shard);
   }
-  absl::InlinedVector<TxKey, 4> grouped;
-  grouped.reserve(keys_.size());
   shards_.resize(distinct.size());
-  for (std::size_t s = 0; s < distinct.size(); ++s) {
+  for (std::uint16_t shard : owners_) ++shards_[shard].key_count_;
+  std::uint32_t key_begin = 0;
+  for (std::size_t s = 0; s < shards_.size(); ++s) {
     ShardData& sd = shards_[s];
     sd.tx_ = this;
     sd.msg_.sd_ = &sd;
     sd.msg_.run_fn_ = &Transaction::ShardPhaseEntry;
     sd.shard_id_ = distinct[s];
-    sd.key_begin_ = static_cast<std::uint32_t>(grouped.size());
+    sd.key_begin_ = key_begin;
+    key_begin += sd.key_count_;
+  }
+  if (shards_.size() > 1) {
+    // Group keys by shard, preserving argument order within each one.
+    absl::InlinedVector<TxKey, 4> grouped(keys_.size());
+    for (ShardData& sd : shards_) sd.key_count_ = 0;
     for (std::size_t i = 0; i < keys_.size(); ++i) {
-      if (owners_[i] == distinct[s]) {
-        grouped.push_back(keys_[i]);
-      }
+      ShardData& sd = shards_[owners_[i]];
+      grouped[sd.key_begin_ + sd.key_count_++] = keys_[i];
     }
-    sd.key_count_ = static_cast<std::uint32_t>(grouped.size() - sd.key_begin_);
-    // Deduplicate the lock set without weakening any occurrence's protection.
-    // In particular, a complete-key read combined with a partial write needs X.
+    keys_ = std::move(grouped);
+  }
+  for (ShardData& sd : shards_) {
     sd.lock_begin_ = static_cast<std::uint32_t>(lock_refs_.size());
-    for (std::size_t i = sd.key_begin_; i < grouped.size(); ++i) {
-      const TxKey& key = grouped[i];
-      bool merged = false;
-      for (std::size_t j = sd.lock_begin_; j < lock_refs_.size(); ++j) {
-        if (lock_refs_[j].fp_ == key.fp_ && lock_refs_[j].db_ == key.db_) {
-          lock_refs_[j].mode_ = MergeLockModes(lock_refs_[j].mode_, key.mode_);
-          if (lock_refs_[j].slot_ != key.slot_)
-            lock_refs_[j].slot_ = storage::kLogicalStorageShards;
-          merged = true;
-          break;
-        }
-      }
-      if (!merged) {
-        lock_refs_.push_back(KeyRef{key.fp_, key.mode_, key.db_, key.slot_});
-      }
+    LockSetBuilder locks(lock_refs_, sd.key_count_);
+    for (const TxKey& key : Slice(sd).keys_) {
+      locks.Add(KeyRef{key.fp_, key.mode_, key.db_, key.slot_});
     }
     sd.lock_count_ =
         static_cast<std::uint32_t>(lock_refs_.size() - sd.lock_begin_);
   }
-  keys_ = std::move(grouped);
   // Vectors are final now; hand out the stable spans.
   for (std::size_t s = 0; s < shards_.size(); ++s) {
     ShardData& sd = shards_[s];

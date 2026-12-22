@@ -30,6 +30,7 @@
 #include "absl/strings/str_cat.h"
 #include "bycorf/runtime/cross_core.h"
 #include "cluster_gate.h"
+#include "exec_key.h"
 #include "lavik/error_detail.h"
 #include "lavik/expiration.h"
 #include "lavik/latency_diagnostics.h"
@@ -1587,11 +1588,8 @@ bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
       .output_ = {},
       .mutation_precondition_ = {},
   };
-  auto find_key = [&](std::size_t argument) -> const StringExecKey* {
-    for (const StringExecKey& key : locked_keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(locked_keys, argument);
   };
   // Keep same-worker and cross-worker suspensions in separate statements.
   // GCC 13 can reuse the wrong coroutine-frame slot for co_await in both ?:
@@ -1685,13 +1683,7 @@ bycorf::Task<EncodedCommandReply> ExecuteLcsLocked(
   // Preserve the GCC 13 coroutine-frame invariant from BITOP: each possible
   // suspension remains in its own statement instead of a ?: expression.
   for (std::size_t argument = 1; argument <= 2; ++argument) {
-    const StringExecKey* key = nullptr;
-    for (const StringExecKey& candidate : locked_keys) {
-      if (candidate.arg_ == argument) {
-        key = &candidate;
-        break;
-      }
-    }
+    const StringExecKey* key = FindExecKey(locked_keys, argument);
     if (key == nullptr) co_return EncodeCommandError("ERR LCS key is missing");
     auto read = [&request, key, argument]() {
       return ReadOptionalStringLocked(request.db_id_, request.args_[argument],
