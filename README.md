@@ -173,17 +173,20 @@ requires `IORING_SETUP_DEFER_TASKRUN`, introduced in Linux 6.1, with no fallback
 to older kernels. This is the API compatibility floor, not a tested-kernel
 matrix; see [Kernel requirements](docs/operations/building-and-packaging.md#kernel-requirements).
 
-Current source builds link a bundled libxml2 statically.
-The following runtime requirements describe v0.7.0.
-
 The official x86_64 and ARM64 builds of `lavik`, `lavik-meta`, and `lavik-ctl`
 require **glibc 2.38 or newer**. If the loader reports `GLIBC_2.38 not found`,
 check the glibc version where the binary runs (inside the container for
-container deployments). Both variants of `lavik` also need `libxml2.so.2`.
-The standard package additionally needs the NUMA and UUID runtime libraries
-(`libnuma1` and `libuuid1` on Ubuntu). It defaults to kernel TCP/io_uring;
-DPDK/SPDK must be explicitly selected and provisioned. Its bundled DPDK network
-drivers are TAP, ring, and virtio, so it does not support every physical NIC.
+container deployments).
+
+Both v0.7.0 variants of `lavik` need `libxml2.so.2`. The v0.7.0 standard
+package also requires `libnuma1` and `libuuid1` on Ubuntu.
+
+Current packages link libxml2 statically. The standard package also links
+NUMA, UUID and the RDMA providers statically. Its DPDK drivers include TAP,
+ring, virtio, NetVSC, MANA and mlx5.
+The host still needs the corresponding kernel drivers and device access.
+Kernel TCP and io_uring remain the defaults. Select and provision DPDK or
+SPDK explicitly.
 SPDK mode requires an SPDK-accessible NVMe device. Follow the
 [SPDK storage guide](docs/operations/spdk-storage.md) for device binding,
 hugepage setup, a release-package launch command, and host restoration.

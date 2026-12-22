@@ -137,9 +137,11 @@ kernel on the host. Switching to Minimal leaves the glibc requirement unchanged.
 [Lavik Admin's SSH deployment preflight](lavik-admin.md#prepare-ssh-hosts-and-create-a-cluster)
 checks the same glibc minimum on each remote target.
 
-The following shared library requirements apply to v0.7.0.
-Both variants of `lavik` require `libxml2.so.2` (`libxml2` on Ubuntu 24.04).
-The standard package additionally needs `libnuma1` and `libuuid1` on Ubuntu.
+Both v0.7.0 variants require `libxml2.so.2` (`libxml2` on Ubuntu 24.04).
+The v0.7.0 standard package also needs `libnuma1` and `libuuid1` on Ubuntu.
+
+Both current packages link libxml2 statically. The standard package also links
+NUMA, UUID, libibverbs, its MANA and mlx5 providers, and libnl statically.
 
 CI builds on Ubuntu 24.04. To verify the glibc symbol versions required by
 a particular build, run the following in the extracted package directory.
@@ -319,7 +321,9 @@ bypass support:
 
 This includes the native build tools and SPDK's RPC generator dependencies,
 `python3-jinja2` and `python3-tabulate`, without relying on preinstalled packages
-on a developer machine or CI image.
+on a developer machine or CI image. For standard release packages it also
+installs `libibverbs-dev`, `libnl-3-dev` and `libnl-route-3-dev` alongside
+`libnuma-dev` and `uuid-dev` for their static archives.
 
 The pinned Bycorf includes an optional FreeBSD/DPDK IPv4 TCP backend for
 AArch64 and x86-64. The default network backend remains Linux TCP/io_uring.
@@ -749,7 +753,12 @@ The archive carries `LICENSE` (the shared Apache-2.0 text) and
 attributions, and other license terms. `scripts/package_notices.py` collects
 these from the pinned native sources, Meta's Go dependency graph and toolchain,
 and the Ubuntu packages owning the selected static OpenSSL and GNU runtime
-archives. Standard packages additionally include DPDK/SPDK and FreeBSD notices.
+archives. Standard packages additionally include DPDK/SPDK and FreeBSD notices
+and the copyright files for the Ubuntu packages owning the static NUMA,
+UUID, rdma-core and libnl archives. To rebuild with replacement libraries,
+install the corresponding development archives and run the standard packaging
+command in a fresh build tree. The `LAVIK_<name>_ARCHIVE` entries in
+`CMakeCache.txt` record the archives used for linking and notice collection.
 The collector conservatively retains notices within enabled dependency trees;
 it is not an inventory of individual objects retained by the linker.
 Required notice inputs must be present or packaging fails. Packaging uses
@@ -821,9 +830,16 @@ variable the default is `OFF`, producing `lavik-<version>-linux-<arch>-minimal.t
 the CMake option explicitly to prevent a previous build directory's setting
 from leaking into the package. A standard
 binary still starts with kernel TCP and io_uring; select `--network=dpdk`
-and/or `--storage=spdk` to activate those capabilities. The bundled network
-PMDs are Bycorf's current defaults: TAP, ring, and virtio; this package does not
-include drivers for every physical NIC.
+and/or `--storage=spdk` to activate those capabilities.
+
+Standard packages retain TAP, ring and virtio and add the NetVSC, MANA and
+mlx5 poll-mode drivers for Azure. The package selects these drivers explicitly
+and enables `LAVIK_STATIC_BYPASS_DEPS`. An ordinary local bypass build keeps
+Bycorf's driver defaults. The MANA and mlx5 userspace providers are built into
+the executable. The host still needs kernel drivers for its hardware and
+access to the matching RDMA devices. NetVSC uses the VMBus driver and needs
+`uio_hv_generic` for a device assigned to DPDK. Select an interface dedicated
+to the user-space stack and keep the management interface on kernel TCP.
 
 | Architecture | `minimal` target | Standard target (DPDK/SPDK) |
 |---|---|---|

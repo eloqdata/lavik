@@ -124,6 +124,9 @@ jobs:
           grep -Fq 'go.etcd.io/raft/v3@' "$package_dir/THIRD_PARTY_NOTICES"
           if [[ "$LAVIK_PACKAGE_KERNEL_BYPASS" == ON ]]; then
             grep -Fq 'bycorf/third_party/spdk/LICENSE' "$package_dir/THIRD_PARTY_NOTICES"
+            for dep in libnuma-dev uuid-dev libibverbs-dev libnl-3-dev libnl-route-3-dev; do
+              grep -Fq "Ubuntu $dep:" "$package_dir/THIRD_PARTY_NOTICES"
+            done
           elif grep -Fq 'bycorf/third_party/spdk/LICENSE' "$package_dir/THIRD_PARTY_NOTICES"; then
             echo 'Minimal package contains standard-only dependency notices' >&2
             exit 1

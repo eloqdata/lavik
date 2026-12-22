@@ -54,6 +54,7 @@ if "$with_bypass"; then
     # genrpc.py imports both modules even when only C headers are generated.
     python3-jinja2 python3-tabulate
     autoconf automake libtool nasm help2man patch
+    libibverbs-dev libnl-3-dev libnl-route-3-dev
     libnuma-dev uuid-dev libaio-dev libjson-c-dev libncurses-dev libkeyutils-dev
   )
 fi
