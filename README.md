@@ -106,17 +106,21 @@ covering the Lavik v0.4.0 source revision with io_uring on workloads A/B/C/D and
 Start with a prebuilt package from [Releases](https://github.com/eloqdata/lavik/releases/latest).
 Packages are available for **Linux x86_64 and ARM64 (aarch64)**. Use `minimal`
 for kernel TCP and io_uring, or the standard package for DPDK/SPDK support.
-See [platform requirements](#release-hardware-and-platform-requirements) below;
-both variants require Linux 6.1 or newer with io_uring enabled.
+Both variants require **glibc 2.38 or newer** (`GLIBC_2.38`) and Linux 6.1
+or newer with io_uring enabled. For SSH deployments,
+[Lavik Admin](docs/operations/lavik-admin.md#prepare-ssh-hosts-and-create-a-cluster)
+checks these requirements on each target host.
+Run `getconf GNU_LIBC_VERSION` on the target host and see the
+[platform requirements](#release-hardware-and-platform-requirements).
 
-For the minimal v0.1.0 release on Ubuntu 24.04:
+To install the minimal v0.7.0 release on Ubuntu 24.04, run the following commands.
 
 ```bash
 set -e
 sudo apt-get update
-sudo apt-get install -y curl ca-certificates
+sudo apt-get install -y curl ca-certificates libxml2
 
-VERSION=v0.1.0
+VERSION=v0.7.0
 ARCH="$(uname -m)"             # x86_64 or aarch64
 PACKAGE="lavik-${VERSION}-linux-${ARCH}-minimal"
 RELEASE_URL="https://github.com/eloqdata/lavik/releases/download/${VERSION}"
@@ -129,8 +133,8 @@ sudo install -m 0755 "${PACKAGE}/lavik" "${PACKAGE}/lavik-meta" \
 lavik --version
 ```
 
-For DPDK/SPDK, download the package without the `-minimal` suffix and install
-its runtime dependencies (`libnuma1` and `libuuid1` on Ubuntu). See the
+For DPDK/SPDK, download the package without the `-minimal` suffix and also
+install `libnuma1` and `libuuid1` on Ubuntu. See the
 [SPDK storage guide](docs/operations/spdk-storage.md) for device setup.
 Development builds are available from [Nightly](https://github.com/eloqdata/lavik/releases/tag/nightly).
 After installing, continue to [Quick Start](#quick-start).
@@ -168,8 +172,11 @@ and `lavik-meta`, including when DPDK/SPDK is selected. Worker initialization
 requires `IORING_SETUP_DEFER_TASKRUN`, introduced in Linux 6.1, with no fallback
 to older kernels. This is the API compatibility floor, not a tested-kernel
 matrix; see [Kernel requirements](docs/operations/building-and-packaging.md#kernel-requirements).
-CI builds on Ubuntu 24.04; artifacts also require a compatible glibc and are
-not intended for older glibc environments.
+
+The official x86_64 and ARM64 builds of `lavik`, `lavik-meta`, and `lavik-ctl`
+require **glibc 2.38 or newer**. If the loader reports `GLIBC_2.38 not found`,
+check the glibc version where the binary runs (inside the container for
+container deployments). Both variants of `lavik` also need `libxml2.so.2`.
 The standard package additionally needs the NUMA and UUID runtime libraries
 (`libnuma1` and `libuuid1` on Ubuntu). It defaults to kernel TCP/io_uring;
 DPDK/SPDK must be explicitly selected and provisioned. Its bundled DPDK network

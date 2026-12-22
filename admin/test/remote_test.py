@@ -34,6 +34,31 @@ class RemoteSafety(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_probe_requires_glibc_2_38_for_release_binaries(self):
+        with (
+            patch.object(remote, "platform") as host,
+            patch.object(remote.ctypes, "CDLL") as libc,
+            patch.object(remote.os, "close"),
+            patch.object(remote.shutil, "disk_usage") as usage,
+        ):
+            host.system.return_value = "Linux"
+            host.machine.return_value = "x86_64"
+            host.release.return_value = "6.1.0"
+            libc.return_value.syscall.return_value = 42
+            usage.return_value.free = 2 * 1024**3
+            for name, version, accepted in (
+                ("glibc", "2.37", False),
+                ("glibc", "2.38", True),
+                ("glibc", "2.39", True),
+                ("musl", "1.2.5", False),
+            ):
+                with self.subTest(name=name, version=version):
+                    host.libc_ver.return_value = (name, version)
+                    result = remote.probe(self.request)
+                    self.assertEqual(result["ok"], accepted, result["errors"])
+                    if not accepted:
+                        self.assertIn("glibc 2.38", result["errors"][0])
+
     def test_monitoring_retries_preserve_receiver_settings_and_target_identity(self):
         root = remote.owned(self.request, create=True)
         request = {

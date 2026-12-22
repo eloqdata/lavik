@@ -44,8 +44,10 @@ nodes and volumes while keeping this Admin and unrelated Docker projects running
 
 ## Prepare hosts
 
-Use existing AMD64 or ARM64 Linux hosts with Python 3, glibc 2.39 or newer
-(Ubuntu 24.04), Linux 6.1 or newer, and io_uring enabled. Admin needs outbound
+Use existing AMD64 or ARM64 Linux hosts with Python 3, Linux 6.1 or newer,
+and io_uring enabled. The SSH deployment preflight requires glibc 2.38 or
+newer on each remote host. Check the version on the target host with
+`getconf GNU_LIBC_VERSION`. Admin needs outbound
 HTTPS to GitHub and node hosts need SSH access from the Admin computer.
 Cluster IPs and the ports shown at review must be reachable between hosts on
 a trusted private network. Provisioning uses kernel networking, with io_uring file storage or SPDK.

@@ -24,6 +24,8 @@ import urllib.request
 import time
 
 LIMIT = 8 * 1024 * 1024
+# Match the highest GLIBC symbol version needed by both release variants.
+MIN_GLIBC = (2, 38)
 
 
 def run(argv, timeout=15):
@@ -87,8 +89,9 @@ def probe(request):
     if kernel < (6, 1):
         errors.append("Linux 6.1 or newer is required")
     libc_name, libc_version = platform.libc_ver()
-    if libc_name != "glibc" or tuple(map(int, libc_version.split("."))) < (2, 39):
-        errors.append("Use Ubuntu 24.04 or a compatible glibc 2.39+ host")
+    if libc_name != "glibc" or tuple(map(int, libc_version.split("."))) < MIN_GLIBC:
+        minimum = ".".join(map(str, MIN_GLIBC))
+        errors.append(f"Deployment hosts require glibc {minimum} or newer")
     if arch in ("aarch64", "x86_64"):
         libc = ctypes.CDLL(None, use_errno=True)
         params = ctypes.create_string_buffer(256)

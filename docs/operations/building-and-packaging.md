@@ -50,7 +50,8 @@ has been tested. Use an updated distribution kernel with its bug fixes;
 release CI builds on Ubuntu 24.04 and does not test a Linux 6.1 kernel matrix.
 For containers, the host kernel must meet this requirement and the container
 policy must allow `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
-CPU instruction-set and glibc requirements remain separate constraints.
+CPU instruction-set and [glibc requirements](#runtime-library-requirements)
+remain separate constraints.
 
 ### io_uring storage buffers and memlock
 
@@ -124,6 +125,30 @@ I/O. Lavik does not raise the process's memlock limit. If the limit is unlimited
 or unavailable, registration failure uses ordinary I/O without estimating a
 smaller budget. SPDK still requires DMA-addressable memory and fails startup if
 registration fails. It also uses only the preallocated arena for disk reads.
+
+## Runtime library requirements
+
+The official Standard and Minimal packages for x86_64 and ARM64 require
+**glibc 2.38 or newer**. The `lavik`, `lavik-meta`, and `lavik-ctl` executables
+reference symbols versioned `GLIBC_2.38`. Run `getconf GNU_LIBC_VERSION` in the
+target environment. For containers, check glibc inside the image and the
+kernel on the host. Switching to Minimal leaves the glibc requirement unchanged.
+
+[Lavik Admin's SSH deployment preflight](lavik-admin.md#prepare-ssh-hosts-and-create-a-cluster)
+checks the same glibc minimum on each remote target.
+
+Both variants of `lavik` require `libxml2.so.2` (`libxml2` on Ubuntu 24.04).
+The standard package additionally needs `libnuma1` and `libuuid1` on Ubuntu.
+
+CI builds on Ubuntu 24.04. To verify the glibc symbol versions required by
+a particular build, run the following in the extracted package directory.
+
+```bash
+for binary in lavik lavik-meta lavik-ctl; do
+  printf '%s ' "$binary"
+  readelf --version-info "$binary" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+done
+```
 
 ## Local builds
 
@@ -810,9 +835,9 @@ SPDK build outputs first because SPDK builds in its source tree and does not
 track CPU flag changes. Do not build SPDK concurrently from another build directory
 using the same checkout.
 
-The bypass binaries additionally use system libraries such as NUMA and UUID;
-on Ubuntu install `libnuma1` and `libuuid1`. Static OpenSSL and C++ runtime
-checks apply to all three executables in either package variant.
+See [runtime library requirements](#runtime-library-requirements) for the
+Ubuntu packages. Static OpenSSL and C++ runtime checks apply to all three
+executables in either package variant.
 
 [Ubuntu release packages](../../.github/workflows/release.yml) runs on every
 push to `main` or a `v*` tag and can also be started with `workflow_dispatch`.
@@ -896,6 +921,3 @@ overwrites existing release assets. A failed build can be rerun from Actions;
 if interrupted publication left a draft, inspect and remove that unpublished
 draft before retrying. Once published, use a new tag for any changed contents.
 Manual dispatch on a version tag follows the same release path.
-
-The Ubuntu 24.04 build environment determines the glibc compatibility floor;
-these are not packages targeting older Ubuntu releases.
