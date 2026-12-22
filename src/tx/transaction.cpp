@@ -58,16 +58,16 @@ void Transaction::Seal() {
     sd.msg_.sd_ = &sd;
     sd.msg_.run_fn_ = &Transaction::ShardPhaseEntry;
     sd.shard_id_ = distinct[s];
-    sd.key_begin_ = static_cast<std::uint16_t>(grouped.size());
+    sd.key_begin_ = static_cast<std::uint32_t>(grouped.size());
     for (std::size_t i = 0; i < keys_.size(); ++i) {
       if (owners_[i] == distinct[s]) {
         grouped.push_back(keys_[i]);
       }
     }
-    sd.key_count_ = static_cast<std::uint16_t>(grouped.size() - sd.key_begin_);
+    sd.key_count_ = static_cast<std::uint32_t>(grouped.size() - sd.key_begin_);
     // Deduplicate the lock set without weakening any occurrence's protection.
     // In particular, a complete-key read combined with a partial write needs X.
-    sd.lock_begin_ = static_cast<std::uint16_t>(lock_refs_.size());
+    sd.lock_begin_ = static_cast<std::uint32_t>(lock_refs_.size());
     for (std::size_t i = sd.key_begin_; i < grouped.size(); ++i) {
       const TxKey& key = grouped[i];
       bool merged = false;
@@ -85,7 +85,7 @@ void Transaction::Seal() {
       }
     }
     sd.lock_count_ =
-        static_cast<std::uint16_t>(lock_refs_.size() - sd.lock_begin_);
+        static_cast<std::uint32_t>(lock_refs_.size() - sd.lock_begin_);
   }
   keys_ = std::move(grouped);
   // Vectors are final now; hand out the stable spans.
