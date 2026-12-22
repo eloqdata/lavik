@@ -105,17 +105,20 @@ Dragonfly、Garnet、Apache Kvrocks、Pika 和 Tendis。
 从 [Releases](https://github.com/eloqdata/lavik/releases/latest) 下载预编译包。
 发行包支持 **Linux x86_64 和 ARM64（aarch64）**。使用内核 TCP 和 io_uring 时选择
 `minimal`，需要 DPDK/SPDK 支持时选择标准包。
-参见下文的[平台要求](#release-hardware-and-platform-requirements)；
-两个版本均要求启用 io_uring 的 Linux 6.1 或更新版本。
+两个版本均要求 **glibc 2.38 或更高版本**（`GLIBC_2.38`），以及启用 io_uring 的
+Linux 6.1 或更新版本。通过 [Lavik Admin](docs/operations/lavik-admin.md#prepare-ssh-hosts-and-create-a-cluster)
+使用 SSH 部署时，Admin 会逐台检查目标主机是否满足这些要求。
+可在目标主机上运行 `getconf GNU_LIBC_VERSION` 检查版本。
+详见[平台要求](#release-hardware-and-platform-requirements)。
 
-在 Ubuntu 24.04 上安装 v0.1.0 minimal 发行包：
+以下命令在 Ubuntu 24.04 上安装 v0.7.0 minimal 发行包。
 
 ```bash
 set -e
 sudo apt-get update
-sudo apt-get install -y curl ca-certificates
+sudo apt-get install -y curl ca-certificates libxml2
 
-VERSION=v0.1.0
+VERSION=v0.7.0
 ARCH="$(uname -m)"             # x86_64 or aarch64
 PACKAGE="lavik-${VERSION}-linux-${ARCH}-minimal"
 RELEASE_URL="https://github.com/eloqdata/lavik/releases/download/${VERSION}"
@@ -128,8 +131,8 @@ sudo install -m 0755 "${PACKAGE}/lavik" "${PACKAGE}/lavik-meta" \
 lavik --version
 ```
 
-使用 DPDK/SPDK 时，下载不带 `-minimal` 后缀的包并安装运行时依赖
-（Ubuntu 上为 `libnuma1` 和 `libuuid1`）。设备配置见
+使用 DPDK/SPDK 时，下载不带 `-minimal` 后缀的包，在 Ubuntu 上还需安装
+`libnuma1` 和 `libuuid1`。设备配置见
 [SPDK 存储指南](docs/operations/spdk-storage.md)。
 开发构建可从 [Nightly](https://github.com/eloqdata/lavik/releases/tag/nightly) 下载。
 安装完成后继续阅读[快速开始](#quick-start)。
@@ -165,7 +168,10 @@ Minimal 会以配置错误拒绝 `--network=dpdk` 和 `--storage=spdk`；
 `IORING_SETUP_DEFER_TASKRUN`，不提供旧内核回退路径。
 这是 API 兼容性的最低要求，并非已测试的内核矩阵；参见
 [内核要求](docs/operations/building-and-packaging.md#kernel-requirements)。
-CI 在 Ubuntu 24.04 上构建；产物还要求兼容的 glibc，不面向较旧的 glibc 环境。
+
+官方 x86_64 和 ARM64 发行包中的 `lavik`、`lavik-meta` 和 `lavik-ctl` 均要求
+**glibc 2.38 或更高版本**。如果启动时报 `GLIBC_2.38 not found`，请检查程序运行环境的
+glibc 版本。使用容器时，在容器内检查。两个版本的 `lavik` 还需要 `libxml2.so.2`。
 标准包额外需要 NUMA 和 UUID 运行时库（Ubuntu 上为 `libnuma1` 和 `libuuid1`）。
 它默认使用内核 TCP/io_uring；DPDK/SPDK 必须显式选择并完成配置。
 包内附带的 DPDK 网络驱动为 TAP、ring 和 virtio，因此并不支持所有物理网卡。

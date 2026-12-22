@@ -46,10 +46,14 @@ while using its browser or fleet CLI. You can close it without stopping clusters
 
 ## Prepare SSH hosts and create a cluster
 
-Use existing Linux AMD64 or ARM64 hosts with Python 3, glibc 2.39+, Linux 6.1+,
-and io_uring enabled. Ubuntu 24.04 satisfies the userspace requirement. The
-Admin computer needs HTTPS access to GitHub; hosts receive verified binaries
-over SSH and do not need to download releases themselves.
+Use existing Linux AMD64 or ARM64 hosts with Python 3, Linux 6.1+,
+and io_uring enabled. Admin's SSH preflight checks that each deployment target
+has **glibc 2.38 or newer**, as required by the
+[prebuilt executables](building-and-packaging.md#runtime-library-requirements).
+Run `getconf GNU_LIBC_VERSION` on the target host to check its version.
+
+The Admin computer needs HTTPS access to GitHub. It sends verified binaries
+to the hosts over SSH.
 
 Choose **Create cluster** to pick **Local demo**, **Set up machines**, or
 **Connect existing cluster**. The local button directly starts six Docker nodes, downloads the release, and
