@@ -42,6 +42,10 @@ class FunctionCatalogOperationGuard {
 
 // Serializes catalog observers/mutators with FCALL and promotion capture.
 // Holding the returned lease is the existing process-wide Function guard.
+//
+// It is the innermost admission step. Take database gates, publisher admission
+// and key locks first, and never wait for them or for a worker's Lua VM while
+// holding the guard: a script that owns its VM may be waiting for the guard.
 bycorf::Task<std::unique_ptr<FunctionCatalogOperationGuard>>
 AcquireFunctionCatalogOperation();
 
