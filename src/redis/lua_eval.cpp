@@ -606,6 +606,26 @@ int ProtectedGlobalIndex(lua_State* state) {
   return lua_error(state);
 }
 
+// Values of a basic type share one metatable per VM. Strings have one, and no
+// table reachable from the globals leads to it, so protect these separately.
+void ProtectBasicTypeMetatables(lua_State* state) {
+  const int base = lua_gettop(state);
+  lua_pushliteral(state, "");
+  lua_pushnumber(state, 0);
+  lua_pushboolean(state, 0);
+  lua_pushnil(state);
+  lua_pushcfunction(state, ProtectedGlobalIndex);
+  lua_newthread(state);
+  lua_pushlightuserdata(state, state);
+  for (int value = lua_gettop(state); value > base; --value) {
+    if (lua_getmetatable(state, value) != 0) {
+      ProtectTableRecursively(state, -1);
+      lua_pop(state, 1);
+    }
+  }
+  lua_settop(state, base);
+}
+
 void InstallProtectedGlobalMetatable(lua_State* state) {
   lua_pushvalue(state, LUA_GLOBALSINDEX);
   lua_createtable(state, 0, 1);
@@ -748,6 +768,7 @@ class LuaWorkerRuntime {
     lua_pushvalue(state, LUA_GLOBALSINDEX);
     ProtectTableRecursively(state, -1);
     lua_pop(state, 1);
+    ProtectBasicTypeMetatables(state);
     return runtime;
   }
 

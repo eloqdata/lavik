@@ -114,6 +114,22 @@ TEST(LuaEvalTest, LongBracketDelimitersParse) {
             std::string::npos);
 }
 
+TEST(LuaEvalTest, BasicTypeMetatablesAreReadOnly) {
+  for (const std::string_view value :
+       {"nil", "''", "123.5", "true", "function() end",
+        "coroutine.create(function() end)", "cjson.null"}) {
+    const std::string reply =
+        RunScript("getmetatable(" + std::string(value) +
+                  ").__index = function() return 'changed' end");
+    EXPECT_TRUE(
+        reply.find("attempt to index a nil value") != std::string::npos ||
+        reply.find("Attempt to modify a readonly table") != std::string::npos)
+        << value << " -> " << reply;
+  }
+  EXPECT_EQ(RunScript("return ('abc'):upper()"), "$3\r\nABC\r\n");
+  EXPECT_EQ(RunScript("return tostring(('x').foo)"), "$3\r\nnil\r\n");
+}
+
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   const std::vector<std::string> keys{std::string("key\0suffix", 10)};
   for (std::size_t size : {64, 4096}) {
