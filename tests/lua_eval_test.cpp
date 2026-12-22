@@ -248,6 +248,14 @@ TEST(LuaEvalTest, NumberArgumentsUseRedisSpelling) {
   EXPECT_EQ(RunScript("return {double=-0.0}"), "$2\r\n-0\r\n");
 }
 
+TEST(LuaEvalTest, ReplyIsTheFirstReturnedValue) {
+  EXPECT_EQ(RunScript("return 'a', 'b'"), "$1\r\na\r\n");
+  EXPECT_EQ(RunScript("return {1, 2}, {3}"), "*2\r\n:1\r\n:2\r\n");
+  EXPECT_EQ(RunScript("return nil, 1"), "$-1\r\n");
+  EXPECT_EQ(RunScript("return {err='ERR first'}, 1"), "-ERR first\r\n");
+  EXPECT_EQ(RunScript("return"), "$-1\r\n");
+}
+
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   const std::vector<std::string> keys{std::string("key\0suffix", 10)};
   for (std::size_t size : {64, 4096}) {
