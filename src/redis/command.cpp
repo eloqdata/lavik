@@ -8421,12 +8421,15 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
     }
   }
 
+  // Read-only scripts have no write receipts. The locked helpers take the
+  // per-worker receipts by reference but touch them only for writes, so an
+  // empty vector stands in when a read runs without them.
+  std::vector<storage::TxShardWrites> no_writes;
   if (command.kind_ == CommandKind::kSortRo) {
     // SORT's derived reads must use the outer script's already-held keys;
     // acquiring new locks here could deadlock against another transaction.
     std::vector<SortExecKey> sort_keys;
     for (const auto& key : declared_keys) sort_keys.push_back({.name_ = key});
-    std::vector<storage::TxShardWrites> no_writes;
     co_return co_await ExecuteSortCommandLocked(
         command, sort_keys, no_writes, /*deterministic_set_order=*/true);
   }
@@ -8473,9 +8476,10 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
 
   EncodedCommandReply reply;
   if (routed_multi && sequential != ExecSequentialFamily::kNone) {
-    reply = co_await ExecuteExecSequentialCommand(sequential, command,
-                                                  command_keys, *tx_writes,
-                                                  /*script_context=*/true);
+    reply = co_await ExecuteExecSequentialCommand(
+        sequential, command, command_keys,
+        tx_writes == nullptr ? no_writes : *tx_writes,
+        /*script_context=*/true);
     CollectLuaReplicationEffects(command, reply, effects);
     co_return reply;
   }
@@ -8488,7 +8492,7 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
     // single request rather than cloning its arguments into a temporary queue.
     InitExecRun(run, std::span<const CommandRequest>(&command, 1), all_keys,
                 replies, reply_chunks, 0, 1);
-    run.tx_writes_ = tx_writes->data();
+    run.tx_writes_ = tx_writes == nullptr ? nullptr : tx_writes->data();
     absl::Status dispatched = co_await transaction->Execute(
         &ExecRunShardCallback, &run, /*release=*/false);
     if (!dispatched.ok()) {
