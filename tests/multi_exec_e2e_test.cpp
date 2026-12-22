@@ -1537,6 +1537,13 @@ int main(int argc, char** argv) {
     Expect(client.Command({"EXEC"}),
            "*2\r\n" + Bulk("transaction-random") + "\r\n:2",
            "EXEC RANDOMKEY and TOUCH");
+    // Without a keyed command RANDOMKEY leaves the transaction with no shard.
+    Expect(client.Command({"MULTI"}), "+OK", "MULTI only RANDOMKEY");
+    Expect(client.Command({"RANDOMKEY"}), "+QUEUED", "queue only RANDOMKEY");
+    Expect(client.Command({"PING"}), "+QUEUED", "queue PING after RANDOMKEY");
+    Expect(client.Command({"EXEC"}),
+           "*2\r\n" + Bulk("transaction-random") + "\r\n+PONG",
+           "EXEC only RANDOMKEY");
     Expect(client.Command({"SELECT", "0"}), "+OK",
            "RANDOMKEY transaction return db0");
 

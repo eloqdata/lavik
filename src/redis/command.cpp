@@ -10353,10 +10353,6 @@ Task<CommandReply> ExecuteExecBody(
   for (std::size_t i = 0; i < queued.size(); ++i) {
     const CommandRequest& cmd = queued[i];
     if (cmd.spec_ == nullptr || (cmd.spec_->flags_ & kCmdNoKeys) != 0) {
-      if (cmd.kind_ == CommandKind::kRandomKey &&
-          std::find(dbs.begin(), dbs.end(), cmd.db_id_) == dbs.end()) {
-        dbs.push_back(cmd.db_id_);
-      }
       continue;
     }
     auto keys = DetermineKeys(*cmd.spec_, cmd.args_);
@@ -10555,13 +10551,13 @@ Task<CommandReply> ExecuteExecBody(
   }
 
   // Keep gate ownership separate from keyed transaction participation.
-  // FUNCTION commands still belong to the selected database's serving
-  // generation, but adding them to `dbs` would incorrectly change their
-  // existing ephemeral replication path into a storage-backed transaction
-  // with no shard owners.
+  // RANDOMKEY reads the selected database, and FUNCTION commands still belong
+  // to its serving generation, but adding either to `dbs` would incorrectly
+  // turn a keyless EXEC into a storage-backed transaction with no shard owners.
   std::vector<std::uint8_t> gate_dbs = dbs;
   for (const CommandRequest& command : queued) {
-    if (command.serving_generation_valid_ &&
+    if ((command.serving_generation_valid_ ||
+         command.kind_ == CommandKind::kRandomKey) &&
         std::find(gate_dbs.begin(), gate_dbs.end(), command.db_id_) ==
             gate_dbs.end()) {
       gate_dbs.push_back(command.db_id_);
