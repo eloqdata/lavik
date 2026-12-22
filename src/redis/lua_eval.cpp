@@ -862,8 +862,15 @@ class LuaWorkerRuntime {
     return absl::OkStatus();
   }
 
+  bool HasLibraryCode(std::string_view code) const {
+    return std::any_of(
+        libraries_.begin(), libraries_.end(),
+        [code](const auto& entry) { return entry.second->code_ == code; });
+  }
+
   absl::StatusOr<LuaFunctionLibrary> StageFunctionLibrary(
-      std::string_view code) {
+      std::string_view code,
+      std::optional<std::chrono::milliseconds> load_limit) {
     if (staged_library_ != nullptr) {
       return absl::FailedPreconditionError(
           "another function library is already staged");
@@ -891,8 +898,9 @@ class LuaWorkerRuntime {
     const int base = lua_gettop(root_);
     FunctionLoadContext context{
         .library_ = staged.get(),
-        .deadline_ =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(500),
+        .deadline_ = load_limit.has_value()
+                         ? std::chrono::steady_clock::now() + *load_limit
+                         : std::chrono::steady_clock::time_point::max(),
     };
     lua_pushlightuserdata(root_, &g_function_load_registry_key);
     lua_pushlightuserdata(root_, &context);
@@ -1854,7 +1862,8 @@ std::size_t StoredLuaScriptCount() {
 
 absl::StatusOr<std::vector<LuaFunctionLibrary>>
 StageCompleteLuaFunctionCatalogLocally(
-    std::span<const std::string> library_codes) {
+    std::span<const std::string> library_codes,
+    std::optional<std::chrono::milliseconds> load_limit) {
   if (g_staged_lua_runtime != nullptr) {
     return absl::FailedPreconditionError(
         "another complete Function catalog is already staged");
@@ -1869,7 +1878,10 @@ StageCompleteLuaFunctionCatalogLocally(
   std::vector<LuaFunctionLibrary> libraries;
   libraries.reserve(library_codes.size());
   for (const std::string& code : library_codes) {
-    auto library = (*staged)->StageFunctionLibrary(code);
+    // A mutation stages the whole catalog again. Do not let it fail because of
+    // an installed library that happens to load slowly this time.
+    auto library = (*staged)->StageFunctionLibrary(
+        code, (*current)->HasLibraryCode(code) ? std::nullopt : load_limit);
     if (!library.ok()) return library.status();
     (*staged)->CommitStagedFunctionLibrary();
     libraries.push_back(std::move(*library));

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -147,14 +148,25 @@ void ClearStoredLuaScripts();
 // with SCRIPT LOAD/EVAL insertion and SCRIPT FLUSH.
 std::size_t StoredLuaScriptCount();
 
+// Wall-clock time a client's FUNCTION command may spend running the top level
+// of one library. Loading blocks each worker in turn.
+inline constexpr std::chrono::milliseconds kLuaFunctionLoadLimit{500};
+
 // Builds a complete replacement Function registry in a hidden Lua runtime.
 // Callers commit only after every worker compiled the whole catalog and
 // registered identical metadata; commit is a non-failing pointer swap. An
 // execution retains the runtime that created its Lua thread, so replacing the
 // current catalog cannot invalidate a suspended EVAL or FCALL.
+//
+// load_limit bounds libraries this worker has not accepted before. Callers
+// pass nullopt for catalogs that were already accepted elsewhere (durable
+// recovery, replication, RDB): a slower or busier machine must not reject
+// them.
 absl::StatusOr<std::vector<LuaFunctionLibrary>>
 StageCompleteLuaFunctionCatalogLocally(
-    std::span<const std::string> library_codes);
+    std::span<const std::string> library_codes,
+    std::optional<std::chrono::milliseconds> load_limit =
+        kLuaFunctionLoadLimit);
 void CommitStagedLuaFunctionCatalogLocally();
 void AbortStagedLuaFunctionCatalogLocally();
 

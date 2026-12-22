@@ -9217,8 +9217,11 @@ Task<absl::Status> ApplyFunctionCatalogTarget(
   });
   absl::Status authorized = RecheckClusterRequestAuthority(request);
   if (!authorized.ok()) co_return authorized;
-  auto staged =
-      co_await GlobalFunctionCatalog().StageCompleteCatalog(std::move(target));
+  // The primary already enforced the load limit on a replicated mutation.
+  auto staged = co_await GlobalFunctionCatalog().StageCompleteCatalog(
+      std::move(target), request.replication_origin_
+                             ? std::nullopt
+                             : std::optional(kLuaFunctionLoadLimit));
   if (!staged.ok()) co_return staged.status();
   auto publication = co_await PrepareFunctionMutationPublication(request);
   if (!publication.ok()) {
