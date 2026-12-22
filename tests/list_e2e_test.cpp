@@ -4676,6 +4676,29 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
         "+QUEUED");
     EXPECT_EQ(client.Command({"EXEC"}), "*2\r\n:1\r\n:2");
 
+    // One transaction reads a GEO key on each worker, so whichever worker
+    // coordinates EXEC, one of the reads has to run on the other.
+    const std::string geo_a = KeyForWorker("exec-geo-a", 0, 2);
+    const std::string geo_b = KeyForWorker("exec-geo-b", 1, 2);
+    for (const std::string& key : {geo_a, geo_b}) {
+      EXPECT_EQ(
+          client.Command({"GEOADD", key, "13.361389", "38.115556", "Palermo",
+                          "15.087269", "37.502669", "Catania"}),
+          ":2");
+    }
+    EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+    for (const std::string& key : {geo_a, geo_b}) {
+      EXPECT_EQ(client.Command(
+                    {"GEORADIUS", key, "15", "37", "200", "km", "COUNT", "1"}),
+                "+QUEUED");
+      EXPECT_EQ(
+          client.Command({"GEORADIUSBYMEMBER", key, "Palermo", "1", "km"}),
+          "+QUEUED");
+    }
+    const std::string geo_reads =
+        "\r\n*1\r\n" + Bulk("Catania") + "\r\n*1\r\n" + Bulk("Palermo");
+    EXPECT_EQ(client.Command({"EXEC"}), "*4" + geo_reads + geo_reads);
+
     EXPECT_EQ(client.Command({"SET", "", "empty-key-value"}), "+OK");
     bool saw_empty_key = false;
     std::string scan_cursor = "0";

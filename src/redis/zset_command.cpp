@@ -2864,8 +2864,17 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
       co_return EncodedCommandReply{
           std::string(builder.AppendError("ERR GEO source key is missing")),
           builder.outcome()};
-    CommandReply reply = co_await ExecuteZSetCommandLocked(
-        request, source->digest_, &tx_writes[source->owner_], builder);
+    // The caller is the EXEC coordinator, which need not own this key.
+    auto read = [&]() {
+      return ExecuteZSetCommandLocked(request, source->digest_,
+                                      &tx_writes[source->owner_], builder);
+    };
+    CommandReply reply;
+    if (source->owner_ == bycorf::ThisWorker().id_) {
+      reply = co_await read();
+    } else {
+      reply = co_await bycorf::SubmitTaskTo(source->owner_, read);
+    }
     co_return EncodedCommandReply{std::string(reply.encoded_),
                                   builder.outcome()};
   }
