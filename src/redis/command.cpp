@@ -9326,6 +9326,11 @@ Task<absl::Status> ApplyFunctionCatalogTarget(
   co_return absl::OkStatus();
 }
 
+// Copies of each library source that FUNCTION RESTORE holds at its peak: the
+// request and decoded text, the old and new catalogs, the durable dump and the
+// replication payload, and one more on every worker that builds the libraries.
+std::size_t FunctionRestoreCopies() { return 8 + g_storage->worker_count(); }
+
 CommandReply FunctionMutationError(const CommandRequest& request,
                                    ReplyBuilder& reply_builder,
                                    const absl::Status& status) {
@@ -9513,10 +9518,31 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
             "APPEND or REPLACE."));
       }
     }
+    constexpr std::string_view kInvalidPayload =
+        "ERR DUMP payload version or checksum are wrong";
+    const auto expanded = rdb::MeasureFunctionDump(request.args_[2]);
+    if (absl::IsOutOfRange(expanded.status())) {
+      co_return FunctionMutationError(request, reply_builder,
+                                      expanded.status());
+    }
+    // Do not decode a payload that cannot be measured: entries in front of the
+    // bad one would be expanded without an admission.
+    if (!expanded.ok()) {
+      co_return BuiltReply(reply_builder.AppendError(kInvalidPayload));
+    }
+    std::optional<MemoryReservation> admission;
+    // A replica must follow its source, which admitted the same catalog.
+    if (!request.replication_origin_) {
+      admission = TryReserveMemory(*expanded * FunctionRestoreCopies());
+      if (!admission) {
+        RecordMemoryRejection();
+        co_return BuiltReply(
+            reply_builder.AppendError("OOM FUNCTION RESTORE expanded size"));
+      }
+    }
     auto decoded = rdb::DecodeFunctionDump(request.args_[2]);
     if (!decoded.ok()) {
-      co_return BuiltReply(reply_builder.AppendError(
-          "ERR DUMP payload version or checksum are wrong"));
+      co_return BuiltReply(reply_builder.AppendError(kInvalidPayload));
     }
     const std::vector<LuaFunctionLibrary> previous =
         SnapshotLuaFunctionLibraries();
