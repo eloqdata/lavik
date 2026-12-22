@@ -60,6 +60,7 @@
 #include "client_limit.h"
 #include "cluster_command.h"
 #include "cluster_gate.h"
+#include "exec_key.h"
 #include "function_catalog.h"
 #include "hash_command.h"
 #include "lavik/cluster/authority.h"
@@ -88,6 +89,7 @@
 #include "lavik/storage/detail/pinned_string.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/format.h"
+#include "lavik/tx/lock_set.h"
 #include "lavik/tx/transaction.h"
 #include "lavik/tx/tx_shard.h"
 #include "lavik/version.h"
@@ -7172,11 +7174,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialRename(
   const auto& args = command.args_;
   const bool nx = command.kind_ == CommandKind::kRenameNx;
   if (nx) MarkReplicationCommandHandled(command);
-  auto find_key = [&](std::size_t argument) -> const ExecKey* {
-    for (const ExecKey& key : keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(std::span<const ExecKey>(keys), argument);
   };
   const ExecKey* source = find_key(1);
   const ExecKey* destination = find_key(2);
@@ -7272,11 +7271,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialCopy(
         CommandErrorReasonForStatus(options.status()));
   }
   const auto& args = command.args_;
-  auto find_key = [&](std::size_t argument) -> const ExecKey* {
-    for (const ExecKey& key : keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(std::span<const ExecKey>(keys), argument);
   };
   const ExecKey* source = find_key(1);
   const ExecKey* destination = find_key(2);
@@ -7362,11 +7358,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialStringMulti(
   MarkReplicationCommandHandled(command);
   const auto& args = command.args_;
   const bool nx = command.kind_ == CommandKind::kMSetNx;
-  auto find_key = [&](std::size_t argument) -> const ExecKey* {
-    for (const ExecKey& key : keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(std::span<const ExecKey>(keys), argument);
   };
   if (nx) {
     for (std::size_t argument = 1; argument < args.size(); argument += 2) {
@@ -7458,11 +7451,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialSetMulti(
     // The output and effects retain their admissions across owner hops.
     RetainedMemoryCharge effect_charge;
     const auto& args = command.args_;
-    auto find_key = [&](std::size_t argument) -> const ExecKey* {
-      for (const ExecKey& key : keys) {
-        if (key.arg_ == argument) return &key;
-      }
-      return nullptr;
+    auto find_key = [&](std::size_t argument) {
+      return FindExecKey(std::span<const ExecKey>(keys), argument);
     };
     auto run_set =
         [&](const ExecKey& key, storage::HashOperation operation,
@@ -7816,11 +7806,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialListMove(
     co_return EncodeCommandError("ERR syntax error",
                                  CommandErrorReason::kSyntax);
   }
-  auto find_key = [&](std::size_t argument) -> const ExecKey* {
-    for (const ExecKey& key : keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(std::span<const ExecKey>(keys), argument);
   };
   const ExecKey* source = find_key(1);
   const ExecKey* destination = find_key(2);
@@ -9729,37 +9716,22 @@ std::vector<tx::KeyRef> DedupExecLocks(
     const std::vector<CommandRequest>& queued,
     const std::vector<std::vector<ExecKey>>& cmd_keys,
     const std::vector<ConnectionContext::WatchedKey>& watched_keys) {
+  std::size_t count = watched_keys.size();
+  for (const auto& keys : cmd_keys) count += keys.size();
   std::vector<tx::KeyRef> refs;
-  auto add = [&](std::uint8_t db, tx::LockFp fp, tx::LockMode mode,
-                 std::uint16_t slot) {
-    bool merged = false;
-    for (tx::KeyRef& ref : refs) {
-      if (ref.fp_ == fp && ref.db_ == db) {
-        if (mode == tx::LockMode::kExclusive) {
-          ref.mode_ = tx::LockMode::kExclusive;
-        }
-        // Keys of different slots that share a fingerprint gate every slot.
-        if (ref.slot_ != slot) ref.slot_ = storage::kLogicalStorageShards;
-        merged = true;
-        break;
-      }
-    }
-    if (!merged) {
-      refs.push_back(tx::KeyRef{fp, mode, db, slot});
-    }
-  };
+  tx::LockSetBuilder locks(refs, count);
   for (std::size_t i = 0; i < cmd_keys.size(); ++i) {
     for (const ExecKey& key : cmd_keys[i]) {
-      add(key.db_, tx::FingerprintOf(key.digest_), key.mode_,
-          storage::RedisSlot(queued[i].args_[key.arg_]));
+      locks.Add(tx::KeyRef{tx::FingerprintOf(key.digest_), key.mode_, key.db_,
+                           storage::RedisSlot(queued[i].args_[key.arg_])});
     }
   }
   // WATCH validation and the queued body share one lock fence. Without these
   // read holds a concurrent write can dirty a watched-only key between the
   // check and EXEC's linearization point.
   for (const auto& watched : watched_keys) {
-    add(watched.db_, watched.fp_, tx::LockMode::kShared,
-        storage::RedisSlot(watched.key_));
+    locks.Add(tx::KeyRef{watched.fp_, tx::LockMode::kShared, watched.db_,
+                         storage::RedisSlot(watched.key_)});
   }
   return refs;
 }
@@ -11107,19 +11079,11 @@ Task<CommandReply> ExecuteExecBody(
         }
       }
       for (const auto& watched : ctx.watched_) {
-        bool covered = false;
-        for (const auto& keys : cmd_keys) {
-          covered =
-              std::any_of(keys.begin(), keys.end(), [&](const ExecKey& key) {
-                return key.db_ == watched.db_ &&
-                       tx::FingerprintOf(key.digest_) == watched.fp_;
-              });
-          if (covered) break;
-        }
-        if (!covered) {
-          txn.AddKey(watched.owner_, watched.db_, watched.digest_, 0,
-                     tx::LockMode::kShared, storage::RedisSlot(watched.key_));
-        }
+        // Seal merges these holds with those of the queued commands. EXEC's
+        // shard callbacks read cmd_keys, not the slice, so a watched key never
+        // runs anything.
+        txn.AddKey(watched.owner_, watched.db_, watched.digest_, 0,
+                   tx::LockMode::kShared, storage::RedisSlot(watched.key_));
       }
       txn.Seal();
       ClusterShardValidatorContext cluster_validator;
