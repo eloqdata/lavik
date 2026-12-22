@@ -29,6 +29,8 @@ absl::Status StorageEngine::Prepare(unsigned worker_count) {
   return impl_->Prepare(worker_count);
 }
 
+absl::Status StorageEngine::LockDataFiles() { return impl_->LockDataFiles(); }
+
 Task<absl::Status> StorageEngine::InitializeWorker(Worker& worker) {
   return impl_->InitializeWorker(worker);
 }

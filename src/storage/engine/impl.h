@@ -2114,6 +2114,7 @@ class StorageEngine::Impl {
     std::deque<ExpireCandidate> expired_candidates_;
   };
 
+  absl::Status LockDataFiles();
   absl::Status Prepare(unsigned worker_count);
 
   Task<absl::Status> InitializeWorker(Worker& worker);
