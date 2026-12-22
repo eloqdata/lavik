@@ -477,6 +477,9 @@ commands return `BUSY`; the matching `SCRIPT KILL` or `FUNCTION KILL` and
 `FUNCTION STATS` bypass the ordinary execution gates and remain admissible.
 Lua 5.1 cannot yield across a protected-call C boundary, however, so a script
 that repeatedly catches its instruction-hook error can monopolize its worker.
+The same holds for one that stays inside a coroutine of its own, where a yield
+could not reach the host. All coroutines of an invocation share its instruction
+hook, so the threshold and a kill still apply to them.
 A kill connection accepted by that same worker cannot be read until the
 invocation yields; callers must retry through another connection while this
 worker-affinity limitation remains. An invocation that has written or came

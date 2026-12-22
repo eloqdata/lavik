@@ -24,13 +24,17 @@ This directory is copied from Valkey 7.2.4 commit
 - `src/solarisfixes.h`
 
 Lavik builds the Lua 5.1 core plus Valkey's cjson, cmsgpack, struct, and bit
-extensions. Lavik carries two local source adjustments:
+extensions. Lavik carries these local source adjustments:
 
 - `lua_cjson.c` includes the vendored `solarisfixes.h` beside it instead of
   using Valkey's repository-relative path.
 - `lua_loadbytecode`/`luaL_loadbytecode` provide a protected, server-internal
   loader for chunks produced by `lua_dump`. The normal Lua source loader stays
   text-only, preserving Valkey's protection against client-supplied bytecode.
+- `lbaselib.c` hands the debug hook and its remaining instruction count over
+  between resumer and coroutine, so time limits and kills cover coroutines.
+  Ported from Valkey 7.2.17 commit
+  `5d01ddfe7b5f875c1954fa05edeb84229a852004`.
 
 It also carries these security fixes from later Valkey releases, which an update
 to that release or a newer one replaces:
@@ -43,5 +47,5 @@ to that release or a newer one replaces:
   `357191acb9a07876d39f98f951843de482586398`.
 
 To update Lua, replace these files as one unit from the chosen Valkey release,
-retain both local adjustments, and run the EVAL/EVALSHA, SCRIPT, and
+retain the local adjustments that it lacks, and run the EVAL/EVALSHA, SCRIPT, and
 replication tests.

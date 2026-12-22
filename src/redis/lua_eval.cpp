@@ -83,6 +83,8 @@ enum class LuaRunState : std::uint8_t {
 };
 
 struct LuaRunControl {
+  // The invocation's own thread, as opposed to coroutines the script creates.
+  lua_State* thread_ = nullptr;
   std::chrono::steady_clock::time_point started_at_;
   std::chrono::steady_clock::time_point deadline_;
   std::atomic<LuaRunState> state_{LuaRunState::kClean};
@@ -451,6 +453,11 @@ void ScriptInstructionHook(lua_State* state, lua_Debug*) {
         g_script_busy_threshold_ms.load(std::memory_order_acquire),
         control->is_function_ ? "FUNCTION" : "SCRIPT", control->script_name_);
   }
+  // A yield from a coroutine that the script created would only return to the
+  // script, which would take it for its own coroutine.yield(). Keep running;
+  // the hook also fires in the invocation's thread, because all threads share
+  // one instruction count.
+  if (state != control->thread_) return;
   // After the busy threshold, yield the coroutine so this worker can process
   // pending requests including SCRIPT KILL without aborting the script.
   control->scheduler_yield_pending_ = true;
@@ -1713,6 +1720,7 @@ LuaExecutionStep LuaExecution::Start(bool replication_origin,
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::time_point::max() - now)
                              .count();
+  impl_->run_control_.thread_ = impl_->state_;
   impl_->run_control_.started_at_ = now;
   impl_->run_control_.deadline_ =
       threshold > static_cast<std::uint64_t>(remaining)
