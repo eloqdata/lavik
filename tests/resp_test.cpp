@@ -984,6 +984,9 @@ TEST(ReplyBuilderTest, EncodesScalarAndCompositeReplies) {
   builder.Reset();
   EXPECT_EQ(builder.AppendError("ERR ", "failed"), "-ERR failed\r\n");
   builder.Reset();
+  EXPECT_EQ(builder.AppendError("ERR bad 'a\r\n+OK\nb'"),
+            "-ERR bad 'a  +OK b'\r\n");
+  builder.Reset();
 
   const char binary[] = {'a', '\0', 'b'};
   EXPECT_EQ(builder.AppendBulkString(std::string_view(binary, sizeof(binary))),
