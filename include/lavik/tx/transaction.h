@@ -160,10 +160,10 @@ class Transaction {
     TxWaiter node_;
     absl::Status status_;
     std::uint16_t shard_id_ = 0;
-    std::uint16_t key_begin_ = 0;
-    std::uint16_t key_count_ = 0;
-    std::uint16_t lock_begin_ = 0;
-    std::uint16_t lock_count_ = 0;
+    std::uint32_t key_begin_ = 0;
+    std::uint32_t key_count_ = 0;
+    std::uint32_t lock_begin_ = 0;
+    std::uint32_t lock_count_ = 0;
     Phase phase_ = Phase::kSchedule;
     bool schedule_failed_ = false;
     bool granted_ = false;

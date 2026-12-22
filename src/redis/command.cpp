@@ -889,7 +889,7 @@ void PopulateClusterSlots(CommandRequest& request) {
     request.AddClusterSlot(request.RoutedPartitionId());
     return;
   }
-  for (std::uint32_t index = keys->first_; index <= keys->last_;
+  for (std::size_t index = keys->first_; index <= keys->last_;
        index += keys->step_) {
     const std::uint16_t slot = storage::RedisSlot(request.args_[index]);
     request.AddClusterSlot(slot);
@@ -1161,11 +1161,9 @@ Task<CommandReply> ExecuteCommandIntrospection(const CommandRequest& request,
           "ERR Invalid arguments specified for command"));
     }
     reply_builder.AppendArrayHeader(keys->count());
-    for (std::uint16_t index = keys->first_;
-         !keys->empty() && index <= keys->last_;
-         index = static_cast<std::uint16_t>(index + keys->step_)) {
+    for (std::size_t index = keys->first_;
+         !keys->empty() && index <= keys->last_; index += keys->step_) {
       reply_builder.AppendBulkString(command_args[index]);
-      if (keys->last_ - index < keys->step_) break;
     }
     co_return BuiltReply(reply_builder.View());
   }
@@ -2681,8 +2679,8 @@ std::size_t FullSyncReplacementAdmissionBytes(
   const auto keys = DetermineKeys(*request.spec_, request.args_);
   if (!keys.ok() || keys->empty()) return 0;
   std::size_t bytes = 0;
-  for (std::uint16_t index = keys->first_; index <= keys->last_;
-       index = static_cast<std::uint16_t>(index + keys->step_)) {
+  for (std::size_t index = keys->first_; index <= keys->last_;
+       index += keys->step_) {
     const std::size_t key_bytes = request.args_[index].size();
     const std::size_t identity =
         SaturatingAdd(storage::kFullSyncReplacementMetadataBytes,
@@ -2690,7 +2688,6 @@ std::size_t FullSyncReplacementAdmissionBytes(
                           ? std::numeric_limits<std::size_t>::max()
                           : key_bytes * 2);
     bytes = SaturatingAdd(bytes, identity);
-    if (keys->last_ - index < keys->step_) break;
   }
   return bytes;
 }
@@ -2703,15 +2700,13 @@ std::size_t ReplicationEventAdmissionBytes(
   if (!keys.ok()) {
     return SaturatingAdd(bytes, RequestArgumentBytes(request));
   }
-  for (std::uint16_t index = keys->first_;
-       !keys->empty() && index <= keys->last_;
-       index = static_cast<std::uint16_t>(index + keys->step_)) {
+  for (std::size_t index = keys->first_; !keys->empty() && index <= keys->last_;
+       index += keys->step_) {
     // A committed command may append a final PERSIST/PEXPIREAT after-image.
     // Reserve for the duplicated key and its command envelope before the
     // mutation; the actual canonical event is usually smaller.
     bytes =
         SaturatingAdd(bytes, SaturatingAdd(request.args_[index].size(), 64));
-    if (keys->last_ - index < keys->step_) break;
   }
   return bytes;
 }
@@ -2784,8 +2779,8 @@ AcquireReplicationPublisherAdmission(
         });
       } else {
         std::vector<bool> included(g_storage->worker_count());
-        for (std::uint16_t index = keys->first_; index <= keys->last_;
-             index = static_cast<std::uint16_t>(index + keys->step_)) {
+        for (std::size_t index = keys->first_; index <= keys->last_;
+             index += keys->step_) {
           const unsigned worker = ShardForKey(request->args_[index]);
           if (!included[worker]) {
             included[worker] = true;
@@ -2795,7 +2790,6 @@ AcquireReplicationPublisherAdmission(
             scopes.push_back(
                 WorkerScope{.worker_ = worker, .target_ = std::nullopt});
           }
-          if (keys->last_ - index < keys->step_) break;
         }
       }
     }
@@ -6933,8 +6927,8 @@ Task<CommandReply> ExecuteMultiKey(
 struct ExecKey {
   storage::Digest digest_;
   std::uint16_t owner_ = 0;
-  std::uint16_t arg_ = 0;
-  std::uint16_t slot_ = 0;
+  std::uint32_t arg_ = 0;
+  std::uint32_t slot_ = 0;
   tx::LockMode mode_ = tx::LockMode::kShared;
   std::uint8_t db_ = 0;
 };
@@ -6984,7 +6978,7 @@ bool IsExecSequentialStringMulti(CommandKind kind) {
          kind == CommandKind::kLcs || kind == CommandKind::kBitOp;
 }
 
-std::optional<std::uint16_t> GeoStoreDestinationArg(
+std::optional<std::uint32_t> GeoStoreDestinationArg(
     const CommandRequest& command) {
   if (command.kind_ != CommandKind::kGeoRadius &&
       command.kind_ != CommandKind::kGeoRadiusByMember) {
@@ -6994,9 +6988,7 @@ std::optional<std::uint16_t> GeoStoreDestinationArg(
   for (std::size_t i = begin; i + 1 < command.args_.size(); ++i) {
     if (CmpCaseInsensitive(command.args_[i], "store") ||
         CmpCaseInsensitive(command.args_[i], "storedist")) {
-      if (i + 1 <= std::numeric_limits<std::uint16_t>::max())
-        return static_cast<std::uint16_t>(i + 1);
-      return std::nullopt;
+      return static_cast<std::uint32_t>(i + 1);
     }
   }
   return std::nullopt;
@@ -8385,7 +8377,7 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
 
   std::vector<ExecKey> command_keys;
   command_keys.reserve(keys->count());
-  std::uint16_t slot = 0;
+  std::uint32_t slot = 0;
   for (std::size_t index = keys->first_; index <= keys->last_;
        index += keys->step_) {
     if (!IsDeclaredLuaKey(declared_keys, command.args_[index])) {
@@ -8396,7 +8388,7 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
     command_keys.push_back(ExecKey{
         .digest_ = storage::ComputeDigest(command.args_[index]),
         .owner_ = static_cast<std::uint16_t>(ShardForKey(command.args_[index])),
-        .arg_ = static_cast<std::uint16_t>(index),
+        .arg_ = static_cast<std::uint32_t>(index),
         .slot_ = slot++,
         .mode_ = tx::LockMode::kExclusive,
         .db_ = command.db_id_,
@@ -10331,7 +10323,7 @@ Task<CommandReply> ExecuteExecBody(
       continue;
     }
     const bool write = ExecCommandMayWrite(cmd);
-    std::uint16_t slot = 0;
+    std::uint32_t slot = 0;
     if (cmd.kind_ == CommandKind::kCopy) {
       auto options = ParseCopyOptions(cmd);
       if (!options.ok()) {
@@ -10370,7 +10362,7 @@ Task<CommandReply> ExecuteExecBody(
                             cmd.kind_ == CommandKind::kGeoSearchStore ||
                             GeoStoreDestinationArg(cmd).has_value();
     const bool bitop_store = cmd.kind_ == CommandKind::kBitOp;
-    const std::uint16_t zset_destination =
+    const std::uint32_t zset_destination =
         GeoStoreDestinationArg(cmd).value_or(1);
     if (zset_store) {
       cmd_keys[i].push_back(ExecKey{
@@ -10399,7 +10391,7 @@ Task<CommandReply> ExecuteExecBody(
       cmd_keys[i].push_back(ExecKey{
           .digest_ = storage::ComputeDigest(cmd.args_[a]),
           .owner_ = static_cast<std::uint16_t>(ShardForKey(cmd.args_[a])),
-          .arg_ = static_cast<std::uint16_t>(a),
+          .arg_ = static_cast<std::uint32_t>(a),
           .slot_ = slot++,
           .mode_ = bitop_store ? tx::LockMode::kShared
                                : (write ? tx::LockMode::kExclusive
@@ -10448,7 +10440,7 @@ Task<CommandReply> ExecuteExecBody(
       const absl::StatusOr<KeyIndexView> keys =
           DetermineKeys(*cmd.spec_, cmd.args_);
       if (!keys.ok() || keys->empty()) continue;
-      for (std::uint32_t index = keys->first_; index <= keys->last_;
+      for (std::size_t index = keys->first_; index <= keys->last_;
            index += keys->step_) {
         const std::uint16_t slot = storage::RedisSlot(cmd.args_[index]);
         if (std::find(exec_cluster_slots.begin(), exec_cluster_slots.end(),
