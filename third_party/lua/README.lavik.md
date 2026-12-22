@@ -32,6 +32,12 @@ extensions. Lavik carries two local source adjustments:
   loader for chunks produced by `lua_dump`. The normal Lua source loader stays
   text-only, preserving Valkey's protection against client-supplied bytecode.
 
+It also carries these security fixes from later Valkey releases, which an update
+to that release or a newer one replaces:
+
+- `lparser.c`: CVE-2025-49844, commit
+  `f72706626aa40d85a324abba47755759c33459f3`.
+
 To update Lua, replace these files as one unit from the chosen Valkey release,
 retain both local adjustments, and run the EVAL/EVALSHA, SCRIPT, and
 replication tests.
