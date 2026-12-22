@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cassert>
 #include <charconv>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -801,8 +802,14 @@ std::string_view ReplyBuilder::AppendError(std::string_view prefix,
   outcome_ = {CommandResult::kFailed, CommandErrorReason::kClientError,
               CommandErrorPrefixForReply(prefix.empty() ? message : prefix)};
   buffer_.push_back('-');
+  const std::size_t line = buffer_.size();
   buffer_.append(prefix);
   buffer_.append(message);
+  // An error is one line, and messages can quote client or script text. A line
+  // break inside would end this reply and start a forged one.
+  std::replace_if(
+      buffer_.begin() + static_cast<std::ptrdiff_t>(line), buffer_.end(),
+      [](char byte) { return byte == '\r' || byte == '\n'; }, ' ');
   buffer_.append("\r\n");
   return buffer_;
 }
