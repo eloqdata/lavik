@@ -2027,6 +2027,26 @@ TEST(ListE2eTest, CommandsLargeKeyTransactionsAndCrashRecovery) {
     EXPECT_EQ(multi_waiter.get(), "*2\r\n" + Bulk("blocking-multi-b") + "\r\n" +
                                       BulkArray({"multi-1", "multi-2"}));
 
+    // Repeated names count once, and serving the wait removes it from every
+    // key it named.
+    auto many_waiter = std::async(std::launch::async, [port] {
+      RespClient waiting(port);
+      std::vector<std::string> command{"BLPOP"};
+      for (int repeat = 0; repeat < 2; ++repeat) {
+        for (int i = 0; i < 1500; ++i) {
+          command.push_back("blocking-many-" + std::to_string(i));
+        }
+      }
+      command.push_back("5");
+      return waiting.Command({command.begin(), command.end()});
+    });
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(client.Command({"RPUSH", "blocking-many-1499", "last"}), ":1");
+    EXPECT_EQ(many_waiter.get(),
+              "*2\r\n" + Bulk("blocking-many-1499") + "\r\n" + Bulk("last"));
+    EXPECT_EQ(client.Command({"RPUSH", "blocking-many-0", "kept"}), ":1");
+    EXPECT_EQ(client.Command({"LPOP", "blocking-many-0"}), Bulk("kept"));
+
     auto move_waiter = std::async(std::launch::async, [port] {
       RespClient waiting(port);
       return waiting.Command({"BLMOVE", "blocking-move-source",
