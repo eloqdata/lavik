@@ -1,9 +1,17 @@
 // Copyright (C) 2026 EloqData Inc. Licensed under the Apache License, Version 2.0.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Store } from "../store.mjs";
 import { Fleet } from "../fleet.mjs";
 import { Deployments } from "../deploy.mjs";
@@ -81,6 +89,10 @@ test("double-clicking admits one demo and starts six nodes without another Admin
     6,
   );
   assert.ok(config.services.download.profiles.includes("tools"));
+  assert.equal(
+    config.services.download.environment.LAVIK_QUICKSTART_VERSION,
+    "nightly",
+  );
   assert.deepEqual(
     config.services["data-1"].ports,
     undefined,
@@ -104,6 +116,32 @@ test("double-clicking admits one demo and starts six nodes without another Admin
   assert.equal(
     f.calls.filter((args) => args.includes("cluster-create")).length,
     1,
+  );
+});
+
+test("a tagged Admin pins the demo server version across upgrades", async (t) => {
+  const f = await fixture(t);
+  // Load the same modules from a temporary Admin package without a server.
+  const release = join(f.directory, "quickstart", "release");
+  await mkdir(join(f.directory, "quickstart"));
+  for (const name of ["demo.mjs", "meta.mjs"])
+    await copyFile(
+      new URL("../" + name, import.meta.url),
+      join(f.directory, name),
+    );
+  await writeFile(release, "v0.8.0-rc.1\n");
+  const packaged = await import(pathToFileURL(join(f.directory, "demo.mjs")));
+  const demo = new packaged.Demo(f.fleet, f.directory);
+  await demo.start();
+  await writeFile(release, "v0.9.0\n");
+  await demo.start();
+  const config = demoCompose(await demo.plan());
+  assert.equal(
+    config.services.download.environment.LAVIK_QUICKSTART_VERSION,
+    "v0.8.0-rc.1",
+  );
+  assert.ok(
+    !config.services.download.volumes.some((v) => v.includes("/bundled")),
   );
 });
 
@@ -205,6 +243,7 @@ test("demo transports run Linux clients in containers and preserve binary RESP r
   ]);
   assert.deepEqual(result.value, [Buffer.from([0, 255])]);
   assert.ok(calls[0].args.includes("data-1"));
+  assert.deepEqual(calls[0].args.slice(-2), ["node", "/quickstart/client.mjs"]);
   await assert.rejects(
     f.demo.data(plan, "tcp://1.2.3.4:6379", ["PING"]),
     /outside this demo/,

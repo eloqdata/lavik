@@ -97,28 +97,28 @@ jobs:
       - name: Build and verify release package
         run: |
           python3 tests/test_package_notices.py
-          ./scripts/package_release.sh
+          args=()
+          if [[ "$LAVIK_PACKAGE_KERNEL_BYPASS" == OFF ]]; then
+            args+=(--with-admin)
+          fi
+          ./scripts/package_release.sh "${args[@]}"
 
       - name: Verify archived executables
         run: |
           cd dist
           sha256sum --check ./*.sha256
+          version=${LAVIK_PACKAGE_TAG:-nightly}
+          package=lavik-$version-linux-${{ matrix.arch }}${{ matrix.suffix }}
           mkdir unpacked
-          tar -xzf ./*.tar.gz -C unpacked
-          package_dir=$(find unpacked -mindepth 1 -maxdepth 1 -type d)
+          tar -xzf "$package.tar.gz" -C unpacked
+          package_dir=unpacked/$package
           for notice in LICENSE THIRD_PARTY_NOTICES; do
             test -s "$package_dir/$notice"
           done
           test ! -e "$package_dir/OPENSSL-LICENSE.txt"
-          test -x "$package_dir/lavik-admin"
-          test -x "$package_dir/runtime/bin/node"
-          test -s "$package_dir/runtime/LICENSE"
-          test -s "$package_dir/admin/server.mjs"
-          test -s "$package_dir/admin/public/setup.js"
-          "$package_dir/lavik-admin" --help
-          "$package_dir/runtime/bin/node" --check "$package_dir/admin/server.mjs"
-          # Functional suites run in CI's Admin jobs; check the shipped runtime here.
-          "$package_dir/runtime/bin/node" ../admin/test/package-smoke.mjs "$package_dir"
+          for asset in lavik-admin admin runtime LAVIK-ADMIN.md; do
+            test ! -e "$package_dir/$asset"
+          done
           grep -Fq 'third_party/libxml2/Copyright' "$package_dir/THIRD_PARTY_NOTICES"
           grep -Fq 'Upstream-Name: OpenSSL' "$package_dir/THIRD_PARTY_NOTICES"
           grep -Fq 'go.etcd.io/raft/v3@' "$package_dir/THIRD_PARTY_NOTICES"
@@ -142,8 +142,8 @@ jobs:
             test "$(cat "$package_dir/VERSION")" = "$expected_binary_version"
           fi
           for app in lavik lavik-meta lavik-ctl; do
-            binary=$(find unpacked -type f -name "$app")
-            test -n "$binary"
+            binary=$package_dir/$app
+            test -x "$binary"
             "$binary" --help >/dev/null 2>&1
             "$binary" --version
             # lavik-meta also reports its pinned etcd Raft version.
@@ -156,6 +156,27 @@ jobs:
             smoke_args+=(--expect-no-bypass)
           fi
           python3 ../tests/runtime_backends_smoke.py "$package_dir/lavik" "${smoke_args[@]}"
+
+      - name: Verify standalone Admin
+        if: matrix.bypass == 'OFF'
+        run: |
+          cd dist
+          version=${LAVIK_PACKAGE_TAG:-nightly}
+          admin=lavik-admin-$version-linux-${{ matrix.arch }}
+          server=unpacked/lavik-$version-linux-${{ matrix.arch }}-minimal
+          tar -xzf "$admin.tar.gz"
+          for file in VERSION REVISION LICENSE lavik-ctl; do
+            cmp "$server/$file" "$admin/$file"
+          done
+          test ! -e "$admin/lavik"
+          test ! -e "$admin/lavik-meta"
+          test -s "$admin/LAVIK-ADMIN.md"
+          test -s "$admin/runtime/LICENSE"
+          grep -Fq 'Node.js v24.15.0' "$admin/THIRD_PARTY_NOTICES"
+          test "$(cat "$admin/admin/quickstart/release")" = "$version"
+          "$admin/lavik-ctl" --help >/dev/null 2>&1
+          "$admin/lavik-admin" --help
+          "$admin/runtime/bin/node" ../admin/test/package-smoke.mjs "$admin"
 
       - name: Upload release package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -198,8 +219,9 @@ jobs:
           cd dist
           assets=()
           for arch in x86_64 aarch64; do
-            for suffix in '' '-minimal'; do
-              archive="lavik-nightly-linux-$arch$suffix.tar.gz"
+            for archive in "lavik-nightly-linux-$arch.tar.gz" \
+                           "lavik-nightly-linux-$arch-minimal.tar.gz" \
+                           "lavik-admin-nightly-linux-$arch.tar.gz"; do
               test -s "$archive"
               test -s "$archive.sha256"
               sha256sum --check "$archive.sha256"
@@ -210,9 +232,11 @@ jobs:
           cat > notes.md <<'EOF'
           Automated Ubuntu 24.04 / GCC 13 build of main.
 
-          All packages include lavik, lavik-meta, lavik-ctl, Lavik Admin,
-          its Node.js runtime, LICENSE and notices. Run ./lavik-admin and open
-          http://localhost:4173 to deploy and manage clusters over SSH.
+          For the browser UI, download the separate lavik-admin archive for your
+          management machine. It includes Node.js and lavik-ctl. Extract it and
+          run ./lavik-admin to open the workspace at http://localhost:4173.
+
+          Server archives include lavik, lavik-meta and lavik-ctl.
           - Standard: DPDK/SPDK included; x86-64-v2 or ARMv8-A+CRC32 required.
           - Minimal: kernel TCP/io_uring only; compiler-default CPU target.
 
@@ -273,8 +297,9 @@ jobs:
           cd dist
           assets=()
           for arch in x86_64 aarch64; do
-            for suffix in '' '-minimal'; do
-              archive="lavik-$RELEASE_TAG-linux-$arch$suffix.tar.gz"
+            for archive in "lavik-$RELEASE_TAG-linux-$arch.tar.gz" \
+                           "lavik-$RELEASE_TAG-linux-$arch-minimal.tar.gz" \
+                           "lavik-admin-$RELEASE_TAG-linux-$arch.tar.gz"; do
               test -s "$archive"
               test -s "$archive.sha256"
               sha256sum --check "$archive.sha256"
@@ -285,9 +310,11 @@ jobs:
           cat > notes.md <<'EOF'
           Ubuntu 24.04 / GCC 13 release build.
 
-          All packages include lavik, lavik-meta, lavik-ctl, Lavik Admin,
-          its Node.js runtime, LICENSE and notices. Run ./lavik-admin and open
-          http://localhost:4173 to deploy and manage clusters over SSH.
+          For the browser UI, download the separate lavik-admin archive for your
+          management machine. It includes Node.js and lavik-ctl. Extract it and
+          run ./lavik-admin to open the workspace at http://localhost:4173.
+
+          Server archives include lavik, lavik-meta and lavik-ctl.
           - Standard: DPDK/SPDK included; x86-64-v2 or ARMv8-A+CRC32 required.
           - Minimal: kernel TCP/io_uring only; compiler-default CPU target.
 

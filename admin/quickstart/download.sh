@@ -18,10 +18,9 @@ case $(uname -m) in
 esac
 validate_runtime() {
   local package=$1
-  for binary in lavik lavik-meta lavik-ctl runtime/bin/node; do
-    [[ -x "$package/$binary" ]] || { echo "Release is missing $binary; use a current release with bundled Admin." >&2; return 1; }
+  for binary in lavik lavik-meta lavik-ctl; do
+    [[ -x "$package/$binary" ]] || { echo "Release is missing $binary. Use a current server archive." >&2; return 1; }
   done
-  "$package/runtime/bin/node" -e 'const [major,minor] = process.versions.node.split(".").map(Number); if(major < 24 || (major === 24 && minor < 15)) process.exit(1)'
   local help
   help=$("$package/lavik" --help)
   [[ $help == *--meta-seed* ]] || { echo 'This release predates the demo cluster interface; use nightly or a newer release.' >&2; return 1; }

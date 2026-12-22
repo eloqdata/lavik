@@ -26,17 +26,25 @@ It includes exact SSH preparation, form values, node mapping, and client ports.
 
 ## Start from a release
 
-Extract any future nightly or tagged Linux release archive and run:
+Download `lavik-admin-<version>-linux-<arch>.tar.gz` and its `.sha256` file
+from [Releases](https://github.com/eloqdata/lavik/releases). Use `nightly` or
+the full tag including `v`, and choose `x86_64` or `aarch64` for the management
+machine. The archive includes the local `lavik-ctl` client. Admin selects the
+server archive separately for each deployment target. Older releases such as
+v0.7.0 already include Admin in their server archives.
+
+Verify the download with `sha256sum --check <archive>.sha256` on Linux or
+`shasum -a 256 -c <archive>.sha256` on macOS. Extract the archive and run
 
 ```sh
 ./lavik-admin
 ```
 
 Open <http://localhost:4173> and sign in with the token printed in the terminal.
-Linux archives include Node.js and require no npm installation. On macOS,
+Linux Admin archives include Node.js and require no npm installation. On macOS,
 install Node.js 24.15+ and use the same launcher; Data, Meta, and their release's
 `lavik-ctl` run on the Linux hosts over SSH. Admin itself needs local OpenSSH
-(`ssh` and `scp`). Previously published archives are not modified retroactively.
+(`ssh` and `scp`).
 The archive includes a standalone `LAVIK-ADMIN.md` quick start.
 
 The workspace defaults to `~/.local/share/lavik-admin` (or

@@ -76,6 +76,8 @@ jobs:
         run: node --test admin/test/*.test.mjs
       - name: Run remote ownership and teardown tests
         run: python3 admin/test/remote_test.py
+      - name: Verify demo downloads and legacy release reuse
+        run: python3 admin/test/quickstart_download_test.py
 
   admin-arm64:
     name: Admin tests (${{ matrix.arch }})

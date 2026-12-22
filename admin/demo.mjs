@@ -1,19 +1,25 @@
 // Copyright (C) 2026 EloqData Inc. Licensed under the Apache License, Version 2.0.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import {
-  mkdir,
-  readFile,
-  writeFile,
-  access,
-  open,
-  copyFile,
-} from "node:fs/promises";
+import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { AdminError } from "./meta.mjs";
 
 const ID = "demo-cluster";
+// A packaged Admin pins new demos to its server tag. Source checkouts use
+// nightly. Persist the choice with the plan so upgrades cannot change a retry.
+async function demoRelease() {
+  try {
+    return (
+      await readFile(new URL("./quickstart/release", import.meta.url), "utf8")
+    ).trim();
+  } catch (error) {
+    if (error.code === "ENOENT") return "nightly";
+    throw error;
+  }
+}
+
 const stamp = () => new Date().toISOString();
 const services = ["meta-1", "meta-2", "meta-3", "data-1", "data-2", "data-3"];
 
@@ -34,6 +40,7 @@ export function demoCompose(plan) {
         volumes: [
           ".:/quickstart:ro",
           "release:/release",
+          // Pre-split plans can retain a complete local release in the workspace.
           ...(plan.bundled ? ["./bundled:/bundled:ro"] : []),
           ...services.map((s) => `${s}:/existing/${s}:ro`),
         ],
@@ -195,7 +202,7 @@ export class Demo {
       owner,
       project: `lavik-demo-${owner.slice(0, 16)}`,
       directory: join(this.directory, "demos", owner),
-      release: { tag: "nightly" },
+      release: { tag: await demoRelease() },
       storage: "file",
       modern: true,
       hosts: [],
@@ -309,7 +316,7 @@ export class Demo {
     try {
       await access("/.dockerenv");
     } catch {
-      return { host, arch: info.Architecture };
+      return { host };
     }
     throw new AdminError(
       "Start ./lavik-admin on the Docker host to use the demo button. An Admin container does not need Docker socket access.",
@@ -389,71 +396,6 @@ export class Demo {
       ]);
     }
   }
-  /** Copy only release runtime inputs, and only when every ELF matches Docker. */
-  async bundle(plan, arch) {
-    if (plan.bundled) return;
-    try {
-      await access(join(plan.directory, "compose.json"));
-      return;
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-    const machine = ["aarch64", "arm64"].includes(arch)
-      ? 183
-      : ["x86_64", "amd64"].includes(arch)
-      ? 62
-      : null;
-    if (!machine) return;
-    const binaries = ["lavik", "lavik-meta", "lavik-ctl", "runtime/bin/node"];
-    const source = new URL("../", import.meta.url);
-    for (const name of binaries) {
-      let file;
-      try {
-        file = await open(new URL(name, source), "r");
-        const header = Buffer.alloc(20);
-        const { bytesRead } = await file.read(header, 0, 20, 0);
-        if (
-          bytesRead !== 20 ||
-          header.toString("hex", 0, 4) !== "7f454c46" ||
-          header[5] !== 1 ||
-          header.readUInt16LE(18) !== machine
-        )
-          return;
-      } catch (error) {
-        if (error.code === "ENOENT") return;
-        throw error;
-      } finally {
-        await file?.close();
-      }
-    }
-    // The workspace copy keeps Docker mounts independent of the extracted
-    // archive location. Never copy a user's whole extraction directory.
-    const destination = join(plan.directory, "bundled");
-    await mkdir(join(destination, "runtime/bin"), {
-      recursive: true,
-      mode: 0o700,
-    });
-    for (const name of [
-      ...binaries,
-      "VERSION",
-      "REVISION",
-      "LICENSE",
-      "NOTICE",
-      "THIRD_PARTY_NOTICES",
-      "OPENSSL-LICENSE.txt",
-      "runtime/LICENSE",
-    ]) {
-      try {
-        await copyFile(new URL(name, source), join(destination, name));
-      } catch (error) {
-        if (error.code !== "ENOENT" || ["VERSION", "REVISION"].includes(name))
-          throw error;
-      }
-    }
-    plan.bundled = true;
-    plan.release.tag = "bundled";
-    await this.fleet.deployments.save(plan);
-  }
   async stage(plan) {
     await mkdir(plan.directory, { recursive: true, mode: 0o700 });
     const files = ["Dockerfile", "download.sh", "start.sh", "client.mjs"];
@@ -528,7 +470,6 @@ export class Demo {
         await this.fleet.deployments.save(plan);
       }
       await this.network(plan);
-      await this.bundle(plan, engine?.arch);
       await this.stage(plan);
       this.logs.set(plan.owner, "");
       await this.fleet.update(
@@ -543,7 +484,7 @@ export class Demo {
         "running",
         "download",
         plan.bundled
-          ? "Installing the Linux release included in this package"
+          ? "Installing the retained Linux release"
           : "Downloading and verifying the Linux release",
       );
       await this.compose(
@@ -733,7 +674,8 @@ export class Demo {
         "exec",
         "-T",
         node.name,
-        "/release/current/runtime/bin/node",
+        // Both the current image and earlier demo images expose Node on PATH.
+        "node",
         "/quickstart/client.mjs",
       ]),
       this.context(plan, {

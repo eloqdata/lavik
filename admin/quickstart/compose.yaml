@@ -2,7 +2,7 @@
 name: lavik-admin-quickstart
 
 # All services share a checksummed release retained in a Docker volume.
-# The image contains runtime OS tools only; download.sh installs Lavik and Node.
+# The image provides Node and OS tools. download.sh verifies the server archive.
 x-runtime: &runtime
   image: lavik-admin-quickstart:runtime
   build: .

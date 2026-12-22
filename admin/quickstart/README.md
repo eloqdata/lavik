@@ -16,7 +16,7 @@ limitations under the License.
 
 # Local demo from Lavik Admin
 
-Extract a Lavik release and run its launcher:
+Extract the standalone Lavik Admin archive and run its launcher.
 
 ```sh
 ./lavik-admin
@@ -32,17 +32,16 @@ token, and choose **Create cluster → Try a demo cluster**.
 ## What the button does
 
 1. Checks the local Docker Engine and Compose v2.
-2. Prepares a small Ubuntu runtime image with OS tools, without compiling Lavik.
-3. Installs the Linux executables included in the tarball when they match Docker’s
-   architecture. From a checkout or a different-architecture package, it downloads
-   the matching nightly minimal tarball and checks the published SHA-256 instead.
-   Runtime compatibility is checked in Docker; later runs retain the same bytes.
+2. Prepares an Ubuntu runtime image with Node.js for the in-container client.
+3. Downloads the minimal server archive for Docker’s architecture and verifies
+   its published SHA-256. A tagged Admin uses the same server tag. Nightly and
+   source builds use nightly. Later runs reuse the installed release volume.
 4. Starts **three Meta voters and three Data nodes**: one primary and two replicas.
 5. Creates `demo-cluster` through its release's client and connects it to the
    running Admin. Click **Open demo dashboard** when ready.
 
-The button does not start an Admin container. All setup assets ship in the release;
-there is no manifest to paste, command to copy, source tree to build, or npm install.
+The button does not start an Admin container. All setup assets ship with Admin.
+There is no manifest to paste, command to copy, source tree to build, or npm install.
 The progress page shows the current step, a bounded setup log, and actionable
 errors. You can return through **Demo setup progress** on the cluster card.
 Closing the browser leaves setup running in Admin.
