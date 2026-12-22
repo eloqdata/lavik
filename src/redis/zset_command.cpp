@@ -41,6 +41,7 @@
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/worker.h"
 #include "cluster_gate.h"
+#include "exec_key.h"
 #include "lavik/command_table.h"
 #include "lavik/error_detail.h"
 #include "lavik/glob.h"
@@ -2844,11 +2845,8 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
         builder.outcome()};
   }
 
-  auto find_key = [&](std::size_t argument) -> const ZSetExecKey* {
-    for (const ZSetExecKey& key : locked_keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(locked_keys, argument);
   };
   if ((request.kind_ == CommandKind::kGeoRadius ||
        request.kind_ == CommandKind::kGeoRadiusByMember) &&
@@ -3133,13 +3131,7 @@ Task<EncodedCommandReply> ExecuteZSetMultiPopLocked(
   }
   const MultiPopShape shape = std::move(*parsed);
   for (std::size_t argument : shape.key_args_) {
-    const ZSetExecKey* key = nullptr;
-    for (const ZSetExecKey& candidate : locked_keys) {
-      if (candidate.arg_ == argument) {
-        key = &candidate;
-        break;
-      }
-    }
+    const ZSetExecKey* key = FindExecKey(locked_keys, argument);
     if (key == nullptr) {
       co_return EncodedCommandReply{
           std::string(builder.AppendError("ERR Sorted Set key is missing")),

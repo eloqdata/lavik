@@ -35,6 +35,7 @@
 #include "bycorf/runtime/cycle_clock.h"
 #include "bycorf/runtime/worker.h"
 #include "cluster_gate.h"
+#include "exec_key.h"
 #include "lavik/error_detail.h"
 #include "lavik/fault_pause.h"
 #include "lavik/memory.h"
@@ -1804,17 +1805,10 @@ Task<CommandReply> ExecuteRead(
       }
       for (std::size_t k = 0; k < key_count; ++k) {
         std::string key(a[first_key + k]);
-        const StreamExecKey* locked_key = nullptr;
-        if (!locked_keys.empty()) {
-          for (const StreamExecKey& candidate : locked_keys) {
-            if (candidate.arg_ == first_key + k) {
-              locked_key = &candidate;
-              break;
-            }
-          }
-          if (locked_key == nullptr) {
-            co_return absl::InternalError("Stream key is missing");
-          }
+        const StreamExecKey* locked_key =
+            FindExecKey(locked_keys, first_key + k);
+        if (locked_key == nullptr && !locked_keys.empty()) {
+          co_return absl::InternalError("Stream key is missing");
         }
         const unsigned owner = locked_key == nullptr
                                    ? g_storage->OwnerForKey(key)
