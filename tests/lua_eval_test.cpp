@@ -18,6 +18,8 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -178,6 +180,31 @@ TEST(LuaEvalTest, SandboxHidesFinalizersAndEnvironments) {
     EXPECT_NE(staged.status().message().find(expected), std::string_view::npos)
         << staged.status();
   }
+}
+
+TEST(LuaEvalTest, FunctionLoadLimitSkipsAcceptedLibraries) {
+  LuaCatalogReset reset;
+  const auto library = [](std::string_view name) {
+    return "#!lua name=" + std::string(name) +
+           "\nfor i=1,10000000 do end\n"
+           "redis.register_function('" +
+           std::string(name) + "', function() return 1 end)";
+  };
+  constexpr std::chrono::milliseconds kLimit{1};
+  const std::vector<std::string> first{library("slow_first")};
+  EXPECT_FALSE(
+      lavik::StageCompleteLuaFunctionCatalogLocally(first, kLimit).ok());
+  // Recovery and replication pass no limit.
+  ASSERT_TRUE(
+      lavik::StageCompleteLuaFunctionCatalogLocally(first, std::nullopt).ok());
+  lavik::CommitStagedLuaFunctionCatalogLocally();
+  // An installed library is not judged again, but a new or changed one is.
+  EXPECT_TRUE(
+      lavik::StageCompleteLuaFunctionCatalogLocally(first, kLimit).ok());
+  lavik::AbortStagedLuaFunctionCatalogLocally();
+  const std::vector<std::string> both{first.front(), library("slow_second")};
+  EXPECT_FALSE(
+      lavik::StageCompleteLuaFunctionCatalogLocally(both, kLimit).ok());
 }
 
 TEST(LuaEvalTest, ErrorTextCannotForgeReplies) {
