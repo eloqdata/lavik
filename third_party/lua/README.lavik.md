@@ -39,6 +39,8 @@ to that release or a newer one replaces:
   `f72706626aa40d85a324abba47755759c33459f3`.
 - `lbaselib.c` (`unpack`) and `ltable.c`: CVE-2025-46817, same commit.
 - `llex.c`: CVE-2025-46819, same commit.
+- `lua_bit.c`: CVE-2024-31449, commit
+  `357191acb9a07876d39f98f951843de482586398`.
 
 To update Lua, replace these files as one unit from the chosen Valkey release,
 retain both local adjustments, and run the EVAL/EVALSHA, SCRIPT, and
