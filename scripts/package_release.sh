@@ -112,7 +112,15 @@ STAGE_DIR=$BUILD_DIR/$PACKAGE_NAME
 ARCHIVE=$OUTPUT_DIR/$PACKAGE_NAME.tar.gz
 APPS=(lavik lavik-meta lavik-ctl)
 
+bypass_options=()
 if [[ "$KERNEL_BYPASS" == ON ]]; then
+  # Keep the existing virtual PMDs. NetVSC needs VMBus, and mlx5 needs
+  # both the auxiliary bus and the common mlx5 driver.
+  drivers=net/tap,net/ring,net/virtio,bus/vmbus,net/netvsc
+  drivers+=,bus/auxiliary,common/mlx5,net/mlx5,net/mana
+  bypass_options+=("-DBYCORF_DPDK_DRIVERS=$drivers")
+  # Override cached opt-outs in a build directory reused for packaging.
+  bypass_options+=(-DBYCORF_DPDK_STATIC_DEPS=ON)
   # SPDK's makefile otherwise defaults to -march=native independently of
   # Lavik's CMake flags. Its supported override also reaches recursive makes.
   export TARGET_ARCHITECTURE=${PACKAGE_MARCH:-$BYPASS_MARCH}
@@ -132,6 +140,7 @@ cmake -S "$REPO_ROOT" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_TESTING=OFF \
   -DLAVIK_KERNEL_BYPASS="$KERNEL_BYPASS" \
+  "${bypass_options[@]}" \
   -DLAVIK_ENABLE_OPT=ON \
   -DLAVIK_MARCH="$PACKAGE_MARCH" \
   -DLAVIK_STATIC_CXX_RUNTIME=ON \
@@ -146,17 +155,13 @@ for app in "${APPS[@]}"; do
     echo "Release build did not produce $BINARY" >&2
     exit 1
   fi
-  # Check the full dependency tree, including cached bypass builds that may
-  # have detected libarchive before the release configuration was applied.
+  # Include indirect dependencies. For example, a cached DPDK configuration
+  # with libarchive enabled can pull the system libxml2 back in.
   dependencies=$(ldd "$BINARY")
-  if grep -Fq 'libxml2.so' <<<"$dependencies"; then
-    echo "Packaging refused: $app requires shared libxml2. Rebuild in a clean tree." >&2
-    exit 1
-  fi
-  DYNAMIC_SECTION=$(readelf -d "$BINARY")
-  if grep -Eq 'Shared library: \[(libssl|libcrypto|libstdc\+\+|libgcc_s)\.so' \
-      <<<"$DYNAMIC_SECTION"; then
-    echo "Packaging refused: $app still links OpenSSL or the C++ runtime dynamically" >&2
+  if grep -Eq 'lib(xml2|ssl|crypto|stdc\+\+|gcc_s|numa|uuid|mana|mlx5|ibverbs|nl-3|nl-route-3)\.so' \
+      <<<"$dependencies"; then
+    echo "Packaging refused: $app requires a shared library meant to be static." >&2
+    echo "$dependencies" >&2
     exit 1
   fi
   install -m 0755 "$BINARY" "$STAGE_DIR/$app"
@@ -165,6 +170,16 @@ for app in "${APPS[@]}"; do
   fi
   "$STAGE_DIR/$app" --help >/dev/null 2>&1
 done
+if [[ "$KERNEL_BYPASS" == ON ]]; then
+  # Meson can skip a requested PMD when a build dependency is missing.
+  # Verify the driver's registration metadata survives the final strip.
+  for driver in net_tap net_ring net_virtio net_netvsc mlx5_eth net_mana; do
+    if ! LC_ALL=C grep -aFq "PMD_INFO_STRING= {\"name\": \"$driver\"" "$STAGE_DIR/lavik"; then
+      echo "Packaging refused: missing DPDK driver $driver" >&2
+      exit 1
+    fi
+  done
+fi
 install -m 0644 "$REPO_ROOT/LICENSE" "$STAGE_DIR/"
 python3 "$REPO_ROOT/scripts/package_notices.py" \
   --build-dir "$BUILD_DIR" --output "$STAGE_DIR/THIRD_PARTY_NOTICES"

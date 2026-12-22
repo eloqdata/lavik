@@ -169,14 +169,17 @@ Minimal 会以配置错误拒绝 `--network=dpdk` 和 `--storage=spdk`；
 这是 API 兼容性的最低要求，并非已测试的内核矩阵；参见
 [内核要求](docs/operations/building-and-packaging.md#kernel-requirements)。
 
-当前源码构建时会静态链接内置的 libxml2。以下运行时依赖适用于 v0.7.0。
-
 官方 x86_64 和 ARM64 发行包中的 `lavik`、`lavik-meta` 和 `lavik-ctl` 均要求
 **glibc 2.38 或更高版本**。如果启动时报 `GLIBC_2.38 not found`，请检查程序运行环境的
-glibc 版本。使用容器时，在容器内检查。两个版本的 `lavik` 还需要 `libxml2.so.2`。
-标准包额外需要 NUMA 和 UUID 运行时库（Ubuntu 上为 `libnuma1` 和 `libuuid1`）。
-它默认使用内核 TCP/io_uring；DPDK/SPDK 必须显式选择并完成配置。
-包内附带的 DPDK 网络驱动为 TAP、ring 和 virtio，因此并不支持所有物理网卡。
+glibc 版本。使用容器时，在容器内检查。
+
+v0.7.0 的两种发行包都需要 `libxml2.so.2`。标准包还需要 NUMA 和 UUID 运行时库
+（Ubuntu 上为 `libnuma1` 和 `libuuid1`）。
+
+当前源码构建的两种发行包都静态链接 libxml2。标准包还静态链接 NUMA、UUID 和
+RDMA 用户态驱动，内置的 DPDK 网络驱动有 TAP、ring、virtio、NetVSC、MANA 和 mlx5。
+宿主机仍需相应的内核驱动和设备访问权限。
+默认使用内核 TCP/io_uring，DPDK/SPDK 必须显式选择并完成配置。
 SPDK 模式需要可由 SPDK 访问的 NVMe 设备。设备绑定、hugepage 配置、发行包启动命令及
 主机恢复步骤见 [SPDK 存储指南](docs/operations/spdk-storage.md)。
 

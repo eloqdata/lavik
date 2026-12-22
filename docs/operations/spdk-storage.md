@@ -27,7 +27,8 @@ Download the standard package for your architecture from
 SHA-256 file, and extract it. The `-minimal` package does not include SPDK.
 See [building and packaging](building-and-packaging.md#downloadable-release-package)
 for CPU, Linux 6.1+, glibc, and runtime-library requirements. On Ubuntu 24.04,
-the standard package needs `libnuma1` and `libuuid1`.
+the v0.7.0 standard package needs `libnuma1` and `libuuid1`. Standard packages
+built from current source link both libraries statically.
 
 The binary archive does not bundle SPDK's host setup script. Obtain the helper
 from the source revision matching the package; this does not require compiling
