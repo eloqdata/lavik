@@ -45,6 +45,12 @@ constexpr std::size_t kMaxLengthTextBytes = 32;
 // Return the wire size only for a complete, valid length at the start of
 // input. Bound the numeric scan even when the line terminator hasn't arrived.
 std::size_t CompleteLength(std::string_view input, long long& parsed) {
+  // Command names, short keys and array counts often have one digit.
+  if (input.size() >= 3 && input[0] >= '0' && input[0] <= '9' &&
+      input[1] == '\r' && input[2] == '\n') {
+    parsed = input[0] - '0';
+    return 3;
+  }
   const char* first = input.data();
   const auto [end, error] = std::from_chars(
       first, first + std::min(input.size(), kMaxLengthTextBytes), parsed);
@@ -264,23 +270,6 @@ RespParseResult RespCommandParser::Parse(std::string_view input) {
 
   while (pos < input.size()) {
     switch (state_) {
-      case State::kArrayStart: {
-        while (pos < input.size() &&
-               (input[pos] == '\r' || input[pos] == '\n')) {
-          ++pos;
-        }
-        if (pos == input.size()) break;
-        if (input[pos] != '*') {
-          command_bytes_ = 0;
-          state_ = State::kInline;
-          break;
-        }
-        command_bytes_ = 1;
-        ++pos;
-        state_ = State::kArrayLength;
-        break;
-      }
-
       case State::kInline: {
         const std::size_t newline = input.find('\n', pos);
         const std::size_t end =
@@ -311,6 +300,24 @@ RespParseResult RespCommandParser::Parse(std::string_view input) {
         result.command_ = std::move(command_);
         ResetCommand();
         return result;
+      }
+
+      case State::kArrayStart: {
+        while (pos < input.size() &&
+               (input[pos] == '\r' || input[pos] == '\n')) {
+          ++pos;
+        }
+        if (pos == input.size()) break;
+        if (input[pos] != '*') {
+          command_bytes_ = 0;
+          state_ = State::kInline;
+          break;
+        }
+        command_bytes_ = 1;
+        ++pos;
+        state_ = State::kArrayLength;
+        if (pos == input.size()) break;
+        [[fallthrough]];
       }
 
       case State::kArrayLength:
@@ -387,11 +394,49 @@ RespParseResult RespCommandParser::Parse(std::string_view input) {
           assert(bulk_prepared_ == 0);
           assert(command_.args_.back().empty());
           state_ = State::kBulkData;
+          break;
         }
-        break;
+        [[fallthrough]];
       }
 
       case State::kArgumentStart: {
+        // Consume a run of bulk strings directly into the command. On a
+        // boundary, only the current argument needs incremental parsing.
+        auto& args = command_.args_.Get();
+        while (pos < input.size() && input[pos] == '$' &&
+               args.size() < args.capacity()) {
+          long long length;
+          const auto length_bytes =
+              CompleteLength(input.substr(pos + 1), length);
+          if (!length_bytes || length > static_cast<long long>(kMaxBulkLen))
+            break;
+          const auto n = static_cast<std::size_t>(length);
+          const auto header = 1 + length_bytes;  // Include the '$' marker.
+          const auto body = pos + header;
+          if (input.size() - body < n + 2 || input[body + n] != '\r' ||
+              input[body + n + 1] != '\n' || !Account(header + n + 2)) {
+            // Account framing separately so partial payloads can still
+            // enter the direct-read path and errors retain byte offsets.
+            if (Account(header)) {
+              pos = body;
+              args.StartArgument();
+              argument_type_ = '$';
+              bulk_remaining_ = n;
+              state_ = State::kBulkData;
+            }
+            break;
+          }
+          args.push_back(input.substr(body, n));
+          pos = body + n + 2;
+          if (--arguments_remaining_ == 0) {
+            result.state_ = RespParseState::kOk;
+            result.consumed_ = pos;
+            result.command_ = std::move(command_);
+            ResetCommand();
+            return result;
+          }
+        }
+        if (pos == input.size() || state_ != State::kArgumentStart) break;
         argument_type_ = input[pos];
         if (argument_type_ != '$' && argument_type_ != '=' &&
             argument_type_ != '+' && argument_type_ != ':' &&
@@ -408,27 +453,14 @@ RespParseResult RespCommandParser::Parse(std::string_view input) {
         }
         // The nonempty array header already acquired storage. Only invoke the
         // growth helper after exhausting its index capacity, not per argument.
-        auto& args = command_.args_.Get();
         if (args.size() == args.capacity()) [[unlikely]] {
           absl::Status reserved = ReserveArguments(&args, args.size() + 1);
           if (!reserved.ok()) return Error(reserved, pos);
         }
         args.StartArgument();
-        if (argument_type_ == '$' || argument_type_ == '=') {
-          // A complete one-digit length is common for command names and keys.
-          // On a short read or a tight query limit, keep the incremental path.
-          if (input.size() - pos >= 3 && input[pos] >= '0' &&
-              input[pos] <= '9' && input[pos + 1] == '\r' &&
-              input[pos + 2] == '\n' && Account(3)) {
-            bulk_remaining_ = static_cast<std::size_t>(input[pos] - '0');
-            pos += 3;
-            state_ = State::kBulkData;
-          } else {
-            state_ = State::kBulkLength;
-          }
-        } else {
-          state_ = State::kLineArgument;
-        }
+        state_ = argument_type_ == '$' || argument_type_ == '='
+                     ? State::kBulkLength
+                     : State::kLineArgument;
         break;
       }
 
