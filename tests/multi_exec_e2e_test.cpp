@@ -1269,6 +1269,31 @@ int main(int argc, char** argv) {
                    "Script attempted to access an undeclared key",
                    "EVAL undeclared key");
 
+    Expect(client.Command({"ZADD", "lua:zset:a", "1", "x", "2", "y"}), ":2",
+           "Lua zset store first source");
+    Expect(client.Command({"ZADD", "lua:zset:b", "5", "x"}), ":1",
+           "Lua zset store second source");
+    for (const auto& [command, stored] :
+         {std::pair{"ZUNIONSTORE",
+                    "*4\r\n$1\r\ny\r\n$1\r\n2\r\n$1\r\nx\r\n"
+                    "$1\r\n6"},
+          {"ZINTERSTORE", "*2\r\n$1\r\nx\r\n$1\r\n6"},
+          {"ZDIFFSTORE", "*2\r\n$1\r\ny\r\n$1\r\n2"}}) {
+      const std::string label = std::string("Lua ") + command;
+      Expect(client.Command(
+                 {"EVAL",
+                  "redis.call(ARGV[1],KEYS[1],2,KEYS[2],KEYS[3]); "
+                  "return redis.call('ZRANGE',KEYS[1],0,-1,'WITHSCORES')",
+                  "3", "lua:zset:out", "lua:zset:a", "lua:zset:b", command}),
+             stored, label);
+      ExpectContains(
+          client.Command({"EVAL",
+                          "return redis.call(ARGV[1],ARGV[2],1,KEYS[1])", "1",
+                          "lua:zset:a", command, "lua:zset:other"}),
+          "Script attempted to access an undeclared key",
+          label + " undeclared destination");
+    }
+
     // Scripts retain their declared-key transaction while redis.call runs.
     // Blocking here could never be woken without breaking script atomicity,
     // so Valkey gives list and sorted-set blocking pops one immediate attempt.
