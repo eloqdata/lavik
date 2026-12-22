@@ -126,6 +126,8 @@ Task<StorageDiagnosticsSnapshot> StorageEngine::Impl::CollectDiagnostics(
     std::uint64_t waiters_pending = 0;
     std::uint64_t eligible_attempts = 0;
     std::uint64_t metadata_bypass = 0;
+    std::uint64_t string_run_reads = 0;
+    std::uint64_t string_run_fallbacks = 0;
     std::uint64_t shared_bytes = 0;
     std::uint64_t shared_peak_bytes = 0;
     std::optional<std::uint64_t> dirty_bytes;
@@ -161,6 +163,8 @@ Task<StorageDiagnosticsSnapshot> StorageEngine::Impl::CollectDiagnostics(
       local.metadata_bypass = store.read_flight_metadata_failed_
                                   ? store.read_flight_eligible_attempts_
                                   : 0;
+      local.string_run_reads = store.string_run_reads_;
+      local.string_run_fallbacks = store.string_run_fallbacks_;
       if (store.read_flights_) {
         local.read_flights = store.read_flights_->stats();
         local.pending = store.read_flights_->size();
@@ -223,6 +227,8 @@ Task<StorageDiagnosticsSnapshot> StorageEngine::Impl::CollectDiagnostics(
     result.read_flight_waiters_pending_ += observation.waiters_pending;
     result.read_flight_eligible_attempts_ += observation.eligible_attempts;
     result.read_flight_metadata_bypass_ += observation.metadata_bypass;
+    result.string_run_reads_ += observation.string_run_reads;
+    result.string_run_fallbacks_ += observation.string_run_fallbacks;
     result.shared_read_bytes_ += observation.shared_bytes;
     result.shared_read_peak_bytes_ += observation.shared_peak_bytes;
     if (observation.dirty_bytes.has_value()) {

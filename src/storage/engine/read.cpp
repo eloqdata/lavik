@@ -1230,6 +1230,131 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
   co_return results;
 }
 
+Task<absl::StatusOr<StorageEngine::Impl::LoadedRecordRun>>
+StorageEngine::Impl::ReadRecordRunLocal(
+    WorkerStore& store, std::uint8_t db_id, std::string_view key,
+    RecordLocation first, RecordLocation last, std::uint64_t db_epoch,
+    std::uint64_t replication_epoch, ReadLatencyTrace* trace) {
+  LAVIK_FAULT_INJECT(if (LAVIK_FAULT_MATCHES("LAVIK_FAIL_VALUE_READ_KEY",
+                                             key)) co_return absl::
+                         InternalError("injected value payload read failure"););
+  assert(first.block_id() == last.block_id() &&
+         first.allocation_epoch() == last.allocation_epoch() &&
+         first.record_offset() < last.record_offset());
+  // Nothing suspends before submission, so the pin protects the allocation
+  // whose epoch is checked here.
+  auto* state = FindBlockState(store, first.block_id());
+  if (!state || state->freeing_ ||
+      state->allocation_epoch_ != first.allocation_epoch())
+    co_return absl::AbortedError("stale index block epoch");
+  // Staged and durable bytes are both delimited by one block offset, which
+  // makes the last record decisive for the whole range.
+  if (HasBufferedRecord(store, *state, last.record_offset()))
+    co_return LoadedRecordRun{};
+  if (!state->IsDurable(last))
+    co_return absl::InternalError("unflushed record outside staging");
+
+  struct RunRead {
+    RunRead(WorkerStore& store, BlockState& state, std::uint64_t block_id)
+        : store_(store), state_(state), block_id_(block_id) {
+      operation_.lease_ = &lease_;
+      operation_.owns_pin_ = &owns_pin_;
+      operation_.pin_context_ = this;
+      operation_.release_pin_ = [](void* context) {
+        static_cast<RunRead*>(context)->Unpin();
+      };
+    }
+    RunRead(const RunRead&) = delete;
+    RunRead& operator=(const RunRead&) = delete;
+    ~RunRead() { Unpin(); }
+    void Unpin() {
+      if (std::exchange(owns_pin_, false))
+        store_.engine_->UnpinBlock(store_, state_, block_id_);
+    }
+
+    WorkerStore& store_;
+    BlockState& state_;
+    std::uint64_t block_id_;
+    ReadBufferLease lease_;
+    bool owns_pin_ = false;
+    BatchReadOperation operation_;
+  } read(store, *state, first.block_id());
+
+  const auto [file_id, block_offset] = FileOffset(first.block_id());
+  const auto absolute = block_offset + first.record_offset();
+  const auto mask = static_cast<std::uint64_t>(direct_io_alignment_ - 1);
+  const auto aligned_offset = absolute & ~mask;
+  const std::size_t headroom = absolute - aligned_offset;
+  const std::uint32_t run_bytes =
+      last.record_offset() + last.total_disk_bytes() - first.record_offset();
+  const std::size_t read_bytes = (headroom + run_bytes + mask) & ~mask;
+  auto& operation = read.operation_;
+  operation.trace_ = trace;
+  if (trace) [[unlikely]]
+    trace->disk_read_ = true;
+  operation.worker_ = store.worker_;
+  operation.file_ = store.files_[file_id];
+  operation.offset_ = aligned_offset;
+  operation.flights_ = ReadFlights(store);
+  if (operation.flights_) {
+    // Offsets are never reused within an allocation, so an equal range holds
+    // equal bytes. A single-record read cannot match the longer run_bytes.
+    operation.key_ = {
+        .engine = reinterpret_cast<std::uintptr_t>(this),
+        .block = first.block_id(),
+        .allocation_epoch = first.allocation_epoch(),
+        .mutation_sequence = first.mutation_sequence_,
+        .aligned_offset = aligned_offset,
+        .read_bytes = read_bytes,
+        .db_epoch = db_epoch,
+        .replication_epoch = replication_epoch,
+        .file = store.files_[file_id].index_,
+        .record_offset = first.record_offset(),
+        .record_bytes = run_bytes,
+        .block_owner = static_cast<std::uint16_t>(first.block_owner()),
+        .db = db_id};
+    operation.hash_ = absl::Hash<ReadFlightKey>{}(operation.key_);
+  }
+  if (!operation.TryJoin()) {
+    // Runs may not crowd single records out of the arena: keep a quarter of it
+    // free, and never overtake or join its waiters.
+    if (store.buffers_.available_read_bytes() <
+        read_bytes + store.buffers_.read_capacity_bytes() / 4)
+      co_return absl::ResourceExhaustedError("read arena is low");
+    const auto buffer_start = trace ? trace->NowNanos() : 0;
+    auto acquired = store.buffers_.TryAcquireReadBuffer(read_bytes);
+    if (trace) [[unlikely]]
+      trace->RecordBuffer(buffer_start, trace->NowNanos());
+    if (!acquired.ok()) co_return acquired.status();
+    read.lease_ = std::move(*acquired);
+    operation.buffer_ = read.lease_.io_buffer();
+    assert(read_bytes <= operation.buffer_.size_);
+    operation.buffer_.size_ = read_bytes;
+    operation.registered_ = read.lease_.registered();
+    state->PinLocal();
+    read.owns_pin_ = true;
+  }
+  BatchReadOperation* operations[] = {&operation};
+  co_await BatchReadAwaiter(operations);
+  if (!operation.submit_status_.ok()) co_return operation.submit_status_;
+  int result = operation.result_;
+  LAVIK_FAULT_INJECT(
+      if (LAVIK_FAULT_MATCHES("LAVIK_FAIL_RECORD_RUN_READ", "EAGAIN")) result =
+          -EAGAIN;
+      if (LAVIK_FAULT_MATCHES("LAVIK_FAIL_RECORD_RUN_READ", "EIO")) result =
+          -EIO;
+      if (LAVIK_FAULT_MATCHES("LAVIK_FAIL_RECORD_RUN_READ", "SHORT")) result =
+          static_cast<int>(read_bytes / 2););
+  if (result < 0) co_return BatchReadError(-result);
+  if (static_cast<std::size_t>(result) != read_bytes)
+    co_return absl::InternalError("short record run read");
+  co_return LoadedRecordRun{
+      .buffer_ = operation.result_buffer_.valid()
+                     ? std::move(operation.result_buffer_)
+                     : ReadResultBuffer(std::move(read.lease_)),
+      .headroom_ = headroom};
+}
+
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLength(
     std::uint8_t db_id, std::string_view key, OnlineLatencyTrace* diagnostics) {
   assert(db_id < kLogicalDatabaseCount);

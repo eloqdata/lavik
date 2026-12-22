@@ -345,6 +345,10 @@ struct StorageDiagnosticsSnapshot {
   std::uint64_t read_flight_waiters_pending_ = 0;
   std::uint64_t read_flight_eligible_attempts_ = 0;
   std::uint64_t read_flight_metadata_bypass_ = 0;
+  // Reads that covered several adjacent String segments, and planned ones
+  // replaced by single-segment reads.
+  std::uint64_t string_run_reads_ = 0;
+  std::uint64_t string_run_fallbacks_ = 0;
   std::uint64_t shared_read_bytes_ = 0;
   // Sum of owner high-water marks, not a simultaneous process-wide peak.
   std::uint64_t shared_read_peak_bytes_ = 0;

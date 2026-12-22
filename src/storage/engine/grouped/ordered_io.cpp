@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <array>
+
 #include "../impl.h"
 #include "lavik/error_detail.h"
 #include "lavik/storage/detail/grouped/scratch.h"
@@ -21,6 +23,36 @@
 
 namespace lavik::storage {
 namespace {
+
+// Aligned bytes of one String run read. The default flush size and defrag's
+// read chunk have the same bound: it limits how much one device command can
+// put ahead of an unrelated small read.
+constexpr std::size_t kStringRunBytes = 128 * 1024;
+// Run bytes one request keeps in flight per physical block owner. Reads of
+// single segments reach GroupReadLimiter::kWidth before this limit.
+constexpr std::size_t kStringWaveBytes = 512 * 1024;
+// Only a value's last segment can be shorter than kStringGroupBytes. Each full
+// one also has a header, so a run holds fewer than this many full segments.
+constexpr std::size_t kMaxStringRunSegments =
+    kStringRunBytes / kStringGroupBytes;
+
+// Reconciles a checked page with the directory the parent retained, then
+// copies its bytes. Callers have verified the record, its CRC if present, and
+// the page envelope behind `route`.
+absl::StatusOr<std::size_t> CopyStringSegment(std::string_view payload,
+                                              const OrderedGroupEntry& route,
+                                              const OrderedGroupEntry& metadata,
+                                              std::span<std::byte> output) {
+  const auto bytes = payload.substr(kOrderedGroupHeaderBytes);
+  if (route.previous_ != metadata.previous_ || route.next_ != metadata.next_ ||
+      bytes.size() != metadata.item_count_)
+    return absl::DataLossError("ordered page links disagree with directory");
+  const std::size_t offset = (metadata.id_ - 1) * kStringGroupBytes;
+  if (offset > output.size() || bytes.size() > output.size() - offset)
+    return absl::DataLossError("grouped String aggregate mismatch");
+  std::memcpy(output.data() + offset, bytes.data(), bytes.size());
+  return bytes.size();
+}
 
 // Concurrent pages never write into a shared command trace. This temporary
 // sidecar exists only for timed reads and is bounded by the existing read
@@ -429,6 +461,175 @@ StorageEngine::Impl::LoadGroupedOrderedValue(
   co_return result;
 }
 
+std::size_t StorageEngine::Impl::StringRunEnd(const GroupedObject& object,
+                                              std::size_t first) const {
+  const auto groups = object.ordered_directory().groups();
+  std::size_t end = first + 1;
+  const auto* previous = object.FindGroup({groups[first].id_, 0});
+  if (previous == nullptr || previous->external()) return end;
+  // Blocks start on a direct I/O boundary, so offsets within the block align
+  // exactly like the device offsets that the read uses.
+  const std::size_t mask = direct_io_alignment_ - 1;
+  const std::size_t begin = previous->record_offset() & ~mask;
+  for (; end < groups.size() && end - first < kMaxStringRunSegments; ++end) {
+    const auto* next = object.FindGroup({groups[end].id_, 0});
+    const std::size_t previous_end =
+        previous->record_offset() + previous->total_disk_bytes();
+    // A flush pads its tail to a kDirectIoAlignment boundary, so a shorter gap
+    // can be padding. Reading through it costs at most that much extra data.
+    if (next == nullptr || next->external() ||
+        next->block_id() != previous->block_id() ||
+        next->record_offset() < previous_end ||
+        next->record_offset() - previous_end >= kDirectIoAlignment)
+      break;
+    const std::size_t next_end =
+        next->record_offset() + next->total_disk_bytes();
+    if (((next_end + mask) & ~mask) - begin > kStringRunBytes) break;
+    previous = next;
+  }
+  return end;
+}
+
+Task<absl::StatusOr<std::size_t>> StorageEngine::Impl::LoadStringSegment(
+    const StringAssembly& assembly, std::size_t ordinal) {
+  const auto groups = assembly.object_->ordered_directory().groups();
+  const auto& metadata = groups[ordinal];
+  return LoadOrderedGroup<std::size_t>(
+      assembly.store_, assembly.partition_, assembly.db_id_, assembly.key_,
+      assembly.digest_, assembly.object_, metadata.id_, assembly.pinned_,
+      [&metadata, output = assembly.output_](
+          std::string_view payload, std::uint64_t,
+          const OrderedGroupEntry& route, LoadedValue&&) {
+        return CopyStringSegment(payload, route, metadata, output);
+      },
+      assembly.limiter_, assembly.trace_);
+}
+
+Task<absl::StatusOr<std::size_t>> StorageEngine::Impl::LoadStringRun(
+    const StringAssembly& assembly, std::size_t first, std::size_t count) {
+  assert(count > 1 && count <= kMaxStringRunSegments);
+  auto& store = assembly.store_;
+  auto& partition = assembly.partition_;
+  const auto db_id = assembly.db_id_;
+  const auto key = assembly.key_;
+  const auto groups = assembly.object_->ordered_directory().groups();
+  const auto& original = assembly.object_->version();
+  const auto population_changed = [&] {
+    return EffectiveRecordDbEpoch(partition, db_id) != original.db_epoch_ ||
+           partition.replication_epoch_ != original.replication_epoch_ ||
+           partition.grouped_generations_[db_id] != original.index_generation_;
+  };
+  {
+    const PageReadTrace detail(assembly.trace_, nullptr);
+    auto object = assembly.object_;
+    const auto readable = object->ReadStatus();
+    if (!readable.ok()) co_return readable;
+    if (population_changed())
+      co_return absl::NotFoundError("ordered population changed before read");
+    if (!assembly.pinned_) {
+      auto resolved =
+          co_await FindVerifiedEntry(store, partition.indexes_[db_id],
+                                     assembly.digest_, key, original.root_);
+      if (!resolved.ok()) co_return resolved.status();
+      auto refreshed = RefreshOrderedView(partition, db_id, key,
+                                          assembly.digest_, *object, *resolved);
+      if (!refreshed.ok()) co_return refreshed.status();
+      object = std::move(*refreshed);
+    }
+    // The parent planned from an older view, and any segment may have moved
+    // since. Capture all locations before suspending again: the view does not
+    // keep their blocks allocated.
+    std::array<RecordLocation, kMaxStringRunSegments> records;
+    const bool adjacent = StringRunEnd(*object, first) >= first + count;
+    if (adjacent) {
+      for (std::size_t i = 0; i < count; ++i)
+        records[i] = MaterializeIndexLocation(
+            *object->FindGroup({groups[first + i].id_, 0}));
+    }
+    const unsigned owner = adjacent ? records[0].block_owner() : worker_count_;
+    if (owner < worker_count_) {
+      // Declared before the run, whose buffer must be returned first.
+      GroupReadLimiter::Permit permit;
+      if (assembly.limiter_ != nullptr)
+        permit = co_await assembly.limiter_->Acquire(owner);
+      const auto& last = records[count - 1];
+      absl::StatusOr<LoadedRecordRun> run;
+      if (owner == store.worker_->id()) {
+        run = co_await ReadRecordRunLocal(
+            store, db_id, key, records[0], last, original.db_epoch_,
+            original.replication_epoch_, detail.get());
+      } else {
+        run = co_await bycorf::SubmitTaskTo(
+            owner,
+            [this, owner, db_id, key, first = records[0], last,
+             db_epoch = original.db_epoch_, epoch = original.replication_epoch_,
+             detail = detail.get()]() -> Task<absl::StatusOr<LoadedRecordRun>> {
+              co_return co_await ReadRecordRunLocal(*stores_[owner], db_id, key,
+                                                    first, last, db_epoch,
+                                                    epoch, detail);
+            });
+      }
+      if (population_changed())
+        co_return absl::NotFoundError("ordered population changed during read");
+      const auto after_io = object->ReadStatus();
+      if (!after_io.ok()) co_return after_io;
+      if (absl::IsCancelled(run.status())) co_return run.status();
+      const bool staged = run.ok() && !run->buffer_.valid();
+      std::size_t copied = 0;
+      std::size_t checked = 0;
+      if (run.ok() && !staged) {
+        TraceSpanScope decode_scope(detail.observer(), TraceStage::kDecode);
+        const auto* data = run->buffer_.io_data() + run->headroom_;
+        // One read proves nothing about any single record. Give each the same
+        // checks as its own read would; bytes between them have no meaning.
+        for (; checked < count; ++checked) {
+          const auto& location = records[checked];
+          const auto* bytes =
+              data + (location.record_offset() - records[0].record_offset());
+          RecordHeader record{};
+          if (!CheckInlineRecord(bytes, location, db_id, key,
+                                 original.db_epoch_,
+                                 original.replication_epoch_, &record)
+                   .ok())
+            break;
+          const std::span payload(bytes + record.header_bytes_,
+                                  record.payload_bytes_);
+          if (!ValidateRecordPayload(record, payload)) break;
+          const auto& metadata = groups[first + checked];
+          const std::string_view page(
+              reinterpret_cast<const char*>(payload.data()), payload.size());
+          const auto route =
+              CheckOrderedPage(*object, metadata.id_, location, page);
+          if (!route.ok()) break;
+          const auto segment =
+              CopyStringSegment(page, **route, metadata, assembly.output_);
+          if (!segment.ok()) break;
+          copied += *segment;
+        }
+      }
+      if (checked == count) {
+        ++store.string_run_reads_;
+        co_return copied;
+      }
+      if (!staged) ++store.string_run_fallbacks_;
+    } else {
+      ++store.string_run_fallbacks_;
+    }
+    // Return the buffer and the permit here. The segment reads below acquire
+    // their own, so runs still holding theirs could wait for each other.
+  }
+  // These reads follow relocations, copy staged records, may wait for buffers,
+  // and report the exact error of a bad segment. They also overwrite whatever
+  // a partly usable run already copied.
+  std::size_t copied = 0;
+  for (std::size_t i = first; i < first + count; ++i) {
+    auto segment = co_await LoadStringSegment(assembly, i);
+    if (!segment.ok()) co_return segment.status();
+    copied += *segment;
+  }
+  co_return copied;
+}
+
 Task<absl::StatusOr<StorageEngine::Impl::LoadedValue>>
 StorageEngine::Impl::LoadGroupedStringValue(
     WorkerStore& store, WorkerStore::PartitionStore& partition,
@@ -502,15 +703,21 @@ StorageEngine::Impl::LoadGroupedStringValue(
 
   auto plan = GroupReadPlan::TryCreate(worker_count_, groups.size());
   if (plan) {
-    for (std::size_t i = 0; i < groups.size(); ++i) {
+    std::size_t runs = 0;
+    for (std::size_t i = 0; i < groups.size(); i = StringRunEnd(*object, i)) {
       const auto* entry = object->FindGroup({groups[i].id_, 0});
       // Retained metadata can predate relocation. Read only an atomic owner
       // hint here; each child refreshes before acquiring its actual permit.
       auto owner = BlockOwner(entry->block_id());
       if (owner >= worker_count_) owner = store.worker_->id();
+      // A run is planned under its first segment.
       plan->Add(owner, i);
+      ++runs;
     }
-    if (!plan->ReserveWindow<std::size_t>(page_scratch)) plan.reset();
+    // One run needs no window. Page scratch also covers a run's child: its
+    // payload stays in the read arena.
+    if (runs <= 1 || !plan->ReserveWindow<std::size_t>(page_scratch))
+      plan.reset();
   }
 
   ReadBufferLease buffer;
@@ -526,48 +733,51 @@ StorageEngine::Impl::LoadGroupedStringValue(
   }
   if (output.size_ < size)
     co_return absl::ResourceExhaustedError("grouped output buffer too small");
-  // Destroy children before their borrowed output, key, view and admission.
-  // No child is detached, including when shutdown destroys this parent.
+  StringAssembly assembly{.store_ = store,
+                          .partition_ = partition,
+                          .db_id_ = db_id,
+                          .pinned_ = pinned,
+                          .key_ = key,
+                          .digest_ = digest,
+                          .object_ = object,
+                          .output_ = std::span(output.data_, size),
+                          .limiter_ = nullptr,
+                          .trace_ = trace};
+  // Destroy children before the assembly and everything it borrows. No child
+  // is detached, including when shutdown destroys this parent.
   std::optional<GroupReadWindow<std::size_t>> window;
-  if (plan) window.emplace(store.worker_, worker_count_, plan->width());
-  auto read = [&](std::size_t i) {
-    const auto& metadata = groups[i];
-    return LoadOrderedGroup<std::size_t>(
-        store, partition, db_id, key, digest, object, metadata.id_, pinned,
-        [metadata, destination = std::span(output.data_ + i * kStringGroupBytes,
-                                           metadata.item_count_)](
-            std::string_view payload, std::uint64_t,
-            const OrderedGroupEntry& route,
-            LoadedValue&&) -> absl::StatusOr<std::size_t> {
-          // LoadOrderedGroup already checked CRC, physical/logical identity,
-          // and the fixed String segment envelope without decoding its body.
-          // Reconcile against the retained directory before exposing bytes.
-          const auto bytes = payload.substr(kOrderedGroupHeaderBytes);
-          if (route.previous_ != metadata.previous_ ||
-              route.next_ != metadata.next_ ||
-              bytes.size() != metadata.item_count_) {
-            return absl::DataLossError(
-                "ordered page links disagree with directory");
-          }
-          if (bytes.size() > destination.size())
-            return absl::DataLossError("grouped String aggregate mismatch");
-          std::memcpy(destination.data(), bytes.data(), bytes.size());
-          return bytes.size();
-        },
-        window ? window->limiter() : nullptr, trace);
+  if (plan) {
+    window.emplace(store.worker_, worker_count_, plan->width());
+    assembly.limiter_ = window->limiter();
+  }
+  // Both only build the lazy task; `end` comes from the same immutable view as
+  // the plan. A lone segment has nothing to share a read with.
+  auto read = [&](std::size_t first, std::size_t end) {
+    return end - first == 1 ? LoadStringSegment(assembly, first)
+                            : LoadStringRun(assembly, first, end - first);
   };
   std::size_t written = 0;
   if (!window) {
-    for (std::size_t i = 0; i < groups.size(); ++i) {
-      auto copied = co_await read(i);
+    for (std::size_t i = 0; i < groups.size();) {
+      const auto end = StringRunEnd(*object, i);
+      auto copied = co_await read(i, end);
       if (!copied.ok()) co_return copied.status();
       written += *copied;
+      i = end;
     }
   } else {
     while (!plan->empty()) {
       absl::Status start_status;
       for (unsigned owner = 0; owner < plan->owner_count(); ++owner) {
-        for (std::size_t n = 0; n < GroupReadLimiter::kWidth; ++n) {
+        // Charge what a read can span at most: twice its segments' bytes,
+        // which headers, padding and alignment never exceed, up to a full run.
+        // Short runs then cannot leave fewer segments in flight than the
+        // reader limit allows single ones.
+        std::size_t wave_bytes = 0;
+        for (std::size_t n = 0;
+             n < GroupReadLimiter::kWidth &&
+             wave_bytes + kStringRunBytes <= kStringWaveBytes;
+             ++n) {
           const auto i = plan->Pop(owner);
           if (!i) break;
           // Exercise a partial start without recovering from C++ allocation
@@ -579,7 +789,10 @@ StorageEngine::Impl::LoadGroupedStringValue(
                 MemoryLimitError("OOM grouped String read batch admission");
             break;
           }
-          window->Add(read(*i), *i);
+          const auto end = StringRunEnd(*object, *i);
+          wave_bytes +=
+              std::min(kStringRunBytes, 2 * kStringGroupBytes * (end - *i));
+          window->Add(read(*i, end), *i);
         }
         if (!start_status.ok()) break;
       }

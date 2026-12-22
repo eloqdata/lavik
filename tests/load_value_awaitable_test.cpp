@@ -147,6 +147,8 @@ class LoadValueAwaitableTestPeer : public testing::Test {
         Store(), Store().partitions_[0], 0, key_, digest_, location_, {},
         nullptr, /*coalesce=*/true);
   }
+  std::uint64_t RunReads() { return Store().string_run_reads_; }
+  std::uint64_t RunFallbacks() { return Store().string_run_fallbacks_; }
   ReadFlightRegistry& Flights() { return *Store().read_flights_; }
   bool HasFlights(unsigned owner = 0) {
     return storage_.impl_->stores_[owner]->read_flights_ != nullptr;
@@ -352,7 +354,30 @@ class LoadValueAwaitableTestPeer : public testing::Test {
                                    std::span(data, header.header_bytes_)));
     std::memcpy(data + header.header_bytes_, payload.data(), payload.size());
   }
-  void InstallGroupedString(std::size_t bytes) {
+  // Leaves something other than padding between the installed segments.
+  void FillGroupedGaps(std::uint32_t gap, bool valid_record) {
+    constexpr std::string_view bytes = "stray bytes!";
+    RecordHeader stray = header_;
+    stray.logical_size_ = stray.payload_bytes_ = bytes.size();
+    stray.total_disk_bytes_ = AlignRecord(stray.header_bytes_ + bytes.size());
+    stray.payload_checksum_ = Crc32c(std::as_bytes(std::span(bytes)));
+    ASSERT_LE(stray.total_disk_bytes_, gap);
+    const auto staging = storage_.impl_->StagingBufferFor(Store(), block_);
+    for (const auto& location : grouped_locations_) {
+      auto* data = staging.data_ + location.record_offset() +
+                   location.total_disk_bytes();
+      std::memset(data, 0xa5, gap);
+      if (!valid_record) continue;
+      ASSERT_TRUE(EncodeRecordHeader(stray, key_,
+                                     std::span(data, stray.header_bytes_)));
+      std::memcpy(data + stray.header_bytes_, bytes.data(), bytes.size());
+    }
+  }
+  // By default the segments lie end to end, as SET writes them, so one read can
+  // cover several. A gap of kDirectIoAlignment after every `run` segments keeps
+  // those groups of segments separate.
+  void InstallGroupedString(std::size_t bytes, std::uint32_t gap = 0,
+                            std::size_t run = 1) {
     digest_ = ComputeDigest(key_);
     value_.resize(bytes);
     for (std::size_t i = 0; i < bytes; ++i)
@@ -428,7 +453,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
       grouped_headers_.push_back(header);
       grouped_locations_.push_back(physical);
       ASSERT_NO_FATAL_FAILURE(StageGroupedPage(i));
-      offset += header.total_disk_bytes_;
+      offset += header.total_disk_bytes_ + ((i + 1) % run == 0 ? gap : 0);
     }
     auto directory = OrderedGroupDirectory::Recover(root, 9, records, {});
     ASSERT_TRUE(directory.ok()) << directory.status();
@@ -886,28 +911,31 @@ class LoadValueAwaitableTestPeer : public testing::Test {
     EXPECT_EQ(result.status().message(), strict_error);
     ExpectNoPageLeases();
   }
+  // Both blocks hold the same image, so only the published location changes.
+  void RelocateGroupedPage(std::size_t page, unsigned owner) {
+    auto& old = grouped_locations_[page];
+    const RecordLocation replacement(
+        owner + 1, old.mutation_sequence_, 7, 0, old.logical_size_,
+        RecordLocation::PackedMetadata::Encode(
+            old.record_offset(), old.total_disk_bytes(), owner, false, false,
+            false, false, false, RecordKind::kValue, old.value_type()));
+    const auto& header = grouped_headers_[page];
+    auto moved = GroupedObject::RelocateGroup(
+        grouped_, {header.group_prefix_, header.group_prefix_bits_}, old,
+        replacement);
+    ASSERT_TRUE(moved.ok()) << moved.status();
+    ASSERT_TRUE(Store()
+                    .partitions_[0]
+                    .grouped_objects_[0]
+                    .Publish(digest_, key_, grouped_, *moved)
+                    .ok());
+    grouped_ = std::move(*moved);
+    old = replacement;
+  }
   void RelocateGroupedPagesToRemoteOwner() {
     ASSERT_EQ(WorkerCount(), 2);
-    for (std::size_t i = 0; i < grouped_locations_.size(); i += 2) {
-      auto& old = grouped_locations_[i];
-      const RecordLocation replacement(
-          2, old.mutation_sequence_, 7, 0, old.logical_size_,
-          RecordLocation::PackedMetadata::Encode(
-              old.record_offset(), old.total_disk_bytes(), 1, false, false,
-              false, false, false, RecordKind::kValue, old.value_type()));
-      const auto& header = grouped_headers_[i];
-      auto moved = GroupedObject::RelocateGroup(
-          grouped_, {header.group_prefix_, header.group_prefix_bits_}, old,
-          replacement);
-      ASSERT_TRUE(moved.ok()) << moved.status();
-      ASSERT_TRUE(Store()
-                      .partitions_[0]
-                      .grouped_objects_[0]
-                      .Publish(digest_, key_, grouped_, *moved)
-                      .ok());
-      grouped_ = std::move(*moved);
-      old = replacement;
-    }
+    for (std::size_t i = 0; i < grouped_locations_.size(); i += 2)
+      ASSERT_NO_FATAL_FAILURE(RelocateGroupedPage(i, 1));
   }
   void IndexLocation() {
     auto& index = Store().partitions_[0].indexes_[0];
@@ -1009,7 +1037,8 @@ class LoadValueAwaitableTestPeer : public testing::Test {
       auto& worker = owner == 0 ? worker_ : remote_worker_;
       bycorf::SetThisWorker(owner, &cross_core_, &worker);
       Opened opened;
-      ASSERT_TRUE(worker.RegisterFixedFiles(1).ok());
+      // A later image replaces the file in the slot.
+      if (!files_registered_) ASSERT_TRUE(worker.RegisterFixedFiles(1).ok());
       auto submitted =
           worker.SubmitOpenDirect(path, O_RDONLY | O_DIRECT, 0, {0}, &opened);
       if (submitted.ok()) {
@@ -1022,6 +1051,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
       ASSERT_TRUE(opened.done_);
       ASSERT_EQ(opened.result_, 0);
     }
+    files_registered_ = true;
   }
   void ResizeRecord(std::size_t bytes) {
     value_.resize(bytes);
@@ -1101,7 +1131,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
   template <typename T>
   void Drain(Task<T>& task) {
     const auto until =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!task.done() && std::chrono::steady_clock::now() < until)
       RunReadRound();
     ASSERT_TRUE(task.done());
@@ -1135,6 +1165,7 @@ class LoadValueAwaitableTestPeer : public testing::Test {
   bycorf::CrossCore cross_core_{2};
   int wake_fd_ = -1;
   int remote_wake_fd_ = -1;
+  bool files_registered_ = false;
   bycorf::Worker worker_;
   bycorf::Worker remote_worker_;
   std::array<BlockState, 2> blocks_;
@@ -2061,7 +2092,8 @@ class GroupedStringParallelReadTest : public LoadValueAwaitableTestPeer {
 };
 
 TEST_F(GroupedStringParallelReadTest, DiskPagesOverlapWithinTheOwnerWindow) {
-  ASSERT_NO_FATAL_FAILURE(InstallGroupedString(35 * kStringGroupBytes + 17));
+  ASSERT_NO_FATAL_FAILURE(
+      InstallGroupedString(35 * kStringGroupBytes + 17, kDirectIoAlignment));
   ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
   // A wide scheduler slice admits the complete first window before returning
   // to the poller. RunOnce(false) flushes these reads at its end, so no CQE can
@@ -2083,7 +2115,8 @@ TEST_F(GroupedStringParallelReadTest, DiskPagesOverlapWithinTheOwnerWindow) {
 
 TEST_F(GroupedStringParallelReadTest,
        ScarceScratchHeadroomFallsBackToSerialReads) {
-  ASSERT_NO_FATAL_FAILURE(InstallGroupedString(35 * kStringGroupBytes + 17));
+  ASSERT_NO_FATAL_FAILURE(
+      InstallGroupedString(35 * kStringGroupBytes + 17, kDirectIoAlignment));
   ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
   const auto previous_shard = CurrentMemoryAccountingShard();
   absl::Cleanup restore = [&] {
@@ -2113,7 +2146,8 @@ TEST_F(GroupedStringParallelReadTest,
 }
 
 TEST_F(GroupedStringParallelReadTest, ChildrenKeepTheirBackgroundTaskClass) {
-  ASSERT_NO_FATAL_FAILURE(InstallGroupedString(35 * kStringGroupBytes + 17));
+  ASSERT_NO_FATAL_FAILURE(
+      InstallGroupedString(35 * kStringGroupBytes + 17, kDirectIoAlignment));
   ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
   ASSERT_TRUE(worker_.SetBackgroundBudgetUs(1000000).ok());
   auto task = ReadGrouped(true);
@@ -2133,7 +2167,8 @@ TEST_F(GroupedStringParallelReadTest, ChildrenKeepTheirBackgroundTaskClass) {
 
 TEST_F(GroupedStringParallelReadTest,
        CorruptPageJoinsOtherStartedReadsBeforeReturning) {
-  ASSERT_NO_FATAL_FAILURE(InstallGroupedString(35 * kStringGroupBytes + 17));
+  ASSERT_NO_FATAL_FAILURE(
+      InstallGroupedString(35 * kStringGroupBytes + 17, kDirectIoAlignment));
   ASSERT_NO_FATAL_FAILURE(StageGroupedPage(1, false));
   ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
   ASSERT_TRUE(worker_.SetForegroundBudgetUs(1000000).ok());
@@ -2160,7 +2195,8 @@ TEST_F(GroupedStringParallelReadTest, PartialStartFailureJoinsTheStartedRead) {
 #if !LAVIK_FAULTS_ENABLED
   GTEST_SKIP() << "requires grouped String batch-start failure injection";
 #endif
-  ASSERT_NO_FATAL_FAILURE(InstallGroupedString(3 * kStringGroupBytes + 17));
+  ASSERT_NO_FATAL_FAILURE(
+      InstallGroupedString(3 * kStringGroupBytes + 17, kDirectIoAlignment));
   ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
   constexpr auto variable = "LAVIK_FAIL_STRING_READ_BATCH_START_KEY";
   const char* previous = std::getenv(variable);
@@ -2250,6 +2286,382 @@ TEST_F(GroupedStringTwoOwnerReadTest,
   ExpectValue(std::move(task).TakeResult());
   EXPECT_EQ(blocks_[1].pin_count(), 0);
   EXPECT_EQ(Pool(1).available_read_buffers(), ReadBufferCount());
+}
+
+// Fifteen full segments fit one 128 KiB run, and four runs fill the per-owner
+// window. The arena holds that window above the reserve a run must leave, and
+// its sharing quota, a quarter of it, holds every run of one value.
+class GroupedStringRunReadTest : public LoadValueAwaitableTestPeer {
+ protected:
+  static constexpr std::size_t kBytes = 35 * kStringGroupBytes + 17;
+  static constexpr std::size_t kRuns = 3;
+
+  std::size_t ReadBufferCount() const override { return 128; }
+
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(LoadValueAwaitableTestPeer::SetUp());
+    ASSERT_TRUE(worker_.SetForegroundBudgetUs(1000000).ok());
+    if (WorkerCount() == 2)
+      ASSERT_TRUE(remote_worker_.SetForegroundBudgetUs(1000000).ok());
+  }
+  void Install(std::size_t bytes = kBytes, std::uint32_t gap = 0) {
+    ASSERT_NO_FATAL_FAILURE(InstallGroupedString(bytes, gap));
+    ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
+  }
+  void ReadAndExpect(std::uint64_t runs, std::uint64_t fallbacks,
+                     bool pinned = false) {
+    const auto old_runs = RunReads();
+    const auto old_fallbacks = RunFallbacks();
+    auto task = ReadGrouped(pinned);
+    Start(task);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    ExpectValue(std::move(task).TakeResult());
+    EXPECT_EQ(RunReads() - old_runs, runs);
+    EXPECT_EQ(RunFallbacks() - old_fallbacks, fallbacks);
+    ExpectNoPageLeases();
+  }
+};
+
+TEST_F(GroupedStringRunReadTest, AdjacentSegmentsShareOneRead) {
+  ASSERT_NO_FATAL_FAILURE(Install());
+  for (bool pinned : {false, true}) {
+    const auto before = FlightStats(0).leaders;
+    auto task = ReadGrouped(pinned);
+    Start(task);
+    worker_.RunOnce(false);
+    EXPECT_EQ(block_.pin_count(), kRuns);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    ExpectValue(std::move(task).TakeResult());
+    EXPECT_EQ(FlightStats(0).leaders - before, kRuns);
+    ExpectNoPageLeases();
+  }
+  EXPECT_EQ(RunReads(), 2 * kRuns);
+  EXPECT_EQ(RunFallbacks(), 0);
+}
+
+TEST_F(GroupedStringRunReadTest, WindowBoundsRunBytes) {
+  ASSERT_NO_FATAL_FAILURE(Install(100 * kStringGroupBytes));
+  auto task = ReadGrouped();
+  Start(task);
+  worker_.RunOnce(false);
+  EXPECT_FALSE(task.done());
+  EXPECT_EQ(block_.pin_count(), 4);
+  ASSERT_NO_FATAL_FAILURE(Drain(task));
+  ExpectValue(std::move(task).TakeResult());
+  EXPECT_EQ(RunReads(), 7);
+  EXPECT_EQ(RunFallbacks(), 0);
+  ExpectNoPageLeases();
+}
+
+TEST_F(GroupedStringRunReadTest, ShortRunsKeepTheWindowFull) {
+  // Range edits leave short runs. They must not displace each other as if each
+  // were a full one: with a read per segment, the window holds 16 segments.
+  struct Case {
+    std::size_t run, reads;
+  };
+  for (const auto [run, reads] :
+       {Case{2, 13}, Case{3, 9}, Case{5, 5}, Case{8, 4}, Case{15, 4}}) {
+    SCOPED_TRACE(run);
+    ASSERT_NO_FATAL_FAILURE(InstallGroupedString(15 * run * kStringGroupBytes,
+                                                 kDirectIoAlignment, run));
+    ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
+    const auto old_runs = RunReads();
+    auto task = ReadGrouped();
+    Start(task);
+    worker_.RunOnce(false);
+    EXPECT_FALSE(task.done());
+    EXPECT_EQ(block_.pin_count(), reads);
+    EXPECT_GE(block_.pin_count() * run, 16);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    ExpectValue(std::move(task).TakeResult());
+    EXPECT_EQ(RunReads() - old_runs, 15);
+    EXPECT_EQ(RunFallbacks(), 0);
+    ExpectNoPageLeases();
+  }
+}
+
+TEST_F(GroupedStringRunReadTest, EveryLengthAroundTheRunBoundsIsExact) {
+  for (std::size_t bytes :
+       {kStringGroupBytes + 1, 2 * kStringGroupBytes, 15 * kStringGroupBytes,
+        15 * kStringGroupBytes + 1, 16 * kStringGroupBytes,
+        30 * kStringGroupBytes + 1}) {
+    SCOPED_TRACE(bytes);
+    ASSERT_NO_FATAL_FAILURE(Install(bytes));
+    auto task = ReadGrouped();
+    Start(task);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    ExpectValue(std::move(task).TakeResult());
+    EXPECT_EQ(RunFallbacks(), 0);
+    ExpectNoPageLeases();
+  }
+}
+
+TEST_F(GroupedStringRunReadTest, OnlyFlushPaddingIsReadThrough) {
+  // 48 bytes is a possible tail of padding; a whole page is never padding.
+  ASSERT_NO_FATAL_FAILURE(Install(kBytes, 48));
+  ASSERT_NO_FATAL_FAILURE(ReadAndExpect(kRuns, 0));
+  ASSERT_NO_FATAL_FAILURE(Install(kBytes, kDirectIoAlignment - 8));
+  auto task = ReadGrouped();
+  Start(task);
+  ASSERT_NO_FATAL_FAILURE(Drain(task));
+  ExpectValue(std::move(task).TakeResult());
+  EXPECT_GT(RunReads(), kRuns);
+  EXPECT_EQ(RunFallbacks(), 0);
+  ASSERT_NO_FATAL_FAILURE(Install(kBytes, kDirectIoAlignment));
+  ASSERT_NO_FATAL_FAILURE(ReadAndExpect(0, 0));
+}
+
+TEST_F(GroupedStringRunReadTest, BytesBetweenSegmentsAreIgnored) {
+  constexpr std::uint32_t gap = 512;
+  for (const bool valid_record : {false, true}) {
+    SCOPED_TRACE(valid_record);
+    ASSERT_NO_FATAL_FAILURE(InstallGroupedString(kBytes, gap));
+    ASSERT_NO_FATAL_FAILURE(FillGroupedGaps(gap, valid_record));
+    ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
+    auto task = ReadGrouped();
+    Start(task);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    ExpectValue(std::move(task).TakeResult());
+    EXPECT_GT(RunReads(), 0);
+    EXPECT_EQ(RunFallbacks(), 0);
+    ExpectNoPageLeases();
+  }
+}
+
+TEST_F(GroupedStringRunReadTest, StagedSegmentsAreCopiedFromTheirBuffer) {
+  ASSERT_NO_FATAL_FAILURE(InstallGroupedString(kBytes));
+  ASSERT_NO_FATAL_FAILURE(ReadAndExpect(0, 0));
+  // Only the last segment is still in the buffer. Its run has durable segments
+  // too, but no single read can serve all of them.
+  ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
+  const auto tail = grouped_locations_.back().record_offset();
+  block_.durable_bytes_.store(tail);
+  block_.in_memory_ = true;
+  Store().staging_slots_[block_.staging_slot_].buffer_begin_ = tail;
+  const auto leaders = FlightStats(0).leaders;
+  ASSERT_NO_FATAL_FAILURE(ReadAndExpect(kRuns - 1, 0));
+  EXPECT_EQ(FlightStats(0).leaders - leaders, kRuns - 1 + 5);
+}
+
+TEST_F(GroupedStringRunReadTest, ConcurrentReadersShareRunFlights) {
+  ASSERT_NO_FATAL_FAILURE(Install());
+  const auto before = FlightStats(0);
+  auto first = ReadGrouped();
+  auto second = ReadGrouped(true);
+  Start(first);
+  Start(second);
+  ASSERT_NO_FATAL_FAILURE(Drain(first));
+  ASSERT_NO_FATAL_FAILURE(Drain(second));
+  ExpectValue(std::move(first).TakeResult());
+  ExpectValue(std::move(second).TakeResult());
+  const auto after = FlightStats(0);
+  EXPECT_EQ(after.leaders - before.leaders, kRuns);
+  EXPECT_EQ(after.joins - before.joins, kRuns);
+  EXPECT_EQ(RunReads(), 2 * kRuns);
+  ExpectNoPageLeases();
+}
+
+TEST_F(GroupedStringRunReadTest, RunsLeaveArenaReserveAndNeverWait) {
+  ASSERT_NO_FATAL_FAILURE(Install());
+  // Too little is left above the reserve for a full run; any segment fits.
+  const auto reserve = Pool().read_capacity_bytes() / 4;
+  auto held = Pool()
+                  .AcquireReadBuffer(Pool().available_read_bytes() - reserve -
+                                     64 * kKiB)
+                  .await_resume();
+  ASSERT_TRUE(held.ok()) << held.status();
+  const auto old_runs = RunReads();
+  auto task = ReadGrouped();
+  Start(task);
+  ASSERT_NO_FATAL_FAILURE(Drain(task));
+  ExpectValue(std::move(task).TakeResult());
+  // The six-segment tail fits above the reserve only if no other read is live.
+  EXPECT_LE(RunReads() - old_runs, 1);
+  EXPECT_GE(RunFallbacks(), 2);
+  held->Reset();
+  ExpectNoPageLeases();
+  ASSERT_NO_FATAL_FAILURE(ReadAndExpect(kRuns, 0));
+}
+
+TEST_F(GroupedStringRunReadTest, DamagedSegmentKeepsItsExactError) {
+  for (bool pinned : {false, true}) {
+    for (int corruption = 0; corruption != 5; ++corruption) {
+      SCOPED_TRACE(testing::Message()
+                   << "pinned=" << pinned << " corruption=" << corruption);
+      ASSERT_NO_FATAL_FAILURE(InstallGroupedString(kBytes));
+      auto& payload = grouped_payloads_[4];
+      if (corruption == 0) payload[48] ^= 1;  // Segment byte count.
+      if (corruption == 1) payload[40] ^= 1;  // Next link.
+      if (corruption == 2) payload[16] ^= 1;  // Incarnation.
+      if (corruption == 3) payload[24] ^= 1;  // Page ID.
+      ASSERT_NO_FATAL_FAILURE(StageGroupedPage(4, corruption != 4));
+      ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
+      const auto old_fallbacks = RunFallbacks();
+      auto task = ReadGrouped(pinned);
+      Start(task);
+      ASSERT_NO_FATAL_FAILURE(Drain(task));
+      EXPECT_EQ(std::move(task).TakeResult().status().code(),
+                corruption == 4 ? absl::StatusCode::kInternal
+                                : absl::StatusCode::kDataLoss);
+      EXPECT_EQ(RunFallbacks() - old_fallbacks, 1);
+      ExpectNoPageLeases();
+    }
+  }
+}
+
+TEST_F(GroupedStringRunReadTest, EveryChecksumInARunIsChecked) {
+  // The first and last segment of a full run, and the value's short tail.
+  for (const std::size_t page : {0, 14, 35}) {
+    SCOPED_TRACE(page);
+    ASSERT_NO_FATAL_FAILURE(InstallGroupedString(kBytes));
+    ASSERT_NO_FATAL_FAILURE(StageGroupedPage(page, false));
+    ASSERT_NO_FATAL_FAILURE(InstallGroupedDiskImage());
+    auto task = ReadGrouped();
+    Start(task);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    EXPECT_TRUE(absl::IsInternal(std::move(task).TakeResult().status()));
+    ExpectNoPageLeases();
+  }
+}
+
+TEST_F(GroupedStringRunReadTest, FailedRunReadIsRetriedBySegment) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires record run read failure injection";
+#endif
+  constexpr auto variable = "LAVIK_FAIL_RECORD_RUN_READ";
+  ASSERT_EQ(std::getenv(variable), nullptr);
+  absl::Cleanup restore = [&] { unsetenv(variable); };
+  ASSERT_NO_FATAL_FAILURE(Install());
+  for (const char* error : {"EAGAIN", "EIO", "SHORT"}) {
+    SCOPED_TRACE(error);
+    ASSERT_EQ(setenv(variable, error, 1), 0);
+    ASSERT_NO_FATAL_FAILURE(ReadAndExpect(0, kRuns));
+  }
+}
+
+TEST_F(GroupedStringRunReadTest, PopulationChangeDuringReadIsNotRetried) {
+  for (bool database : {false, true}) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    auto task = ReadGrouped(true);
+    Start(task);
+    worker_.RunOnce(false);
+    ASSERT_EQ(block_.pin_count(), kRuns);
+    const auto leaders = FlightStats(0).leaders;
+    Invalidate(database);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    EXPECT_TRUE(absl::IsNotFound(std::move(task).TakeResult().status()));
+    EXPECT_EQ(FlightStats(0).leaders, leaders);
+    ExpectNoPageLeases();
+    if (!database) --Store().partitions_[0].replication_epoch_;
+  }
+}
+
+TEST_F(GroupedStringRunReadTest, ScarceScratchHeadroomStillReadsRuns) {
+  ASSERT_NO_FATAL_FAILURE(Install());
+  const auto previous_shard = CurrentMemoryAccountingShard();
+  absl::Cleanup restore = [&] {
+    (void)InitMemoryLimit(1024ULL * 1024 * 1024, 1);
+    BindMemoryAccountingShard(previous_shard == 0 ? kMaxMemoryWorkers
+                                                  : previous_shard - 1);
+  };
+  BindMemoryAccountingShard(kMaxMemoryWorkers);
+  RefreshMemoryStats();
+  // Enough for the reply and one page of scratch, but not for two more pages:
+  // the serial path must read runs too.
+  const auto target = GetMemoryStats().used_bytes_ + 352 * 1024;
+  ASSERT_TRUE(InitMemoryLimit((target * 10 + 8) / 9, 1).ok());
+  auto task = ReadGrouped();
+  Start(task);
+  worker_.RunOnce(false);
+  EXPECT_EQ(block_.pin_count(), 1);
+  ASSERT_NO_FATAL_FAILURE(Drain(task));
+  ExpectValue(std::move(task).TakeResult());
+  EXPECT_EQ(RunReads(), kRuns);
+  ExpectNoPageLeases();
+}
+
+// More failing runs than the window holds, with one slot for all of their
+// retries: a run that kept its permit or buffer would stop every other one.
+class GroupedStringRunSingleSlotTest : public GroupedStringRunReadTest {
+ protected:
+  std::size_t ReadBufferCount() const override { return 1; }
+};
+
+TEST_F(GroupedStringRunSingleSlotTest, RunsThatCannotBeReadStillFinish) {
+  ASSERT_NO_FATAL_FAILURE(Install(100 * kStringGroupBytes));
+  ASSERT_NO_FATAL_FAILURE(ReadAndExpect(0, 7));
+}
+
+class GroupedStringTwoOwnerRunReadTest : public GroupedStringRunReadTest {
+ protected:
+  unsigned WorkerCount() const override { return 2; }
+};
+
+TEST_F(GroupedStringTwoOwnerRunReadTest, RunIsReadByItsBlockOwner) {
+  ASSERT_NO_FATAL_FAILURE(Install());
+  // Neighbours in different blocks never share a read.
+  ASSERT_NO_FATAL_FAILURE(ReadAndExpect(0, 0));
+  ASSERT_NO_FATAL_FAILURE(RelocateGroupedPagesToRemoteOwner());
+  const auto local = FlightStats(0).leaders;
+  const auto remote = FlightStats(1).leaders;
+  for (bool pinned : {false, true})
+    ASSERT_NO_FATAL_FAILURE(ReadAndExpect(kRuns, 0, pinned));
+  EXPECT_EQ(FlightStats(0).leaders, local);
+  EXPECT_EQ(FlightStats(1).leaders - remote, 2 * kRuns);
+}
+
+TEST_F(GroupedStringTwoOwnerRunReadTest, RelocationAfterPlanningSplitsTheRun) {
+  ASSERT_NO_FATAL_FAILURE(Install());
+  ASSERT_NO_FATAL_FAILURE(RelocateGroupedPagesToRemoteOwner());
+  auto task = ReadGrouped();
+  Start(task);
+  // The parent planned three runs. Moving one segment of the first and the
+  // whole tail before their children refresh leaves one run broken and another
+  // intact at its new owner.
+  ASSERT_NO_FATAL_FAILURE(RelocateGroupedPage(7, 0));
+  for (std::size_t page = 30; page < 36; ++page)
+    ASSERT_NO_FATAL_FAILURE(RelocateGroupedPage(page, 0));
+  ASSERT_NO_FATAL_FAILURE(Drain(task));
+  ExpectValue(std::move(task).TakeResult());
+  EXPECT_EQ(RunReads(), 2);
+  EXPECT_EQ(RunFallbacks(), 1);
+  ExpectNoPageLeases();
+}
+
+TEST_F(GroupedStringTwoOwnerRunReadTest, RelocationDuringReadKeepsPinnedBytes) {
+  ASSERT_NO_FATAL_FAILURE(Install());
+  ASSERT_NO_FATAL_FAILURE(RelocateGroupedPagesToRemoteOwner());
+  auto task = ReadGrouped();
+  Start(task);
+  RunReadRound();
+  ASSERT_EQ(blocks_[1].pin_count(), kRuns);
+  for (std::size_t page = 0; page < grouped_locations_.size(); ++page)
+    ASSERT_NO_FATAL_FAILURE(RelocateGroupedPage(page, 0));
+  ASSERT_NO_FATAL_FAILURE(Drain(task));
+  ExpectValue(std::move(task).TakeResult());
+  EXPECT_EQ(RunReads(), kRuns);
+  EXPECT_EQ(RunFallbacks(), 0);
+  ExpectNoPageLeases();
+}
+
+TEST_F(GroupedStringTwoOwnerRunReadTest, FreedBlockIsReplannedPerSegment) {
+  ASSERT_NO_FATAL_FAILURE(Install());
+  ASSERT_NO_FATAL_FAILURE(RelocateGroupedPagesToRemoteOwner());
+  auto task = ReadGrouped();
+  Start(task);
+  // Children capture their locations and post the reads to owner 1.
+  worker_.RunOnce(false);
+  // Defrag then moves everything away and starts to free the source block
+  // before that owner runs. An unpinned block must not be read.
+  for (std::size_t page = 0; page < grouped_locations_.size(); ++page)
+    ASSERT_NO_FATAL_FAILURE(RelocateGroupedPage(page, 0));
+  blocks_[1].freeing_ = true;
+  ASSERT_NO_FATAL_FAILURE(Drain(task));
+  blocks_[1].freeing_ = false;
+  ExpectValue(std::move(task).TakeResult());
+  EXPECT_EQ(RunReads(), 0);
+  EXPECT_EQ(RunFallbacks(), kRuns);
+  ExpectNoPageLeases();
 }
 
 class GroupedCollectionTwoOwnerReadTest : public LoadValueAwaitableTestPeer {

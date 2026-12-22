@@ -5393,6 +5393,8 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
         "\r\nstorage_read_flights_pending:", diagnostics.read_flights_pending_,
         "\r\nstorage_read_flight_waiters_pending:",
         diagnostics.read_flight_waiters_pending_,
+        "\r\nstorage_string_run_reads:", diagnostics.string_run_reads_,
+        "\r\nstorage_string_run_fallbacks:", diagnostics.string_run_fallbacks_,
         "\r\nstorage_shared_read_bytes:", diagnostics.shared_read_bytes_,
         "\r\nstorage_shared_read_peak_bytes:",
         diagnostics.shared_read_peak_bytes_, "\r\n");

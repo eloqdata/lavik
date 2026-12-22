@@ -1882,6 +1882,10 @@ class StorageEngine::Impl {
     std::uint64_t read_flight_eligible_attempts_ = 0;
     bool read_flights_attempted_ = false;
     bool read_flight_metadata_failed_ = false;
+    // Adjacent String segments served by one read, and attempts that were read
+    // one segment at a time instead. Both belong to the key owner.
+    std::uint64_t string_run_reads_ = 0;
+    std::uint64_t string_run_fallbacks_ = 0;
     // Startup prefetch may outlive its decoder on checkpoint fallback. A
     // delegated SPDK completion can run on another worker; drain this count
     // before reusing the borrowed maintenance buffers in the next phase.
@@ -3842,6 +3846,22 @@ class StorageEngine::Impl {
       std::string_view key, std::uint64_t db_epoch,
       std::uint64_t replication_epoch, RecordHeader* record);
 
+  // Bytes read for several records of one block.
+  struct LoadedRecordRun {
+    // Invalid if the records are still in a write buffer.
+    ReadResultBuffer buffer_;
+    // Position of the first record in buffer_.io_data().
+    std::size_t headroom_ = 0;
+  };
+  // Reads everything from `first` through `last` with one I/O on their block
+  // owner. Neither record is decoded: the caller must check each record it
+  // uses. This is an optimization over single-record reads, so it fails
+  // rather than wait for read-buffer space.
+  Task<absl::StatusOr<LoadedRecordRun>> ReadRecordRunLocal(
+      WorkerStore& store, std::uint8_t db_id, std::string_view key,
+      RecordLocation first, RecordLocation last, std::uint64_t db_epoch,
+      std::uint64_t replication_epoch, ReadLatencyTrace* trace);
+
   // Validates the pinned remote record in the connection task after I/O.
   // Remote admission/fallback is separate from owner-local relocation retries.
   absl::StatusOr<CompactReadValue> DecodeRemoteValue(
@@ -4771,9 +4791,40 @@ class StorageEngine::Impl {
                           const Digest& digest, GroupedObject::Handle object,
                           bool pinned = false,
                           OnlineLatencyTrace* diagnostics = nullptr);
+  // First ordinal after the longest run starting at `first` whose segments one
+  // bounded read can cover: same block, ascending, and no farther apart than
+  // flush padding. A whole write appends its segments in that order, but range
+  // edits and relocation can separate them, so each read derives its runs from
+  // the view it holds.
+  std::size_t StringRunEnd(const GroupedObject& object,
+                           std::size_t first) const;
+  // State that every child of one LoadGroupedStringValue call borrows. The
+  // parent owns all of it, and joins or destroys each child before releasing
+  // any part.
+  struct StringAssembly {
+    WorkerStore& store_;
+    WorkerStore::PartitionStore& partition_;
+    std::uint8_t db_id_;
+    bool pinned_;
+    std::string_view key_;
+    const Digest& digest_;
+    const GroupedObject::Handle& object_;
+    // The whole value. Segments own disjoint slices at fixed positions.
+    std::span<std::byte> output_;
+    GroupReadLimiter* limiter_;
+    ReadLatencyTrace* trace_;
+  };
+  // Copies one checked segment into its output slice; returns its size.
+  Task<absl::StatusOr<std::size_t>> LoadStringSegment(
+      const StringAssembly& assembly, std::size_t ordinal);
+  // Copies `count` > 1 segments, which formed a run in the parent's view, with
+  // one read. Whenever that read cannot be used, loads them one at a time, so
+  // callers see the same results and errors as from LoadStringSegment.
+  Task<absl::StatusOr<std::size_t>> LoadStringRun(
+      const StringAssembly& assembly, std::size_t first, std::size_t count);
   // Assemble checked String segments into the returned lease without
   // retaining decoded pages or a second whole-value image. Admitted readers
-  // overlap up to 16 groups per physical owner and join before releasing
+  // overlap up to 16 reads per physical owner and join before releasing
   // output. A private, precharged destination lets PIN materialize directly
   // into the resident allocation, avoiding another full-size output.
   Task<absl::StatusOr<LoadedValue>> LoadGroupedStringValue(

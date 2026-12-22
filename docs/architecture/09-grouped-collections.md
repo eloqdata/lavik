@@ -73,7 +73,11 @@ Whole String writes borrow immutable input segments until every changed page
 has been encoded into staging. Published directories and queued commit receipts
 retain no borrowed input. Whole String reads validate each segment against the
 retained graph and assemble it directly into the returned read lease through
-the shared group-read windows described below. The output lease uses ordinary
+the shared group-read windows described below. A whole write appends segments
+in order, so one device read covers up to 128 KiB of segments that still lie
+next to each other in a block, and each record in it is checked separately.
+Segments that range edits or defrag moved apart are read on their own.
+The output lease uses ordinary
 heap memory, including on SPDK, so its lifetime neither consumes DMA memory nor
 exhausts the fixed slots needed for page reads.
 Admission covers the output and active page/task scratch.
@@ -560,8 +564,12 @@ Whole String reads, full Hash/Set read-only commands, multi-page List and
 Sorted Set rank/score ranges, and continuous Stream reply ranges share bounded
 read windows for each physical owner of group records. The key owner retains
 the routing view, child tasks and output admission; only physical
-reads hop to another worker. Each request limits groups against their refreshed
-record owner, including after GC rerouting. Children consume each page into
+reads hop to another worker. Each request limits its reads against their
+refreshed record owner, including after GC rerouting. A read covers one group,
+or a run of adjacent String segments, which the window also limits by bytes.
+A run is derived from the current view and never waits for buffer space; if it
+cannot be read as planned, its child reads the segments one at a time.
+Children consume each page into
 admitted output, then release its read lease before making that owner's
 capacity available. `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` project encoded
 entries into an admitted immutable snapshot of packed bytes and offsets,

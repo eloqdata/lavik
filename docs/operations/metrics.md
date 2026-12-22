@@ -85,6 +85,19 @@ owner-local counters; collection introduces no cross-worker hot counter.
 Selected latency traces expose `read_flight_wait` for followers instead of
 attributing the producer's physical `read_io` interval to every request.
 
+## String run reads
+
+A whole read of a String above 8 KiB covers adjacent 8 KiB segments with one
+device read of at most 128 KiB. `lavik_storage_string_run_reads_total` counts
+runs served that way, including runs that joined another request's read.
+`lavik_storage_string_run_fallbacks_total` counts planned runs that were read
+one segment at a time instead: a segment moved after planning, the read arena
+was low, the read failed, or a record in it did not pass its checks. Runs that
+are still in a write buffer count as neither. A steadily growing fallback count
+without defrag activity points at too little registered buffer memory for the
+large-value read load. INFO stats has both as `storage_string_run_reads` and
+`storage_string_run_fallbacks`.
+
 ## Alerting and readiness
 
 The [alert runbook](alerts.md) documents the maintained rule set and its limits.

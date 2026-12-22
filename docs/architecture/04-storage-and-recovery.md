@@ -982,8 +982,9 @@ mutation/maintenance readers bypass the Flight registry. This admission choice
 is preserved across buffer waits, owner routing and relocation retry; stored
 physical versions are immutable regardless of admission. Group/page snapshot
 loads may also serve mutation preparation; those consumers edit owned decoded
-or re-encoded outputs, never shared bytes. Exact physical record identity and
-population fences determine sharing; workers never share a registry. Remote
+or re-encoded outputs, never shared bytes. The exact physical record, or run of
+adjacent String segments, and population fences determine sharing; workers
+never share a registry. Remote
 compact reads do not add a key-owner hop. The producer owns its pin, DMA
 buffer and stable completion object independently of request frames.
 Cancellation detaches a waiter without cancelling that producer. Completion

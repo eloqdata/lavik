@@ -729,6 +729,8 @@ TEST_F(TxCleanerPipelineTestPeer,
     peak_bytes[owner] = store.buffers_.shared_read_peak_bytes();
     ASSERT_GT(peak_bytes[owner], shared_bytes[owner]);
     store.read_flight_eligible_attempts_ = 100 * (owner + 1);
+    store.string_run_reads_ = 10 * (owner + 1);
+    store.string_run_fallbacks_ = 1000 * (owner + 1);
     // Seed distinct historical counts without submitting physical IO.
     // Overlapping collectors on different workers must each receive exactly one
     // copy.
@@ -758,6 +760,8 @@ TEST_F(TxCleanerPipelineTestPeer,
     EXPECT_EQ(snapshot->read_flight_waiters_pending_, 5);
     EXPECT_EQ(snapshot->read_flight_eligible_attempts_, 300);
     EXPECT_EQ(snapshot->read_flight_metadata_bypass_, 0);
+    EXPECT_EQ(snapshot->string_run_reads_, 30);
+    EXPECT_EQ(snapshot->string_run_fallbacks_, 3000);
     EXPECT_EQ(snapshot->shared_read_bytes_, shared_bytes[0] + shared_bytes[1]);
     EXPECT_EQ(snapshot->shared_read_peak_bytes_, peak_bytes[0] + peak_bytes[1]);
   }
