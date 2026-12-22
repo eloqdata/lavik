@@ -218,7 +218,24 @@ add_library(lavik::http_client ALIAS lavik_http_client)
 target_include_directories(lavik_http_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(lavik_http_client PUBLIC bycorf::core absl::statusor absl::strings)
 
-find_package(LibXml2 REQUIRED)
+# S3 and Azure parse UTF-8 listing responses from memory on multiple workers.
+# Keep the tree parser and thread support. Scope upstream options here so
+# embedding Lavik does not change BUILD_SHARED_LIBS for sibling projects.
+function(lavik_add_libxml2)
+  if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libxml2/CMakeLists.txt")
+    message(FATAL_ERROR "Run git submodule update --init third_party/libxml2")
+  endif()
+  set(BUILD_SHARED_LIBS OFF)
+  set(LIBXML2_WITH_THREADS ON)
+  foreach(feature IN ITEMS CATALOG DEBUG DOCS HTML HTTP ICONV ICU ISO8859X LEGACY
+      MODULES OUTPUT PATTERN PROGRAMS PUSH PYTHON READLINE REGEXPS SAX1 TESTS
+      VALID XINCLUDE XPATH ZLIB)
+    set(LIBXML2_WITH_${feature} OFF)
+  endforeach()
+  add_subdirectory(third_party/libxml2 EXCLUDE_FROM_ALL)
+endfunction()
+lavik_add_libxml2()
+
 add_library(lavik_object_store_protocol STATIC src/object_store/protocol_common.cpp)
 target_link_libraries(lavik_object_store_protocol PRIVATE absl::statusor absl::strings LibXml2::LibXml2)
 

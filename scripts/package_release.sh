@@ -117,6 +117,10 @@ if [[ "$KERNEL_BYPASS" == ON ]]; then
   # Lavik's CMake flags. Its supported override also reaches recursive makes.
   export TARGET_ARCHITECTURE=${PACKAGE_MARCH:-$BYPASS_MARCH}
   SPDK_SOURCE=$REPO_ROOT/bycorf/third_party/spdk
+  # Optional host packages can add transitive dependencies. In particular,
+  # DPDK's libarchive firmware reader brings the system libxml2 back in.
+  # Bycorf passes the pinned DPDK and SPDK pkg-config paths explicitly.
+  export PKG_CONFIG_LIBDIR= PKG_CONFIG_PATH=
   # SPDK builds in its source tree and does not track changes to CPU flags.
   # Discard earlier objects so a local native build cannot enter this package.
   if [[ -f "$SPDK_SOURCE/mk/config.mk" ]]; then
@@ -140,6 +144,13 @@ for app in "${APPS[@]}"; do
   BINARY=$BUILD_DIR/$app
   if [[ ! -x "$BINARY" ]]; then
     echo "Release build did not produce $BINARY" >&2
+    exit 1
+  fi
+  # Check the full dependency tree, including cached bypass builds that may
+  # have detected libarchive before the release configuration was applied.
+  dependencies=$(ldd "$BINARY")
+  if grep -Fq 'libxml2.so' <<<"$dependencies"; then
+    echo "Packaging refused: $app requires shared libxml2. Rebuild in a clean tree." >&2
     exit 1
   fi
   DYNAMIC_SECTION=$(readelf -d "$BINARY")
