@@ -1027,10 +1027,8 @@ Task<CommandReply> ExecuteBlockingListCommand(const CommandRequest& request,
   };
 
   std::vector<BlockingWaitSpec> specs;
+  // RegisterBlockingWait drops repeated keys.
   auto register_key = [&](std::string_view key) {
-    for (const BlockingWaitSpec& spec : specs) {
-      if (spec.key_ == key) return;
-    }
     specs.push_back(BlockingWaitSpec{
         .key_ = std::string(key),
         .lane_ = {},
