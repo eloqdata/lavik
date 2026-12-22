@@ -3833,6 +3833,15 @@ class StorageEngine::Impl {
 
   absl::StatusOr<DiskValue> EncodeDiskValue(LoadedValue loaded);
 
+  // Decodes the inline record at `data` and requires it to be exactly the one
+  // `location` names, in the caller's captured population. `data` must cover
+  // location.total_disk_bytes(). Aborted means other bytes now live there, so
+  // the caller may refresh its location; the payload checksum is not checked.
+  static absl::Status CheckInlineRecord(
+      const std::byte* data, const RecordLocation& location, std::uint8_t db_id,
+      std::string_view key, std::uint64_t db_epoch,
+      std::uint64_t replication_epoch, RecordHeader* record);
+
   // Validates the pinned remote record in the connection task after I/O.
   // Remote admission/fallback is separate from owner-local relocation retries.
   absl::StatusOr<CompactReadValue> DecodeRemoteValue(
@@ -4676,6 +4685,20 @@ class StorageEngine::Impl {
       const HashGroupSnapshot& snapshot, HashGroupEncoder encoder,
       std::uint64_t sequence, TxShardWrites& tx,
       ValueType value_type = ValueType::kHash, std::uint64_t batch_txid = 0);
+
+  // Resolves the retained view that `entry`, the key's current index entry,
+  // publishes. NotFound unless it is still the logical version of `object`;
+  // the result can differ from `object` only in physical record locations.
+  absl::StatusOr<GroupedObject::Handle> RefreshOrderedView(
+      WorkerStore::PartitionStore& partition, std::uint8_t db_id,
+      std::string_view key, const Digest& digest, const GroupedObject& object,
+      const RecordIndex::Entry* entry) const;
+  // Requires `payload`, already matched to `location` by its record header, to
+  // be the live page `page_id` of this view. Returns the page's directory
+  // entry, borrowed from `object`.
+  static absl::StatusOr<const OrderedGroupEntry*> CheckOrderedPage(
+      const GroupedObject& object, std::uint64_t page_id,
+      const RecordLocation& location, std::string_view payload);
 
   // The synchronous decoder consumes the checked payload while its read lease
   // is live and may move that lease into its result to retain borrowed views.

@@ -20,6 +20,93 @@
 #include "read_window.h"
 
 namespace lavik::storage {
+namespace {
+
+// Concurrent pages never write into a shared command trace. This temporary
+// sidecar exists only for timed reads and is bounded by the existing read
+// window. Its physical reads may hop workers; merge only after returning to
+// this key owner, without changing the parent's routing or clock anchor.
+class PageReadTrace {
+ public:
+  PageReadTrace(ReadLatencyTrace* parent, OnlineLatencyTrace* diagnostics)
+      : parent_(parent),
+        observer_(diagnostics ? diagnostics
+                              : (parent ? parent->diagnostics_ : nullptr)),
+        detail_(parent || observer_ ? std::make_unique<ReadLatencyTrace>()
+                                    : nullptr) {
+    if (detail_) [[unlikely]]
+      detail_->diagnostics_ = observer_;
+  }
+  PageReadTrace(const PageReadTrace&) = delete;
+  PageReadTrace& operator=(const PageReadTrace&) = delete;
+  ~PageReadTrace() {
+    // Online intervals already reached the root; merge standalone observers
+    // only.
+    if (!parent_ || observer_) [[likely]]
+      return;
+    parent_->buffer_timing_.Merge(detail_->buffer_timing_);
+    parent_->io_timing_.Merge(detail_->io_timing_);
+    parent_->flight_wait_timing_.Merge(detail_->flight_wait_timing_);
+    parent_->disk_read_ |= detail_->disk_read_ ||
+                           detail_->io_timing_.count != 0 ||
+                           detail_->flight_wait_timing_.count != 0;
+    parent_->io_submit_ns_ = parent_->io_timing_.first_ns;
+    parent_->io_complete_ns_ = parent_->io_timing_.last_ns;
+  }
+
+  OnlineLatencyTrace* observer() const noexcept { return observer_; }
+  ReadLatencyTrace* get() const noexcept { return detail_.get(); }
+
+ private:
+  ReadLatencyTrace* parent_;
+  OnlineLatencyTrace* observer_;
+  std::unique_ptr<ReadLatencyTrace> detail_;
+};
+
+}  // namespace
+
+absl::StatusOr<GroupedObject::Handle> StorageEngine::Impl::RefreshOrderedView(
+    WorkerStore::PartitionStore& partition, std::uint8_t db_id,
+    std::string_view key, const Digest& digest, const GroupedObject& object,
+    const RecordIndex::Entry* entry) const {
+  const auto& original = object.version();
+  if (entry == nullptr || !entry->value_.grouped() ||
+      entry->value_.mutation_sequence_ != original.root_.mutation_sequence_) {
+    return absl::NotFoundError("ordered root changed during read");
+  }
+  auto current = partition.grouped_objects_[db_id].Lookup(
+      digest, key,
+      GroupedObjectVersion{.root_ = MaterializeIndexLocation(*entry),
+                           .db_epoch_ = original.db_epoch_,
+                           .replication_epoch_ = original.replication_epoch_,
+                           .index_generation_ = original.index_generation_});
+  if (!current.ok()) return current.status();
+  if (*current == nullptr || !(*current)->is_ordered() ||
+      (*current)->ordered_directory().root() !=
+          object.ordered_directory().root()) {
+    return absl::NotFoundError("ordered logical version changed");
+  }
+  return current;
+}
+
+absl::StatusOr<const OrderedGroupEntry*> StorageEngine::Impl::CheckOrderedPage(
+    const GroupedObject& object, std::uint64_t page_id,
+    const RecordLocation& location, std::string_view payload) {
+  const auto envelope = DecodeOrderedGroupMetadata(payload, payload.size());
+  if (!envelope.ok()) return envelope.status();
+  // The external page admission uses the captured count; validate it
+  // before decoding can reserve storage from untrusted payload metadata.
+  const auto& root = object.ordered_directory().root();
+  const auto* route = object.ordered_directory().Find(page_id);
+  if (envelope->kind_ != root.kind_ ||
+      envelope->incarnation_ != root.incarnation_ || envelope->id_ != page_id ||
+      envelope->retired_ || envelope->item_count_ != location.logical_size_ ||
+      route == nullptr || envelope->previous_ != route->previous_ ||
+      envelope->next_ != route->next_) {
+    return absl::DataLossError("ordered page physical identity mismatch");
+  }
+  return route;
+}
 
 template <typename Result, typename Decode>
 Task<absl::StatusOr<Result>> StorageEngine::Impl::LoadOrderedGroup(
@@ -31,31 +118,8 @@ Task<absl::StatusOr<Result>> StorageEngine::Impl::LoadOrderedGroup(
   if (object == nullptr || !object->is_ordered()) {
     co_return absl::DataLossError("missing ordered collection view");
   }
-  // Concurrent pages never write into a shared command trace. This temporary
-  // sidecar exists only for timed reads and is bounded by the existing read
-  // window. Its physical reads may hop workers; merge only after returning to
-  // this key owner, without changing the parent's routing or clock anchor.
-  auto* observer =
-      diagnostics ? diagnostics : (trace ? trace->diagnostics_ : nullptr);
-  auto detail =
-      trace || observer ? std::make_unique<ReadLatencyTrace>() : nullptr;
-  if (detail) [[unlikely]]
-    detail->diagnostics_ = observer;
-  absl::Cleanup merge_trace = [&] {
-    // Online intervals already reached the root; merge standalone observers
-    // only.
-    if (!trace || observer) [[likely]]
-      return;
-    trace->buffer_timing_.Merge(detail->buffer_timing_);
-    trace->io_timing_.Merge(detail->io_timing_);
-    trace->flight_wait_timing_.Merge(detail->flight_wait_timing_);
-    trace->disk_read_ |= detail->disk_read_ || detail->io_timing_.count != 0 ||
-                         detail->flight_wait_timing_.count != 0;
-    trace->io_submit_ns_ = trace->io_timing_.first_ns;
-    trace->io_complete_ns_ = trace->io_timing_.last_ns;
-  };
+  const PageReadTrace detail(trace, diagnostics);
   const auto original = object->version();
-  const auto root = object->ordered_directory().root();
   const GroupedRecordId id{page_id, 0};
   for (;;) {
     const auto readable = object->ReadStatus();
@@ -75,24 +139,10 @@ Task<absl::StatusOr<Result>> StorageEngine::Impl::LoadOrderedGroup(
       auto resolved = co_await FindVerifiedEntry(
           store, partition.indexes_[db_id], digest, key, original.root_);
       if (!resolved.ok()) co_return resolved.status();
-      if (*resolved == nullptr || !(*resolved)->value_.grouped() ||
-          (*resolved)->value_.mutation_sequence_ !=
-              original.root_.mutation_sequence_) {
-        co_return absl::NotFoundError("ordered root changed during read");
-      }
-      auto current = partition.grouped_objects_[db_id].Lookup(
-          digest, key,
-          GroupedObjectVersion{
-              .root_ = MaterializeIndexLocation(**resolved),
-              .db_epoch_ = original.db_epoch_,
-              .replication_epoch_ = original.replication_epoch_,
-              .index_generation_ = original.index_generation_});
-      if (!current.ok()) co_return current.status();
-      if (*current == nullptr || !(*current)->is_ordered() ||
-          (*current)->ordered_directory().root() != root) {
-        co_return absl::NotFoundError("ordered logical version changed");
-      }
-      object = std::move(*current);
+      auto refreshed =
+          RefreshOrderedView(partition, db_id, key, digest, *object, *resolved);
+      if (!refreshed.ok()) co_return refreshed.status();
+      object = std::move(*refreshed);
     }
     if (!group_locked) entry = object->FindGroup(id);
     if (entry == nullptr) co_return absl::DataLossError("missing ordered page");
@@ -148,25 +198,13 @@ Task<absl::StatusOr<Result>> StorageEngine::Impl::LoadOrderedGroup(
     const auto after_io = object->ReadStatus();
     if (!after_io.ok()) co_return after_io;
     if (loaded.ok()) {
-      TraceSpanScope decode_scope(observer, TraceStage::kDecode);
+      TraceSpanScope decode_scope(detail.observer(), TraceStage::kDecode);
       const auto bytes = loaded->value();
       const std::string_view payload(
           reinterpret_cast<const char*>(bytes.data()), bytes.size());
-      const auto envelope = DecodeOrderedGroupMetadata(payload, payload.size());
-      if (!envelope.ok()) co_return envelope.status();
-      // The external page admission uses the captured count; validate it
-      // before decoding can reserve storage from untrusted payload metadata.
-      const auto* route = object->ordered_directory().Find(page_id);
-      if (envelope->kind_ != root.kind_ ||
-          envelope->incarnation_ != root.incarnation_ ||
-          envelope->id_ != page_id || envelope->retired_ ||
-          envelope->item_count_ != location.logical_size_ || route == nullptr ||
-          envelope->previous_ != route->previous_ ||
-          envelope->next_ != route->next_) {
-        co_return absl::DataLossError(
-            "ordered page physical identity mismatch");
-      }
-      co_return decode(payload, location.mutation_sequence_, *route,
+      const auto route = CheckOrderedPage(*object, page_id, location, payload);
+      if (!route.ok()) co_return route.status();
+      co_return decode(payload, location.mutation_sequence_, **route,
                        std::move(*loaded));
     }
     if (pinned || !absl::IsAborted(loaded.status())) co_return loaded.status();

@@ -2641,35 +2641,46 @@ StorageEngine::Impl::LoadValueAwaitable::await_resume() {
   return FinishRecord(data, *payload_, false);
 }
 
+absl::Status StorageEngine::Impl::CheckInlineRecord(
+    const std::byte* data, const RecordLocation& location, std::uint8_t db_id,
+    std::string_view key, std::uint64_t db_epoch,
+    std::uint64_t replication_epoch, RecordHeader* record) {
+  std::string_view disk_key;
+  if (!DecodeRecordHeader(std::span(data, location.total_disk_bytes()), record,
+                          &disk_key) ||
+      record->db_id_ != db_id || (!record->key_indirect_ && disk_key != key) ||
+      record->kind_ != RecordKind::kValue || record->db_epoch_ != db_epoch ||
+      record->mutation_sequence_ != location.mutation_sequence_ ||
+      record->replication_epoch_ != replication_epoch ||
+      record->allocation_epoch_ != location.allocation_epoch() ||
+      record->expire_at_ms_ != location.expire_at_ms_ ||
+      record->value_type_ != location.value_type() ||
+      record->external_ != location.external() ||
+      record->key_indirect_ != location.key_indirect() ||
+      record->logical_size_ != location.logical_size_ ||
+      record->total_disk_bytes_ != location.total_disk_bytes()) {
+    return absl::AbortedError("record does not match in-memory location");
+  }
+  if (record->key_indirect_ && record->key_bytes_ != key.size())
+    return absl::AbortedError("record key does not match location");
+  if (record->value_type_ == ValueType::kString && !record->grouped_ &&
+      !record->auxiliary_group_ &&
+      record->payload_bytes_ != record->logical_size_)
+    return absl::InternalError("inline value length does not match metadata");
+  return absl::OkStatus();
+}
+
 absl::StatusOr<StorageEngine::Impl::LoadValueAwaitable::Payload>
 StorageEngine::Impl::LoadValueAwaitable::ParseRecord(
     const std::byte* data) const {
   TraceSpanScope decode(trace_ ? trace_->diagnostics_ : nullptr,
                         TraceStage::kDecode);
   RecordHeader record{};
-  std::string_view disk_key;
-  if (!DecodeRecordHeader(std::span(data, location_.total_disk_bytes()),
-                          &record, &disk_key) ||
-      record.db_id_ != db_id_ || (!record.key_indirect_ && disk_key != key_) ||
-      record.kind_ != RecordKind::kValue ||
-      record.db_epoch_ != (expected_db_epoch_ ? *expected_db_epoch_
-                                              : engine_.DbEpoch(db_id_)) ||
-      record.mutation_sequence_ != location_.mutation_sequence_ ||
-      record.replication_epoch_ != replication_epoch_ ||
-      record.allocation_epoch_ != location_.allocation_epoch() ||
-      record.expire_at_ms_ != location_.expire_at_ms_ ||
-      record.value_type_ != location_.value_type() ||
-      record.external_ != location_.external() ||
-      record.key_indirect_ != location_.key_indirect() ||
-      record.logical_size_ != location_.logical_size_ ||
-      record.total_disk_bytes_ != location_.total_disk_bytes()) {
-    return absl::AbortedError("record does not match in-memory location");
-  }
-  if (record.key_indirect_ && record.key_bytes_ != key_.size())
-    return absl::AbortedError("record key does not match location");
-  if (record.value_type_ == ValueType::kString && !record.grouped_ &&
-      !record.auxiliary_group_ && record.payload_bytes_ != record.logical_size_)
-    return absl::InternalError("inline value length does not match metadata");
+  auto checked = CheckInlineRecord(
+      data, location_, db_id_, key_,
+      expected_db_epoch_ ? *expected_db_epoch_ : engine_.DbEpoch(db_id_),
+      replication_epoch_, &record);
+  if (!checked.ok()) return checked;
   return Payload{record.txid_, record.header_bytes_, record.payload_bytes_,
                  record.payload_checksum_, record.no_crc_};
 }
@@ -2707,39 +2718,14 @@ absl::StatusOr<CompactReadValue> StorageEngine::Impl::DecodeRemoteValue(
     ReadResultBuffer lease, std::uint8_t db_id, std::string_view key,
     RecordLocation location, std::uint64_t replication_epoch,
     std::size_t record_headroom, std::uint64_t expected_db_epoch) {
-  const auto* io_data = lease.io_data();
   RecordHeader record{};
-  std::string_view disk_key;
-  const std::byte* record_data = io_data + record_headroom;
-  std::span<const std::byte> record_bytes(record_data,
-                                          location.total_disk_bytes());
-  if (!DecodeRecordHeader(record_bytes, &record, &disk_key) ||
-      record.db_id_ != db_id || (!record.key_indirect_ && disk_key != key) ||
-      record.kind_ != RecordKind::kValue ||
-      record.db_epoch_ != expected_db_epoch ||
-      record.mutation_sequence_ != location.mutation_sequence_ ||
-      record.replication_epoch_ != replication_epoch ||
-      record.allocation_epoch_ != location.allocation_epoch() ||
-      record.expire_at_ms_ != location.expire_at_ms_ ||
-      record.value_type_ != location.value_type() ||
-      record.external_ != location.external() ||
-      record.key_indirect_ != location.key_indirect() ||
-      record.logical_size_ != location.logical_size_ ||
-      record.total_disk_bytes_ != location.total_disk_bytes()) {
-    return absl::Status(absl::StatusCode::kAborted,
-                        "record does not match in-memory location");
-  }
+  const std::byte* record_data = lease.io_data() + record_headroom;
+  auto checked =
+      CheckInlineRecord(record_data, location, db_id, key, expected_db_epoch,
+                        replication_epoch, &record);
+  if (!checked.ok()) return checked;
   const std::byte* payload_data = record_data + record.header_bytes_;
-  if (record.key_indirect_ && record.key_bytes_ != key.size()) {
-    return absl::Status(absl::StatusCode::kAborted,
-                        "record key does not match location");
-  }
   const std::size_t value_bytes = record.payload_bytes_;
-  if (record.value_type_ == ValueType::kString && !record.grouped_ &&
-      !record.auxiliary_group_ && value_bytes != record.logical_size_) {
-    return absl::Status(absl::StatusCode::kInternal,
-                        "inline value length does not match metadata");
-  }
   if (!ValidateRecordPayload(
           record,
           std::span<const std::byte>(payload_data, record.payload_bytes_))) {
