@@ -2432,6 +2432,11 @@ bool DbGateHasActiveOperations(std::uint8_t db_id) noexcept {
   return false;
 }
 
+bool DbGateClosed(std::uint8_t db_id) noexcept {
+  return (LocalDbGate(db_id).load(std::memory_order_acquire) & kDbGateClosed) !=
+         0;
+}
+
 bool TryBeginDbOperation(std::uint8_t db_id) noexcept {
   auto& gate = LocalDbGate(db_id);
   std::uint64_t state = gate.load(std::memory_order_acquire);
@@ -2531,11 +2536,13 @@ class SnapshotTransactionOperationGuard {
       delete;
   SnapshotTransactionOperationGuard& operator=(
       const SnapshotTransactionOperationGuard&) = delete;
-  ~SnapshotTransactionOperationGuard() {
-    if (active_) EndSnapshotTransaction();
-  }
+  ~SnapshotTransactionOperationGuard() { Release(); }
 
   void Activate() noexcept { active_ = true; }
+  void Release() noexcept {
+    if (active_) EndSnapshotTransaction();
+    active_ = false;
+  }
 
  private:
   bool active_ = false;
@@ -13747,20 +13754,85 @@ Task<CommandReply> ExecuteCommandBody(
   const bool manages_own_db_gate = (cmd_flags & kCmdMayBlock) != 0 ||
                                    random_stream.has_value() ||
                                    request.kind_ == CommandKind::kCopy;
+  // Take the transaction gates before the DB admission, as EXEC does.
+  // FULLSYNC_CUT closes and drains the snapshot gate before it drains the DB
+  // gates, and FLUSH holds the order gate while it drains them. A command that
+  // waited for either gate while admitted to a database would never let those
+  // drains finish.
+  const auto needs_snapshot_transaction = [&] {
+    return !replication_origin && g_replication != nullptr &&
+           g_storage != nullptr && g_storage->ReplicationLogActive() &&
+           (cmd_flags & kCmdMultiShard) != 0 &&
+           (cmd_flags & (kCmdWrite | kCmdDynamicWrite)) != 0 &&
+           (cmd_flags & kCmdMayBlock) == 0;
+  };
+  // The global order gate keeps cross-flow transactions in one source order
+  // so overlapping flow subsets cannot rendezvous into an arrival/ACK cycle
+  // on the replica; it only needs to cover the window until every
+  // participant marker is queued (ExecuteMultiKey releases it from the
+  // participants-entered hook). A request whose participants all land on one
+  // shard publishes at most a single-flow envelope, and a single-flow marker
+  // never joins a cross-flow rendezvous cycle, so it may skip the gate --
+  // the same argument the one-key MSET fast path below already relies on.
+  // FLUSH still holds the gate and publishes an all-flow control barrier; a
+  // skipped single-shard write waits on no other flow, so it cannot form a
+  // wait cycle with that barrier. The snapshot gate below is intentionally
+  // unchanged: FULLSYNC_CUT close/drain semantics are the snapshot gate's
+  // job, not this gate's.
+  ReplicationTransactionOrderGuard local_replication_order;
+  ReplicationTransactionOrderGuard* replication_order =
+      preacquired_order != nullptr ? preacquired_order
+                                   : &local_replication_order;
+  SnapshotTransactionOperationGuard snapshot_transaction_guard;
+  auto enter_transaction_gates = [&]() -> Task<absl::Status> {
+    // MSET acquires the order gate after publisher credit but before entering
+    // the body. Reuse its complete key-view decision rather than parsing and
+    // hashing it again.
+    const bool spans_multiple_shards =
+        precomputed_spans_multiple_shards.has_value()
+            ? *precomputed_spans_multiple_shards
+            : RequestSpansMultipleShards(request);
+    if (spans_multiple_shards && !replication_order->active()) {
+      absl::Status entered =
+          co_await BeginReplicationTransactionOrder(replication_order);
+      if (!entered.ok()) co_return entered;
+    }
+    co_return co_await BeginSnapshotTransaction(&snapshot_transaction_guard);
+  };
+  const bool enters_db = uses_db && !manages_own_db_gate;
+  LAVIK_FAULT_INJECT(if (enters_db && !replication_origin &&
+                         (cmd_flags & (kCmdWrite | kCmdDynamicWrite)) != 0) {
+    absl::Status paused = co_await MaybePauseBeforeCommandDbAdmission();
+    if (!paused.ok()) {
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReasonForStatus(paused),
+          absl::StrCat("ERR database admission failed: ", paused.message())));
+    }
+  });
   std::optional<DbOperationGuard> db_guard;
-  if (uses_db && !manages_own_db_gate) {
-    LAVIK_FAULT_INJECT(if (!replication_origin &&
-                           (cmd_flags & (kCmdWrite | kCmdDynamicWrite)) != 0) {
-      absl::Status paused = co_await MaybePauseBeforeCommandDbAdmission();
-      if (!paused.ok()) {
+  for (;;) {
+    // Asked again after every wait: the replication log can become active in
+    // the meantime.
+    if (needs_snapshot_transaction()) {
+      absl::Status entered = co_await enter_transaction_gates();
+      if (!entered.ok()) {
         co_return BuiltReply(reply_builder.AppendRejectedError(
-            CommandErrorReasonForStatus(paused),
-            absl::StrCat("ERR database admission failed: ", paused.message())));
+            CommandErrorReasonForStatus(entered),
+            absl::StrCat("ERR ", entered.message())));
       }
-    });
-    while (!TryBeginDbOperation(request.db_id_)) {
-      TraceSpanScope admission(request.latency_trace_,
-                               TraceStage::kAdmissionWait);
+    }
+    if (!enters_db) break;
+    if (TryBeginDbOperation(request.db_id_)) {
+      db_guard.emplace(request.db_id_);
+      break;
+    }
+    // The transaction gates serve all databases. Do not keep them while this
+    // one is closed, or a long cut here stops multi-key writes everywhere.
+    snapshot_transaction_guard.Release();
+    replication_order->Release();
+    TraceSpanScope admission(request.latency_trace_,
+                             TraceStage::kAdmissionWait);
+    do {
       absl::Status waited = co_await bycorf::SleepFor(
           *ThisWorker().self_, std::chrono::milliseconds(1));
       if (!waited.ok()) {
@@ -13768,8 +13840,9 @@ Task<CommandReply> ExecuteCommandBody(
             CommandErrorReasonForStatus(waited),
             absl::StrCat("ERR database admission failed: ", waited.message())));
       }
-    }
-    db_guard.emplace(request.db_id_);
+    } while (DbGateClosed(request.db_id_));
+  }
+  if (enters_db) {
     LAVIK_FAULT_INJECT(
         if (!replication_origin && request.kind_ == CommandKind::kGet &&
             LAVIK_FAULT_MATCHES("LAVIK_DB_OPERATION_HOLD_KEY", args[1])) {
@@ -13789,61 +13862,6 @@ Task<CommandReply> ExecuteCommandBody(
         error != nullptr) [[unlikely]] {
       co_return BuiltReply(reply_builder.AppendRejectedError(
           CommandErrorReason::kAuthority, error));
-    }
-  }
-
-  // Take the DB admission before the transaction gates. FULLSYNC_CUT closes
-  // the transaction gates first and then the DB gates, so commands admitted
-  // after either close suspend without holding a resource that the cut is
-  // trying to drain. This is backpressure, not a transient client error.
-  const bool snapshot_transaction =
-      !replication_origin && g_replication != nullptr && g_storage != nullptr &&
-      g_storage->ReplicationLogActive() && (cmd_flags & kCmdMultiShard) != 0 &&
-      (cmd_flags & (kCmdWrite | kCmdDynamicWrite)) != 0 &&
-      (cmd_flags & kCmdMayBlock) == 0;
-  // The global order gate keeps cross-flow transactions in one source order
-  // so overlapping flow subsets cannot rendezvous into an arrival/ACK cycle
-  // on the replica; it only needs to cover the window until every
-  // participant marker is queued (ExecuteMultiKey releases it from the
-  // participants-entered hook). A request whose participants all land on one
-  // shard publishes at most a single-flow envelope, and a single-flow marker
-  // never joins a cross-flow rendezvous cycle, so it may skip the gate --
-  // the same argument the one-key MSET fast path below already relies on.
-  // FLUSH still holds the gate and publishes an all-flow control barrier; a
-  // skipped single-shard write waits on no other flow, so it cannot form a
-  // wait cycle with that barrier. The snapshot gate below is intentionally
-  // unchanged: FULLSYNC_CUT close/drain semantics are the snapshot gate's
-  // job, not this gate's.
-  ReplicationTransactionOrderGuard local_replication_order;
-  ReplicationTransactionOrderGuard* replication_order =
-      preacquired_order != nullptr ? preacquired_order
-                                   : &local_replication_order;
-  // MSET acquires this gate after publisher credit but before entering the
-  // body, retaining its existing order relative to DB admission. Reuse its
-  // complete key-view decision rather than parsing and hashing it again.
-  const bool spans_multiple_shards =
-      snapshot_transaction && (precomputed_spans_multiple_shards.has_value()
-                                   ? *precomputed_spans_multiple_shards
-                                   : RequestSpansMultipleShards(request));
-  if (spans_multiple_shards) {
-    if (!replication_order->active()) {
-      absl::Status entered =
-          co_await BeginReplicationTransactionOrder(replication_order);
-      if (!entered.ok()) {
-        co_return BuiltReply(reply_builder.AppendRejectedError(
-            CommandErrorReasonForStatus(entered),
-            absl::StrCat("ERR ", entered.message())));
-      }
-    }
-  }
-  SnapshotTransactionOperationGuard snapshot_transaction_guard;
-  if (snapshot_transaction) {
-    absl::Status entered =
-        co_await BeginSnapshotTransaction(&snapshot_transaction_guard);
-    if (!entered.ok()) {
-      co_return BuiltReply(reply_builder.AppendRejectedError(
-          CommandErrorReasonForStatus(entered),
-          absl::StrCat("ERR ", entered.message())));
     }
   }
 
