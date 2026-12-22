@@ -16,18 +16,24 @@
 
 #include "lavik/rdb.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "lavik/memory.h"
 #include "lavik/storage/detail/ordered_compact_codec.h"
+#include "lavik/storage/detail/stream_records.h"
 #include "support/test_data_path.h"
 
 namespace lavik::rdb {
@@ -786,6 +792,156 @@ TEST(RdbTest, AcceptsAllRedisStreamEncodings) {
     EXPECT_EQ(decoded->value_type_, storage::ValueType::kStream);
     EXPECT_EQ(decoded->logical_size_, 1);
   }
+}
+
+std::string ListpackInteger(unsigned value) {
+  EXPECT_LT(value, 4096);
+  if (value < 128) return {static_cast<char>(value), 1};
+  return {static_cast<char>(0xc0 | (value >> 8)), static_cast<char>(value), 2};
+}
+
+std::string ListpackString(std::string_view value) {
+  std::string entry(1, static_cast<char>(0xf0));
+  PutLe32(&entry, value.size());
+  entry.append(value);
+  // The length is repeated behind the entry, with the high bit set on every
+  // byte that has another one before it.
+  std::string back;
+  for (std::size_t rest = entry.size(); rest != 0; rest >>= 7)
+    back.insert(back.begin(),
+                static_cast<char>((rest & 0x7f) | (rest > 0x7f ? 0x80 : 0)));
+  return entry + back;
+}
+
+// Bytes held by this process in files that were already unlinked.
+std::uint64_t UnlinkedFileBytes() {
+  std::uint64_t bytes = 0;
+  for (const auto& entry :
+       std::filesystem::directory_iterator("/proc/self/fd")) {
+    struct stat info{};
+    if (::stat(entry.path().c_str(), &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_nlink == 0)
+      bytes += info.st_size;
+  }
+  return bytes;
+}
+
+// A DUMP payload of `nodes` Stream nodes. Each names the fields `long_name` and
+// "b", and all its entries use them except the third, which brings its own
+// single field.
+std::string StreamDump(unsigned nodes, unsigned entries,
+                       std::string_view long_name) {
+  std::string object = Hex("15") + RdbLength(nodes);
+  for (unsigned node = 0; node < nodes; ++node) {
+    std::string elements = ListpackInteger(entries) + ListpackInteger(0) +
+                           ListpackInteger(2) + ListpackString(long_name) +
+                           ListpackString("b") + ListpackInteger(0);
+    unsigned count = 6;
+    for (unsigned entry = 0; entry < entries; ++entry) {
+      const bool own = entry == 2;
+      elements += ListpackInteger(own ? 0 : 2) + ListpackInteger(0) +
+                  ListpackInteger(entry);
+      if (own) {
+        elements += ListpackInteger(1) + ListpackString("own") +
+                    ListpackString("x") + ListpackInteger(6);
+        count += 7;
+      } else {
+        elements +=
+            ListpackInteger(entry) + ListpackString("") + ListpackInteger(5);
+        count += 6;
+      }
+    }
+    std::string listpack;
+    PutLe32(&listpack, elements.size() + 7);
+    PutLe16(&listpack, count);
+    listpack += elements + '\xff';
+    std::string key(16, '\0');
+    key[7] = static_cast<char>(node + 1);
+    object += RdbString(key) + RdbString(listpack);
+  }
+  return Dump(object + RdbLength(nodes * entries) + RdbLength(nodes) +
+              RdbLength(entries - 1) + RdbLength(1) + RdbLength(0) +
+              RdbLength(0) + RdbLength(0) + RdbLength(nodes * entries) +
+              RdbLength(0));
+}
+
+TEST(RdbTest, StreamScratchDoesNotRepeatSharedFieldNames) {
+  constexpr unsigned kNodes = 3, kEntries = 200;
+  const std::string long_name(20000, 'n');
+  const std::string payload = StreamDump(kNodes, kEntries, long_name);
+
+  const auto before = UnlinkedFileBytes();
+  auto reader = DumpReader::Open(payload);
+  ASSERT_TRUE(reader.ok()) << reader.status();
+  // Repeating the names would take 12 MB here.
+  EXPECT_LT(UnlinkedFileBytes() - before, 1024 * 1024);
+
+  // The records themselves are complete.
+  unsigned seen = 0;
+  for (bool done = false; !done;) {
+    auto page = reader->ReadCollectionPage();
+    ASSERT_TRUE(page.ok()) << page.status();
+    done = page->done_;
+    for (const auto& row : page->elements_) {
+      if (row.front() != '\1') continue;
+      const unsigned node = seen / kEntries, entry = seen % kEntries;
+      ++seen;
+      std::vector<std::string> fields = {long_name, std::to_string(entry), "b",
+                                         ""};
+      if (entry == 2) fields = {"own", "x"};
+      std::string expected;
+      PutLe64(&expected, node + 1);
+      PutLe64(&expected, entry);
+      PutLe32(&expected, fields.size());
+      for (const auto& field : fields) {
+        PutLe32(&expected, field.size());
+        expected += field;
+      }
+      auto actual = storage::StreamRecordPayload(row);
+      ASSERT_TRUE(actual.ok());
+      ASSERT_TRUE(*actual == expected) << "node " << node << " entry " << entry;
+    }
+  }
+  EXPECT_EQ(seen, kNodes * kEntries);
+}
+
+TEST(RdbTest, StreamReaderReturnsItsMemoryFromAnotherWorker) {
+  ASSERT_TRUE(InitMemoryLimit(1024ULL * 1024 * 1024, 2).ok());
+  struct RestoreLimit {
+    ~RestoreLimit() { (void)InitMemoryLimit(1024ULL * 1024 * 1024, 1); }
+  } restore;
+  const auto on_worker = [](unsigned worker, auto run) {
+    std::thread([&] {
+      BindMemoryAccountingShard(worker);
+      run();
+    }).join();
+  };
+  const auto retained = [](unsigned worker) {
+    return GetWorkerMemoryStats(worker).retained_bytes_;
+  };
+  const auto before_first = retained(0), before_second = retained(1);
+
+  // The coordinator opens the reader, the owner of the key takes pages from it
+  // and stops early, and the coordinator destroys it.
+  const std::string payload = StreamDump(1, 8, std::string(100000, 'n'));
+  std::optional<DumpReader> reader;
+  on_worker(0, [&] {
+    auto opened = DumpReader::Open(payload);
+    ASSERT_TRUE(opened.ok()) << opened.status();
+    reader.emplace(std::move(*opened));
+  });
+  on_worker(1, [&] {
+    auto page = reader->ReadCollectionPage();
+    ASSERT_TRUE(page.ok()) << page.status();
+    EXPECT_FALSE(page->done_);
+  });
+  EXPECT_GE(retained(1), before_second + 100000);
+  on_worker(0, [&] { reader.reset(); });
+
+  EXPECT_EQ(retained(0), before_first);
+  EXPECT_EQ(retained(1), before_second);
+  EXPECT_EQ(GetWorkerMemoryStats(0).admission_pending_bytes_, 0);
+  EXPECT_EQ(GetWorkerMemoryStats(1).admission_pending_bytes_, 0);
 }
 
 TEST(RdbTest, RejectsChecksumAndMalformedObjects) {

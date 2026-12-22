@@ -905,7 +905,9 @@ bool AddStreamIdDelta(std::uint64_t base, std::int64_t delta,
 
 struct Entry {
   Id id;
+  // Alternating names and values, or only the values when same_fields is set.
   std::vector<std::string> fields;
+  bool same_fields = false;
 };
 struct Pending {
   Id id;
@@ -980,9 +982,13 @@ absl::Status UniquePairs(const Pairs& values) {
   return absl::OkStatus();
 }
 
+// A node lists the field names of its first entry once, and later entries refer
+// to them. With `shared_names`, that list is returned there and those entries
+// keep only their values, so the result stays proportional to the node instead
+// of repeating the names for every entry.
 absl::StatusOr<std::vector<Entry>> DecodeStreamNode(
     std::string_view key, std::string_view blob,
-    std::vector<MemoryReservation>* repeated_fields = nullptr) {
+    Strings* shared_names = nullptr) {
   if (key.size() != 16) return Bad("invalid Stream node key");
   std::vector<Entry> entries;
   std::set<Id> ids;
@@ -1024,18 +1030,7 @@ absl::StatusOr<std::vector<Entry>> DecodeStreamNode(
     Entry entry{.id = id, .fields = {}};
     std::int64_t fields = master_fields;
     const bool same_fields = (flags & 2) != 0;
-    if (same_fields && repeated_fields) {
-      std::size_t bytes = 0;
-      for (const auto& name : field_names) {
-        if (name.size() > SIZE_MAX / 3 - bytes)
-          return absl::ResourceExhaustedError(
-              "Stream field expansion overflow");
-        bytes += name.size();
-      }
-      auto reservation = TryReserveMemory(bytes * 3);
-      if (!reservation) return MemoryLimitError("OOM Stream repeated fields");
-      repeated_fields->push_back(std::move(*reservation));
-    }
+    entry.same_fields = same_fields && shared_names != nullptr;
     if (!same_fields &&
         (!integer(&fields) || fields < 0 ||
          static_cast<std::uint64_t>(fields) > listpack->size() - at))
@@ -1044,7 +1039,7 @@ absl::StatusOr<std::vector<Entry>> DecodeStreamNode(
       if (!same_fields) {
         if (at >= listpack->size()) return Bad("truncated Stream field");
         entry.fields.push_back((*listpack)[at++].String());
-      } else {
+      } else if (!entry.same_fields) {
         entry.fields.push_back(field_names[static_cast<std::size_t>(i)]);
       }
       if (at >= listpack->size()) return Bad("truncated Stream value");
@@ -1064,6 +1059,7 @@ absl::StatusOr<std::vector<Entry>> DecodeStreamNode(
     return Bad("Stream node live count mismatch");
   std::sort(entries.begin(), entries.end(),
             [](const Entry& a, const Entry& b) { return a.id < b.id; });
+  if (shared_names != nullptr) *shared_names = std::move(field_names);
   return entries;
 }
 
@@ -1479,9 +1475,8 @@ class StreamInput {
       auto reservation =
           TryReserveMemory(4096 + measured.count * 256 + measured.strings * 4);
       if (!reservation) return Oom();
-      std::vector<MemoryReservation> repeated_fields;
-      auto entries =
-          DecodeStreamNode(key->value_, blob->value_, &repeated_fields);
+      Strings names;
+      auto entries = DecodeStreamNode(key->value_, blob->value_, &names);
       if (!entries.ok()) return entries.status();
       live += entries->size();
       if (live > UINT32_MAX) return Bad("Stream message count overflow");
@@ -1500,15 +1495,22 @@ class StreamInput {
         if (!status.ok()) return status;
         last_entry = std::max(last_entry, entries->back().id);
       }
+      // Entries are spooled as the node stores them. The first one that uses
+      // the shared names carries them for the rest of the node, and Next()
+      // expands each entry when it is read.
+      bool names_spooled = false;
       for (const auto& entry : *entries) {
         std::string payload;
-        PutLe64(&payload, entry.id.ms);
-        PutLe64(&payload, entry.id.seq);
-        PutLe32(&payload, entry.fields.size());
-        for (const auto& field : entry.fields) {
-          PutLe32(&payload, field.size());
-          payload.append(field);
+        if (!entry.same_fields) {
+          payload.push_back(kOwnNames);
+        } else if (names_spooled) {
+          payload.push_back(kSharedNames);
+        } else {
+          payload.push_back(kDefinesNames);
+          PutStrings(&payload, names);
+          names_spooled = true;
         }
+        PutStrings(&payload, entry.fields);
         status =
             input->Add(IdKey(std::string_view("\1", 1), entry.id), payload);
         if (!status.ok()) return status;
@@ -1700,6 +1702,12 @@ class StreamInput {
         payload.append(row.value_, 16, 16);
         row.value_ = std::move(payload);
       }
+      std::optional<MemoryReservation> expansion;
+      if (row.key_[0] == '\1') {
+        auto expanded = ExpandEntry(&row);
+        if (!expanded.ok()) return expanded.status();
+        expansion = std::move(*expanded);
+      }
       const auto vector_growth =
           page.elements_.size() == page.elements_.capacity()
               ? 2 * page.elements_.capacity() * sizeof(std::string)
@@ -1721,6 +1729,85 @@ class StreamInput {
   }
 
  private:
+  // First byte of a spooled entry: which field names its values belong to.
+  static constexpr char kOwnNames = 0;
+  static constexpr char kSharedNames = 1;
+  static constexpr char kDefinesNames = 2;
+
+  static void PutStrings(std::string* out, const Strings& values) {
+    PutLe32(out, values.size());
+    for (const auto& value : values) {
+      PutLe32(out, value.size());
+      out->append(value);
+    }
+  }
+  static bool ViewStrings(Reader* in, std::uint32_t* count,
+                          std::string_view* strings) {
+    if (!in->Le32(count)) return false;
+    Reader end = *in;
+    for (std::uint32_t i = 0; i < *count; ++i) {
+      std::uint32_t size = 0;
+      if (!end.Le32(&size) || !end.Skip(size)) return false;
+    }
+    return in->View(in->remaining() - end.remaining(), strings);
+  }
+  static bool CopyString(Reader* from, std::string* out) {
+    std::uint32_t size = 0;
+    std::string_view value;
+    if (!from->Le32(&size) || !from->View(size, &value)) return false;
+    PutLe32(out, size);
+    out->append(value);
+    return true;
+  }
+  // Rebuilds the complete payload of a spooled entry and returns its admission.
+  // Entries arrive in ID order, so the names seen last belong to the entry's
+  // node unless nodes overlap, and Next() rejects such a Stream before its last
+  // page.
+  absl::StatusOr<MemoryReservation> ExpandEntry(RecordSpool::Record* row) {
+    Reader in(row->value_);
+    std::uint8_t form = 0;
+    if (row->key_.size() != 17 || !in.Byte(&form))
+      return Bad("invalid Stream spool entry");
+    std::string_view strings;
+    if (form == kDefinesNames) {
+      if (!ViewStrings(&in, &names_count_, &strings))
+        return Bad("invalid Stream spool entry");
+      names_ = std::string{};
+      names_charge_.Reset();
+      auto admission = TryReserveMemory(strings.size() + 64);
+      if (!admission) return Oom();
+      names_ = std::string(strings);
+      names_charge_.Adopt(&*admission, admission->bytes());
+    }
+    std::uint32_t count = 0;
+    if (!ViewStrings(&in, &count, &strings) || !in.done() ||
+        (form != kOwnNames && count != names_count_))
+      return Bad("invalid Stream spool entry");
+    const std::size_t bytes =
+        20 + strings.size() + (form == kOwnNames ? 0 : names_.size());
+    auto admission = TryReserveMemory(bytes + 64);
+    if (!admission) return Oom();
+    std::string payload;
+    payload.reserve(bytes);
+    Reader id(std::string_view(row->key_).substr(1));
+    Id entry;
+    if (!id.Be64(&entry.ms) || !id.Be64(&entry.seq))
+      return Bad("invalid Stream spool entry");
+    PutLe64(&payload, entry.ms);
+    PutLe64(&payload, entry.seq);
+    if (form == kOwnNames) {
+      PutLe32(&payload, count);
+      payload.append(strings);
+    } else {
+      PutLe32(&payload, count * 2);
+      Reader names(names_), values(strings);
+      for (std::uint32_t i = 0; i < count; ++i)
+        if (!CopyString(&names, &payload) || !CopyString(&values, &payload))
+          return Bad("invalid Stream spool entry");
+    }
+    row->value_ = std::move(payload);
+    return std::move(*admission);
+  }
   static absl::Status Oom() {
     RecordMemoryRejection();
     return MemoryLimitError("OOM RDB Stream decode admission");
@@ -1770,6 +1857,12 @@ class StreamInput {
   RetainedMemoryCharge state_charge_;
   RecordSpool spool_;
   std::optional<storage::StreamRecordValidator> validator_;
+  // The shared names of the node being read. An import that fails on the key's
+  // owner destroys this reader on another worker, so the names need a charge
+  // that may be returned from there.
+  RetainedMemoryCharge names_charge_;
+  std::string names_;
+  std::uint32_t names_count_ = 0;
   std::string previous_, previous_node_end_;
   std::uint64_t length_ = 0, cursor_ = 0;
   bool done_ = false;
