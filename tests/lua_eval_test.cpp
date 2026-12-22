@@ -39,6 +39,15 @@ class LuaCatalogReset {
   }
 };
 
+// Runs a script that makes no redis.call and returns its encoded reply.
+std::string RunScript(std::string_view script) {
+  const std::vector<std::string> no_arguments;
+  auto execution =
+      lavik::LuaExecution::Create(script, no_arguments, no_arguments);
+  if (!execution.ok()) return std::string(execution.status().message());
+  return (*execution)->Start(false).reply_;
+}
+
 TEST(LuaEvalTest, CatalogSwapKeepsSuspendedExecutionRuntimeAlive) {
   LuaCatalogReset reset;
   const std::vector<std::string> first_catalog{
@@ -78,6 +87,22 @@ TEST(LuaEvalTest, CatalogSwapKeepsSuspendedExecutionRuntimeAlive) {
   const lavik::LuaExecutionStep new_step = (*new_execution)->Start(false);
   EXPECT_FALSE(new_step.call_.has_value());
   EXPECT_EQ(new_step.reply_, "$3\r\nnew\r\n");
+}
+
+TEST(LuaEvalTest, UnpackRejectsOverflowingRanges) {
+  for (const std::string_view range :
+       {"-2, 2147483647", "0, 2147483647", "-2147483648, -2",
+        "-2147483648, 2147483647"}) {
+    EXPECT_NE(RunScript("return {unpack({1,2,3}, " + std::string(range) + ")}")
+                  .find("too many results to unpack"),
+              std::string::npos)
+        << range;
+  }
+  EXPECT_EQ(RunScript("return {unpack({1,2,3}, -1, -2)}"), "*0\r\n");
+  EXPECT_EQ(RunScript("return select('#', unpack({1,2,3}, -1, 5))"), ":7\r\n");
+  EXPECT_EQ(
+      RunScript("return select('#', unpack({1}, -2147483648, -2147483646))"),
+      ":3\r\n");
 }
 
 TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
