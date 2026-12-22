@@ -2085,6 +2085,11 @@ endforeach()
                 $<TARGET_FILE:lavik>)
       set_tests_properties(lavik_replication_observability_e2e
         PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+      add_test(NAME lavik_replication_gate_order_e2e
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_gate_order_e2e.py
+                $<TARGET_FILE:lavik>)
+      set_tests_properties(lavik_replication_gate_order_e2e
+        PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     endif()
     if (LAVIK_REDIS_SERVER_EXECUTABLE AND LAVIK_REDIS_CLI_EXECUTABLE)
       set(LAVIK_FOLLOWER_META_ARGS
