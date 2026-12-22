@@ -460,8 +460,11 @@ void ScriptInstructionHook(lua_State* state, lua_Debug*) {
   // one instruction count.
   if (state != control->thread_) return;
   // After the busy threshold, yield the coroutine so this worker can process
-  // pending requests including SCRIPT KILL without aborting the script.
-  control->scheduler_yield_pending_ = true;
+  // pending requests including SCRIPT KILL without aborting the script. Below
+  // a C call such as pcall, lua_yield raises an error instead. Nothing is
+  // pending then: Run() would mistake the next redis.call for this yield and
+  // drop the command.
+  control->scheduler_yield_pending_ = lua_isyieldable(state) != 0;
   (void)lua_yield(state, 0);
 }
 
@@ -484,7 +487,25 @@ void OpenLibrary(lua_State* state, const char* name, lua_CFunction open) {
   lua_call(state, 1, 0);
 }
 
+// Hands a command to the host by yielding the invocation's thread. Lua 5.1
+// cannot do that below a C function, and a yield from a coroutine of the script
+// goes to the script, which would continue without the command having run.
 int YieldRedisCall(lua_State* state) {
+  lua_pushlightuserdata(state, &g_run_control_registry_key);
+  lua_rawget(state, LUA_REGISTRYINDEX);
+  const auto* control =
+      static_cast<const LuaRunControl*>(lua_touserdata(state, -1));
+  lua_pop(state, 1);
+  if (control == nullptr) {
+    return luaL_error(
+        state, "redis commands can only be called inside a script invocation");
+  }
+  if (state != control->thread_ || lua_isyieldable(state) == 0) {
+    return luaL_error(state,
+                      "redis commands cannot run inside a coroutine, pcall, "
+                      "xpcall, a table.sort or string.gsub callback, or a "
+                      "metamethod");
+  }
   return lua_yield(state, lua_gettop(state));
 }
 
