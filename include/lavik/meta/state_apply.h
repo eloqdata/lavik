@@ -79,10 +79,8 @@
 //      CAS revision once. CommitDirectiveResult repeats the same check before
 //      first commit; snapshot recovery and projection reject any stale entry
 //      that bypassed this invariant.
-//   8. SetSlotMap first inspects the command's absolute slot map and rejects
-//      any slot-ownership change that affects a group with an
-//      active grant. Source and destination groups must be fenced before the
-//      cut, so no lease issued for the old projection can span a slot move.
+//   8. Provisioning cannot alter slot coverage under an active grant.
+//      Once Created, SetSlotMap can only replay the current map and epoch.
 //   9. A root ClusterCreate submission and the topology store's transition
 //      from Uninitialized to Creating are one aggregate apply. Root completion
 //      or abort atomically enters Created or ProvisioningFailed. Exact replay
@@ -104,6 +102,9 @@
 //      Restore revalidates transition-id uniqueness, coherence with the
 //      Group's current authority and membership, and the Controlled
 //      transition's exact pristine operation link.
+//  12. BeginMove validates a single approved batch and reserves both Groups
+//      without changing either authority or slot ownership. Only the matching
+//      AbortMove releases a reservation. Emergency fencing remains available.
 //
 // MetaStores is the committed aggregate that snapshots serialize as one
 // versioned envelope: per-store length-prefixed versioned blobs in a fixed

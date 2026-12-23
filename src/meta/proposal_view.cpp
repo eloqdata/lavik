@@ -44,7 +44,8 @@ MetaProposalView::CaptureData MetaProposalView::Extract(
                              RetireMetaMember, SetGroupReplicationState,
                              SetAuditPolicy, PutPopulationManifest,
                              PrunePopulationManifest, CommitDirectiveResult,
-                             PruneTerminalReceipts, AbortControlledFailover>) {
+                             PruneTerminalReceipts, AbortControlledFailover,
+                             BeginMove, AbortMove>) {
           // These commands have no committed business reads in admission hooks.
           // AbortControlledFailover's full recovery simulation is separate.
         } else if constexpr (kOneOf<T, TransitionOperationPhase,

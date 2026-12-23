@@ -32,6 +32,7 @@
 #include "lavik/meta/cluster_create.h"
 #include "lavik/meta/failover.h"
 #include "lavik/meta/hash.h"
+#include "lavik/meta/slot_move.h"
 
 namespace lavik::meta {
 
@@ -48,7 +49,8 @@ class MetaApplyRollback {
       : stores_(stores),
         topology_epoch_(stores.topology_.topology_epoch_),
         lifecycle_(stores.topology_.cluster_lifecycle_),
-        active_count_(stores.operation_.active_count_) {
+        active_count_(stores.operation_.active_count_),
+        resize_high_water_(stores.operation_.resize_high_water_) {
     if constexpr (requires { command.group_id_; }) {
       group_id_ = command.group_id_;
       const auto group = stores.topology_.groups_.find(command.group_id_);
@@ -90,6 +92,12 @@ class MetaApplyRollback {
       }
     }
     stores_.operation_.active_count_ = active_count_;
+    // Only a fresh BeginMove advances this mark, and admission requires an
+    // empty prior reservation. No ordinary command copies a large move plan.
+    if (stores_.operation_.resize_high_water_ != resize_high_water_) {
+      stores_.operation_.resize_high_water_ = resize_high_water_;
+      stores_.operation_.active_move_.reset();
+    }
   }
 
  private:
@@ -97,6 +105,7 @@ class MetaApplyRollback {
   std::uint64_t topology_epoch_;
   MetaClusterLifecycleState lifecycle_;
   std::uint32_t active_count_;
+  std::uint64_t resize_high_water_;
   std::string group_id_;
   std::optional<MetaTopologyStore::GroupState> group_;
   std::map<MetaOperationId, std::optional<MetaOperationRecord>> operations_;
@@ -183,6 +192,9 @@ bool HasAssignment(const MetaTopologyGroupView& view,
 
 absl::Status ValidateCommittedDirectiveAnchorImpl(
     const MetaStores& stores, const MetaDirectiveSpec& directive) {
+  if (stores.operation_.GroupReserved(directive.group_id_))
+    return MetaDomainRejectError(
+        "population directive conflicts with a slot move");
   const bool active =
       stores.identity_.IsActiveNode(directive.recipient_node_id_) &&
       stores.identity_.IsActiveNode(directive.target_node_id_) &&
@@ -549,7 +561,7 @@ absl::Status ValidateDecodedAggregate(const MetaStores& stores) {
       }
     }
   }
-  return absl::OkStatus();
+  return ValidateRestoredMove(stores);
 }
 
 // Apply validates domain bounds directly. Network projection/encoding belongs
@@ -1187,7 +1199,8 @@ ApplyOutcome ApplyFailoverCommit(MetaStores& stores, std::uint64_t log_index,
 // field, so live legacy create operations are also treated as artifacts.
 bool HasDataClusterArtifactsImpl(const MetaStores& stores) {
   if (stores.identity_.NodeCount() != 0 || stores.topology_.GroupCount() != 0 ||
-      stores.population_manifest_.Size() != 0) {
+      stores.population_manifest_.Size() != 0 ||
+      stores.operation_.ResizeHighWater()) {
     return true;
   }
   const auto operations = stores.operation_.LiveOperationsView();
@@ -1237,6 +1250,14 @@ absl::Status ValidateSlotMapAuthorityTransition(const MetaStores& current,
     if (before.has_value()) affected_groups.insert(*before);
     if (!after.empty()) affected_groups.insert(std::string(after));
   }
+  // Even two fenced Groups cannot change ownership without installing both
+  // new manifest references atomically. Genesis still uses SetSlotMap.
+  if (current.topology_.ClusterLifecycle().state_ ==
+          MetaClusterLifecycle::kCreated &&
+      (!affected_groups.empty() ||
+       command.new_topology_epoch_ != current.topology_.TopologyEpoch()))
+    return MetaDomainRejectError(
+        "Created cluster requires typed slot ownership changes");
   for (const std::string& group_id : affected_groups) {
     if (GroupHasActiveFailover(current, group_id)) {
       return MetaDomainRejectError(
@@ -1353,6 +1374,12 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
     return Rejected("UpdateNode replay halves do not agree",
                     std::move(summary));
   }
+  if (!identity_effect_present && stores.operation_.ActiveMove()) {
+    const auto group = stores.topology_.FindGroupOfNode(cmd.node_id_);
+    if (group && stores.operation_.GroupReserved(*group))
+      return Rejected("endpoint change conflicts with a slot move",
+                      std::move(summary));
+  }
   // Endpoint changes are topology-visible. Preflight the epoch before the
   // identity write so a rejection cannot leave the aggregate half-mutated.
   if (const absl::Status st =
@@ -1441,7 +1468,8 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
   // distinguishes replay (same role, produced revision -> idempotent accept)
   // from a role change (rejection).
   if (const auto target = stores.topology_.FindGroup(cmd.group_id_);
-      target.has_value() && target->failover_transition_.has_value()) {
+      target.has_value() && (target->failover_transition_.has_value() ||
+                             stores.operation_.GroupReserved(cmd.group_id_))) {
     const bool replay =
         cmd.expected_revision_ != std::numeric_limits<std::uint64_t>::max() &&
         target->revision_ == cmd.expected_revision_ + 1 &&
@@ -1454,8 +1482,8 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
                     });
     if (!replay) {
       return Rejected(
-          "group membership change is blocked by an active failover "
-          "transition",
+          "group membership change is blocked by an active failover transition "
+          "or slot move",
           std::move(summary));
     }
   }
@@ -1481,7 +1509,8 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
                     std::move(summary));
   }
   if (const auto target = stores.topology_.FindGroup(cmd.group_id_);
-      target.has_value() && target->failover_transition_.has_value()) {
+      target.has_value() && (target->failover_transition_.has_value() ||
+                             stores.operation_.GroupReserved(cmd.group_id_))) {
     const bool member_absent =
         std::none_of(target->members_.begin(), target->members_.end(),
                      [&cmd](const MetaGroupMember& member) {
@@ -1494,8 +1523,8 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
         stores.topology_.TopologyEpoch() == cmd.new_topology_epoch_;
     if (!replay) {
       return Rejected(
-          "group membership change is blocked by an active failover "
-          "transition",
+          "group membership change is blocked by an active failover transition "
+          "or slot move",
           std::move(summary));
     }
   }
@@ -1524,7 +1553,8 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
                    " partition_epoch=", cmd.new_partition_replication_epoch_,
                    " topology_epoch=", cmd.new_topology_epoch_);
   if (const auto group = stores.topology_.FindGroup(cmd.group_id_);
-      group.has_value() && group->failover_transition_.has_value()) {
+      group.has_value() && (group->failover_transition_.has_value() ||
+                            stores.operation_.GroupReserved(cmd.group_id_))) {
     const bool replay =
         group->record_.population_manifest_revision_ ==
             cmd.new_population_manifest_revision_ &&
@@ -1536,7 +1566,7 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
     if (!replay) {
       return Rejected(
           "group replication-state change is blocked by an active failover "
-          "transition",
+          "transition or slot move",
           std::move(summary));
     }
   }
@@ -1606,6 +1636,9 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
   std::string summary =
       absl::StrCat("BeginGroupTerm group=", cmd.group_id_,
                    " term=", cmd.expected_term_, "->", cmd.new_term_);
+  if (stores.operation_.GroupReserved(cmd.group_id_))
+    return Rejected("ordinary term change conflicts with a slot move",
+                    std::move(summary));
   if (GroupHasActiveFailover(stores, cmd.group_id_)) {
     return Rejected(
         "group term change is blocked by an active failover transition",
@@ -1644,6 +1677,9 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
   const bool effect_present =
       view.has_value() && grant_state.has_value() &&
       ActivateEffectPresent(stores, cmd, *view, *grant_state);
+  if (!effect_present && stores.operation_.GroupReserved(cmd.group_id_))
+    return Rejected("authority activation conflicts with a slot move",
+                    std::move(summary));
   if (view.has_value() && view->failover_transition_.has_value() &&
       !effect_present) {
     return Rejected(
@@ -1720,6 +1756,8 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
                    " transition=", HexBytes(cmd.transition_id_),
                    " operation=", HexBytes(cmd.operation_id_),
                    " target_term=", cmd.target_term_, " index=", log_index);
+  if (stores.operation_.GroupReserved(cmd.group_id_))
+    return Rejected("failover conflicts with a slot move", std::move(summary));
   if (!ClusterLifecycleAllowsFailover(stores)) {
     return Rejected("failover requires cluster lifecycle Created",
                     std::move(summary));
@@ -1781,6 +1819,8 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
       cmd.preempted_operation_id_.has_value()
           ? HexBytes(*cmd.preempted_operation_id_)
           : std::string("none"));
+  if (stores.operation_.GroupReserved(cmd.group_id_))
+    return Rejected("failover conflicts with a slot move", std::move(summary));
   // Typed failover commands are meaningful only after Genesis has reached
   // Created. This is a deterministic apply gate, not merely a proposer-side
   // convenience, so a new Meta leader cannot resume work in another cluster
@@ -2334,10 +2374,61 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
 ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
                       const PutPolicy& cmd) {
   (void)log_index;
+  if (stores.operation_.ActiveMove() &&
+      cmd.policy_id_ == kAuthorityLeasePolicyId &&
+      !stores.policy_.FindVersion(cmd.policy_id_, cmd.version_))
+    return Rejected("lease policy change conflicts with a slot move",
+                    absl::StrCat("PutPolicy policy=", cmd.policy_id_,
+                                 " version=", cmd.version_));
   return FromStatus(
       stores.policy_.Apply(cmd),
       absl::StrCat("PutPolicy policy=", cmd.policy_id_,
                    " version=", cmd.version_, " bytes=", cmd.content_.size()));
+}
+
+// ---------------------------------------------------------------------------
+// A reservation only changes the operation journal. Never publish the preview
+// documents, grant changes or a replacement map in either of these commands.
+// ---------------------------------------------------------------------------
+
+ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
+                      const BeginMove& cmd, const ActorContext& actor) {
+  std::string summary =
+      absl::StrCat("BeginMove id=", HexBytes(cmd.operation_id_),
+                   " resize_seq=", cmd.task_.resize_seq_,
+                   " source=", cmd.task_.source_.group_id_,
+                   " target=", cmd.task_.target_.group_id_);
+  // Retained ids and consumed sequences cannot create a reservation. Resolve
+  // them before looking at a possibly much newer topology.
+  if (stores.operation_.OperationKnown(cmd.operation_id_) ||
+      cmd.task_.resize_seq_ <= stores.operation_.ResizeHighWater())
+    return FromStatus(stores.operation_.ReserveMove(cmd, actor, log_index),
+                      std::move(summary));
+  if (auto st = ValidateMoveApproval(stores, cmd.task_); !st.ok())
+    return Rejected(st, std::move(summary));
+
+  MetaApplyRollback rollback(stores, cmd);
+  if (auto st = stores.operation_.ReserveMove(cmd, actor, log_index); !st.ok())
+    return Rejected(st, std::move(summary));
+  // First admission can also upgrade retained archive summaries. Count the
+  // actual new layout and leave headroom for a cancellation and both audits.
+  const auto bytes =
+      SnapshotBytesWithPopulationManifest(stores, stores.population_manifest_);
+  if (bytes + 2 * kMaximumAuditSnapshotGrowth + kMaxMetaAbortReasonBytes >
+      kMaxMetaSnapshotBytes)
+    return Rejected("slot move exceeds remaining snapshot budget",
+                    std::move(summary));
+  rollback.Commit();
+  return Accepted(std::move(summary));
+}
+
+ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
+                      const AbortMove& cmd) {
+  return FromStatus(
+      stores.operation_.CancelMove(cmd, log_index),
+      absl::StrCat("AbortMove id=", HexBytes(cmd.operation_id_),
+                   " resize_seq=", cmd.resize_seq_, " attempt=", cmd.attempt_,
+                   " expected_revision=", cmd.expected_revision_));
 }
 
 // ---------------------------------------------------------------------------
@@ -2431,6 +2522,9 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
   // every later new request out. Permanent-id replay above remains legal so a
   // client can still discover the abort of a request it already submitted.
   if (failover_group_id.has_value()) {
+    if (stores.operation_.GroupReserved(*failover_group_id))
+      return Rejected("controlled submission conflicts with a slot move",
+                      std::move(summary));
     const auto group = stores.topology_.FindGroup(*failover_group_id);
     if (group.has_value() && group->failover_transition_.has_value()) {
       return Rejected(
@@ -2926,9 +3020,9 @@ MetaApplyResult ApplyCommitted(MetaStores& stores, std::uint64_t log_index,
                            std::string(readable_time)};
   const ApplyOutcome outcome = std::visit(
       [&stores, log_index, &actor]<typename Cmd>(const Cmd& cmd) {
-        // SubmitOperation is the one dispatch that persists the injected
-        // ActorContext into the journal record, so it takes it explicitly.
-        if constexpr (std::is_same_v<Cmd, SubmitOperation>) {
+        // Journal admission persists the trusted submitter alongside intent.
+        if constexpr (std::is_same_v<Cmd, SubmitOperation> ||
+                      std::is_same_v<Cmd, BeginMove>) {
           return Dispatch(stores, log_index, cmd, actor);
         } else {
           return Dispatch(stores, log_index, cmd);
@@ -3003,8 +3097,7 @@ absl::StatusOr<MetaApplyResult> DecodeMetaApplyResult(std::string_view bytes) {
   if (!command_tag.ok()) return command_tag.status();
   if (*command_tag <
           static_cast<std::uint16_t>(MetaCommandTag::kRegisterNode) ||
-      *command_tag >
-          static_cast<std::uint16_t>(MetaCommandTag::kStartCandidateRecovery)) {
+      *command_tag > static_cast<std::uint16_t>(MetaCommandTag::kAbortMove)) {
     return MetaFailStopError("unknown apply-result command tag");
   }
   auto detail = r.ReadString(kMaxMetaAuditDetailBytes);

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "absl/strings/str_cat.h"
+#include "lavik/meta/slot_move.h"
 #include "lavik/meta/value_codec.h"
 
 namespace lavik::meta {
@@ -1744,6 +1745,60 @@ absl::StatusOr<FenceGroup> ReadFenceGroupBody(MetaReader& r) {
 // policy codecs.
 // ---------------------------------------------------------------------------
 
+absl::Status WriteCommandBody(MetaWriter& w, const BeginMove& cmd) {
+  if (auto st = WriteCommandHeader(w, MetaCommandTag::kBeginMove,
+                                   cmd.request_id_, cmd.actor_);
+      !st.ok())
+    return st;
+  auto task = EncodeSlotMoveTask(cmd.task_);
+  if (!task.ok()) return task.status();
+  WriteFixedArray(w, cmd.operation_id_);
+  w.WriteString(*task);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<BeginMove> ReadBeginMoveBody(MetaReader& r) {
+  auto id = ReadFixedArray<16>(r);
+  if (!id.ok()) return id.status();
+  auto bytes = r.ReadString(kMaxMetaPayloadBytes);
+  if (!bytes.ok()) return bytes.status();
+  auto task = DecodeSlotMoveTask(*bytes);
+  if (!task.ok()) return task.status();
+  BeginMove cmd;
+  cmd.operation_id_ = *id;
+  cmd.task_ = std::move(*task);
+  return cmd;
+}
+
+absl::Status WriteCommandBody(MetaWriter& w, const AbortMove& cmd) {
+  if (auto st = WriteCommandHeader(w, MetaCommandTag::kAbortMove,
+                                   cmd.request_id_, cmd.actor_);
+      !st.ok())
+    return st;
+  WriteFixedArray(w, cmd.operation_id_);
+  w.WriteU64(cmd.resize_seq_);
+  w.WriteU64(cmd.attempt_);
+  w.WriteU64(cmd.expected_revision_);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<AbortMove> ReadAbortMoveBody(MetaReader& r) {
+  auto id = ReadFixedArray<16>(r);
+  if (!id.ok()) return id.status();
+  auto seq = r.ReadU64();
+  if (!seq.ok()) return seq.status();
+  auto attempt = r.ReadU64();
+  if (!attempt.ok()) return attempt.status();
+  auto revision = r.ReadU64();
+  if (!revision.ok()) return revision.status();
+  AbortMove cmd;
+  cmd.operation_id_ = *id;
+  cmd.resize_seq_ = *seq;
+  cmd.attempt_ = *attempt;
+  cmd.expected_revision_ = *revision;
+  return cmd;
+}
+
 absl::Status WriteCommandBody(MetaWriter& w, const PutPolicy& cmd) {
   if (auto st =
           CheckCap("policy_id", cmd.policy_id_.size(), kMaxMetaPolicyIdBytes);
@@ -2348,7 +2403,7 @@ absl::StatusOr<std::string> EncodeMetaCommand(const MetaCommand& command) {
 }
 
 MetaCommandTag MetaCommandTagOf(const MetaCommand& command) noexcept {
-  static_assert(std::variant_size_v<MetaCommand> == 35);
+  static_assert(std::variant_size_v<MetaCommand> == 37);
   const std::size_t index = command.index();
   if (index < 8) return static_cast<MetaCommandTag>(index + 1);
   if (index == 8) return MetaCommandTag::kActivateAuthority;
@@ -2436,6 +2491,10 @@ absl::StatusOr<MetaCommand> DecodeMetaCommand(std::string_view bytes) {
       return ReadCommand(r, ReadDegradeControlledFailoverBody);
     case MetaCommandTag::kCommitControlledFailover:
       return ReadCommand(r, ReadCommitControlledFailoverBody);
+    case MetaCommandTag::kBeginMove:
+      return ReadCommand(r, ReadBeginMoveBody);
+    case MetaCommandTag::kAbortMove:
+      return ReadCommand(r, ReadAbortMoveBody);
     case MetaCommandTag::kStartCandidateRecovery:
       return ReadCommand(r, ReadStartCandidateRecoveryBody);
     case MetaCommandTag::kCommitUncontrolledFailover:

@@ -331,9 +331,10 @@ void ExpectCommandEnvelope(MetaCommand command) {
   // This independent wire fixture covers every alternative through the valid
   // body examples below. Removed tags 9, 11 and 14 must remain holes even when
   // the encoder and decoder are refactored together.
-  constexpr std::array<std::uint16_t, 35> kWireTags = {
-      1,  2,  3,  4,  5,  6,  7,  8,  10, 12, 13, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38};
+  constexpr std::array<std::uint16_t, 37> kWireTags = {
+      1,  2,  3,  4,  5,  6,  7,  8,  10, 12, 13, 15, 16,
+      17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+      30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40};
   static_assert(kWireTags.size() == std::variant_size_v<MetaCommand>);
   const auto tag = kWireTags[command.index()];
   SCOPED_TRACE(::testing::Message() << "command tag=" << tag);
@@ -595,6 +596,11 @@ TEST(MetaModelCommands, RemoveNodeFromGroupRoundTrip) {
   cmd.node_id_ = "89abcdef0123456789abcdef0123456789abcdef";
   cmd.expected_revision_ = 8;
   ExpectRoundTrip(cmd);
+}
+
+TEST(MetaModelCommands, SlotMoveEnvelopes) {
+  ExpectCommandEnvelope(lavik::meta::BeginMove{});
+  ExpectCommandEnvelope(lavik::meta::AbortMove{});
 }
 
 TEST(MetaModelCommands, SetSlotMapRoundTrip) {

@@ -140,6 +140,7 @@ inline constexpr std::string_view kMetaClusterCreateV1GroupOperationKind =
     "cluster-create-v1";
 inline constexpr std::string_view kMetaMembershipOperationKind =
     "meta-membership-workflow-v1";
+inline constexpr std::string_view kSlotMoveOperationKind = "slot-move-v1";
 // A declarative create installs source authorization first, then retains each
 // acknowledged authorization while adding the replica's rebuild at a later
 // operation revision. The resulting maximum of two current directives per
@@ -246,6 +247,8 @@ enum class MetaCommandTag : std::uint16_t {
   kCommitControlledFailover = 36,
   kCommitUncontrolledFailover = 37,
   kStartCandidateRecovery = 38,
+  kBeginMove = 39,
+  kAbortMove = 40,
 };
 
 // ---------------------------------------------------------------------------
@@ -339,8 +342,8 @@ struct MetaSlotAssignment {
 struct SetSlotMap {
   MetaRequestId request_id_{};
   ActorContext actor_;
-  // Absolute replacement. MetaStateApply requires every group whose slot
-  // coverage changes to be fenced before this can commit.
+  // Absolute replacement for provisioning. After Cluster creation, apply
+  // only allows replay of the installed map at its current epoch.
   std::vector<MetaSlotAssignment> ranges_;
   std::uint64_t new_topology_epoch_ = 0;  // absolute
   bool operator==(const SetSlotMap&) const = default;
@@ -380,6 +383,78 @@ struct MetaGroupRecord {
   MetaHash256 population_manifest_digest_{};
   std::uint64_t partition_replication_epoch_ = 0;
   bool operator==(const MetaGroupRecord&) const = default;
+};
+
+// Keep user-supplied endpoints wide until the planner has checked both ends.
+// Canonical task ranges are ordered, disjoint, inclusive and non-adjacent.
+struct SlotMoveRange {
+  std::uint32_t first_slot_ = 0;
+  std::uint32_t last_slot_ = 0;
+  bool operator==(const SlotMoveRange&) const = default;
+};
+
+// Group ids are permanent within a Genesis. A future group deletion protocol
+// must supply an incarnation before allowing the same name to be reused.
+struct SlotMoveGroup {
+  std::string group_id_;
+  std::uint32_t copies_ = 0;  // includes the owner
+  std::uint64_t membership_revision_ = 0;
+  MetaAssignmentId owner_assignment_{};
+  MetaGroupRecord before_;
+  MetaHash256 next_manifest_digest_{};
+  bool operator==(const SlotMoveGroup&) const = default;
+};
+
+// Bind the operator's limits to approval. The reservation checks their
+// shape only. Resource availability and clock evidence require participants.
+struct SlotMoveLimits {
+  std::uint64_t max_batch_bytes_ = 0;
+  std::uint64_t staging_bytes_ = 0;
+  std::uint64_t log_bytes_ = 0;
+  std::uint64_t bytes_per_second_ = 0;
+  std::uint64_t max_clock_skew_ms_ = 0;
+  std::uint64_t max_write_pause_ms_ = 0;
+  std::uint32_t max_retries_ = 0;
+  bool operator==(const SlotMoveLimits&) const = default;
+};
+
+// Immutable approval for one batch. The operation journal supplies the UUID,
+// submit index, lifecycle and revision. The plan digest excludes that envelope
+// so a read-only preview needs neither a UUID nor a Raft proposal.
+struct SlotMoveTask {
+  MetaOperationId cluster_root_{};
+  std::uint64_t genesis_commit_index_ = 0;
+  std::uint64_t resize_seq_ = 0;
+  std::uint64_t topology_epoch_ = 0;
+  std::uint64_t lease_policy_version_ = 0;
+  std::uint64_t batch_id_ = 1;
+  std::uint64_t attempt_ = 1;
+  SlotMoveGroup source_;
+  SlotMoveGroup target_;
+  std::vector<SlotMoveRange> ranges_;
+  SlotMoveLimits limits_;
+  MetaHash256 plan_digest_{};
+  bool operator==(const SlotMoveTask&) const = default;
+};
+
+struct BeginMove {
+  MetaRequestId request_id_{};
+  ActorContext actor_;
+  MetaOperationId operation_id_{};
+  SlotMoveTask task_;
+  bool operator==(const BeginMove&) const = default;
+};
+
+// Only a Reserved batch can be cancelled directly. No Data work has been
+// issued at this point, so there are no participant obligations to unwind.
+struct AbortMove {
+  MetaRequestId request_id_{};
+  ActorContext actor_;
+  MetaOperationId operation_id_{};
+  std::uint64_t resize_seq_ = 0;
+  std::uint64_t attempt_ = 1;
+  std::uint64_t expected_revision_ = 0;
+  bool operator==(const AbortMove&) const = default;
 };
 
 // ---------------------------------------------------------------------------
@@ -749,9 +824,8 @@ struct PutPolicy {
 
 // ---------------------------------------------------------------------------
 // operation journal: Submitted -> Running -> Completed |
-// Aborted. kind-specific phase-graph legality is checked by coordinator-
-// registered ValidateProposal plugins (leader-local), never by apply; the
-// schema therefore treats kind and phase blobs as opaque bounded values.
+// Aborted. Generic phase blobs are opaque to apply. Typed workflows can
+// reserve a kind and require their own aggregate commands for mutation.
 // ---------------------------------------------------------------------------
 
 struct SubmitOperation {
@@ -980,7 +1054,7 @@ using MetaCommand = std::variant<
     BeginControlledFailover, BeginUncontrolledFailover,
     SetUncontrolledCandidate, AuthorizeFailoverPrepare, AbortControlledFailover,
     DegradeControlledFailover, CommitControlledFailover,
-    CommitUncontrolledFailover, StartCandidateRecovery>;
+    CommitUncontrolledFailover, StartCandidateRecovery, BeginMove, AbortMove>;
 
 // Returns the append-only wire tag for a command alternative. The variant is
 // kept in tag order, while removed tag values remain permanent holes; callers

@@ -34,8 +34,7 @@
 //     apply-layer bug, so the
 //     store FAILS STOP (spdlog::critical + abort, the system_exit policy).
 //
-// Generic lifecycle machine (kind-specific phase-graph legality belongs to
-// coordinator ValidateProposal plugins, never to apply):
+// Generic lifecycle machine (typed slot moves use dedicated apply commands):
 //   Submitted -> Running -> Completed | Aborted (terminal states are
 //   irreversible; Completed/Aborted are also reachable directly from
 //   Submitted). kind and intent_hash are immutable after submit (the
@@ -144,7 +143,7 @@ struct MetaOperationRecord {
   MetaHash256 intent_hash_{};
   MetaReplicationHistoryId replication_history_id_{};
   MetaOperationLifecycle lifecycle_ = MetaOperationLifecycle::kSubmitted;
-  // Opaque to committed apply; operation-specific coordinators own the schema.
+  // Generic workflows own the schema. Slot moves use typed phase transitions.
   std::string kind_phase_blob_;
   std::vector<MetaCurrentDirective> current_directives_;
   std::vector<MetaTerminalReceipt> terminal_receipts_;
@@ -178,7 +177,18 @@ struct MetaOperationArchiveSummary {
   std::string terminal_result_;
   bool data_loss_possible_ = false;
   std::vector<MetaTerminalReceipt> terminal_receipts_;
+  // Zero for ordinary operations. A delayed AbortMove must identify the
+  // original resize even after its full intent has been archived.
+  std::uint64_t resize_seq_ = 0;
   bool operator==(const MetaOperationArchiveSummary&) const = default;
+};
+
+// Derived from the single live Reserved intent. This index holds no separate
+// phase or revision and is rebuilt when installing a snapshot.
+struct SlotMoveReservation {
+  MetaOperationId operation_id_{};
+  SlotMoveTask task_;
+  bool operator==(const SlotMoveReservation&) const = default;
 };
 
 // SubmitOperation outcome: whether a record was created, and whether an
@@ -208,6 +218,21 @@ class MetaOperationStore {
   // semantics.
   absl::StatusOr<MetaSubmitResult> SubmitOperation(
       const SubmitOperation& command, std::uint64_t operation_seq);
+  // The aggregate validates new approvals against Topology before admission.
+  // Exact retries resolve from retained intent even after the Group changes.
+  absl::Status ReserveMove(const BeginMove& command, const ActorContext& actor,
+                           std::uint64_t operation_seq);
+  // Consume the Reserved revision and release both Groups together.
+  absl::Status CancelMove(const AbortMove& command, std::uint64_t log_index);
+  // Survives both archival and pruning. Only first admission advances it.
+  std::uint64_t ResizeHighWater() const { return resize_high_water_; }
+  const std::optional<SlotMoveReservation>& ActiveMove() const {
+    return active_move_;
+  }
+  bool GroupReserved(std::string_view group_id) const {
+    return active_move_ && (active_move_->task_.source_.group_id_ == group_id ||
+                            active_move_->task_.target_.group_id_ == group_id);
+  }
   // committed_index becomes each newly installed directive's
   // directive_revision; exact phase-transition replay preserves it.
   absl::Status TransitionOperationPhase(const TransitionOperationPhase& command,
@@ -296,6 +321,8 @@ class MetaOperationStore {
           kMaxMetaTerminalReceiptsPerOperation);
 
  private:
+  absl::StatusOr<MetaSubmitResult> SubmitImpl(
+      const lavik::meta::SubmitOperation& command, std::uint64_t operation_seq);
   void WriteSnapshot(MetaWriter& writer) const;
   friend class MetaApplyRollback;
 
@@ -307,6 +334,8 @@ class MetaOperationStore {
   std::map<MetaOperationId, MetaOperationArchiveSummary> archived_;
   std::map<std::uint64_t, MetaOperationId> archived_by_seq_;
   std::uint32_t active_count_ = 0;  // live_ entries in Submitted/Running
+  std::uint64_t resize_high_water_ = 0;
+  std::optional<SlotMoveReservation> active_move_;
 };
 
 // Decoded archive export blob (see MetaOperationStore::ExportArchive).

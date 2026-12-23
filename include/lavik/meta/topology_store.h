@@ -51,8 +51,8 @@
 //     referenced group must exist. Partial coverage is legal (unassigned
 //     slots have no owner); an empty range list clears the map. Whether a
 //     changed slot owner is covered by active Group authority is checked by
-//     MetaStateApply, which rejects the transition until every affected group
-//     is fenced.
+//     MetaStateApply. Provisioning requires affected Groups to be fenced.
+//     A Created cluster permits only exact replay through SetSlotMap.
 //   - Each Group owns one term and owner plus its authority-active state.
 //     BeginGroupTerm fences and advances the term; ActivateAuthority changes
 //     owner and installs authority together. Aggregate epoch, membership and
