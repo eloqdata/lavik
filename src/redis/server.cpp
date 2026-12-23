@@ -17,6 +17,8 @@
 #include "lavik/server.h"
 
 #include <mimalloc.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
@@ -583,12 +585,27 @@ class RedisService final : public TcpService, public ClientLimit {
   Server* server_ = nullptr;
 };
 
+// Closes the connection of a client whose host vanished without FIN or RST.
+// These are the timings of Redis with its default tcp-keepalive of 300: the
+// first probe after 300 idle seconds, then two more 100 seconds apart.
+void EnableKeepalive(int fd) noexcept {
+  const auto set = [fd](int level, int option, int value) {
+    return ::setsockopt(fd, level, option, &value, sizeof(value)) == 0;
+  };
+  // Without keepalive the client is still served, as it is over a transport
+  // that has no host socket.
+  (void)(set(IPPROTO_TCP, TCP_KEEPIDLE, 300) &&
+         set(IPPROTO_TCP, TCP_KEEPINTVL, 100) &&
+         set(IPPROTO_TCP, TCP_KEEPCNT, 3) && set(SOL_SOCKET, SO_KEEPALIVE, 1));
+}
+
 bool RedisService::AdmitConnection(int fd, bool tls_endpoint) noexcept {
   std::uint64_t active = active_clients_.load(std::memory_order_relaxed);
   while (active < max_clients_.load(std::memory_order_acquire)) {
     if (active_clients_.compare_exchange_weak(active, active + 1,
                                               std::memory_order_acq_rel,
                                               std::memory_order_relaxed)) {
+      EnableKeepalive(fd);
       return true;
     }
   }

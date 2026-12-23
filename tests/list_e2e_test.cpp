@@ -28,6 +28,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -2768,6 +2769,30 @@ TEST(ListE2eTest, HandshakeDuringIdleHistoryRetirementKeepsMonitorAlive) {
   source.Stop();
 }
 
+// The first idle probe, in seconds, that the kernel scheduled for the server
+// side of each established connection to this port; -1 without keepalive.
+std::vector<long> KeepaliveTimers(std::uint16_t port) {
+  std::ifstream sockets("/proc/net/tcp");
+  std::vector<long> timers;
+  std::string line;
+  std::getline(sockets, line);  // header
+  while (std::getline(sockets, line)) {
+    unsigned local_port = 0;
+    unsigned state = 0;
+    unsigned timer = 0;
+    unsigned long ticks = 0;
+    if (std::sscanf(line.c_str(), " %*d: %*x:%x %*x:%*x %x %*x:%*x %x:%lx",
+                    &local_port, &state, &timer, &ticks) == 4 &&
+        local_port == port && state == 1) {
+      constexpr unsigned kKeepaliveTimer = 2;
+      timers.push_back(timer == kKeepaliveTimer
+                           ? static_cast<long>(ticks) / ::sysconf(_SC_CLK_TCK)
+                           : -1);
+    }
+  }
+  return timers;
+}
+
 TEST(ListE2eTest, MaxClientsRejectsBeforeTlsAndUpdatesAtRuntime) {
   ASSERT_FALSE(g_lavik_binary.empty());
   const std::string prefix = lavik::test::TestDataPathPrefix() +
@@ -2801,6 +2826,23 @@ TEST(ListE2eTest, MaxClientsRejectsBeforeTlsAndUpdatesAtRuntime) {
   auto first = std::make_unique<RespClient>(port);
   EXPECT_EQ(first->Command({"CONFIG", "GET", "maxclients"}),
             BulkArray({"maxclients", "2"}));
+  // A TLS endpoint applies it before the handshake.
+  const int handshaking = ConnectSocket(tls_port);
+  ASSERT_GE(handshaking, 0);
+  std::vector<long> timers;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    timers = KeepaliveTimers(port);
+    const std::vector<long> tls = KeepaliveTimers(tls_port);
+    timers.insert(timers.end(), tls.begin(), tls.end());
+    if (timers.size() == 2 && std::ranges::min(timers) >= 0) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_EQ(timers.size(), 2);
+  for (const long seconds : timers) {
+    EXPECT_GT(seconds, 270);
+    EXPECT_LE(seconds, 300);
+  }
+  ::close(handshaking);
   EXPECT_NE(first->Command({"INFO", "clients"}).find("maxclients:2\r\n"),
             std::string::npos);
   EXPECT_EQ(first->Command({"CONFIG", "SET", "maxclients", "1"}), "+OK");
