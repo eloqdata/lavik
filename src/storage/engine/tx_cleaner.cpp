@@ -730,10 +730,14 @@ Task<absl::Status> StorageEngine::Impl::RetireTxBlockLocal(
 
     retired_backlog_bytes = found->second.backlog_bytes_;
     // No suspension between the final checks and retiring the runtime block.
+    // Recovery can read the block until its allocation bit is durably clear,
+    // so a Tomb Raider sweep has to wait for that.
+    ++store.pending_record_block_retirements_;
     DestroyBlockState(store, block.block_id_);
   }
   const absl::Status returned =
       co_await ReturnColdBlocks(std::vector<std::uint64_t>{block.block_id_});
+  --store.pending_record_block_retirements_;
   co_await store.store_state_mutex_.Lock();
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   // DestroyBlockState already removed the runtime Tx entry. An allocator

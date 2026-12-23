@@ -1317,9 +1317,9 @@ round. Complete, usable populations are eligible on standalone and Meta-managed
 nodes, including replicas disconnected from their source. Owner leases,
 physical roles, and transport connectivity do not grant or revoke this local
 maintenance capability. Tomb Raider marks tombstones and shielding values as
-initially unclaimed, sweeps all ordinary record blocks, claims candidates for
-which an older unexpired value still exists, and only then clears stale
-shielding or erases unclaimed tombstones. Each worker captures its blocks'
+initially unclaimed, sweeps all ordinary and transaction record blocks, claims
+candidates for which an older unexpired value still exists, and only then clears
+stale shielding or erases unclaimed tombstones. Each worker captures its blocks'
 durable and append boundaries, scans their unflushed staging tails, and then
 reads the corresponding disk prefixes. A staging scan pins one buffer across
 key lookups and claim batches, releasing it before disk-prefix scanning or
@@ -1333,7 +1333,10 @@ pending record-block retirements to become durable. If a captured block is
 being retired, the sweep waits for that retirement, then skips the obsolete
 allocation and continues the same round. Claims already made from that block
 remain conservative: they can retain a tombstone for another round, but cannot
-permit premature deletion. The round state is process-local. A crash or shutdown
+permit premature deletion. A transaction block that cannot be read ends the
+round without removing anything, because its values are unknown; tombstones stay
+until a later round reads or no longer needs that block. The round state is
+process-local. A crash or shutdown
 can forfeit a round because recovery reconstructs the conservative tombstone
 and shielding state and the next round repeats the proof.
 
