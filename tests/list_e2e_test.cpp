@@ -1930,6 +1930,32 @@ TEST(ListE2eTest, CommandsLargeKeyTransactionsAndCrashRecovery) {
     EXPECT_EQ(client.Command({"LPUSH", "list", "z", "y"}), ":7");
     EXPECT_EQ(client.Command({"LRANGE", "list", "0", "-1"}),
               BulkArray({"y", "z", "a", "b", "c", "b", "d"}));
+    {
+      // One LPUSH that creates the list, larger than the batch after which a
+      // creation yields, in the compact and in the grouped encoding.
+      std::vector<std::string> values;
+      for (int i = 0; i < 600; ++i) values.push_back(std::to_string(i));
+      for (const std::string& suffix : {std::string(), std::string(64, 'x')}) {
+        const std::string key = "pushed-" + std::to_string(suffix.size());
+        std::vector<std::string> elements;
+        for (const std::string& value : values)
+          elements.push_back(value + suffix);
+        std::vector<std::string_view> push{"LPUSH", key};
+        push.insert(push.end(), elements.begin(), elements.end());
+        EXPECT_EQ(client.Command(push), ":600");
+        std::reverse(elements.begin(), elements.end());
+        EXPECT_EQ(client.Command({"LRANGE", key, "0", "-1"}),
+                  BulkArray({elements.begin(), elements.end()}));
+        // These do not fit next to the others in one record, so the compact
+        // list is rebuilt with the new values in front.
+        const std::string low(4096, 'l');
+        const std::string high(4096, 'h');
+        EXPECT_EQ(client.Command({"LPUSH", key, low, high}), ":602");
+        elements.insert(elements.begin(), {high, low});
+        EXPECT_EQ(client.Command({"LRANGE", key, "0", "-1"}),
+                  BulkArray({elements.begin(), elements.end()}));
+      }
+    }
     EXPECT_EQ(client.Command({"LINDEX", "list", "-2"}), Bulk("b"));
     EXPECT_EQ(client.Command({"LSET", "list", "2", "A"}), "+OK");
     EXPECT_EQ(client.Command({"LINSERT", "list", "BEFORE", "c", "before"}),
