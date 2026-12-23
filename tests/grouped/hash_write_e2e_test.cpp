@@ -1689,6 +1689,33 @@ TEST_F(LongKeyMoveE2e, ScanReturnsAKeyThatMovesDuringItsRead) {
   }
 }
 
+TEST_F(LongKeyMoveE2e, ExpirationKeepsRunningAfterAKeyMovesDuringItsRead) {
+  constexpr const char* kPause = "LAVIK_EXPIRY_BEFORE_KEY_LOAD_HOLD_FILE";
+  ScopedEnvironment hold(kPause, gate_.c_str());
+  Server server(disk_, 1);
+  Client client(server.port());
+  // One pass over the empty maps then takes well under a second.
+  ASSERT_EQ(
+      client.Command({"CONFIG", "SET", "active-expiration-interval-ms", "1"})
+          .text_,
+      "OK");
+  std::ofstream(gate_).put('1');
+  ASSERT_EQ(client.Command({"SET", key_, "before", "PX", "300"}).text_, "OK");
+  ASSERT_NO_FATAL_FAILURE(Fill(client));
+  ASSERT_NO_FATAL_FAILURE(WaitUntilHeld(server, kPause));
+  ASSERT_NO_FATAL_FAILURE(Move(client, true));
+  ::unlink(gate_.c_str());
+  ASSERT_EQ(client.Command({"SET", "later", "v", "PX", "1"}).text_, "OK");
+  // The fillers and the replaced key.
+  const auto kept = std::to_string(kFillers + 1);
+  std::string keys;
+  for (unsigned i = 0; i < 800 && keys != kept; ++i) {
+    std::this_thread::sleep_for(25ms);
+    keys = client.Command({"DBSIZE"}).text_;
+  }
+  EXPECT_EQ(keys, kept) << server.Log();
+}
+
 TEST(StorageReadFallbackE2e, LongKeysAndIndivisibleGroupsWithoutOverflow) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires read buffer allocation failure injection";

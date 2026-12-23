@@ -20,6 +20,7 @@
 
 #include "absl/strings/cord.h"
 #include "impl.h"
+#include "lavik/fault_pause.h"
 
 namespace lavik::storage {
 
@@ -599,9 +600,18 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
               }
             });
         for (const ExternalExpired& candidate : external_expired) {
+          LAVIK_FAULT_INJECT({
+            auto paused = co_await fault_injection::PauseWhileFileExists(
+                "LAVIK_EXPIRY_BEFORE_KEY_LOAD_HOLD_FILE");
+            if (!paused.ok()) co_return paused;
+          });
           auto key = co_await LoadOutOfIndexKey(*store, candidate.location_,
                                                 candidate.key_bytes_);
           if (!key.ok()) {
+            // The record moved and its old block is gone. Do not terminate this
+            // worker's lifetime expiration coroutine; a later pass finds the
+            // new record.
+            if (absl::IsAborted(key.status())) continue;
             co_return key.status();
           }
           RecordIndex::Entry* current =
