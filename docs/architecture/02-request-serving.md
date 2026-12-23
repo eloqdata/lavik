@@ -459,7 +459,8 @@ replication effects remain attached to the outer invocation rather than
 becoming independent commands.
 
 Cached closures share VM globals, so Lua invocations are serialized per worker
-even when a script yields to execute a command on another owner. The persistent
+even when a script yields to execute a command on another owner. They enter the
+worker's VM in arrival order, and only the next one polls for it. The persistent
 global table and its lookup metatable are recursively read-only; reads of
 absent globals fail instead of returning nil, matching the Redis sandbox and
 preventing scripts from probing disabled libraries. Ordinary commands do not
