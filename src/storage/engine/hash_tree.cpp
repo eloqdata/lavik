@@ -1344,6 +1344,69 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
   std::optional<LoadedValue> compact_source;
   std::optional<HashGroupMutationPlan> grouped_plan;
   std::uint64_t edited_length = location.logical_size_;
+  auto incremented_value = [&](std::optional<std::string_view> current)
+      -> absl::StatusOr<std::string> {
+    if (operation.fields_.size() != 1 || operation.values_.size() != 1) {
+      return absl::InvalidArgumentError("invalid Hash increment operands");
+    }
+    if (operation.kind_ == HashOperationKind::kIncrementInteger) {
+      std::int64_t previous = 0;
+      std::int64_t increment = 0;
+      if (current.has_value()) {
+        const auto parsed = std::from_chars(
+            current->data(), current->data() + current->size(), previous);
+        if (parsed.ec != std::errc{} ||
+            parsed.ptr != current->data() + current->size()) {
+          return absl::InvalidArgumentError("hash value is not an integer");
+        }
+      }
+      const std::string_view delta = operation.values_.front();
+      const auto parsed =
+          std::from_chars(delta.data(), delta.data() + delta.size(), increment);
+      if (parsed.ec != std::errc{} ||
+          parsed.ptr != delta.data() + delta.size()) {
+        return absl::InvalidArgumentError(
+            "value is not an integer or out of range");
+      }
+      std::int64_t updated = 0;
+      if (__builtin_add_overflow(previous, increment, &updated)) {
+        return absl::OutOfRangeError("increment or decrement would overflow");
+      }
+      result.signed_integer_ = updated;
+      return std::to_string(updated);
+    }
+
+    long double previous = 0;
+    long double increment = 0;
+    if (current.has_value() && !ParseRedisLongDouble(*current, &previous)) {
+      return absl::InvalidArgumentError("hash value is not a float");
+    }
+    const std::string_view delta = operation.values_.front();
+    std::string_view special = delta;
+    if (!special.empty() &&
+        (special.front() == '+' || special.front() == '-')) {
+      special.remove_prefix(1);
+    }
+    std::string special_lower(special);
+    std::transform(special_lower.begin(), special_lower.end(),
+                   special_lower.begin(), [](unsigned char byte) {
+                     return static_cast<char>(std::tolower(byte));
+                   });
+    if (special_lower == "inf" || special_lower == "infinity" ||
+        special_lower == "nan") {
+      return absl::InvalidArgumentError("value is NaN or Infinity");
+    }
+    if (!ParseRedisLongDouble(delta, &increment))
+      return absl::InvalidArgumentError("value is not a valid float");
+    const long double updated = previous + increment;
+    if (!std::isfinite(updated))
+      return absl::OutOfRangeError("increment would produce NaN or Infinity");
+    if (!FormatRedisLongDouble(updated, &result.scalar_)) {
+      return absl::InternalError("failed to format Hash float");
+    }
+    return result.scalar_;
+  };
+
   if (edit_leaves) {
     grouped_plan.emplace();
     auto& plan = *grouped_plan;
@@ -1520,69 +1583,6 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
   auto lookup = [&](std::string_view field) -> HashEntry* {
     auto entry = find_entry(field);
     return entry == compact.entries_.end() ? nullptr : &*entry;
-  };
-
-  auto incremented_value = [&](std::optional<std::string_view> current)
-      -> absl::StatusOr<std::string> {
-    if (operation.fields_.size() != 1 || operation.values_.size() != 1) {
-      return absl::InvalidArgumentError("invalid Hash increment operands");
-    }
-    if (operation.kind_ == HashOperationKind::kIncrementInteger) {
-      std::int64_t previous = 0;
-      std::int64_t increment = 0;
-      if (current.has_value()) {
-        const auto parsed = std::from_chars(
-            current->data(), current->data() + current->size(), previous);
-        if (parsed.ec != std::errc{} ||
-            parsed.ptr != current->data() + current->size()) {
-          return absl::InvalidArgumentError("hash value is not an integer");
-        }
-      }
-      const std::string_view delta = operation.values_.front();
-      const auto parsed =
-          std::from_chars(delta.data(), delta.data() + delta.size(), increment);
-      if (parsed.ec != std::errc{} ||
-          parsed.ptr != delta.data() + delta.size()) {
-        return absl::InvalidArgumentError(
-            "value is not an integer or out of range");
-      }
-      std::int64_t updated = 0;
-      if (__builtin_add_overflow(previous, increment, &updated)) {
-        return absl::OutOfRangeError("increment or decrement would overflow");
-      }
-      result.signed_integer_ = updated;
-      return std::to_string(updated);
-    }
-
-    long double previous = 0;
-    long double increment = 0;
-    if (current.has_value() && !ParseRedisLongDouble(*current, &previous)) {
-      return absl::InvalidArgumentError("hash value is not a float");
-    }
-    const std::string_view delta = operation.values_.front();
-    std::string_view special = delta;
-    if (!special.empty() &&
-        (special.front() == '+' || special.front() == '-')) {
-      special.remove_prefix(1);
-    }
-    std::string special_lower(special);
-    std::transform(special_lower.begin(), special_lower.end(),
-                   special_lower.begin(), [](unsigned char byte) {
-                     return static_cast<char>(std::tolower(byte));
-                   });
-    if (special_lower == "inf" || special_lower == "infinity" ||
-        special_lower == "nan") {
-      return absl::InvalidArgumentError("value is NaN or Infinity");
-    }
-    if (!ParseRedisLongDouble(delta, &increment))
-      return absl::InvalidArgumentError("value is not a valid float");
-    const long double updated = previous + increment;
-    if (!std::isfinite(updated))
-      return absl::OutOfRangeError("increment would produce NaN or Infinity");
-    if (!FormatRedisLongDouble(updated, &result.scalar_)) {
-      return absl::InternalError("failed to format Hash float");
-    }
-    return result.scalar_;
   };
 
   auto requested_samples = [&]() -> absl::StatusOr<std::uint64_t> {
