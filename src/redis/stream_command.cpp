@@ -1928,14 +1928,10 @@ Task<CommandReply> ExecuteRead(
       for (std::size_t k = 0; group_read && key_count > 1 && k < key_count;
            ++k) {
         const std::string_view key = a[first_key + k];
-        const auto locked_key =
-            std::find_if(locked_keys.begin(), locked_keys.end(),
-                         [&](const StreamExecKey& candidate) {
-                           return candidate.arg_ == first_key + k;
-                         });
+        const StreamExecKey* locked_key =
+            FindExecKey(locked_keys, first_key + k);
         std::optional<storage::Digest> locked_digest;
-        if (locked_key != locked_keys.end())
-          locked_digest = locked_key->digest_;
+        if (locked_key != nullptr) locked_digest = locked_key->digest_;
         const unsigned owner =
             locked_digest ? locked_key->owner_ : g_storage->OwnerForKey(key);
         auto check = [&] {
