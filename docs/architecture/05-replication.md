@@ -1585,7 +1585,7 @@ connection metrics.
   draining all command database gates before import, then keeping the entire
   population unreadable until the unified cut completes. It does not acquire
   those gates for each record. ONLINE command replay uses command database
-  gates, preserving KEYS's two-pass response and FLUSHDB's exclusivity.
+  gates, preserving KEYS's consistent cut and FLUSHDB's exclusivity.
 - Malformed, gapped, or divergent online command ingress, including frame
   identity/order, fragment reassembly, LRC1 decode, rendezvous, and
   command-apply failures, invalidates the whole continuation domain. Serving
@@ -1625,7 +1625,7 @@ cluster-create and failover gates cover TLS, restart, authority withdrawal,
 and recovery. Internal manager integration verifies DB15 export independently
 of Meta management; the storage suite covers reset and disabled-DB recovery.
 Managed Single gates verify all-DB isolation, cross-database COPY, stale reads,
-FULL replacement of old database epochs, and the existing KEYS drain lifecycle.
+FULL replacement of old database epochs, and promotion with a slow KEYS reader.
 The shared failover, Candidate Recovery and population-recovery gates carry
 nonzero-DB values, copied collections and Stream consumer-group state through
 restart, promotion and reparent.

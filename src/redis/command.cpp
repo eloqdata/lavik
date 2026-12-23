@@ -3415,15 +3415,12 @@ Task<CommandReply> ExecuteScan(const CommandRequest& request,
   co_return BuiltReply(EncodeScanReply(reply_builder, 0, keys));
 }
 
-// KEYS streams its reply in bounded memory. RESP2 arrays announce their
-// element count first, so the keyspace must hold still between the counting
-// pass and the emitting pass: the database gate is closed (like FLUSHDB) and
-// expiration writes are quiesced, with a fixed liveness timestamp shared by
-// both passes. State is dropped when the reply finishes or the connection
-// dies, reopening the gate either way.
-struct KeysStreamState {
-  explicit KeysStreamState(std::uint8_t db_id) : db_(db_id), guard_(db_id) {}
-  ~KeysStreamState() {
+// KEYS answers from one cut of the keyspace: the database gate is closed (like
+// FLUSHDB) and expiration writes are quiesced while the matching names are
+// copied, with a fixed liveness timestamp for the whole walk.
+struct KeysCut {
+  explicit KeysCut(std::uint8_t db_id) : guard_(db_id) {}
+  ~KeysCut() {
     // Resume only a pause this KEYS actually took: the pause nests across
     // overlapping KEYS on other databases, and the early-error path drops
     // the state before ever quiescing.
@@ -3432,61 +3429,67 @@ struct KeysStreamState {
     }
   }
 
-  std::uint8_t db_;
   bool expiration_quiesced_ = false;
   DbCloseGuard guard_;
-  std::string pattern_;
-  std::uint64_t now_ms_ = 0;
-  unsigned worker_ = 0;     // worker currently being drained
-  unsigned partition_ = 0;  // absolute partition id owned by `worker`
-  std::uint64_t cursor_ = 0;
+};
+
+// The encoded names of one KEYS reply. The socket may drain them at any pace,
+// so they are charged to maxmemory and own nothing of the database.
+struct KeysReplyState {
+  struct Chunk {
+    std::string payload_;
+    // Belongs to the worker that produced the chunk, so a reply can use the
+    // free memory of all workers and not only that of the connection's worker.
+    RetainedMemoryCharge charge_;
+  };
+  std::vector<Chunk> chunks_;
+  std::size_t next_ = 0;
 };
 
 // One bounded batch on `worker`: walks that worker's own partitions locally
-// (one cross-core round trip per batch, not per partition), encoding matches
-// or just counting them. Yields periodically so other databases' traffic on
-// the worker keeps flowing.
+// (one cross-core round trip per batch, not per partition), encoding matches.
+// Yields periodically so other databases' traffic on the worker keeps flowing.
 struct KeysWorkerBatch {
   absl::Status status_;
-  std::string payload_;
+  KeysReplyState::Chunk chunk_;
+  bool out_of_memory_ = false;
   std::uint64_t matches_ = 0;
   unsigned partition_ = 0;
   std::uint64_t cursor_ = 0;
   bool worker_done_ = false;
 };
 
-Task<KeysWorkerBatch> KeysBatchOnWorker(
-    std::uint8_t db, unsigned worker, unsigned partition, std::uint64_t cursor,
-    std::uint64_t now_ms, const std::string* pattern, bool count_only) {
+Task<KeysWorkerBatch> KeysBatchOnWorker(std::uint8_t db, unsigned worker,
+                                        unsigned partition,
+                                        std::uint64_t cursor,
+                                        std::uint64_t now_ms,
+                                        std::string_view pattern) {
   co_return co_await bycorf::SubmitTaskTo(
       worker, [=]() -> Task<KeysWorkerBatch> {
         constexpr std::size_t kChunkBytes = 64 * 1024;
         const unsigned stride = g_storage->worker_count();
         KeysWorkerBatch batch;
+        std::string& payload = batch.chunk_.payload_;
         batch.partition_ = partition == 0 ? worker : partition;
         batch.cursor_ = cursor;
         unsigned scanned = 0;
         while (batch.partition_ < storage::kLogicalStorageShards &&
-               batch.payload_.size() < kChunkBytes) {
+               payload.size() < kChunkBytes) {
           // The byte budget keeps one step from blowing past the chunk
           // bound with large key names; overshoot is one bucket chain.
           auto scanned_step = co_await g_storage->ScanPartition(
               static_cast<std::uint16_t>(batch.partition_), db, batch.cursor_,
-              512, now_ms,
-              count_only ? kChunkBytes : kChunkBytes - batch.payload_.size());
+              512, now_ms, kChunkBytes - payload.size());
           if (!scanned_step.ok()) {
             batch.status_ = scanned_step.status();
             co_return batch;
           }
           storage::ScanBatch step = std::move(*scanned_step);
           for (const std::string& key : step.keys_) {
-            if (*pattern == "*" || RedisGlobMatch(*pattern, key)) {
-              if (count_only) {
-                ++batch.matches_;
-              } else {
-                batch.payload_ +=
-                    "$" + std::to_string(key.size()) + "\r\n" + key + "\r\n";
-              }
+            if (pattern == "*" || RedisGlobMatch(pattern, key)) {
+              ++batch.matches_;
+              payload +=
+                  "$" + std::to_string(key.size()) + "\r\n" + key + "\r\n";
             }
           }
           if (step.cursor_ == 0) {
@@ -3500,32 +3503,26 @@ Task<KeysWorkerBatch> KeysBatchOnWorker(
           }
         }
         batch.worker_done_ = batch.partition_ >= storage::kLogicalStorageShards;
+        if (!payload.empty()) {
+          const std::size_t bytes =
+              payload.capacity() + 1 + sizeof(KeysReplyState::Chunk);
+          auto admission = TryReserveMemory(bytes);
+          if (admission) {
+            batch.chunk_.charge_.Adopt(&*admission, bytes);
+          } else {
+            batch.out_of_memory_ = true;
+          }
+        }
         co_return batch;
       });
 }
 
+// Releases each chunk's charge once the socket has taken it.
 Task<absl::StatusOr<std::string>> NextKeysChunk(
-    std::shared_ptr<KeysStreamState> state) {
-  while (state->worker_ < g_storage->worker_count()) {
-    KeysWorkerBatch batch = co_await KeysBatchOnWorker(
-        state->db_, state->worker_, state->partition_, state->cursor_,
-        state->now_ms_, &state->pattern_, /*count_only=*/false);
-    if (!batch.status_.ok()) {
-      co_return batch.status_;
-    }
-    if (batch.worker_done_) {
-      ++state->worker_;
-      state->partition_ = 0;
-      state->cursor_ = 0;
-    } else {
-      state->partition_ = batch.partition_;
-      state->cursor_ = batch.cursor_;
-    }
-    if (!batch.payload_.empty()) {
-      co_return std::move(batch.payload_);
-    }
-  }
-  co_return std::string();
+    std::shared_ptr<KeysReplyState> state) {
+  if (state->next_ != 0) state->chunks_[state->next_ - 1].charge_.Reset();
+  if (state->next_ == state->chunks_.size()) co_return std::string();
+  co_return std::move(state->chunks_[state->next_++].payload_);
 }
 
 Task<CommandReply> ExecuteKeys(const CommandRequest& request,
@@ -3550,7 +3547,7 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
         CommandErrorReason::kBusy,
         "BUSY another operation is holding the database"));
   }
-  auto state = std::make_shared<KeysStreamState>(db);
+  std::optional<KeysCut> cut(std::in_place, db);
   LAVIK_FAULT_INJECT({
     auto paused = co_await fault_injection::PauseWhileFileExists(
         "LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE");
@@ -3559,10 +3556,9 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
           CommandErrorReasonForStatus(paused),
           absl::StrCat("ERR ", paused.message())));
   });
-  state->pattern_ = request.args_[1];
-  state->now_ms_ = RedisUnixTimeMillis();
-  // Drain in-flight commands, then freeze expiration writes: from here to the
-  // end of the stream the keyspace cannot change, so the counted N is exact.
+  const std::uint64_t now_ms = RedisUnixTimeMillis();
+  // Drain in-flight commands, then freeze expiration writes: from here until
+  // the names are copied the keyspace cannot change.
   while (DbGateHasActiveOperations(db)) {
     absl::Status waited = co_await bycorf::SleepFor(
         *ThisWorker().self_, std::chrono::milliseconds(1));
@@ -3574,8 +3570,7 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
   }
   // Closing the gate proves that a later population replacement cannot pass
   // us, but this request may have slept before winning that exclusivity. Bind
-  // the scan to the generation admitted at dispatch before committing a RESP
-  // array header that cannot subsequently be replaced with an error.
+  // the scan to the generation admitted at dispatch.
   if (const char* error = CommandServingGenerationError(request);
       error != nullptr) [[unlikely]] {
     co_return BuiltReply(reply_builder.AppendRejectedError(
@@ -3587,24 +3582,33 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
         CommandErrorReasonForStatus(quiesced),
         absl::StrCat("ERR ", quiesced.message())));
   }
-  state->expiration_quiesced_ = true;
+  cut->expiration_quiesced_ = true;
   reply_builder.MarkExecutionStart(bycorf::ReadCycleCounter());
 
-  // Counting pass over the frozen keyspace: one batched walk per worker.
+  // Copy the names first and send them after the gate has reopened. Sending
+  // under the gate would stop every command in this database for as long as the
+  // client takes to read.
+  auto state = std::make_shared<KeysReplyState>();
   std::uint64_t matches = 0;
   for (unsigned worker = 0; worker < g_storage->worker_count(); ++worker) {
     unsigned partition = 0;
     std::uint64_t cursor = 0;
     for (;;) {
       KeysWorkerBatch batch = co_await KeysBatchOnWorker(
-          db, worker, partition, cursor, state->now_ms_, &state->pattern_,
-          /*count_only=*/true);
+          db, worker, partition, cursor, now_ms, request.args_[1]);
       if (!batch.status_.ok()) {
         co_return BuiltReply(reply_builder.AppendError(
             CommandErrorReasonForStatus(batch.status_),
             absl::StrCat("ERR ", batch.status_.message())));
       }
+      if (batch.out_of_memory_) {
+        RecordMemoryRejection();
+        co_return BuiltReply(AppendOomError(reply_builder));
+      }
       matches += batch.matches_;
+      if (!batch.chunk_.payload_.empty()) {
+        state->chunks_.push_back(std::move(batch.chunk_));
+      }
       if (batch.worker_done_) {
         break;
       }
@@ -3612,6 +3616,7 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
       cursor = batch.cursor_;
     }
   }
+  cut.reset();
 
   CommandReply reply = BuiltReply(reply_builder.AppendArrayHeader(matches));
   reply.continuation_ = std::make_unique<ReplyContinuation>(
