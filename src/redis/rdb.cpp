@@ -27,6 +27,7 @@
 
 #include "absl/container/node_hash_map.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/strip.h"
 #include "lavik/error_detail.h"
 #include "lavik/memory.h"
 #include "lavik/storage/detail/ordered_compact_codec.h"
@@ -62,6 +63,9 @@ constexpr std::uint8_t kStreamListpacks2 = 19;
 constexpr std::uint8_t kSetListpack = 20;
 constexpr std::uint8_t kStreamListpacks3 = 21;
 
+// Key counts of one slot, written by a Redis 7.4 or later cluster node before
+// the keys of that slot.
+constexpr std::uint8_t kSlotInfo = 244;
 constexpr std::uint8_t kFunction2 = 245;
 constexpr std::uint8_t kFunctionPreGa = 246;
 constexpr std::uint8_t kModuleAux = 247;
@@ -83,6 +87,25 @@ absl::Status Bad(std::string_view detail = {}) {
   return absl::InvalidArgumentError(
       detail.empty() ? "Bad data format"
                      : absl::StrCat("Bad data format: ", detail));
+}
+
+// Formats that keep the encoding of every object type known here and only add
+// types: 12 is Redis 7.4 to 8.4, 13 is Redis 8.6 and 80 is Valkey 9.0. This is
+// not true for each later version. Redis 8.8 changed the listpack encoding
+// without a new type number, so a version is added here only after a check.
+bool IsReadableVersion(unsigned version) {
+  return version <= 13 || version == 80;
+}
+
+absl::Status UnsupportedType(unsigned type) {
+  // Redis uses 22 to 25 and Valkey uses 22 for a hash with field expirations.
+  // Loading it as a plain hash would keep fields that should disappear.
+  if (type >= 22 && type <= 25) {
+    return Bad(absl::StrCat("unsupported object type ", type,
+                            " (hash with field expiration)"));
+  }
+  return Bad(absl::StrCat(
+      type >= 128 ? "unsupported opcode " : "unsupported object type ", type));
 }
 
 std::uint64_t UpdateCrc64(std::uint64_t crc, std::string_view input) {
@@ -1334,7 +1357,7 @@ absl::StatusOr<LogicalValue> DecodeRdbObject(Reader* reader,
   }
   if (type == kModulePreGa || type == kModule2)
     return Bad("Redis Module values are unsupported");
-  return Bad("unknown object type");
+  return UnsupportedType(type);
 }
 
 storage::ValueType CollectionType(std::uint8_t type) {
@@ -2624,18 +2647,20 @@ absl::StatusOr<FileReader> FileReader::Open(const std::string& path) {
     return absl::InvalidArgumentError("invalid RDB file header");
   }
   if (!input.Read(0, sizeof(header), header)) return input.status();
-  if (!std::string_view(header, sizeof(header)).starts_with("REDIS")) {
+  // Redis writes "REDIS" and four digits. Valkey 9 changed this to "VALKEY" and
+  // three digits.
+  std::string_view digits(header, sizeof(header));
+  const bool valkey = absl::ConsumePrefix(&digits, "VALKEY");
+  if (!valkey && !absl::ConsumePrefix(&digits, "REDIS")) {
     return absl::InvalidArgumentError("invalid RDB file header");
   }
   unsigned version = 0;
-  const char* version_begin = header + 5;
-  const char* version_end = version_begin + 4;
-  const auto parsed = std::from_chars(version_begin, version_end, version);
-  if (parsed.ec != std::errc{} || parsed.ptr != version_end || version == 0 ||
-      version > kVersion) {
+  const char* digits_end = digits.data() + digits.size();
+  const auto parsed = std::from_chars(digits.data(), digits_end, version);
+  if (parsed.ec != std::errc{} || parsed.ptr != digits_end || version == 0 ||
+      valkey != (version >= 80) || !IsReadableVersion(version)) {
     return absl::InvalidArgumentError(
-        absl::StrCat("unsupported RDB file version '",
-                     std::string_view(version_begin, 4), "'"));
+        absl::StrCat("unsupported RDB file version '", digits, "'"));
   }
 
   // The checksum footer was introduced with RDB version 5. Redis writes a
@@ -2758,7 +2783,17 @@ absl::StatusOr<std::optional<FileEntry>> FileReader::NextImpl(
 
     if (impl_->entry_metadata_) {
       // Expiry/LRU/LFU metadata must be followed immediately by an object.
-      if (type >= kAux) return Bad("RDB key metadata is not followed by a key");
+      if (type >= kAux || type == kSlotInfo)
+        return Bad("RDB key metadata is not followed by a key");
+    }
+    if (type == kSlotInfo) {
+      // Slot number, keys and keys with an expiration. Only a sizing hint.
+      for (unsigned i = 0; i < 3; ++i) {
+        auto hint = ReadLength(&impl_->reader_);
+        if (!hint.ok()) return hint.status();
+        if (hint->encoded) return Bad("invalid RDB slot information");
+      }
+      continue;
     }
     if (type == kAux) {
       impl_->reader_.ResetExpandedAccounting();
@@ -2815,6 +2850,12 @@ absl::StatusOr<std::optional<FileEntry>> FileReader::NextImpl(
       });
     }
 
+    // What follows an unknown byte has an unknown length. Report the byte, not
+    // the damage that reading a key from there would find.
+    if (type != kString && type != kModulePreGa && type != kModule2 &&
+        CollectionType(type) == storage::ValueType::kNone) {
+      return UnsupportedType(type);
+    }
     impl_->reader_.ResetExpandedAccounting();
     auto key = ReadString(&impl_->reader_);
     if (!key.ok()) return key.status();
@@ -3160,7 +3201,7 @@ absl::StatusOr<std::vector<std::string>> DecodeFunctionDump(
   std::uint16_t version = 0;
   std::uint64_t checksum = 0;
   if (!footer.Le16(&version) || !footer.Le64(&checksum) || version == 0 ||
-      version > kVersion ||
+      !IsReadableVersion(version) ||
       Crc64(payload.substr(0, payload.size() - 8)) != checksum) {
     return Bad("FUNCTION DUMP payload version or checksum is invalid");
   }
@@ -3195,7 +3236,8 @@ absl::StatusOr<storage::RawValue> DecodeDump(std::string_view payload) {
   Reader footer(payload.substr(payload.size() - 10));
   std::uint16_t version = 0;
   std::uint64_t expected = 0;
-  if (!footer.Le16(&version) || !footer.Le64(&expected) || version > kVersion ||
+  if (!footer.Le16(&version) || !footer.Le64(&expected) ||
+      !IsReadableVersion(version) ||
       Crc64(payload.substr(0, payload.size() - 8)) != expected)
     return absl::InvalidArgumentError(
         "DUMP payload version or checksum are wrong");
@@ -3241,7 +3283,8 @@ absl::StatusOr<DumpReader> DumpReader::Open(std::string_view payload) {
   Reader footer(payload.substr(payload.size() - 10));
   std::uint16_t version = 0;
   std::uint64_t expected = 0;
-  if (!footer.Le16(&version) || !footer.Le64(&expected) || version > kVersion ||
+  if (!footer.Le16(&version) || !footer.Le64(&expected) ||
+      !IsReadableVersion(version) ||
       Crc64(payload.substr(0, payload.size() - 8)) != expected)
     return absl::InvalidArgumentError(
         "DUMP payload version or checksum are wrong");

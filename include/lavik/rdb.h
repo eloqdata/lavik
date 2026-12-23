@@ -52,7 +52,9 @@ struct FileEntry {
   std::optional<std::uint64_t> expected_items_{};
 };
 
-// Reads Redis RDB versions 1 through 11 using bounded file I/O scratch. Open()
+// Reads the RDB versions of Redis up to 8.6 and of Valkey up to 9.1 using
+// bounded file I/O scratch. An object type that Lavik does not have is an error
+// when the reader reaches it, not a reason to refuse the file version. Open()
 // validates the header and optional checksum before exposing any entries.
 // The reader owns the open descriptor; callers must keep its contents immutable
 // until destruction, including across validation and application passes.

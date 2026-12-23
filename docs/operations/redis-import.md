@@ -92,9 +92,12 @@ RDB load, or a zero progress difference alone is not a completion proof.
 ## Object and command compatibility
 
 The default baseline path sends RESTORE. Lavik accepts DUMP/RDB versions up to
-11 and the tested Redis 7.2 encodings for strings, lists, hashes, sets, sorted
-sets and streams. Tests include binary keys/values, a 2 MiB string, compact and
-expanded collection encodings, and stream consumer-group pending state.
+13 (Redis 8.6) and 80 (Valkey 9.0 and 9.1), with the Redis 7.2 encodings for
+strings, lists, hashes, sets, sorted sets and streams. It refuses an object type
+added later, such as a hash with field expiration or the stream format of Redis
+8.6. For an RDB file or a full sync the log names the type number. Tests include
+binary keys/values, a 2 MiB string, compact and expanded collection encodings,
+and stream consumer-group pending state.
 RedisShake repackages DUMP with a version-6 footer; that footer does not convert
 object encodings or establish compatibility with arbitrary newer Redis objects.
 Unsupported types/encodings and module values must fail the rehearsal; do not

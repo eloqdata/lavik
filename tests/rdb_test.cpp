@@ -227,19 +227,18 @@ std::string Hex(std::string_view input) {
   return output;
 }
 
-TEST(RdbTest, AcceptsRedisDumpVersionsOneThroughEleven) {
-  for (std::uint16_t version = 1; version <= 11; ++version) {
+TEST(RdbTest, AcceptsCheckedDumpVersions) {
+  for (std::uint16_t version :
+       {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 80}) {
     auto value = DecodeDump(Dump(Hex("0003666f6f"), version));
     ASSERT_TRUE(value.ok()) << value.status();
     EXPECT_EQ(value->value_type_, storage::ValueType::kString);
     EXPECT_EQ(value->encoded_, "foo");
   }
-
-  EXPECT_FALSE(DecodeDump(Dump(Hex("0003666f6f"), 12)).ok());
 }
 
-TEST(RdbTest, ReadsCompleteFilesVersionsOneThroughEleven) {
-  for (unsigned version = 1; version <= 11; ++version) {
+TEST(RdbTest, ReadsCompleteFilesOfCheckedVersions) {
+  for (unsigned version = 1; version <= 13; ++version) {
     TempFile file(
         RdbFile(Hex("00") + RdbString("key") + RdbString("value"), version));
     auto reader = FileReader::Open(file.path());
@@ -504,6 +503,59 @@ TEST(RdbTest, ReadsHistoricalSecondExpirationWithoutChecksum) {
   EXPECT_EQ((*entry)->value_.expire_at_ms_, 2'000'000'000'000ULL);
 }
 
+TEST(RdbTest, ReadsValkeyHeaderAndClusterSlotInformation) {
+  std::string contents = "VALKEY080" + Hex("fe00fb0100") + Hex("f4010100") +
+                         Hex("00") + RdbString("key") + RdbString("value") +
+                         Hex("ff");
+  PutLe64(&contents, RedisCrc64(contents));
+  TempFile file(contents);
+  auto reader = FileReader::Open(file.path());
+  ASSERT_TRUE(reader.ok()) << reader.status();
+  EXPECT_EQ(reader->version(), 80u);
+  auto entry = reader->Next();
+  ASSERT_TRUE(entry.ok()) << entry.status();
+  ASSERT_TRUE(entry->has_value());
+  EXPECT_EQ((**entry).key_, "key");
+  EXPECT_EQ((**entry).value_.encoded_, "value");
+  auto end = reader->Next();
+  ASSERT_TRUE(end.ok()) << end.status();
+  EXPECT_FALSE(end->has_value());
+}
+
+TEST(RdbTest, RefusesUncheckedVersions) {
+  // Redis 8.8 (14) and 8.10 (15) encode long listpack elements differently.
+  for (const unsigned version : {0, 14, 15, 17, 79, 81}) {
+    TempFile file(RdbFile({}, version));
+    EXPECT_FALSE(FileReader::Open(file.path()).ok()) << version;
+    if (version != 0) {
+      EXPECT_FALSE(DecodeDump(Dump(Hex("0003666f6f"), version)).ok());
+    }
+  }
+  // The two projects number their formats independently.
+  for (const std::string header : {"REDIS0080", "VALKEY011"}) {
+    std::string contents = header + Hex("ff");
+    PutLe64(&contents, RedisCrc64(contents));
+    TempFile file(contents);
+    EXPECT_FALSE(FileReader::Open(file.path()).ok()) << header;
+  }
+}
+
+TEST(RdbTest, NamesUnsupportedTypesAndOpcodes) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {Hex("18"), "unsupported object type 24 (hash with field expiration)"},
+      {Hex("1a"), "unsupported object type 26"},
+      {Hex("f3"), "unsupported opcode 243"},
+  };
+  for (const auto& [type, message] : cases) {
+    TempFile file(RdbFile(type + RdbString("key") + Hex("0000"), 12));
+    auto reader = FileReader::Open(file.path());
+    ASSERT_TRUE(reader.ok()) << reader.status();
+    auto entry = reader->NextStreaming();
+    ASSERT_FALSE(entry.ok());
+    EXPECT_EQ(entry.status().message(), "Bad data format: " + message);
+  }
+}
+
 TEST(RdbTest, SkipsSelfDescribingUnsupportedRedisData) {
   std::string body;
   body.push_back(static_cast<char>(0xf5));  // FUNCTION2
@@ -698,7 +750,7 @@ TEST(RdbTest, RejectsCorruptAndUnsupportedCompleteFiles) {
   TempFile corrupt_file(corrupt);
   EXPECT_FALSE(FileReader::Open(corrupt_file.path()).ok());
 
-  TempFile future_file(RdbFile({}, 12));
+  TempFile future_file(RdbFile({}, 9999));
   EXPECT_FALSE(FileReader::Open(future_file.path()).ok());
 
   std::string outside_db;
