@@ -2005,6 +2005,7 @@ if (BUILD_TESTING)
     tests/replica_applied_frontier_test.cpp
     tests/full_sync_handoff_test.cpp
     tests/full_sync_stall_test.cpp
+    tests/peer_silence_test.cpp
     tests/ring_buffer_test.cpp
     tests/tx_block_leases_test.cpp
     tests/tx_lock_test.cpp
@@ -2077,6 +2078,11 @@ endforeach()
         PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
     endif()
     if (CMAKE_BUILD_TYPE STREQUAL "Debug" OR LAVIK_ENABLE_TEST_FAULTS)
+      add_test(NAME lavik_native_peer_silence_e2e
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_peer_silence_e2e.py
+                $<TARGET_FILE:lavik>)
+      set_tests_properties(lavik_native_peer_silence_e2e
+        PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
       add_test(NAME lavik_replication_observability_e2e
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_observability_e2e.py
                 $<TARGET_FILE:lavik>)
