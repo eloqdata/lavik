@@ -399,7 +399,7 @@ StorageEngine::Impl::LoadGroupedStringValue(
     PinnedString* resident_output) {
   const auto& directory = object->ordered_directory();
   const auto& root = directory.root();
-  if (root.item_count_ == 0 || root.item_count_ > kMaxStringBytes ||
+  if (root.item_count_ == 0 || root.item_count_ > kMaxBitmapBytes ||
       root.item_count_ != object->version().root_.logical_size_ ||
       root.group_count_ !=
           (root.item_count_ + kStringGroupBytes - 1) / kStringGroupBytes ||

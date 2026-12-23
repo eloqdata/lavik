@@ -216,7 +216,7 @@ class Reader {
   }
   bool done() const { return remaining() == 0; }
   bool AccountExpanded(std::uint64_t bytes) {
-    if (bytes > storage::kMaxStringBytes - expanded_bytes_) return false;
+    if (bytes > storage::kMaxBitmapBytes - expanded_bytes_) return false;
     expanded_bytes_ += bytes;
     return true;
   }
@@ -392,7 +392,7 @@ absl::StatusOr<std::string> ReadString(Reader* reader) try {
   auto length = ReadLength(reader);
   if (!length.ok()) return length.status();
   if (!length->encoded) {
-    if (length->value > storage::kMaxStringBytes ||
+    if (length->value > storage::kMaxBitmapBytes ||
         length->value > reader->remaining())
       return Bad("string length exceeds payload");
     if (!reader->AccountExpanded(length->value)) {
@@ -426,7 +426,7 @@ absl::StatusOr<std::string> ReadString(Reader* reader) try {
   if (!compressed_size.ok()) return compressed_size.status();
   if (!output_size.ok()) return output_size.status();
   if (compressed_size->encoded || output_size->encoded ||
-      output_size->value > storage::kMaxStringBytes ||
+      output_size->value > storage::kMaxBitmapBytes ||
       compressed_size->value > reader->remaining())
     return Bad("invalid LZF lengths");
   if (!reader->AccountExpanded(output_size->value)) {
@@ -2416,7 +2416,7 @@ absl::StatusOr<storage::RawValue> EncodeRaw(LogicalValue logical) {
       }
     }
   }
-  if (raw.encoded_.size() > storage::kMaxStringBytes ||
+  if (raw.encoded_.size() > storage::kMaxBitmapBytes ||
       raw.logical_size_ > UINT32_MAX)
     return Bad("value exceeds Lavik limits");
   return raw;
@@ -3127,7 +3127,7 @@ absl::StatusOr<storage::RawValue> DecodeDump(std::string_view payload) {
     return absl::InvalidArgumentError(
         "DUMP payload version or checksum are wrong");
   }
-  if (payload.size() > storage::kMaxStringBytes + 32) {
+  if (payload.size() > storage::kMaxBitmapBytes + 32) {
     return Bad("payload size");
   }
   Reader footer(payload.substr(payload.size() - 10));

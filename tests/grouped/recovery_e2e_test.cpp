@@ -1384,6 +1384,35 @@ TEST(GroupedRecoveryE2e, LargeStringRestartsAtTheWriteBudget) {
   EXPECT_EQ(recovered.Wait(true), 0) << recovered.Log();
 }
 
+// The last legal BITFIELD offset is the last bit of a 512 MiB string, and an
+// i64 field starting there ends eight bytes past it.
+TEST(GroupedRecoveryE2e, BitfieldAtTheLastOffsetSurvivesRestart) {
+  RecordImage image(128);
+  image.Finish();
+  const auto offset = std::to_string(kMaxStringBytes * 8 - 1);
+  const auto length = std::to_string(kMaxBitmapBytes);
+  const std::string tail = std::string(1, '\x01') + std::string(7, '\xff');
+  auto start = [&] {
+    return ChildServer(image, false, {}, false, false, {}, {}, {}, {}, 0, "4G",
+                       1);
+  };
+  {
+    auto server = start();
+    grouped_e2e::Client client(server.port());
+    const auto reply =
+        client.Command({"BITFIELD", "bits", "SET", "i64", offset, "-1"});
+    ASSERT_EQ(reply.kind_, '*') << reply.text_;
+    EXPECT_EQ(client.Command({"STRLEN", "bits"}).text_, length);
+    client.Durable();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  auto recovered = start();
+  ASSERT_EQ(recovered.Command({"STRLEN", "bits"}, 60s), ":" + length);
+  EXPECT_EQ(recovered.Command({"GETRANGE", "bits", "-9", "-2"}), tail);
+  EXPECT_EQ(recovered.Command({"GETRANGE", "bits", "-1", "-1"}), "\xfe");
+  EXPECT_EQ(recovered.Wait(true), 0) << recovered.Log();
+}
+
 TEST(GroupedRecoveryE2e, OneHashGroupWithManyRevisionsFitsAtRestart) {
   // One worker owns the key, but both scanners encounter its history. The
   // live graph fits comfortably. Retaining every revision would add over

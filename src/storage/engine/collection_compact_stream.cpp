@@ -63,7 +63,7 @@ absl::Status ValidateTotals(ValueType type, std::uint64_t count,
     return absl::OkStatus();
   }
   if (type == ValueType::kString)
-    return count != 0 && count == bytes && bytes <= kMaxStringBytes
+    return count != 0 && count == bytes && bytes <= kMaxBitmapBytes
                ? absl::OkStatus()
                : absl::InvalidArgumentError("invalid String stream size");
   if ((!HashWire(type) && type != ValueType::kList &&

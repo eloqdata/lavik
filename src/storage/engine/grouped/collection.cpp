@@ -67,7 +67,7 @@ bool ValidRoot(const OrderedCollectionRoot& root) {
       (root.stream_length_ && *root.stream_length_ > UINT32_MAX))
     return false;
   if (root.kind_ == OrderedCollectionKind::kString &&
-      (root.item_count_ > kMaxStringBytes || root.first_group_ != 1 ||
+      (root.item_count_ > kMaxBitmapBytes || root.first_group_ != 1 ||
        root.group_count_ !=
            (root.item_count_ + kStringGroupBytes - 1) / kStringGroupBytes ||
        root.last_group_ != root.group_count_ ||

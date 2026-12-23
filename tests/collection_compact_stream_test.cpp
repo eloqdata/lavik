@@ -135,6 +135,17 @@ TEST(CollectionCompactStream, StringSegmentsEmitRawBytesWithoutFraming) {
       CollectionCompactEncoder::Create(ValueType::kString, 8194, 8195).ok());
 }
 
+// BITFIELD can make a String eight bytes longer than the ordinary limit. A
+// full sync streams it like any other one.
+TEST(CollectionCompactStream, StringTotalsReachTheBitmapLimit) {
+  EXPECT_TRUE(CollectionCompactEncoder::Create(ValueType::kString,
+                                               kMaxBitmapBytes, kMaxBitmapBytes)
+                  .ok());
+  EXPECT_FALSE(CollectionCompactEncoder::Create(
+                   ValueType::kString, kMaxBitmapBytes + 1, kMaxBitmapBytes + 1)
+                   .ok());
+}
+
 CollectionPage Page(ValueType type) {
   CollectionPage result{.value_type_ = type};
   if (type == ValueType::kHash) {

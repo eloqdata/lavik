@@ -60,7 +60,7 @@ Task<absl::Status> StorageEngine::Impl::WriteGroupedStringLocked(
     const MutationPrecondition* mutation_precondition,
     GroupedObject::Handle previous, std::string_view before,
     OnlineLatencyTrace* diagnostics) {
-  if (value.empty() || value.size() > kMaxStringBytes)
+  if (value.empty() || value.size() > kMaxBitmapBytes)
     co_return absl::OutOfRangeError("invalid grouped String length");
   // Whole-value shrink can bypass segment preparation altogether. A String
   // compact image is its raw bytes, so this threshold has no codec step.
