@@ -214,7 +214,7 @@ stores:
 | Identity | Data-node certificate principal bindings and retired identities; Meta-member principal bindings |
 | Topology | Cluster lifecycle and Groups: membership, one term/owner, active authority and activation action, population references, slots, and failover transition |
 | Policy | Registered cluster-wide Policy families and their immutable consecutive raw JSON versions, exposed through typed current-value accessors |
-| Operation | Idempotent operation lifecycle, current directives, durable terminal receipts, and exported/prunable terminal summaries |
+| Operation | Idempotent operation lifecycle, current directives, slot move reservations and resize sequence, durable receipts, and exportable terminal summaries |
 | Population manifest | Immutable, content-addressed partition/epoch documents and explicit pruning |
 | Audit | Log-index-ordered command verdicts in a bounded audit window |
 
@@ -235,10 +235,11 @@ authority views derive their term and owner from that same Group. Each Group Ter
 fresh grantless term, so replacing or reauthorizing an Owner cannot reuse an
 authority identity. Group membership, owner, slot, population-
 manifest, partition-replication, and `UpdateNode` endpoint changes advance the
-cluster topology epoch. `SetSlotMap` validates the command's slot map before
-mutation and rejects any slot ownership change involving an
-active grant. Every affected source and destination group must first be
-fenced, preventing a lease for the old projection from spanning the cut.
+cluster topology epoch. During provisioning, `SetSlotMap` requires every
+Group whose coverage changes to be fenced. After creation, Meta accepts
+only the installed map at the current epoch for new proposals. Revoking
+both grants alone cannot authorize a new mapping independently of the
+population manifests.
 An active Group failover transition locks its owner, membership, term,
 grant, manifest, and population epoch against ordinary
 mutations. Only a typed failover command carrying the exact transition id and
@@ -247,11 +248,12 @@ Initial identity registration can be projected at
 epoch zero before any group exists. The administrative membership proposer,
 not operator input or deterministic apply, generates each assignment
 incarnation from the OS CSPRNG; the topology store's bounded last-value index
-only catches direct replay. Non-terminal operations persist an optional
-replication-history binding but no Policy dependency; current cluster-wide
-Policy takes effect at its own family boundary rather than being copied into a
-Grant, Operation, or Failover Transition. Directive validity is a continuously maintained committed invariant, not only
-an admission check. After every accepted command, apply deterministically
+only catches direct replay. Non-terminal operations can persist a
+replication-history binding. Grants and failover transitions consume current
+Policy at each family boundary. A slot move pins the authority lease Policy
+version for the lifetime of its reservation.
+
+After every accepted command, apply deterministically
 rechecks each bounded live directive against the exact active source and
 target assignments, Group Term, and population
 manifest/partition epoch. It removes only the stale attempts and advances each
@@ -286,8 +288,8 @@ administrative bytes and at most the newest 32 consecutive versions; adding a
 same-version identity, and the highest version becomes current at its commit.
 Typed current-value accessors are the only consumption seam, so neither the
 Full Desired State publisher nor the
-Automatic Failover Detector reparses generic JSON. Policy retirement, runtime
-schema registration, and references from Grants or Operations do not exist.
+Automatic Failover Detector reparses generic JSON. The registry has no
+runtime schema registration or retirement.
 The Admin Adapter exposes `putpolicy` and `getpolicy`: its outer command/Raft
 codec transports the bounded raw bytes and version, while `MetaPolicyStore`
 remains the one family-aware validation and typed-decoding Seam. Reads return
@@ -310,6 +312,42 @@ root whose operation sequence equals the Genesis index; a missing or mismatched
 half is fail-stop corruption. Terminal lifecycle permits that root to be live,
 archived, or pruned. An `Uninitialized` snapshot containing Data-cluster
 artifacts remains decodable and is reported as `non-pristine`.
+
+**Slot move reservations.** Meta supports one internal reservation for a
+single batch between two existing Groups in a Created Cluster. The Genesis
+root and index scope permanent Group ids. Membership revisions and Owner
+assignments identify the current membership separately. A preview captures
+the full slot map, both Groups, grants, manifests and conflicting work at one
+applied index. The pure planner checks full coverage, exact agreement with
+both manifests, explicit copy counts and positive resource and time limits.
+It sorts and coalesces adjacent ranges, rejects overlap and requires a
+nonempty proper subset of the source. The candidate target preserves every
+existing entry and adds each incoming partition at its source logical epoch
+plus one. The source candidate omits only those partitions.
+
+`BeginMove` recomputes the approved task at apply and atomically consumes the
+next resize sequence and records a running `slot-move-v1` operation in
+`Reserved`. The journal submit index, operation revision, topology epoch and
+resize sequence are independent. Both Group reservations derive from this
+one intent. They exclude membership and endpoint changes, ordinary authority
+and population changes, competing failover and new lease Policy versions.
+Emergency fencing remains effective. Restore accepts a later grantless term
+or a later unrelated topology epoch while checking all remaining anchors.
+The referenced manifests are protected from pruning while present.
+Admission budgets the upgraded snapshot, cancellation and both audit records.
+A capacity rejection is stable at its committed index even if appending its
+audit record rotates out a larger record. A new index reevaluates capacity.
+
+`AbortMove` checks the UUID, resize sequence, attempt and Reserved revision,
+records the decision index and releases both Groups together. That decision
+sets each participant's last released resize sequence exactly once. The
+sequence survives archival and pruning. Generic journal commands cannot
+create or advance these operations. Neither command issues
+Data work, publishes candidate manifests, changes slot ownership or restores
+a revoked grant. There is no Admin entry for executing a slot move.
+Exact retries resolve from the retained operation or summary. Pruning leaves
+the resize high-water mark intact, so an old sequence with no retained result
+returns `RESULT_PRUNED`.
 
 Each Group may own one independently revisioned optional
 `MetaFailoverTransition`. It durably records a transition id, controlled or
@@ -344,7 +382,7 @@ idempotency and `getop`, but carries no failover phase, directive, receipt, or
 candidate progress. All resumable execution state is the Group transition
 above.
 
-Nine typed commands are the complete durable transition language:
+Nine typed commands make up the durable failover transition language.
 `BeginControlledFailover`, `BeginUncontrolledFailover`,
 `SetUncontrolledCandidate`, `StartCandidateRecovery`, `AuthorizeFailoverPrepare`,
 `AbortControlledFailover`, `DegradeControlledFailover`,
@@ -406,7 +444,8 @@ operation, movement of terminal records into the archive, removal of
 existing archived summaries or terminal receipts, removal of an existing
 unreferenced manifest, or an audit prune whose serialized window is smaller
 even after its own audit record. Generic terminalization still requires a
-bounded empty result. Cluster Create root terminalization is instead simulated
+bounded empty result. A typed slot move cancellation must release the live
+reservation. Cluster Create root terminalization is simulated
 against the complete stores and must atomically produce `Created` with
 `cluster-created`, or `ProvisioningFailed` with an abort; validating only the
 operation half is not safe recovery. A no-op prune, stale revision, or other
@@ -534,9 +573,11 @@ ownership, with operations ordered by submission sequence and transitions by
 Group id. Each attempted target captures its Group, authority, associated whole
 operation and complete observation-facts domain from one state-change cut.
 Uncontrolled recovery also retains the current CandidateRecovery Policy.
-Automatic detection retains lifecycle, compact facts for all Groups, and the
-current automatic and lease Policies; it has no operation journal. Only a
-trigger captures submitted failover operations for pristine-request selection.
+Automatic detection retains lifecycle, compact facts for all Groups including
+their slot reservations, and the current automatic and lease Policies. The
+reservation flags and last released resize sequences come from the journal
+at the same committed index. Only a trigger captures submitted failover
+operations for pristine-request selection.
 That capture must match the detection state-change cut before the detector
 latches the trigger or allocates command identities; a mismatch preserves the
 previous debounce state and causes a fresh read. Pending outcomes use transition
@@ -712,6 +753,17 @@ normal observation warmup and then gives absence or failure a complete fresh
 debounce interval. Silent loss therefore needs the observation TTL plus that
 full debounce and proposal latency before a fence can commit. Detector state
 never changes readiness or serving authority by itself.
+
+A committed slot reservation puts both Groups in `BLOCKED` with reason
+`slot_move_reserved`. It clears suspicion and supersedes pending triggers.
+The detector allocates no new proposal identities for either Group while
+reserved. Each Group's detector clock is bound to its last released resize
+sequence. Even if an entire reservation falls between polls, a changed
+sequence discards elapsed suspicion and pending retries, including uncertain
+attempts. The first fresh failure observation starts a full interval. Other
+Groups keep their clocks. Proposal admission and Raft apply both check the
+reservation flag and sequence so a queued automatic Begin cannot fence an
+Owner using evidence from before a release.
 
 At the threshold, only while the current classification is exact
 Unserviceable, the detector enters `TRIGGERING`, creates stable request and
@@ -1127,12 +1179,26 @@ A timeout remains an uncertain proposal outcome, reconciled by operation ID.
 
 ## Format compatibility
 
-The Meta/Data control wire, commands, stores, records, operation intents,
-exports, Admin binary payloads, and
-cluster-status JSON schema use their current v1 layouts. Before Lavik's
-first stable release, development layouts are replaced in place for fresh
-clusters without a legacy decoder, migration, or mixed-layout negotiation.
-Equal markers do not make earlier development state interchangeable.
+The Meta/Data control wire, Raft command envelope, operation intents, Admin
+binary payloads and cluster-status JSON schema use v1. Meta restores v0.8.0
+snapshots and WAL. Historical `SetSlotMap` tag 7 retains its fenced replacement
+semantics on replay so the snapshot cut cannot change the resulting topology.
+New map proposals use tag 41. A `BeginUncontrolledFailover` with tag 31
+implies release sequence zero. After a Group's first slot release, automatic
+proposals for that Group use tag 42 and carry the nonzero sequence. Manual
+recovery remains independent of the detector clock. New tags and snapshot
+formats require compatible readers across all Meta members, including during
+recovery.
+
+The operation store writes v1 until the first slot reservation. Its v2
+snapshot persists the resize high-water mark, an optional active UUID checked
+against the reconstructed reservation, the latest released resize sequence
+for each participating Group and a resize sequence on each live record and
+archive summary. A nonzero record sequence identifies a typed move and must
+match the retained task when present. Legacy generic operations keep sequence
+zero even when their kind is `slot-move-v1`. New generic submissions cannot
+use that name. Archive exports use v2 when they contain a move summary.
+Both readers accept v1 and reject unknown versions.
 
 The aggregate snapshot contains six stores. Each Topology Group stores its
 single term/owner, authority-active bit, and optional activation action.
@@ -1562,7 +1628,8 @@ audit history rather than replacing it.
 |---|---|
 | Public Meta boundaries, commands, store composition, and correctness contracts | `include/lavik/meta/` |
 | Deterministic apply, stores, coordinator, observations, and administrative protocol implementations | `src/meta/` |
-| Per-Group durable failover transition, eight typed commands, exact replay/CAS apply, leader-resumable planner, controlled Admin entry, and structured commit logs | `include/lavik/meta/commands.h`, `include/lavik/meta/failover.h`, `include/lavik/meta/failover_reconciler.h`, `include/lavik/meta/failover_admin.h`, `src/meta/failover.cpp`, `src/meta/failover_reconciler.cpp`, `src/meta/failover_admin.cpp`, `src/meta/state_apply.cpp`, `src/meta/state_machine.cpp`, `src/meta/ctl_server.cpp` |
+| Slot move planning, two-Group reservation, typed cancellation and recovery | `include/lavik/meta/slot_move.h`, `src/meta/slot_move.cpp`, `src/meta/operation_store.cpp`, `src/meta/state_apply.cpp`, `tests/meta_slot_move_apply_test.cpp` |
+| Per-Group durable failover transition, nine typed commands, exact replay/CAS apply, leader-resumable planner, controlled Admin entry, and structured commit logs | `include/lavik/meta/commands.h`, `include/lavik/meta/failover.h`, `include/lavik/meta/failover_reconciler.h`, `include/lavik/meta/failover_admin.h`, `src/meta/failover.cpp`, `src/meta/failover_reconciler.cpp`, `src/meta/failover_admin.cpp`, `src/meta/state_apply.cpp`, `src/meta/state_machine.cpp`, `src/meta/ctl_server.cpp` |
 | Registered typed durable Policy families, strict raw JSON admission/history, and current-value accessors | `include/lavik/meta/policy_store.h`, `src/meta/policy_store.cpp`, `tests/meta_stores_test.cpp` |
 | Pure Owner Serviceability cut, causal lease confirmation, leader-local detector state, automatic Begin adapter, and generation-bracketed diagnostics | `include/lavik/meta/owner_serviceability.h`, `src/meta/owner_serviceability.cpp`, `include/lavik/meta/automatic_failover_detector.h`, `src/meta/automatic_failover_detector.cpp`, `include/lavik/meta/automatic_failover_reconciler.h`, `src/meta/automatic_failover_reconciler.cpp` |
 | Volatile candidate/failover observations and deterministic compatibility-domain plan selection | `include/lavik/meta/observation_store.h`, `src/meta/observation_store.cpp`, `include/lavik/meta/candidate_plan.h`, `src/meta/candidate_plan.cpp` |

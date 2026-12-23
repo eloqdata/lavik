@@ -19,6 +19,7 @@
 #include "lavik/meta/observation_facts_view.h"
 #include "lavik/meta/proposal_view.h"
 #include "lavik/meta/raft.h"
+#include "lavik/meta/slot_move.h"
 #include "lavik/meta/state_apply.h"
 #include "lavik/meta/workflow_views.h"
 
@@ -77,6 +78,8 @@ class MetaStateMachine {
   // Owned publication data and both indices from one state lock. Policy
   // decoding and view destruction never run under that lock.
   MetaDataPublicationView CaptureDataPublication() const;
+  // Plan outside the state lock from a single committed two-Group cut.
+  SlotMoveView CaptureSlotMoveView(const SlotMoveRequest& request) const;
   // Exact live/archive receipt and, only on absence, its live operation.
   MetaDirectiveResultView CaptureDirectiveResult(
       const MetaTerminalReceiptKey& key) const;

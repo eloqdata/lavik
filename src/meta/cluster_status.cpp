@@ -213,10 +213,10 @@ bool IsAutomaticFailoverReason(std::string_view value) {
 }
 
 bool IsAutomaticFailoverBlocker(std::string_view value) {
-  static constexpr std::array<std::string_view, 7> kBlockers = {
-      "leader_ineligible",     "leadership_warmup",  "authority_handoff",
-      "failover_transition",   "stale_owner_anchor", "causal_lease_pending",
-      "indeterminate_evidence"};
+  static constexpr std::array<std::string_view, 8> kBlockers = {
+      "leader_ineligible",      "leadership_warmup",  "authority_handoff",
+      "failover_transition",    "stale_owner_anchor", "causal_lease_pending",
+      "indeterminate_evidence", "slot_move_reserved"};
   return std::find(kBlockers.begin(), kBlockers.end(), value) !=
          kBlockers.end();
 }

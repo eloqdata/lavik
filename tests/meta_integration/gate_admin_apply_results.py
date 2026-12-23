@@ -18,7 +18,7 @@ import harness as H
 HOLD = "LAVIK_TEST_META_ADMIN_AFTER_APPLY_HOLD_FILE"
 TAG = "LAVIK_TEST_META_ADMIN_AFTER_APPLY_TAG"
 # Append-only MetaCommandTag values from include/lavik/meta/commands.h.
-SET_SLOT_MAP_TAG = 7
+SET_SLOT_MAP_TAG = 41
 FENCE_GROUP_TAG = 12
 COMPLETE_OPERATION_TAG = 17
 

@@ -413,6 +413,21 @@ absl::Status ValidateFailSafeRecovery(const MetaCommand& command,
     }
     return absl::OkStatus();
   }
+  if (const auto* abort = std::get_if<AbortMove>(&command)) {
+    // A reservation may itself occupy the last active-operation slot. Allow
+    // the one effective cancellation through the durability gate. A retry
+    // that would only add another audit record must still be refused.
+    const auto& move = stores.operation_.ActiveMove();
+    if (!move || move->operation_id_ != abort->operation_id_)
+      return IneffectiveFailSafeRecovery("AbortMove has no live reservation");
+    MetaOperationStore candidate = stores.operation_;
+    if (!candidate.CancelMove(*abort, applied_index + 1).ok() ||
+        candidate.ActiveMove() ||
+        candidate.ActiveCount() + 1 != stores.operation_.ActiveCount())
+      return IneffectiveFailSafeRecovery(
+          "AbortMove does not release the reservation");
+    return absl::OkStatus();
+  }
   if (const auto* abort = std::get_if<AbortControlledFailover>(&command)) {
     const auto before_operation =
         stores.operation_.FindOperation(abort->operation_id_);

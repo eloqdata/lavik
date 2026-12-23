@@ -159,7 +159,7 @@ TEST(MetaProposalViewTest, EveryCommandPreservesEmptyStateHookVerdict) {
   // These are the baseline hook's first rejection messages, independent of
   // capture classification. All other empty-state commands pass this hook;
   // their durable validation still belongs to deterministic apply.
-  constexpr std::array<std::string_view, 35> errors{
+  constexpr std::array<std::string_view, 37> errors{
       "",
       "",
       "",
@@ -194,7 +194,9 @@ TEST(MetaProposalViewTest, EveryCommandPreservesEmptyStateHookVerdict) {
       "controlled failover degrade pre-state is stale",
       "failover commit transition pre-state is stale",
       "failover commit transition pre-state is stale",
-      "candidate recovery start pre-state is stale"};
+      "candidate recovery start pre-state is stale",
+      "",
+      ""};
   static_assert(errors.size() == std::variant_size_v<meta::MetaCommand>);
   for (auto& command : commands) {
     SCOPED_TRACE(command.index());
