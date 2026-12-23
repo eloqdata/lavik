@@ -370,7 +370,13 @@ Task<absl::StatusOr<TcpStream>> ConnectTcp(
                  address->ai_protocol);
     if (fd < 0) continue;
     absl::Status configured = ConfigureConnectedFd(fd);
-    if (!configured.ok()) {
+    // This side sends only requests and ACKs, which a live source always
+    // reads, so the kernel may give up on unacknowledged output by itself.
+    const unsigned user_timeout_ms =
+        std::chrono::milliseconds(kPeerSilenceTimeout).count();
+    if (!configured.ok() ||
+        ::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms,
+                     sizeof(user_timeout_ms)) != 0) {
       ::close(fd);
       continue;
     }
@@ -517,12 +523,71 @@ absl::Status ConfigureConnectedFd(int fd) {
   if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
     return absl::InternalError("setsockopt(TCP_NODELAY) failed");
   }
+  // An idle side sends nothing that could time out, so it learns only from
+  // keepalive probes that the other host is gone. The kernel of a paused peer
+  // answers them.
+  const int idle_seconds = 30, interval_seconds = 10, probes = 3;
+  if (::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) != 0 ||
+      ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle_seconds,
+                   sizeof(idle_seconds)) != 0 ||
+      ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval_seconds,
+                   sizeof(interval_seconds)) != 0 ||
+      ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes)) !=
+          0) {
+    return absl::InternalError("setsockopt(SO_KEEPALIVE) failed");
+  }
   const int flags = ::fcntl(fd, F_GETFL, 0);
   if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
     return absl::InternalError("fcntl(O_NONBLOCK) failed");
   }
   return absl::OkStatus();
 }
+
+std::chrono::milliseconds PeerSilenceTimeout() {
+  LAVIK_FAULT_INJECT(if (const char* configured =
+                             std::getenv("LAVIK_REPLICATION_PEER_SILENCE_MS");
+                         configured != nullptr) {
+    unsigned milliseconds = 0;
+    if (ParseUnsigned(configured, &milliseconds) && milliseconds != 0)
+      return std::chrono::milliseconds(milliseconds);
+  });
+  return kPeerSilenceTimeout;
+}
+
+bool PeerHostVanished(int fd, detail::PeerSilenceMonitor* silence) {
+  tcp_info info{};
+  socklen_t size = sizeof(info);
+  return ::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 &&
+         silence->Observe(info, detail::PeerSilenceMonitor::Clock::now());
+}
+
+namespace {
+
+// Lives as long as the source handler of one LVFLOW connection, which clears
+// `open` before it gives up the descriptor. FULL and ONLINE are both covered:
+// either one retains history and can block writes on this replica.
+Task<absl::Status> WatchFlowPeer(std::shared_ptr<const bool> open, int fd,
+                                 std::uint64_t session_id, unsigned flow_id) {
+  const std::chrono::milliseconds timeout = PeerSilenceTimeout();
+  detail::PeerSilenceMonitor silence(detail::PeerSilenceMonitor::Clock::now(),
+                                     timeout);
+  while (*open) {
+    absl::Status slept = co_await bycorf::SleepFor(
+        *bycorf::ThisWorker().self_, std::min<std::chrono::milliseconds>(
+                                         timeout / 4, std::chrono::seconds(1)));
+    if (!slept.ok() || !*open) co_return slept;
+    if (!PeerHostVanished(fd, &silence)) continue;
+    spdlog::warn(
+        "replication session {} flow {}: the replica host acknowledged nothing "
+        "for {} ms; disconnecting it to release retained backlog pressure",
+        session_id, flow_id, timeout.count());
+    (void)::shutdown(fd, SHUT_RDWR);
+    break;
+  }
+  co_return absl::OkStatus();
+}
+
+}  // namespace
 
 Task<absl::Status> WaitForClose(TcpStream& stream) {
   std::array<std::byte, 1024> input{};
@@ -12265,6 +12330,10 @@ auto ReplicationManager::ReplicationGroup::ServeMasterFlow(
     co_return absl::FailedPreconditionError(
         "LVFLOW references an unavailable session");
   }
+  auto flow_open = std::make_shared<bool>(true);
+  absl::Cleanup flow_closed = [flow_open] { *flow_open = false; };
+  bycorf::ThisWorker().self_->Spawn(
+      WatchFlowPeer(flow_open, stream.NativeFd(), session_id, flow_id));
   auto& observation = (*session->observation_.flows_)[flow_id];
   observation.connected_ = true;
   struct ObservationConnectionGuard {
