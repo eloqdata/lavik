@@ -32,6 +32,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -49,6 +50,12 @@ using namespace std::chrono_literals;
   throw std::runtime_error(std::move(message));
 }
 
+void SetSocketTimeout(int fd, std::chrono::milliseconds timeout) {
+  const timeval value{.tv_sec = timeout / 1s, .tv_usec = (timeout % 1s) / 1us};
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value));
+}
+
 class RespClient {
  public:
   explicit RespClient(int fd) : fd_(fd) {}
@@ -63,6 +70,10 @@ class RespClient {
   RespClient& operator=(RespClient&&) = delete;
   ~RespClient() {
     if (fd_ >= 0) ::close(fd_);
+  }
+
+  void SetTimeout(std::chrono::milliseconds timeout) {
+    SetSocketTimeout(fd_, timeout);
   }
 
   void SendCommand(const std::vector<std::string_view>& args) {
@@ -249,10 +260,7 @@ RespClient Connect(std::uint16_t port,
   while (std::chrono::steady_clock::now() < deadline) {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) Fail("client socket failed");
-    timeval timeout{.tv_sec = reply_timeout / 1s,
-                    .tv_usec = (reply_timeout % 1s) / 1us};
-    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    SetSocketTimeout(fd, reply_timeout);
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -554,44 +562,54 @@ void TestConcurrentFunctionsAndNewScripts(std::uint16_t port) {
          "FUNCTION DELETE lock_order");
 }
 
-// Lua keeps hooks per thread. The slow-script threshold and SCRIPT KILL must
-// still reach a script that spreads its work over nested coroutines, and the
-// hook must not yield out of a coroutine into the script itself.
-void TestScriptLimitsCoverCoroutines(RespClient& client, std::uint16_t port) {
-  Expect(client.Command({"CONFIG", "SET", "lua-time-limit", "10"}), "+OK",
-         "coroutine script threshold");
+// The slow-script threshold and SCRIPT KILL must reach the script whose
+// top-level code is `body`.
+void TestScriptKill(std::uint16_t port, std::string_view body) {
   RespClient script = Connect(port);
-  // The nested loops never end, and each one outlives any single coroutine.
-  script.SendCommand(
-      {"EVAL",
-       "local function spin() while true do end end "
-       "local function mid() while true do "
-       "coroutine.resume(coroutine.create(spin)) end end "
-       "while true do coroutine.resume(coroutine.create(mid)) end",
-       "0"});
+  const std::string source =
+      "local function spin() while true do end end " + std::string(body);
+  script.SendCommand({"EVAL", source, "0"});
   // The script keeps its own worker, so probe through several connections:
-  // the kernel spreads them over the workers.
-  const auto poll = [&](const std::vector<std::string_view>& command,
-                        std::string_view expected) {
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
-    std::string reply;
-    while (std::chrono::steady_clock::now() < deadline) {
-      try {
-        RespClient probe = Connect(port, 200ms);
-        reply = probe.Command(command);
-        if (reply.find(expected) != std::string::npos) return;
-      } catch (const std::exception& error) {
-        reply = error.what();
+  // the kernel spreads them over the workers. A probe that gets no answer in
+  // time may be read much later, so only a PING may be lost that way. The kill
+  // goes over a connection that has answered. Otherwise a late one could stop
+  // the next script.
+  std::optional<RespClient> killer;
+  std::string reply;
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (!killer && std::chrono::steady_clock::now() < deadline) {
+    try {
+      RespClient probe = Connect(port, 200ms);
+      reply = probe.Command({"PING"});
+      if (reply.find("BUSY") != std::string::npos) {
+        killer.emplace(std::move(probe));
+        break;
       }
-      std::this_thread::sleep_for(10ms);
+    } catch (const std::exception& error) {
+      reply = error.what();
     }
-    Fail(std::string(command[0]) + " on a coroutine script: last reply '" +
-         reply + "'");
-  };
-  poll({"PING"}, "BUSY");
-  poll({"SCRIPT", "KILL"}, "+OK");
-  ExpectContains(script.ReadPush(), "Script killed by user",
-                 "SCRIPT KILL reaches nested coroutines");
+    std::this_thread::sleep_for(10ms);
+  }
+  if (!killer) {
+    Fail("PING during " + std::string(body) + ": last reply '" + reply + "'");
+  }
+  killer->SetTimeout(30s);
+  Expect(killer->Command({"SCRIPT", "KILL"}), "+OK", body);
+  ExpectContains(script.ReadPush(), "Script killed by user", body);
+}
+
+void TestScriptLimits(RespClient& client, std::uint16_t port) {
+  Expect(client.Command({"CONFIG", "SET", "lua-time-limit", "10"}), "+OK",
+         "low script threshold");
+  // Lua keeps hooks per thread. The nested loops never end, and each one
+  // outlives any single coroutine.
+  TestScriptKill(port,
+                 "local function mid() while true do "
+                 "coroutine.resume(coroutine.create(spin)) end end "
+                 "while true do coroutine.resume(coroutine.create(mid)) end");
+  // Lua turns hooks off while a hook raises an error, and the message handler
+  // of xpcall would run in that state.
+  TestScriptKill(port, "while true do xpcall(spin, spin) end");
   // The threshold passes while the inner coroutine runs. Its only yields must
   // be the ones the script wrote.
   Expect(client.Command({"EVAL",
@@ -1139,7 +1157,7 @@ int main(int argc, char** argv) {
     TestReadOnlyScriptReads(client);
     TestConcurrentFunctionsAndNewScripts(port);
     TestCachedScriptsDuringCatalogChange(port, hold_path, log_path);
-    TestScriptLimitsCoverCoroutines(client, port);
+    TestScriptLimits(client, port);
 
     // Persistent workers must not let one invocation alter shared libraries
     // or globals for later scripts.

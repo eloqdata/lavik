@@ -35,6 +35,8 @@ extensions. Lavik carries these local source adjustments:
   between resumer and coroutine, so time limits and kills cover coroutines.
   Ported from Valkey 7.2.17 commit
   `5d01ddfe7b5f875c1954fa05edeb84229a852004`.
+- `ldebug.c` does not pass an error raised inside a hook to the message handler
+  of `xpcall`. The handler would run with hooks off, out of reach of a kill.
 
 It also carries these security fixes from later Valkey releases, which an update
 to that release or a newer one replaces:
