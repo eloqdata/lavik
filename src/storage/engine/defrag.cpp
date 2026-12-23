@@ -929,6 +929,7 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
         *store.worker_, store.files_[source_file_id], chunk, registered,
         source_block_offset + offset);
     if (!read.ok() || *read != chunk.size_) {
+      if (!read.ok()) NoteReadError(block_id, read.status());
       source.defragging_ = false;
       co_return read.ok() ? absl::Status(absl::StatusCode::kInternal,
                                          "short block read during defrag")

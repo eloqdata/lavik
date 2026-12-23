@@ -237,6 +237,10 @@ Task<absl::Status> StorageEngine::ConfigureDefrag(DefragConfigUpdate update) {
   return impl_->ConfigureDefrag(update);
 }
 
+std::uint64_t StorageEngine::QuarantinedBlocks() const noexcept {
+  return impl_->QuarantinedBlocks();
+}
+
 TxCleanerTotals StorageEngine::TxCleanerStats() const noexcept {
   return impl_->TxCleanerStats();
 }

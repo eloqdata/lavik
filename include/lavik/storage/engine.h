@@ -358,6 +358,8 @@ struct StorageDeviceMetrics {
   std::uint64_t capacity_bytes_ = 0;
   // Space available to foreground writes after preserving the defrag reserve.
   std::uint64_t available_bytes_ = 0;
+  // Free blocks that stay unused until a restart because of a read error.
+  std::uint64_t quarantined_blocks_ = 0;
   std::optional<std::uint64_t> filesystem_available_bytes_;
 };
 
@@ -2330,6 +2332,8 @@ class StorageEngine {
   DefragTotals DefragStats() const noexcept;
   bycorf::Task<absl::Status> ConfigureDefrag(DefragConfigUpdate update);
   TxCleanerTotals TxCleanerStats() const noexcept;
+  // Free blocks of all devices that stay unused because of a read error.
+  std::uint64_t QuarantinedBlocks() const noexcept;
   std::uint32_t TxCleanerCooldownMs() const noexcept;
   absl::Status ConfigureTxCleanerCooldown(std::uint64_t cooldown_ms);
   bycorf::Task<StorageDurabilityStats> DurabilityStats() const;

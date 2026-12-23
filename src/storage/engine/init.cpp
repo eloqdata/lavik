@@ -844,6 +844,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     auto& allocator = device_allocators_[device_index];
     allocator->data_block_begin_ = device.data_block_begin_;
     allocator->next_pristine_ = device.data_block_begin_;
+    allocator->read_failed_ =
+        std::vector<std::atomic<bool>>(device.capacity_blocks_);
     allocator->scan_bitmap_.resize(bitmap_bytes, std::byte{0});
     allocator->bitmap_pages_.resize(bitmap_page_count);
     allocator->checkpoint_bitmap_.resize(bitmap_bytes, std::byte{0});

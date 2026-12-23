@@ -860,6 +860,7 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
               read.ok() ? absl::InternalError(
                               "short block read during tomb raider sweep")
                         : read.status();
+          NoteReadError(snapshot.block_id_, failed);
           if (!snapshot.transaction_ || absl::IsCancelled(failed))
             co_return failed;
           // The transaction cleaner leaves an unreadable block in place and the
