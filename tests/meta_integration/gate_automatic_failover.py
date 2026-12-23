@@ -534,6 +534,63 @@ def run_leader_threshold(meta, data, ctl, workdir, require_fault_hook):
         fixture.force_kill()
 
 
+def run_leader_freeze(meta, data, ctl, workdir, require_fault_hook):
+    """A frozen Meta leader must not cost a healthy Owner its authority for long."""
+    del require_fault_hook
+    fixture = F.FailoverFixture(
+        meta, data, ctl, os.path.join(workdir, "leader-freeze"), False
+    )
+    try:
+        fixture.start_created()
+        configure_fast_policies(fixture, suspect_after_ms=5000)
+        owner = fixture.by_id[F.OWNER]
+        key = "{automatic-leader-freeze}key"
+        fixture.seed_and_wait_for_replicas(
+            key, "before-freeze", (F.CANDIDATE, F.FOLLOWER)
+        )
+
+        # The kernel of the paused process keeps its connections open and
+        # accepts new ones, unlike that of a killed process.
+        frozen = fixture.leader
+        started = time.monotonic()
+        frozen.pause()
+        fixture.leader = H.find_leader(
+            [node for node in fixture.metas if node.id != frozen.id], timeout=20
+        )
+        owner.wait_metric(
+            "lavik_cluster_control_connected",
+            lambda value: value == 0,
+            "Owner gives up the frozen Meta leader",
+            timeout=20,
+        )
+        lost = time.monotonic()
+        H.wait_until(
+            "Owner serves again through the new Meta leader",
+            30,
+            lambda: F.redis_call(owner, ["SET", key, "after-freeze"]) == "OK",
+        )
+        gap = time.monotonic() - lost
+        # One handshake deadline (10s) spent on the frozen member exceeds this.
+        if gap > 8:
+            raise H.Failure(f"Owner needed {gap:.1f}s to find the new Meta leader")
+        time.sleep(8)
+        group = group_status(fixture, time.monotonic() + 5)
+        if group.get("term") != "1" or group.get("owner_node_id") != F.OWNER:
+            raise H.Failure(f"healthy Owner was replaced: {group}")
+        frozen.resume()
+        fixture.require_expected_processes_alive()
+        H.log(
+            f"leader-freeze: Owner left the frozen leader after "
+            f"{lost - started:.1f}s and served again {gap:.1f}s later"
+        )
+        fixture.clean_shutdown()
+    except Exception:
+        fixture.dump_logs()
+        raise
+    finally:
+        fixture.force_kill()
+
+
 def run_leader_cut(meta, data, ctl, workdir, phase, require_fault_hook):
     variable = PAUSE_BEFORE_PROPOSE if phase == "proposal" else PAUSE_AFTER_COMMIT
     marker = (
@@ -606,6 +663,7 @@ def parse_args():
             "one-way-partition",
             "two-way-partition",
             "leader-threshold",
+            "leader-freeze",
             "leader-proposal",
             "leader-commit",
         ),
@@ -637,6 +695,8 @@ def main():
             run_partition(*common, "both", args.require_fault_hook)
         elif args.case == "leader-threshold":
             run_leader_threshold(*common, args.require_fault_hook)
+        elif args.case == "leader-freeze":
+            run_leader_freeze(*common, args.require_fault_hook)
         elif args.case == "leader-proposal":
             run_leader_cut(*common, "proposal", args.require_fault_hook)
         elif args.case == "leader-commit":
