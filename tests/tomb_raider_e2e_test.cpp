@@ -76,7 +76,8 @@ class TombRaiderTestPeer {
     kPrefixClaim,
     kRepeated,
     kCancelledWait,
-    kTransactionBlock
+    kTransactionBlock,
+    kRolledBackMark
   };
 
   static bycorf::Task<absl::Status> Run(StorageEngine& storage) {
@@ -527,6 +528,50 @@ class TombRaiderTestPeer {
     co_return absl::OkStatus();
   }
 
+  // A transaction replaces a marked tombstone, the sweep passes the older value
+  // of the key, and the transaction is rolled back. The restored tombstone must
+  // not keep a mark that says "nobody needs it".
+  static bycorf::Task<absl::Status> VerifyRolledBackMark(
+      StorageEngine& storage) {
+    auto* impl = storage.impl_.get();
+    auto& store = impl->CurrentStore();
+    auto status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kOff});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+    const std::string key = "rolled-back-tombstone";
+    const auto digest = ComputeDigest(key);
+    auto wrote = co_await storage.Set(0, key, "old");
+    if (!wrote.ok()) co_return wrote.status();
+    auto removed = co_await storage.Delete(0, key);
+    if (!removed.ok()) co_return removed.status();
+    auto& index = impl->PartitionForKey(store, key).indexes_[0];
+    auto marked = co_await impl->FindVerifiedEntry(store, index, digest, key);
+    if (!marked.ok()) co_return marked.status();
+    (*marked)->value_.set_unclaimed(true);
+
+    TxShardWrites writes;
+    storage.InitializeTxWrites(StorageEngine::AllocateWriteTxid(),
+                               std::span(&writes, 1));
+    writes.collect_undo_ = true;
+    auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
+        0, tx::FingerprintOf(digest), tx::LockMode::kExclusive);
+    auto staged =
+        co_await storage.SetLocked(0, key, digest, "aborted", {}, &writes);
+    if (!staged.ok()) co_return staged.status();
+    auto rolled = co_await storage.FinishTxLocal(writes, /*rollback=*/true);
+    if (!rolled.ok()) co_return rolled;
+    auto restored = co_await impl->FindVerifiedEntry(store, index, digest, key);
+    if (!restored.ok()) co_return restored.status();
+    if (*restored == nullptr ||
+        (*restored)->value_.kind() != RecordKind::kTombstone ||
+        (*restored)->value_.unclaimed())
+      co_return absl::FailedPreconditionError(
+          "rollback restored a stale tomb raider mark");
+    co_return absl::OkStatus();
+  }
+
   static bycorf::Task<absl::Status> FlushWhileReapWaitsForKey(
       StorageEngine& storage, std::uint8_t database, std::string_view key) {
     auto& worker = *bycorf::ThisWorker().self_;
@@ -739,6 +784,8 @@ class TombRaiderControllerService final : public bycorf::Service {
     if (retirement_scenario_.has_value()) {
       if (*retirement_scenario_ == Peer::RetirementScenario::kTransactionBlock)
         co_return co_await Peer::VerifyTransactionBlockSweep(*storage_);
+      if (*retirement_scenario_ == Peer::RetirementScenario::kRolledBackMark)
+        co_return co_await Peer::VerifyRolledBackMark(*storage_);
       co_return co_await Peer::VerifyPendingBlockRetirement(
           *storage_, *retirement_scenario_);
     }
@@ -1191,7 +1238,7 @@ void VerifyRetirementRaces(const std::string& prefix) {
   for (Scenario scenario :
        {Scenario::kBeforeSnapshot, Scenario::kAfterRead, Scenario::kPinned,
         Scenario::kPrefixClaim, Scenario::kRepeated, Scenario::kCancelledWait,
-        Scenario::kTransactionBlock}) {
+        Scenario::kTransactionBlock, Scenario::kRolledBackMark}) {
     const std::string path = prefix + ".retirement-" +
                              std::to_string(static_cast<unsigned>(scenario));
     struct Cleanup {
