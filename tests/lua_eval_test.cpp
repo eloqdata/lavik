@@ -347,6 +347,42 @@ TEST(LuaEvalTest, RedisCallOwnsPackedArgumentsAcrossVmTeardownAndHandoff) {
   }
 }
 
+TEST(LuaEvalTest, ScriptHeaderDeclaresFlags) {
+  using lavik::ParseLuaScriptHeader;
+  auto header = ParseLuaScriptHeader("return 1");
+  ASSERT_TRUE(header.ok());
+  EXPECT_EQ(header->size_, 0);
+  EXPECT_EQ(header->flags_, lavik::kLuaScriptWithoutHeader);
+
+  header = ParseLuaScriptHeader("#!lua\nreturn 1");
+  ASSERT_TRUE(header.ok());
+  EXPECT_EQ(header->size_, 5);
+  EXPECT_EQ(header->flags_, 0);
+
+  header = ParseLuaScriptHeader(
+      "#!lua flags=no-writes,allow-stale  flags=allow-oom\r\nreturn 1");
+  ASSERT_TRUE(header.ok());
+  EXPECT_EQ(header->flags_, lavik::kLuaFunctionNoWrites |
+                                lavik::kLuaFunctionAllowStale |
+                                lavik::kLuaFunctionAllowOom);
+
+  for (const auto& [script, error] :
+       std::vector<std::pair<std::string_view, std::string_view>>{
+           {"#!lua", "Invalid script shebang"},
+           {"#!not-lua\nreturn 1",
+            "Unexpected engine in script shebang: #!not-lua"},
+           {"#!lua badger=data\nreturn 1",
+            "Unknown lua shebang option: badger=data"},
+           {"#!lua flags=allow-what\nreturn 1",
+            "Unexpected flag in script shebang: allow-what"},
+           {"#!lua flags=no-writes,\nreturn 1",
+            "Unexpected flag in script shebang: "}}) {
+    const auto rejected = ParseLuaScriptHeader(script);
+    ASSERT_FALSE(rejected.ok()) << script;
+    EXPECT_EQ(rejected.status().message(), error);
+  }
+}
+
 TEST(LuaEvalTest, ErrorObjectsPreserveCountedProvenance) {
   const std::vector<std::string> no_arguments;
   for (const auto script :
