@@ -556,7 +556,11 @@ std::uint32_t Crc32c(std::span<const std::byte> bytes) noexcept;
 // identity checks remain the caller's responsibility even without CRC.
 bool ValidateRecordPayload(const RecordHeader& header,
                            std::span<const std::byte> payload) noexcept;
-// Redis-compatible CRC64 used for the Function dump durability token.
+// Redis-compatible CRC64 used by RDB files, DUMP payloads and the Function dump
+// durability token. ExtendCrc64 continues a checksum that Crc64 or ExtendCrc64
+// returned for the preceding bytes. The checksum of no bytes is zero.
+std::uint64_t ExtendCrc64(std::uint64_t crc,
+                          std::span<const std::byte> bytes) noexcept;
 std::uint64_t Crc64(std::span<const std::byte> bytes) noexcept;
 
 void EncodeSystemStateRoot(const SystemStateRoot& root,

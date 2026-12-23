@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,8 +38,8 @@
 namespace lavik::rdb {
 namespace {
 
-// Redis 7.2 RDB constants. The format and CRC implementation are derived from
-// Redis 7.2, distributed under the three-clause BSD license.
+// Redis 7.2 RDB constants. The format is derived from Redis 7.2, distributed
+// under the three-clause BSD license.
 constexpr std::uint8_t kString = 0;
 constexpr std::uint8_t kList = 1;
 constexpr std::uint8_t kSet = 2;
@@ -73,8 +74,6 @@ constexpr std::uint8_t kExpireTime = 253;
 constexpr std::uint8_t kSelectDb = 254;
 constexpr std::uint8_t kEof = 255;
 
-constexpr std::uint64_t kCrcPolynomial = 0xad93d23594c935a9ULL;
-
 // Lavik's v1 Stream layout includes macro-node counts; it is independent of
 // the standard Redis RDB version and has no legacy development decoder.
 constexpr std::string_view kStreamMagic = "LXS1";
@@ -86,30 +85,11 @@ absl::Status Bad(std::string_view detail = {}) {
                      : absl::StrCat("Bad data format: ", detail));
 }
 
-std::uint64_t Reflect64(std::uint64_t value) {
-  std::uint64_t result = value & 1;
-  for (unsigned bit = 1; bit < 64; ++bit) {
-    value >>= 1;
-    result = (result << 1) | (value & 1);
-  }
-  return result;
-}
-
 std::uint64_t UpdateCrc64(std::uint64_t crc, std::string_view input) {
-  for (unsigned char byte : input) {
-    for (unsigned mask = 1; mask <= 0x80; mask <<= 1) {
-      bool high = (crc & (std::uint64_t{1} << 63)) != 0;
-      if ((byte & mask) != 0) high = !high;
-      crc <<= 1;
-      if (high) crc ^= kCrcPolynomial;
-    }
-  }
-  return crc;
+  return storage::ExtendCrc64(crc, std::as_bytes(std::span(input)));
 }
 
-std::uint64_t Crc64(std::string_view input) {
-  return Reflect64(UpdateCrc64(0, input));
-}
+std::uint64_t Crc64(std::string_view input) { return UpdateCrc64(0, input); }
 
 void PutLe16(std::string* out, std::uint16_t value) {
   out->push_back(static_cast<char>(value));
@@ -2625,7 +2605,7 @@ absl::StatusOr<FileReader> FileReader::Open(const std::string& path) {
         crc = UpdateCrc64(crc, part);
         at += part.size();
       }
-      if (Reflect64(crc) != expected) {
+      if (crc != expected) {
         return absl::InvalidArgumentError("RDB file checksum is invalid");
       }
     }
@@ -2889,7 +2869,7 @@ std::string DumpEncoder::Finish() {
   std::string trailer;
   PutLe16(&trailer, kVersion);
   crc_ = UpdateCrc64(crc_, trailer);
-  PutLe64(&trailer, Reflect64(crc_));
+  PutLe64(&trailer, crc_);
   return trailer;
 }
 
@@ -2909,7 +2889,7 @@ std::string StreamEncoder::Finish() {
   finished_ = true;
   std::string trailer(1, static_cast<char>(kEof));
   crc_ = UpdateCrc64(crc_, trailer);
-  PutLe64(&trailer, Reflect64(crc_));
+  PutLe64(&trailer, crc_);
   return trailer;
 }
 
@@ -2979,7 +2959,7 @@ absl::Status FileWriter::Finish() {
   absl::Status status = impl_->Write(std::string_view(&eof, 1));
   if (status.ok()) {
     std::string checksum;
-    PutLe64(&checksum, Reflect64(impl_->crc_));
+    PutLe64(&checksum, impl_->crc_);
     status = impl_->Write(checksum, false);
   }
   if (status.ok() && ::fdatasync(impl_->fd_) != 0) {

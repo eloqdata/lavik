@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -549,6 +550,37 @@ TEST(StorageFormatTest, RedisSlotMatchesBitwiseCrcAtEveryBlockBoundary) {
       }
       ASSERT_EQ(RedisSlot(key.substr(0, length)), crc & 0x3fffU)
           << "offset=" << offset << " length=" << length;
+    }
+  }
+}
+
+TEST(StorageFormatTest, Crc64MatchesBitwiseReferenceAtEveryLengthAndSplit) {
+  using lavik::storage::Crc64;
+  using lavik::storage::ExtendCrc64;
+  // The check value published for CRC-64/REDIS.
+  constexpr std::string_view kCheck = "123456789";
+  EXPECT_EQ(Crc64(std::as_bytes(std::span(kCheck))), 0xe9c6d914c4b8d9caULL);
+
+  std::array<std::byte, 67> input;
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<std::byte>(i * 151 + 7);
+  }
+  const std::span<const std::byte> bytes(input);
+  std::uint64_t reference = 0;
+  for (std::size_t length = 0; length <= input.size(); ++length) {
+    if (length != 0) {
+      reference ^= std::to_integer<std::uint64_t>(input[length - 1]);
+      for (unsigned bit = 0; bit < 8; ++bit) {
+        reference = (reference & 1) != 0
+                        ? (reference >> 1) ^ 0x95ac9329ac4bc9b5ULL
+                        : reference >> 1;
+      }
+    }
+    for (std::size_t split = 0; split <= length; ++split) {
+      ASSERT_EQ(ExtendCrc64(Crc64(bytes.first(split)),
+                            bytes.subspan(split, length - split)),
+                reference)
+          << "length=" << length << " split=" << split;
     }
   }
 }
