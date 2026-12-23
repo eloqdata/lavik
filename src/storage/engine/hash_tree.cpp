@@ -213,26 +213,33 @@ absl::StatusOr<HashResult> ReadHashScanResult(std::string_view payload,
   for (std::size_t i = 0; i < count; ++i) {
     auto entry = reader->Next();
     if (!entry.ok()) return entry.status();
-    entries.push_back({seed ? ComputeDigest(entry->field_, *seed)
-                            : ComputeDigest(entry->field_),
-                       *entry});
+    entries.push_back(
+        {seed ? ComputeDigest(entry->field_, *seed) : Digest{}, *entry});
   }
-  std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-    return a.digest_ != b.digest_ ? a.digest_.value_ < b.digest_.value_
-                                  : a.entry_.field_ < b.entry_.field_;
-  });
-  const auto first =
-      std::lower_bound(entries.begin(), entries.end(), operation.cursor_,
-                       [](const auto& entry, std::uint64_t cursor) {
-                         return ScanCursorPrefix(entry.digest_) < cursor;
-                       });
-  const auto begin = static_cast<std::size_t>(first - entries.begin());
-  auto end =
-      begin + std::min<std::uint64_t>(operation.scan_count_, count - begin);
-  while (end < count && end != begin &&
-         entries[end].digest_ == entries[end - 1].digest_)
-    ++end;
-  if (end < count) result.cursor_ = ScanCursorPrefix(entries[end].digest_);
+  std::size_t begin = 0;
+  std::size_t end = count;
+  // A compact value has no seed of its own and is returned whole, which ends
+  // the scan. Its cursor can come from the grouped form it was demoted from,
+  // whose persisted seed may predate this process, so the cursor's position
+  // says nothing about the entries here. The promotion threshold bounds the
+  // reply.
+  if (seed != nullptr) {
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+      return a.digest_ != b.digest_ ? a.digest_.value_ < b.digest_.value_
+                                    : a.entry_.field_ < b.entry_.field_;
+    });
+    const auto first =
+        std::lower_bound(entries.begin(), entries.end(), operation.cursor_,
+                         [](const auto& entry, std::uint64_t cursor) {
+                           return ScanCursorPrefix(entry.digest_) < cursor;
+                         });
+    begin = static_cast<std::size_t>(first - entries.begin());
+    end = begin + std::min<std::uint64_t>(operation.scan_count_, count - begin);
+    while (end < count && end != begin &&
+           entries[end].digest_ == entries[end - 1].digest_)
+      ++end;
+    if (end < count) result.cursor_ = ScanCursorPrefix(entries[end].digest_);
+  }
   const std::size_t width = type == ValueType::kHash ? 2 : 1;
   std::size_t matched = 0;
   std::size_t retained = sizeof(HashResult);
