@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <list>
 #include <memory>
 #include <span>
 #include <string>
@@ -75,6 +76,41 @@ struct QueuedBatch {
   bool exit_ = false;
 };
 
+// The channels or patterns of one session in subscription order, the order in
+// which UNSUBSCRIBE without arguments replies. The index owns no strings, and
+// removing one name leaves the others in place.
+class SubscriptionSet {
+ public:
+  bool Insert(std::string_view name) {
+    if (index_.contains(name)) return false;
+    const auto position = names_.emplace(names_.end(), name);
+    index_.emplace(*position, position);
+    return true;
+  }
+  // `name` may be a view of the stored string.
+  bool Erase(std::string_view name) {
+    const auto found = index_.find(name);
+    if (found == index_.end()) return false;
+    const auto position = found->second;
+    index_.erase(found);
+    names_.erase(position);
+    return true;
+  }
+  void Clear() {
+    index_.clear();
+    names_.clear();
+  }
+  bool Contains(std::string_view name) const { return index_.contains(name); }
+  bool empty() const noexcept { return names_.empty(); }
+  std::size_t size() const noexcept { return names_.size(); }
+  const std::list<std::string>& names() const noexcept { return names_; }
+
+ private:
+  std::list<std::string> names_;
+  absl::flat_hash_map<std::string_view, std::list<std::string>::iterator>
+      index_;
+};
+
 struct EncodedFrames {
   std::shared_ptr<const std::string> resp2_;
   std::shared_ptr<const std::string> resp3_;
@@ -95,10 +131,10 @@ class PubSubSession : public std::enable_shared_from_this<PubSubSession> {
   bool PUnsubscribe(std::string_view pattern);
   void PUnsubscribeAll();
   bool subscribed_to(std::string_view channel) const {
-    return channels_.contains(channel);
+    return channels_.Contains(channel);
   }
   bool subscribed_to_pattern(std::string_view pattern) const {
-    return patterns_.contains(pattern);
+    return patterns_.Contains(pattern);
   }
   std::size_t subscription_count() const noexcept {
     return channels_.size() + patterns_.size();
@@ -115,12 +151,8 @@ class PubSubSession : public std::enable_shared_from_this<PubSubSession> {
     }
     version_ = version;
   }
-  const std::vector<std::string>& channel_order() const noexcept {
-    return channel_order_;
-  }
-  const std::vector<std::string>& pattern_order() const noexcept {
-    return pattern_order_;
-  }
+  const SubscriptionSet& channels() const noexcept { return channels_; }
+  const SubscriptionSet& patterns() const noexcept { return patterns_; }
 
   bool Enqueue(const std::shared_ptr<const std::string>& encoded);
   void EnqueueExit();
@@ -159,10 +191,8 @@ class PubSubSession : public std::enable_shared_from_this<PubSubSession> {
   Worker* worker_ = nullptr;
   int fd_ = -1;
   RespVersion version_ = RespVersion::k2;
-  absl::flat_hash_set<std::string> channels_;
-  std::vector<std::string> channel_order_;
-  absl::flat_hash_set<std::string> patterns_;
-  std::vector<std::string> pattern_order_;
+  SubscriptionSet channels_;
+  SubscriptionSet patterns_;
   std::deque<QueuedFrame> queue_;
   std::size_t in_flight_frames_ = 0;
   std::size_t pending_bytes_ = 0;
@@ -764,10 +794,8 @@ class PublishOperation : public std::enable_shared_from_this<PublishOperation> {
 
 bool PubSubSession::Subscribe(std::string_view channel) {
   const bool was_empty = subscription_count() == 0;
-  auto [found, inserted] = channels_.insert(std::string(channel));
-  if (!inserted) return false;
-  channel_order_.push_back(*found);
-  registry_->channels_[*found].push_back(shared_from_this());
+  if (!channels_.Insert(channel)) return false;
+  registry_->channels_[channel].push_back(shared_from_this());
   if (was_empty)
     SubscriberCount(version_).fetch_add(1, std::memory_order_relaxed);
   return true;
@@ -781,12 +809,9 @@ void PubSubSession::RemoveFromChannel(std::string_view channel) {
 }
 
 bool PubSubSession::Unsubscribe(std::string_view channel) {
-  auto found = channels_.find(channel);
-  if (found == channels_.end()) return false;
-  const std::string owned = *found;
-  RemoveFromChannel(owned);
-  channels_.erase(found);
-  std::erase(channel_order_, owned);
+  if (!channels_.Contains(channel)) return false;
+  RemoveFromChannel(channel);
+  channels_.Erase(channel);
   if (subscription_count() == 0)
     SubscriberCount(version_).fetch_sub(1, std::memory_order_relaxed);
   return true;
@@ -794,22 +819,17 @@ bool PubSubSession::Unsubscribe(std::string_view channel) {
 
 void PubSubSession::UnsubscribeAll() {
   if (channels_.empty()) return;
-  // Clear the order vector once; retain set capacity for later subscriptions.
-  for (const std::string_view channel : channel_order_) {
+  for (const std::string& channel : channels_.names())
     RemoveFromChannel(channel);
-    channels_.erase(channel);
-  }
-  channel_order_.clear();
+  channels_.Clear();
   if (subscription_count() == 0)
     SubscriberCount(version_).fetch_sub(1, std::memory_order_relaxed);
 }
 
 bool PubSubSession::PSubscribe(std::string_view pattern) {
   const bool was_empty = subscription_count() == 0;
-  auto [found, inserted] = patterns_.insert(std::string(pattern));
-  if (!inserted) return false;
-  pattern_order_.push_back(*found);
-  registry_->patterns_[*found].push_back(shared_from_this());
+  if (!patterns_.Insert(pattern)) return false;
+  registry_->patterns_[pattern].push_back(shared_from_this());
   if (was_empty)
     SubscriberCount(version_).fetch_add(1, std::memory_order_relaxed);
   return true;
@@ -823,12 +843,9 @@ void PubSubSession::RemoveFromPattern(std::string_view pattern) {
 }
 
 bool PubSubSession::PUnsubscribe(std::string_view pattern) {
-  auto found = patterns_.find(pattern);
-  if (found == patterns_.end()) return false;
-  const std::string owned = *found;
-  RemoveFromPattern(owned);
-  patterns_.erase(found);
-  std::erase(pattern_order_, owned);
+  if (!patterns_.Contains(pattern)) return false;
+  RemoveFromPattern(pattern);
+  patterns_.Erase(pattern);
   if (subscription_count() == 0)
     SubscriberCount(version_).fetch_sub(1, std::memory_order_relaxed);
   return true;
@@ -836,12 +853,9 @@ bool PubSubSession::PUnsubscribe(std::string_view pattern) {
 
 void PubSubSession::PUnsubscribeAll() {
   if (patterns_.empty()) return;
-  // Clear the order vector once; retain set capacity for later subscriptions.
-  for (const std::string_view pattern : pattern_order_) {
+  for (const std::string& pattern : patterns_.names())
     RemoveFromPattern(pattern);
-    patterns_.erase(pattern);
-  }
-  pattern_order_.clear();
+  patterns_.Clear();
   if (subscription_count() == 0)
     SubscriberCount(version_).fetch_sub(1, std::memory_order_relaxed);
 }
@@ -950,7 +964,7 @@ std::size_t PubSubSubscriptionCount(
 
 std::size_t PubSubPatternSubscriptionCount(
     const std::shared_ptr<PubSubSession>& session) noexcept {
-  return session == nullptr ? 0 : session->pattern_order().size();
+  return session == nullptr ? 0 : session->patterns().size();
 }
 
 std::string SubscribeChannels(const std::shared_ptr<PubSubSession>& session,
@@ -968,13 +982,14 @@ std::string UnsubscribeChannels(const std::shared_ptr<PubSubSession>& session,
                                 CommandArgsView channels) {
   ReplyBuilder builder(session->version());
   if (channels.empty()) {
-    const std::vector<std::string> current = session->channel_order();
-    if (current.empty()) {
+    if (session->channels().empty()) {
       AppendSubscriptionFrame(&builder, "unsubscribe", nullptr,
                               session->subscription_count());
       return std::move(builder).Release();
     }
-    for (const std::string_view channel : current) {
+    while (!session->channels().empty()) {
+      const std::string owned = session->channels().names().front();
+      const std::string_view channel = owned;
       (void)session->Unsubscribe(channel);
       AppendSubscriptionFrame(&builder, "unsubscribe", &channel,
                               session->subscription_count());
@@ -1004,13 +1019,14 @@ std::string PUnsubscribePatterns(const std::shared_ptr<PubSubSession>& session,
                                  CommandArgsView patterns) {
   ReplyBuilder builder(session->version());
   if (patterns.empty()) {
-    const std::vector<std::string> current = session->pattern_order();
-    if (current.empty()) {
+    if (session->patterns().empty()) {
       AppendSubscriptionFrame(&builder, "punsubscribe", nullptr,
                               session->subscription_count());
       return std::move(builder).Release();
     }
-    for (const std::string_view pattern : current) {
+    while (!session->patterns().empty()) {
+      const std::string owned = session->patterns().names().front();
+      const std::string_view pattern = owned;
       (void)session->PUnsubscribe(pattern);
       AppendSubscriptionFrame(&builder, "punsubscribe", &pattern,
                               session->subscription_count());
