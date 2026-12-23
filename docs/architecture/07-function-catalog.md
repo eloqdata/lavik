@@ -28,9 +28,11 @@ a storage identity or a Lavik-specific catalog transition.
 The public module operations stage a complete target, snapshot its canonical
 `FUNCTION DUMP`, make that dump durable, swap the worker runtimes and global
 metadata, recover at startup, and expose the current local durability token.
-Callers share one Function operation guard with `FCALL`, catalog reads,
-catalog mutation, RDB installation, and promotion capture. Hidden staging is
-therefore never externally callable.
+Catalog reads, catalog mutation, RDB installation, and promotion capture share
+one Function operation guard. `FCALL` resolves its Function in its worker's
+visible runtime without that guard and never overlaps the swap, so a call that
+starts after another client has seen a new catalog sees it too. Hidden staging
+is never externally callable.
 
 The catalog is shared across logical databases and belongs to one local
 replicated dataset. Managed Single and Cluster authorize client catalog

@@ -478,9 +478,11 @@ take this worker-local Lua gate. An invocation holds its database admission
 and declared keys before it waits for the worker's VM. A newly compiled script
 is published to every worker under the process-wide Function guard while its
 invocation owns the VM, so nothing may wait for a VM while it holds that guard.
-`FCALL` needs both to resolve a Function and waits for neither while it holds
-the other; a catalog change therefore does not hold up cached scripts. Once an
-invocation exceeds
+`FCALL` does not take the guard. It resolves its Function in its worker's own
+runtime and avoids only the short swap to a new catalog: it gives the VM back
+until the swap has reached every worker, then queues again. A catalog change
+therefore holds up neither cached scripts nor Functions. Once an invocation
+exceeds
 `lua-time-limit`, however, a process-wide busy flag makes ordinary non-replay
 commands return `BUSY`; the matching `SCRIPT KILL` or `FUNCTION KILL` and
 `FUNCTION STATS` bypass the ordinary execution gates and remain admissible.
