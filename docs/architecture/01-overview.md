@@ -200,7 +200,9 @@ in the [deployment guide](../operations/cluster-deployment.md).
    local startup recovery is complete.
 6. On a shutdown signal, new requests and accepts are closed; Meta control,
    active requests, replication target/source work, and RDB backup work drain
-   before storage is durably flushed. When configured, shutdown transaction
+   before storage is durably flushed. After 5 seconds, commands that are still
+   running lose their client connection, and client scripts that have not
+   written are cancelled. When configured, shutdown transaction
    cleaning relocates committed tagged winners into durable ordinary records;
    a second seal/drain then freezes the resulting indexes before a shutdown
    checkpoint publishes them. Bycorf then stops

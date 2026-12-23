@@ -153,6 +153,11 @@ absl::StatusOr<std::uint64_t> MaxClientsAllowedByFileLimit(
       requested, limit.rlim_cur - kMaxClientsFileDescriptorReserve);
 }
 
+// How long a shutdown lets accepted commands finish and their clients read the
+// replies. Service managers often kill after 10 seconds (Docker) and the
+// storage flush still has to follow.
+constexpr std::chrono::seconds kShutdownDrainLimit{5};
+
 std::atomic<bool> g_shutdown_requested = false;
 volatile sig_atomic_t g_last_shutdown_signal = 0;
 int g_signal_event_fd = -1;
@@ -479,7 +484,13 @@ class RedisService final : public TcpService, public ClientLimit {
   bool ready() const noexcept { return ready_.load(std::memory_order_acquire); }
   void BindServer(Server* server) noexcept { server_ = server; }
   void StopAcceptingRequests() noexcept;
+  // Returns false if admitted commands are still running after `limit`.
+  bool WaitForRequestsDrained(std::chrono::milliseconds limit) const noexcept;
   void WaitForRequestsDrained() const noexcept;
+  // Lets remaining commands finish without their clients: sockets shut down and
+  // scripts that have not written end with an error. Requires
+  // StopAcceptingRequests.
+  void AbortRequests() noexcept;
   absl::Status WaitForReplicationQuiesced();
   std::uint64_t max_clients() const noexcept override {
     return max_clients_.load(std::memory_order_acquire);
@@ -559,6 +570,8 @@ class RedisService final : public TcpService, public ClientLimit {
   // joins every native/Redis target root before the main thread may checkpoint
   // storage.
   std::atomic<bool> replication_quiesce_requested_{false};
+  // Set by the main thread; worker zero then retires the client connections.
+  std::atomic<bool> abort_requests_{false};
   std::atomic<bool> replication_quiesce_monitor_available_{false};
   std::atomic<bool> replication_quiesce_complete_{false};
   // Worker zero writes the result once, then release-publishes completion.
@@ -636,6 +649,7 @@ void RedisService::Prepare(unsigned thread_count) {
   // barrier. Global data-worker IDs remain the contiguous prefix [0, N).
   thread_count = storage_->worker_count();
   request_gate_.Prepare(thread_count);
+  SetLuaScriptsCancelled(false);
   resp_buffer_budgets_ = std::make_unique<RespBufferBudget[]>(thread_count);
   const auto maximum = GetMemoryStats().max_bytes_;
   for (unsigned worker = 0; worker < thread_count; ++worker) {
@@ -649,6 +663,18 @@ void RedisService::Prepare(unsigned thread_count) {
 void RedisService::StopAcceptingRequests() noexcept {
   storage_->BeginShutdown();
   request_gate_.Close();
+}
+
+bool RedisService::WaitForRequestsDrained(
+    std::chrono::milliseconds limit) const noexcept {
+  return request_gate_.WaitUntilEmptyFor(limit);
+}
+
+void RedisService::AbortRequests() noexcept {
+  // A script yields its worker only after the busy threshold, so cancel it from
+  // this thread before asking worker zero to do anything.
+  SetLuaScriptsCancelled(true);
+  abort_requests_.store(true, std::memory_order_release);
 }
 
 void RedisService::WaitForRequestsDrained() const noexcept {
@@ -1164,7 +1190,12 @@ Task<absl::Status> RedisService::TrimRespBuffers(Worker& worker,
 Task<absl::Status> RedisService::MonitorRuntimeHealth(Worker& worker) {
   bool storage_failure_handled = false;
   bool replication_quiesce_handled = false;
+  bool requests_aborted = false;
   while (!worker.stop_requested()) {
+    if (!requests_aborted && abort_requests_.load(std::memory_order_acquire)) {
+      RetireClientConnections();
+      requests_aborted = true;
+    }
     if (!replication_quiesce_handled &&
         replication_quiesce_requested_.load(std::memory_order_acquire)) {
       absl::Status quiesced = co_await replication_->QuiesceForShutdown();
@@ -2545,7 +2576,15 @@ int RunServer(ServerOptions options) {
     // the Meta-control join or request drain; worker-zero cleanup and history
     // retirement remain deferred until accepted control/client work is done.
     replication.RequestShutdown();
-    redis.WaitForRequestsDrained();
+    if (!redis.WaitForRequestsDrained(kShutdownDrainLimit)) {
+      spdlog::warn(
+          "commands are still running {} seconds after the shutdown signal; "
+          "closing client connections and cancelling scripts that have not "
+          "written",
+          kShutdownDrainLimit.count());
+      redis.AbortRequests();
+      redis.WaitForRequestsDrained();
+    }
     absl::Status control_quiesce = absl::OkStatus();
     if (meta_control_client != nullptr) {
       // The shutdown checkpoint must describe a state after all accepted Meta
