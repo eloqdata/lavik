@@ -47,8 +47,15 @@ Generation-scoped record fragments use
 label and physical slot identify the same object across ordinary restarts.
 The fragment body is the encoded header slot followed by the data from that offset to
 the header's committed boundary. The first data offset is 8192. Subsequent
-offsets and header sequences advance contiguously. A timed-out PUT gets one
-retry with the same key and bytes. A terminal request error stops the writer.
+offsets and header sequences advance contiguously. The archive of a running
+server repeats a request after a transient failure, with growing pauses for up
+to two minutes. Flushes wait during that time. A fragment or marker PUT is
+repeated with the same key and bytes even if an earlier attempt got no answer.
+A DELETE and the PUT of a device page are repeated only if the earlier attempt
+was refused or never sent, because one still in flight could arrive after the
+key's next version. A fragment key gets a next version only after its block has
+been retired and the slot reused, and the archive relies on no PUT staying in
+flight that long. Any other request error stops the writer.
 
 A reader enumerates a quiesced block prefix using either the [S3](14-s3-object-client.md)
 or [Azure Blob](15-azure-blob-client.md) adapter. It checks offsets in numeric

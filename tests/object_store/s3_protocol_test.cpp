@@ -18,6 +18,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
+#include "protocol_common.h"
 
 namespace lavik::object_store::internal {
 namespace {
@@ -94,6 +95,25 @@ TEST(S3Protocol, RejectsMalformedPagesWithoutReportingCompletion) {
     auto page = ParseListPage(ListResponse(fields), "repeat", 1);
     EXPECT_TRUE(absl::IsDataLoss(page.status())) << fields;
   }
+}
+
+TEST(ObjectStoreProtocol, SortsResponsesByWhatMayBeRepeated) {
+  const auto retry = [](unsigned status,
+                        net::HttpMethod method = net::HttpMethod::kPut) {
+    return net::GetHttpRetry(CheckResponse("S3", method, status, 200));
+  };
+  // The service did nothing and asks the client to slow down.
+  EXPECT_EQ(retry(429), net::HttpRetry::kAlways);
+  EXPECT_EQ(retry(503), net::HttpRetry::kAlways);
+  // The outcome is unknown, which only matters if there is one.
+  for (unsigned status : {500u, 502u, 504u}) {
+    EXPECT_EQ(retry(status), net::HttpRetry::kIfRepeatable) << status;
+    EXPECT_EQ(retry(status, net::HttpMethod::kGet), net::HttpRetry::kAlways)
+        << status;
+  }
+  // These do not pass by themselves.
+  for (unsigned status : {307u, 400u, 401u, 403u, 404u, 409u, 412u, 501u})
+    EXPECT_EQ(retry(status), net::HttpRetry::kNo) << status;
 }
 }  // namespace
 }  // namespace lavik::object_store::internal
