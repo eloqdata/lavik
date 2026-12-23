@@ -644,6 +644,52 @@ absl::StatusOr<Group> DecodeGroupState(std::string_view in) {
   return group;
 }
 
+// A PEL is a vector in ID order, and one command or replicated effect can name
+// most of its rows. These helpers edit it in one pass; erasing or inserting row
+// by row would move the remaining rows every time.
+std::vector<Pending>::iterator PendingLowerBound(Group* group, Id id) {
+  return std::lower_bound(
+      group->pending_.begin(), group->pending_.end(), id,
+      [](const Pending& p, Id wanted) { return p.id_ < wanted; });
+}
+
+Pending* FindPending(Group* group, Id id) {
+  const auto found = PendingLowerBound(group, id);
+  return found != group->pending_.end() && found->id_ == id ? &*found : nullptr;
+}
+
+// Sorts `ids`, which may repeat or name missing rows. Returns the rows removed.
+std::size_t ErasePending(Group* group, std::span<Id> ids) {
+  if (ids.empty()) return 0;
+  std::sort(ids.begin(), ids.end());
+  const auto first = PendingLowerBound(group, ids.front());
+  auto last = PendingLowerBound(group, ids.back());
+  if (last != group->pending_.end() && last->id_ == ids.back()) ++last;
+  const auto kept = std::remove_if(first, last, [&](const Pending& p) {
+    return std::binary_search(ids.begin(), ids.end(), p.id_);
+  });
+  const auto removed = static_cast<std::size_t>(last - kept);
+  group->pending_.erase(kept, last);
+  return removed;
+}
+
+// `rows` must be in ID order and must not be in the PEL yet.
+void InsertPending(Group* group, std::vector<Pending> rows) {
+  if (rows.empty()) return;
+  const auto existing = static_cast<std::ptrdiff_t>(group->pending_.size());
+  // Rows of new messages follow all others.
+  const bool append =
+      existing == 0 || group->pending_.back().id_ < rows.front().id_;
+  group->pending_.insert(group->pending_.end(),
+                         std::make_move_iterator(rows.begin()),
+                         std::make_move_iterator(rows.end()));
+  if (append) return;
+  std::inplace_merge(
+      group->pending_.begin(), group->pending_.begin() + existing,
+      group->pending_.end(),
+      [](const Pending& a, const Pending& b) { return a.id_ < b.id_; });
+}
+
 struct GroupDelta {
   Group upserts_;
   std::vector<std::string> removed_consumers_{};
@@ -730,7 +776,7 @@ absl::StatusOr<GroupDelta> DecodeGroupDelta(std::string_view bytes) {
   return delta;
 }
 
-void ApplyGroupDelta(Group* group, const GroupDelta& delta) {
+void ApplyGroupDelta(Group* group, GroupDelta delta) {
   group->last_id_ = delta.upserts_.last_id_;
   group->entries_read_ = delta.upserts_.entries_read_;
   for (const auto& name : delta.removed_consumers_)
@@ -745,22 +791,15 @@ void ApplyGroupDelta(Group* group, const GroupDelta& delta) {
     else
       *found = consumer;
   }
-  for (Id id : delta.removed_pending_) {
-    auto found = std::lower_bound(
-        group->pending_.begin(), group->pending_.end(), id,
-        [](const Pending& p, Id wanted) { return p.id_ < wanted; });
-    if (found != group->pending_.end() && found->id_ == id)
-      group->pending_.erase(found);
-  }
-  for (const auto& pending : delta.upserts_.pending_) {
-    auto found = std::lower_bound(
-        group->pending_.begin(), group->pending_.end(), pending.id_,
-        [](const Pending& p, Id wanted) { return p.id_ < wanted; });
-    if (found != group->pending_.end() && found->id_ == pending.id_)
-      *found = pending;
+  ErasePending(group, delta.removed_pending_);
+  std::vector<Pending> added;
+  for (Pending& pending : delta.upserts_.pending_) {
+    if (Pending* found = FindPending(group, pending.id_))
+      *found = std::move(pending);
     else
-      group->pending_.insert(found, pending);
+      added.push_back(std::move(pending));
   }
+  InsertPending(group, std::move(added));
 }
 
 absl::StatusOr<std::vector<std::string>> RestoreGroupArgs(
@@ -1488,30 +1527,28 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
       if (group->entries_read_ < 0) {
         group->entries_read_ = EstimateEntriesRead(stream, group->last_id_);
       }
+      std::vector<Pending> added;
       for (const Entry& entry : stream.entries_) {
         if (entry.id_ <= group->last_id_) continue;
         AdvanceEntriesRead(stream, group, entry.id_);
         group->last_id_ = entry.id_;
         changed = true;
-        auto pending = std::lower_bound(
-            group->pending_.begin(), group->pending_.end(), entry.id_,
-            [](const Pending& item, Id wanted) { return item.id_ < wanted; });
         result.entries_.push_back({entry.id_, entry});
         successful_delivery = true;
         if (!noack) {
-          if (pending != group->pending_.end() && pending->id_ == entry.id_) {
+          if (Pending* pending = FindPending(group, entry.id_)) {
             // XGROUP SETID may rewind behind an entry already in the PEL.
             // Redis treats this as a fresh group delivery.
             pending->consumer_ = consumer_name;
             pending->delivery_ms_ = now;
             pending->deliveries_ = 1;
           } else {
-            group->pending_.insert(pending,
-                                   Pending{entry.id_, consumer_name, now, 1});
+            added.push_back(Pending{entry.id_, consumer_name, now, 1});
           }
         }
         if (result.entries_.size() == count) break;
       }
+      InsertPending(group, std::move(added));
     } else {
       for (Pending& pending : group->pending_) {
         if (pending.consumer_ != consumer_name || pending.id_ <= cursor)
@@ -2817,14 +2854,14 @@ Task<CommandReply> ExecuteImpl(
       case CommandKind::kXAck: {
         Group* group = FindGroup(&stream, a[2]);
         if (!group) return NoChange();
+        absl::InlinedVector<Id, 1> ids;
+        ids.reserve(a.size() - 3);
         for (std::size_t i = 3; i < a.size(); ++i) {
           auto id = ParseId(a[i]);
           if (!id.ok()) return id.status();
-          const std::size_t old = group->pending_.size();
-          std::erase_if(group->pending_,
-                        [&](const Pending& p) { return p.id_ == *id; });
-          integer += old - group->pending_.size();
+          ids.push_back(*id);
         }
+        integer = ErasePending(group, ids);
         return integer
                    ? publish_stream(std::move(stream))
                    : absl::StatusOr<storage::CompactValueUpdate>(NoChange());
@@ -2892,6 +2929,7 @@ Task<CommandReply> ExecuteImpl(
         std::optional<std::uint64_t> retry_count;
         std::optional<Id> last_id;
         absl::InlinedVector<Id, 1> ids;
+        std::vector<Id> deleted_pending;  // Pending rows without a message.
         if (request.kind_ == CommandKind::kXClaim) {
           std::size_t i = 5;
           while (i < a.size() && !EqualCi(a[i], "idle") &&
@@ -2993,9 +3031,10 @@ Task<CommandReply> ExecuteImpl(
             const Id id = group->pending_[pending_index].id_;
             if (FindEntry(stream, id) == nullptr) {
               deleted_claim_ids.push_back(id);
-              group->pending_.erase(group->pending_.begin() + pending_index);
+              deleted_pending.push_back(id);
               changed = true;
               --remaining;
+              ++pending_index;
               continue;
             }
             const Pending& item = group->pending_[pending_index];
@@ -3019,27 +3058,28 @@ Task<CommandReply> ExecuteImpl(
           claim_consumer->seen_ms_ = now;
           changed = true;
         }
+        // Rows that FORCE creates. The same command can name one again.
+        std::map<Id, Pending> forced;
         for (Id id : ids) {
-          auto p = std::find_if(group->pending_.begin(), group->pending_.end(),
-                                [&](const Pending& x) { return x.id_ == id; });
+          Pending* p = FindPending(group, id);
           const Entry* entry = FindEntry(stream, id);
           if (entry == nullptr) {
-            if (p != group->pending_.end()) {
-              if (request.kind_ == CommandKind::kXAutoClaim)
-                deleted_claim_ids.push_back(id);
-              group->pending_.erase(p);
+            if (p != nullptr) {
+              deleted_pending.push_back(id);
               changed = true;
             }
             continue;
           }
-          if (p == group->pending_.end()) {
+          if (p == nullptr) {
+            const auto found = forced.find(id);
+            if (found != forced.end()) p = &found->second;
+          }
+          if (p == nullptr) {
             if (!force || request.kind_ != CommandKind::kXClaim) continue;
-            p = std::lower_bound(group->pending_.begin(), group->pending_.end(),
-                                 id, [](const Pending& pending, Id wanted) {
-                                   return pending.id_ < wanted;
-                                 });
-            p = group->pending_.insert(
-                p, Pending{id, std::string(consumer_name), now, 1});
+            p = &forced
+                     .emplace(id,
+                              Pending{id, std::string(consumer_name), now, 1})
+                     .first->second;
             changed = true;
           } else if (now - std::min(now, p->delivery_ms_) < min_idle) {
             continue;
@@ -3053,6 +3093,11 @@ Task<CommandReply> ExecuteImpl(
           changed = true;
           entries.push_back(*entry);
         }
+        ErasePending(group, deleted_pending);
+        std::vector<Pending> added;
+        added.reserve(forced.size());
+        for (auto& [id, pending] : forced) added.push_back(std::move(pending));
+        InsertPending(group, std::move(added));
         if (!entries.empty()) {
           claim_consumer->active_ms_ = now;
           changed = true;
