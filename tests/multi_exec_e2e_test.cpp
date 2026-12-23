@@ -1084,7 +1084,7 @@ int main(int argc, char** argv) {
     dirty_script.SendCommand(
         {"EVAL",
          "redis.call('SET',KEYS[1],'written'); "
-         "for i=1,20000 do redis.call('GET',KEYS[1]) end; return 'done'",
+         "for i=1,100000 do redis.call('GET',KEYS[1]) end; return 'done'",
          "1", "lua:unkillable"});
     std::this_thread::sleep_for(50ms);
     ExpectContains(script_killer.Command({"SCRIPT", "KILL"}),
