@@ -987,8 +987,10 @@ by the database currently being scanned.
 
 Baseline scans tolerate index growth and shrinking: continuously present keys
 remain enumerable, and per-key capture state suppresses repeated bucket visits
-while preserving concurrent after-images. Baseline values are captured under
-the key-ordering boundary. Large external values pin immutable extents and
+while preserving concurrent after-images. A key too long for the index is read
+from disk; if an overwrite or defrag moves its record during that read, the scan
+finds the new record instead of skipping the key. Baseline values are captured
+under the key-ordering boundary. Large external values pin immutable extents and
 stream bounded value chunks between `begin`
 and `commit` frames. Grouped sources pin an immutable root and its complete
 group graph, measure the compact wire length page by page, and traverse the

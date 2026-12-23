@@ -1608,6 +1608,87 @@ TEST(GroupedHashWriteE2e,
             std::string(128, 's'));
 }
 
+// Keys above the index's inline limit are read from disk while a scan or an
+// expiration pass runs, and the record can move during that read. Holding the
+// reader just before it makes the move deterministic.
+class LongKeyMoveE2e : public ::testing::Test {
+ protected:
+  static constexpr int kFillers = 1500;
+
+  void SetUp() override {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+    GTEST_SKIP() << "requires the key load pauses";
+#endif
+  }
+  void TearDown() override { ::unlink(gate_.c_str()); }
+
+  // Seals the block that holds the key before the test moves it. The values
+  // stay below the grouped threshold, so no transaction cleaner is involved.
+  void Fill(Client& client) {
+    const std::string value(8000, 'f');
+    for (int i = 0; i < kFillers; ++i) {
+      ASSERT_EQ(
+          client.Command({"SET", "filler:" + std::to_string(i), value}).text_,
+          "OK");
+    }
+  }
+
+  void WaitUntilHeld(const Server& server, const char* variable) {
+    for (unsigned i = 0; i < 400; ++i) {
+      if (server.Log().find(variable) != std::string::npos) return;
+      std::this_thread::sleep_for(25ms);
+    }
+    FAIL() << server.Log();
+  }
+
+  // Replaces the key's record. With `reclaim`, nothing live stays in its old
+  // block, so defrag frees the block before the held read starts.
+  void Move(Client& client, bool reclaim) {
+    ASSERT_EQ(client.Command({"SET", key_, "after"}).text_, "OK");
+    if (!reclaim) return;
+    ASSERT_EQ(client.Command({"CONFIG", "SET", "defrag-paused", "no"}).text_,
+              "OK");
+    for (int round = 0; round < 3; ++round) {
+      ASSERT_NO_FATAL_FAILURE(Fill(client));
+      std::this_thread::sleep_for(500ms);
+    }
+  }
+
+  PrivateDisk disk_;
+  const std::string gate_ = disk_.path() + ".key-load-gate";
+  const std::string key_ = std::string(3000, 'k');
+};
+
+TEST_F(LongKeyMoveE2e, ScanReturnsAKeyThatMovesDuringItsRead) {
+  constexpr const char* kPause = "LAVIK_SCAN_BEFORE_KEY_LOAD_HOLD_FILE";
+  ScopedEnvironment hold(kPause, gate_.c_str());
+  for (const bool reclaim : {false, true}) {
+    SCOPED_TRACE(reclaim);
+    Server server(disk_);
+    Client writer(server.port());
+    ASSERT_EQ(writer.Command({"SET", key_, "before"}).text_, "OK");
+    ASSERT_NO_FATAL_FAILURE(Fill(writer));
+    std::ofstream(gate_).put('1');
+    auto scan = std::async(std::launch::async, [&] {
+      Client client(server.port());
+      std::size_t found = 0;
+      std::string cursor = "0";
+      do {
+        const auto reply = client.Command({"SCAN", cursor, "COUNT", "1000"});
+        Check(reply.items_.size() == 2, reply.text_);
+        for (const auto& key : reply.items_[1].items_)
+          found += key.text_ == key_;
+        cursor = reply.items_[0].text_;
+      } while (cursor != "0");
+      return found;
+    });
+    WaitUntilHeld(server, kPause);
+    if (!HasFatalFailure()) Move(writer, reclaim);
+    ::unlink(gate_.c_str());
+    EXPECT_EQ(scan.get(), 1u);
+  }
+}
+
 TEST(StorageReadFallbackE2e, LongKeysAndIndivisibleGroupsWithoutOverflow) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires read buffer allocation failure injection";

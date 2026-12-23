@@ -3218,12 +3218,12 @@ class StorageEngine::Impl {
     struct ExternalCandidate {
       std::uintptr_t entry_address_ = 0;
       RecordLocation location_{};
-      std::uint32_t hash_ = 0;
+      Digest digest_{};
       std::uint32_t key_bytes_ = 0;
       std::size_t value_bytes_ = 0;
     };
 
-    const RecordIndex* index_ = nullptr;
+    RecordIndex* index_ = nullptr;
     std::uint64_t now_ms_ = 0;
     std::size_t count_ = 0;
     std::size_t max_bytes_ = 0;
@@ -3239,6 +3239,8 @@ class StorageEngine::Impl {
                                        std::size_t count, std::uint64_t now_ms,
                                        std::size_t max_bytes = SIZE_MAX);
 
+  ScanPartitionState::ExternalCandidate ExternalScanCandidate(
+      const RecordIndex::Entry& entry);
   bool ScanPartitionInline(ScanPartitionState* state);
   Task<absl::StatusOr<ScanBatch>> ResumeScanPartition(ScanPartitionState state);
 

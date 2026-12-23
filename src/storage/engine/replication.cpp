@@ -15,6 +15,7 @@
  */
 
 #include "impl.h"
+#include "lavik/fault_pause.h"
 
 namespace lavik::storage {
 
@@ -454,6 +455,21 @@ ScanPartitionAwaitable StorageEngine::Impl::ScanPartition(
   return ScanPartitionAwaitable(ResumeScanPartition(std::move(state)));
 }
 
+StorageEngine::Impl::ScanPartitionState::ExternalCandidate
+StorageEngine::Impl::ExternalScanCandidate(const RecordIndex::Entry& entry) {
+  std::size_t value_bytes = 0;
+  if (const ExtentManifest extents = ExtentsFor(CurrentStore(), &entry)) {
+    for (const ExtentRef& ref : *extents) value_bytes += ref.payload_bytes_;
+  }
+  return {
+      .entry_address_ = reinterpret_cast<std::uintptr_t>(&entry),
+      .location_ = MaterializeIndexLocation(entry),
+      .digest_ = entry.external_key_digest(),
+      .key_bytes_ = entry.logical_key_size(),
+      .value_bytes_ = value_bytes,
+  };
+}
+
 bool StorageEngine::Impl::ScanPartitionInline(ScanPartitionState* state) {
   assert(state != nullptr);
   assert(state->index_ != nullptr);
@@ -489,21 +505,7 @@ bool StorageEngine::Impl::ScanPartitionInline(ScanPartitionState* state) {
               state->result_.value_bytes_.push_back(value_bytes);
               add_bytes(value_bytes);
             } else [[unlikely]] {
-              ExtentManifest extents = ExtentsFor(CurrentStore(), &entry);
-              std::size_t value_bytes = 0;
-              if (extents != nullptr) {
-                for (const ExtentRef& ref : *extents) {
-                  value_bytes += ref.payload_bytes_;
-                }
-              }
-              state->external_.push_back(ScanPartitionState::ExternalCandidate{
-                  .entry_address_ = reinterpret_cast<std::uintptr_t>(&entry),
-                  .location_ = MaterializeIndexLocation(entry),
-                  .hash_ =
-                      RecordIndex::AddressHash(entry.external_key_digest()),
-                  .key_bytes_ = entry.logical_key_size(),
-                  .value_bytes_ = value_bytes,
-              });
+              state->external_.push_back(ExternalScanCandidate(entry));
             }
           }
         });
@@ -531,17 +533,47 @@ Task<absl::StatusOr<ScanBatch>> StorageEngine::Impl::ResumeScanPartition(
       // mutation cannot make us publish stale scan metadata.
       ScanPartitionState::ExternalCandidate candidate =
           std::move(state.external_[index]);
+      LAVIK_FAULT_INJECT({
+        auto paused = co_await fault_injection::PauseWhileFileExists(
+            "LAVIK_SCAN_BEFORE_KEY_LOAD_HOLD_FILE");
+        if (!paused.ok()) co_return paused;
+      });
       auto key = co_await LoadOutOfIndexKey(CurrentStore(), candidate.location_,
                                             candidate.key_bytes_);
-      if (!key.ok()) {
-        co_return key.status();
+      const RecordIndex::Entry* current = state.index_->FindAddress(
+          candidate.entry_address_,
+          RecordIndex::AddressHash(candidate.digest_));
+      if (current != nullptr &&
+          !MaterializeIndexLocation(*current).SamePhysicalRecord(
+              candidate.location_)) {
+        current = nullptr;
       }
-      const RecordIndex::Entry* current =
-          state.index_->FindAddress(candidate.entry_address_, candidate.hash_);
-      if (current == nullptr) continue;
-      if (MaterializeIndexLocation(*current).SamePhysicalRecord(
-              candidate.location_) &&
-          current->value_.kind() == RecordKind::kValue &&
+      // An overwrite or a relocation can replace the record during the read.
+      // The key may have existed all the time and the cursor is already past
+      // it, so find the new record instead of dropping the key.
+      if (!key.ok()) {
+        if (!absl::IsAborted(key.status())) co_return key.status();
+        if (current != nullptr) {
+          co_return absl::InternalError(key.status().message());
+        }
+        // The old block was reclaimed before its key could be pinned. Digest
+        // and length identify the new record until its key is read.
+        for (const RecordIndex::Entry* moved :
+             state.index_->FindIndirectCandidates(candidate.digest_,
+                                                  candidate.key_bytes_)) {
+          state.external_.push_back(ExternalScanCandidate(*moved));
+        }
+        continue;
+      }
+      if (current == nullptr) {
+        auto resolved = co_await FindVerifiedEntry(
+            CurrentStore(), *state.index_, candidate.digest_, *key);
+        if (!resolved.ok()) co_return resolved.status();
+        current = *resolved;
+        if (current == nullptr) continue;
+        candidate.value_bytes_ = ExternalScanCandidate(*current).value_bytes_;
+      }
+      if (current->value_.kind() == RecordKind::kValue &&
           !IsExpired(*current, state.now_ms_)) {
         add_bytes(key->size());
         state.result_.keys_.push_back(std::move(*key));
