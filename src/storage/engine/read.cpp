@@ -633,6 +633,7 @@ StorageEngine::RemoteReadAwaitable::await_resume() {
   auto read = io_->await_resume();
   auto& engine = *pin_.engine_;
   if (!read.ok() || *read != read_bytes_) {
+    if (!read.ok()) engine.NoteReadError(pin_.block_id_, read.status());
     if (!Current(engine) || (!read.ok() && absl::IsAborted(read.status())))
       return std::nullopt;
     return read.ok() ? absl::InternalError("short compact record read")
@@ -1138,7 +1139,9 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
         continue;
       }
       if (operation.result_ < 0) {
-        results[index] = BatchReadError(-operation.result_);
+        absl::Status failed = BatchReadError(-operation.result_);
+        NoteReadError(pending->candidate_.location_.block_id(), failed);
+        results[index] = std::move(failed);
         continue;
       }
       if (static_cast<std::size_t>(operation.result_) != pending->read_bytes_) {
@@ -1834,7 +1837,10 @@ absl::Status StorageEngine::Impl::ReadExtentAwaitable::await_resume() {
     trace_->RecordIo(io_start_ns_, trace_->NowNanos());
   auto read =
       Resume(lease_.registered() ? "fixed-buffer read failed" : "read failed");
-  if (!read.ok()) return read.status();
+  if (!read.ok()) {
+    engine_.NoteReadError(ref_.block_id_, read.status());
+    return read.status();
+  }
   store_.worker_->RecordStorageReadCompletion(*read);
   if (static_cast<std::size_t>(*read) != read_bytes_)
     return absl::InternalError("short extent block read");
@@ -1896,7 +1902,10 @@ Task<absl::Status> StorageEngine::Impl::ReadExtentAwaitable::ReadInChunks() {
         });
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->NowNanos());
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(ref_.block_id_, read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short extent block read");
@@ -1937,7 +1946,10 @@ Task<absl::Status> StorageEngine::Impl::ReadExtentAwaitable::ReadInChunks() {
         });
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->NowNanos());
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(ref_.block_id_, read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short extent block read");
@@ -2424,7 +2436,10 @@ StorageEngine::Impl::LoadValueAwaitable::ReadInChunks() {
       trace_->io_complete_ns_ = trace_->NowNanos();
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->io_complete_ns_);
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(location_.block_id(), read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short compact record read");
@@ -2627,7 +2642,10 @@ StorageEngine::Impl::LoadValueAwaitable::await_resume() {
   if (ready_) return std::move(*ready_);
   auto read =
       Resume(lease_.registered() ? "fixed-buffer read failed" : "read failed");
-  if (!read.ok()) return read.status();
+  if (!read.ok()) {
+    engine_.NoteReadError(location_.block_id(), read.status());
+    return read.status();
+  }
   if (static_cast<std::size_t>(*read) != read_bytes_)
     return absl::InternalError("short compact record read");
   const auto* data = (completed_buffer_.valid() ? completed_buffer_.io_data()

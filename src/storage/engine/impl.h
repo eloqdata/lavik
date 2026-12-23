@@ -1252,6 +1252,14 @@ struct DeviceAllocator {
   std::uint64_t next_allocation_epoch_ = 1;
   std::vector<std::uint64_t> ready_blocks_;
   std::vector<std::uint64_t> cold_free_;
+  // One flag per block of the device: a read of it failed on the device. Any
+  // worker sets it, normally under its read pin; the owner tests it before the
+  // block can be allocated again. It describes the medium, not one allocation,
+  // so nothing clears it before a restart.
+  std::vector<std::atomic<bool>> read_failed_;
+  // Blocks kept out of the free pools because of that flag. Owner-written.
+  std::atomic<std::uint64_t> quarantined_blocks_{0};
+  bool quarantine_full_ = false;
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
   // Shared by archive dirty bits during writes and checkpoint discovery
@@ -4044,6 +4052,25 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<ReservedBlock>> AllocateFromDevice(
       std::size_t device_index, AllocationPurpose purpose);
 
+  // Remembers that a read of this block failed. Only errors of the device
+  // count; cancellation, exhausted resources and invalid requests have status
+  // codes of their own.
+  void NoteReadError(std::uint64_t block_id,
+                     const absl::Status& status) noexcept {
+    if (!absl::IsUnknown(status)) return;
+    device_allocators_[DeviceIndexForBlock(block_id)]
+        ->read_failed_[LocalBlockId(block_id)]
+        .store(true, std::memory_order_release);
+  }
+  std::uint64_t QuarantinedBlocks() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& allocator : device_allocators_)
+      total += allocator->quarantined_blocks_.load(std::memory_order_relaxed);
+    return total;
+  }
+  // Whether a free block must stay out of the free pools.
+  bool QuarantineLocal(std::size_t device_index, DeviceAllocator& allocator,
+                       std::uint64_t block_id);
   Task<absl::Status> ReturnColdBlocksLocal(std::size_t device_index,
                                            std::vector<ReservedBlock> blocks);
 
