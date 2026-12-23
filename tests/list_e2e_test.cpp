@@ -4304,6 +4304,48 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
     EXPECT_EQ(client.Command({"ZADD", "z2", "4", "one", "5", "four"}), ":2");
     EXPECT_EQ(client.Command({"ZINTER", "2", "z", "z2", "WITHSCORES"}),
               "*2\r\n" + Bulk("one") + "\r\n" + Bulk("5"));
+    {
+      // Three inputs of different sizes and orders: only multiples of 6 below
+      // 600 are in all of them. Weighted sums reverse the order of the result.
+      std::vector<std::vector<std::string>> adds{
+          {"ZADD", "inter-a"}, {"ZADD", "inter-b"}, {"ZADD", "inter-c"}};
+      for (int i = 0; i < 1200; ++i) {
+        const std::string member = "m" + std::to_string(i);
+        if (i < 600) adds[0].insert(adds[0].end(), {std::to_string(i), member});
+        if (i % 2 == 0)
+          adds[1].insert(adds[1].end(), {std::to_string(-i), member});
+        if (i % 3 == 0) adds[2].insert(adds[2].end(), {"1", member});
+      }
+      for (const auto& add : adds) {
+        const std::vector<std::string_view> command(add.begin(), add.end());
+        EXPECT_EQ(client.Command(command),
+                  ":" + std::to_string((add.size() - 2) / 2));
+      }
+      std::vector<std::string> weighted;
+      std::vector<std::string> maximum;
+      for (int i = 594; i >= 0; i -= 6) {
+        const std::string member = "m" + std::to_string(i);
+        weighted.insert(weighted.end(), {member, std::to_string(5 - i)});
+      }
+      // Scores of the maximum are i, except for 0 where the 1 of the last
+      // input wins.
+      for (int i = 0; i < 600; i += 6) {
+        const std::string member = "m" + std::to_string(i);
+        maximum.insert(maximum.end(), {member, std::to_string(i ? i : 1)});
+      }
+      EXPECT_EQ(client.Command({"ZINTER", "3", "inter-a", "inter-b", "inter-c",
+                                "WEIGHTS", "1", "2", "5", "WITHSCORES"}),
+                BulkArray({weighted.begin(), weighted.end()}));
+      EXPECT_EQ(client.Command({"ZINTERSTORE", "inter-out", "3", "inter-a",
+                                "inter-b", "inter-c", "AGGREGATE", "MAX"}),
+                ":100");
+      EXPECT_EQ(
+          client.Command({"ZRANGE", "inter-out", "0", "-1", "WITHSCORES"}),
+          BulkArray({maximum.begin(), maximum.end()}));
+      EXPECT_EQ(
+          client.Command({"ZINTERCARD", "3", "inter-a", "inter-b", "inter-c"}),
+          ":100");
+    }
     EXPECT_EQ(client.Command({"ZUNIONSTORE", "zout", "2", "z", "z2"}), ":4");
     EXPECT_TRUE(
         client.Command({"ZINTERCARD", "2", "z", "z2", "AGGREGATE", "MAX"})
