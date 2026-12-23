@@ -683,6 +683,58 @@ int main(int argc, char** argv) {
     Expect(source_client.Command({"PUBSUB", "NUMPAT"}), ":0",
            "pubsub numpat after unsubscribe");
 
+    // UNSUBSCRIBE without names answers in subscription order, whatever was
+    // removed or subscribed again in between, and reaches a count of zero.
+    RespClient ordered_subscriber = Connect(source_port);
+    for (const bool patterns : {false, true}) {
+      const std::string prefix = patterns ? "p" : "";
+      const std::string subscribe = prefix + "subscribe";
+      const std::string unsubscribe = prefix + "unsubscribe";
+      constexpr int kNames = 1000;
+      std::vector<std::string> names;
+      for (int i = 0; i < kNames; ++i)
+        names.push_back("order-" + std::to_string(i));
+      std::vector<std::string_view> command{subscribe};
+      command.insert(command.end(), names.begin(), names.end());
+      command.push_back(names.front());  // Already subscribed.
+      ordered_subscriber.SendPipeline({command});
+      for (int i = 0; i < kNames; ++i)
+        Expect(ordered_subscriber.ReadPush(),
+               Subscription(subscribe, names[i], i + 1), "ordered subscribe");
+      Expect(ordered_subscriber.ReadPush(),
+             Subscription(subscribe, names.front(), kNames),
+             "repeated subscribe");
+
+      // Leave the odd names, then append the first one again.
+      command = {unsubscribe};
+      for (int i = 0; i < kNames; i += 2) command.push_back(names[i]);
+      command.push_back(names.front());  // No longer subscribed.
+      ordered_subscriber.SendPipeline({command});
+      for (int i = 0; i < kNames; i += 2)
+        Expect(ordered_subscriber.ReadPush(),
+               Subscription(unsubscribe, names[i], kNames - 1 - i / 2),
+               "unsubscribe by name");
+      Expect(ordered_subscriber.ReadPush(),
+             Subscription(unsubscribe, names.front(), kNames / 2),
+             "unsubscribe of an unknown name");
+      Expect(ordered_subscriber.Command({subscribe, names.front()}),
+             Subscription(subscribe, names.front(), kNames / 2 + 1),
+             "subscribe again");
+
+      ordered_subscriber.SendPipeline({{unsubscribe}});
+      for (int i = 1; i < kNames; i += 2)
+        Expect(ordered_subscriber.ReadPush(),
+               Subscription(unsubscribe, names[i], kNames / 2 - i / 2),
+               "unsubscribe in order");
+      Expect(ordered_subscriber.ReadPush(),
+             Subscription(unsubscribe, names.front(), 0),
+             "unsubscribe the last name");
+    }
+    Expect(source_client.Command({"PUBSUB", "CHANNELS", "order-*"}), "*0",
+           "no channel is left");
+    Expect(source_client.Command({"PUBSUB", "NUMPAT"}), ":0",
+           "no pattern is left");
+
     // Exercise the transition into and out of subscribed mode when commands
     // following SUBSCRIBE/UNSUBSCRIBE are already in the parser's batch.
     RespClient pipelined_subscriber = Connect(source_port);
