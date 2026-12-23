@@ -1568,6 +1568,78 @@ TEST(GroupedHashWriteE2e, ConditionalIncrementDeleteAndNewIncarnation) {
   EXPECT_EQ(client.Command({"HLEN", "hash"}).text_, "256");
 }
 
+TEST(GroupedHashWriteE2e, IncrementsEditOneFieldAndRecover) {
+  PrivateDisk disk;
+  {
+    Server server(disk);
+    Client client(server.port());
+    ASSERT_EQ(client.Command(HashCommand("hash")).text_, "256");
+    ASSERT_EQ(client
+                  .Command({"HSET", "hash", "int", "-7", "float", "10.5",
+                            "text", "abc", "max", "9223372036854775807"})
+                  .text_,
+              "4");
+    EXPECT_EQ(client.Command({"HINCRBY", "hash", "int", "10"}).text_, "3");
+    EXPECT_EQ(client.Command({"HINCRBYFLOAT", "hash", "float", "0.25"}).text_,
+              "10.75");
+    EXPECT_EQ(client.Command({"HINCRBYFLOAT", "hash", "int", "0.5"}).text_,
+              "3.5");
+    EXPECT_EQ(client.Command({"HINCRBY", "hash", "new-int", "-4"}).text_, "-4");
+    EXPECT_EQ(client.Command({"HINCRBYFLOAT", "hash", "new-float", "2"}).text_,
+              "2");
+    for (const auto& [field, delta] :
+         {std::pair{"text", "1"}, {"int", "1"}, {"max", "1"}}) {
+      EXPECT_EQ(client.Command({"HINCRBY", "hash", field, delta}).kind_, '-');
+    }
+    EXPECT_EQ(client.Command({"HINCRBYFLOAT", "hash", "text", "1"}).kind_, '-');
+    EXPECT_EQ(client.Command({"HLEN", "hash"}).text_, "262");
+
+    // An increment that keeps the value still counts as a write for WATCH.
+    for (const std::string delta : {"1", "0"}) {
+      Client watcher(server.port());
+      ASSERT_EQ(watcher.Command({"WATCH", "hash"}).text_, "OK");
+      ASSERT_EQ(client.Command({"HINCRBY", "hash", "counter", delta}).text_,
+                "1");
+      ASSERT_EQ(watcher.Command({"MULTI"}).text_, "OK");
+      ASSERT_EQ(watcher.Command({"PING"}).text_, "QUEUED");
+      EXPECT_EQ(watcher.Command({"EXEC"}).text_, "-1");
+    }
+
+    // Increments of one field, and of fields that split pages, from several
+    // connections.
+    std::vector<std::future<void>> writers;
+    for (unsigned i = 0; i < 4; ++i) {
+      writers.push_back(std::async(std::launch::async, [&server, i] {
+        Client writer(server.port());
+        for (unsigned j = 0; j < 200; ++j) {
+          EXPECT_EQ(writer.Command({"HINCRBY", "hash", "shared", "1"}).kind_,
+                    ':');
+          const auto own = std::to_string(i) + "-" + std::to_string(j) +
+                           std::string(64, 'k');
+          EXPECT_EQ(writer.Command({"HINCRBY", "hash", own, "5"}).text_, "5");
+        }
+      }));
+    }
+    for (auto& writer : writers) writer.get();
+    client.Durable();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  Server recovered(disk, 3);
+  Client client(recovered.port());
+  const auto values =
+      client.Command({"HMGET", "hash", "int", "float", "text", "max", "new-int",
+                      "new-float", "counter", "shared"});
+  std::vector<std::string> got;
+  for (const auto& item : values.items_) got.push_back(item.text_);
+  EXPECT_EQ(got, (std::vector<std::string>{"3.5", "10.75", "abc",
+                                           "9223372036854775807", "-4", "2",
+                                           "1", "800"}));
+  EXPECT_EQ(client.Command({"HGET", "hash", "field0"}).text_,
+            std::string(128, 'v'));
+  EXPECT_EQ(client.Command({"HLEN", "hash"}).text_,
+            std::to_string(262 + 2 + 800));
+}
+
 TEST(GroupedHashWriteE2e,
      FailedAuxiliaryBatchCannotReappearAfterLaterExecWrite) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE

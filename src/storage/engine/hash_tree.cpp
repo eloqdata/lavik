@@ -1219,11 +1219,14 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
   // Point writes keep the selected leaves until planning finishes; other
   // materializing operations keep the entire decoded value. Admit that
   // peak before any leaf allocations, including copies made by the planner.
+  const bool is_increment =
+      operation.kind_ == HashOperationKind::kIncrementInteger ||
+      operation.kind_ == HashOperationKind::kIncrementFloat;
   const bool edit_leaves =
       unlocked_grouped_write &&
       (operation.kind_ == HashOperationKind::kSet ||
        operation.kind_ == HashOperationKind::kSetIfAbsent ||
-       operation.kind_ == HashOperationKind::kDelete);
+       operation.kind_ == HashOperationKind::kDelete || is_increment);
   if (edit_leaves && operation.kind_ != HashOperationKind::kDelete &&
       operation.fields_.size() != operation.values_.size())
     co_return absl::InvalidArgumentError("Hash field/value mismatch");
@@ -1414,9 +1417,9 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
     plan.expected_sequence_ = grouped->directory().sequence();
     const auto kind = operation.kind_ == HashOperationKind::kDelete
                           ? HashGroupEditKind::kDelete
-                      : operation.kind_ == HashOperationKind::kSet
-                          ? HashGroupEditKind::kSet
-                          : HashGroupEditKind::kSetIfAbsent;
+                      : operation.kind_ == HashOperationKind::kSetIfAbsent
+                          ? HashGroupEditKind::kSetIfAbsent
+                          : HashGroupEditKind::kSet;
     absl::InlinedVector<HashEntryView, 1> edits;
     for (std::size_t begin = 0; begin < leaf_edits.size();) {
       // Yield between pages for batch fairness, without scheduling an extra
@@ -1432,9 +1435,20 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
           retry_exclusive != nullptr, operation.diagnostics_);
       if (!loaded.ok()) co_return loaded.status();
       const auto bytes = loaded->loaded_.value();
-      auto edited = ApplyHashGroupEdits(
-          {reinterpret_cast<const char*>(bytes.data()), bytes.size()},
-          plan.root_.seed_, kind, edits);
+      const std::string_view page(reinterpret_cast<const char*>(bytes.data()),
+                                  bytes.size());
+      // An increment is a set of the value computed from this page.
+      std::string incremented;
+      if (is_increment) {
+        auto current = FindHashGroupField(page, loaded->field_count_,
+                                          edits.front().field_);
+        if (!current.ok()) co_return current.status();
+        auto updated = incremented_value(*current);
+        if (!updated.ok()) co_return updated.status();
+        incremented = std::move(*updated);
+        edits.front().value_ = incremented;
+      }
+      auto edited = ApplyHashGroupEdits(page, plan.root_.seed_, kind, edits);
       if (!edited.ok()) co_return edited.status();
       if (!edited->changed_) continue;
       result.changed_ = plan.changed_ = true;
@@ -1716,6 +1730,7 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
     case HashOperationKind::kIncrementFloat: {
       if (operation.fields_.size() != 1 || operation.values_.size() != 1)
         co_return absl::InvalidArgumentError("invalid Hash increment operands");
+      if (edit_leaves) break;
       const std::string_view field = operation.fields_.front();
       HashEntry* current = lookup(field);
       auto updated = incremented_value(
@@ -1846,7 +1861,7 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
   }
   if (!result.changed_) {
     if (value_type == ValueType::kHash &&
-        operation.kind_ == HashOperationKind::kSet &&
+        (operation.kind_ == HashOperationKind::kSet || is_increment) &&
         !operation.fields_.empty()) {
       const MutationPrecondition* effective_precondition =
           mutation_precondition != nullptr
