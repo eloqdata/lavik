@@ -34,6 +34,7 @@
 #include <iterator>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -562,6 +563,54 @@ void TestConcurrentFunctionsAndNewScripts(std::uint16_t port) {
          "FUNCTION DELETE lock_order");
 }
 
+// Once one client has run a new version of a Function, no client may still run
+// the old one, whichever worker it is connected to.
+void TestFunctionVersionsNeverGoBack(std::uint16_t port) {
+  constexpr std::size_t kClients = 8;
+  constexpr int kVersions = 500;
+  const auto library = [](int version) {
+    return "#!lua name=version\n"
+           "redis.register_function('version', function() return " +
+           std::to_string(version) + " end)";
+  };
+  RespClient admin = Connect(port);
+  Expect(admin.Command({"FUNCTION", "LOAD", library(0)}), Bulk("version"),
+         "FUNCTION LOAD version");
+  std::exception_ptr failure;
+  std::jthread caller([&](std::stop_token stop) {
+    try {
+      // The kernel spreads the connections over the workers.
+      std::vector<RespClient> clients;
+      for (std::size_t i = 0; i < kClients; ++i) {
+        clients.push_back(Connect(port));
+      }
+      int newest = 0;
+      for (std::size_t call = 0; !stop.stop_requested(); ++call) {
+        const std::string reply =
+            clients[call % kClients].Command({"FCALL", "version", "0"});
+        if (!reply.starts_with(':')) Fail("FCALL version returned " + reply);
+        const int version = std::stoi(reply.substr(1));
+        if (version < newest) {
+          Fail("FCALL ran version " + std::to_string(version) + " after " +
+               std::to_string(newest));
+        }
+        newest = version;
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+  });
+  for (int version = 1; version <= kVersions; ++version) {
+    Expect(admin.Command({"FUNCTION", "LOAD", "REPLACE", library(version)}),
+           Bulk("version"), "FUNCTION LOAD REPLACE version");
+  }
+  caller.request_stop();
+  caller.join();
+  if (failure) std::rethrow_exception(failure);
+  Expect(admin.Command({"FUNCTION", "DELETE", "version"}), "+OK",
+         "FUNCTION DELETE version");
+}
+
 // The slow-script threshold and SCRIPT KILL must reach the script whose
 // top-level code is `body`.
 void TestScriptKill(std::uint16_t port, std::string_view body) {
@@ -634,43 +683,46 @@ std::string ReadFile(const std::string& path) {
 constexpr char kCatalogHoldVariable[] =
     "LAVIK_FUNCTION_CATALOG_BEFORE_STAGE_HOLD_FILE";
 
-// FCALLs that wait for a catalog change must leave the VMs to cached scripts.
-void TestCachedScriptsDuringCatalogChange(std::uint16_t port,
-                                          const std::string& hold_path,
-                                          const std::string& log_path) {
+// A catalog change holds up neither FCALLs nor cached scripts. Until it is
+// visible, an FCALL runs the old Function.
+void TestScriptsDuringCatalogChange(std::uint16_t port,
+                                    const std::string& hold_path,
+                                    const std::string& log_path) {
   constexpr std::size_t kClients = 16;
   constexpr std::string_view kScript = "return ARGV[1]";
   constexpr std::string_view kLibrary =
       "#!lua name=held\n"
       "redis.register_function('held', function() return 1 end)";
+  constexpr std::string_view kChangedLibrary =
+      "#!lua name=held\n"
+      "redis.register_function('held', function() return 2 end)";
   RespClient admin = Connect(port);
   Expect(admin.Command({"FUNCTION", "LOAD", kLibrary}), Bulk("held"),
          "FUNCTION LOAD held");
   Expect(admin.Command({"EVAL", kScript, "0", "cached"}), Bulk("cached"),
          "cache the script");
   std::ofstream(hold_path).close();
-  admin.SendCommand({"FUNCTION", "LOAD", "REPLACE", kLibrary});
+  admin.SendCommand({"FUNCTION", "LOAD", "REPLACE", kChangedLibrary});
   const auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (ReadFile(log_path).find(kCatalogHoldVariable) == std::string::npos &&
-         std::chrono::steady_clock::now() < deadline) {
+  bool held = false;
+  while (!held && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(10ms);
+    held = ReadFile(log_path).find(kCatalogHoldVariable) != std::string::npos;
   }
   // The kernel spreads the connections over the workers.
-  std::vector<RespClient> functions;
   for (std::size_t i = 0; i < kClients; ++i) {
-    functions.push_back(Connect(port));
-    functions.back().SendCommand({"FCALL", "held", "0"});
-  }
-  std::this_thread::sleep_for(100ms);
-  for (std::size_t i = 0; i < kClients; ++i) {
+    const std::string version =
+        Connect(port, 5s).Command({"FCALL", "held", "0"});
+    if (held || version != ":2") {
+      Expect(version, ":1", "FCALL during a catalog change");
+    }
     Expect(Connect(port, 5s).Command({"EVAL", kScript, "0", "cached"}),
            Bulk("cached"), "cached EVAL during a catalog change");
   }
   (void)::unlink(hold_path.c_str());
   Expect(admin.ReadPush(), Bulk("held"), "held FUNCTION LOAD");
-  for (RespClient& function : functions) {
-    Expect(function.ReadPush(), ":1", "FCALL after the catalog change");
-  }
+  Expect(admin.Command({"FCALL", "held", "0"}), ":2",
+         "FCALL after the catalog change");
   Expect(admin.Command({"FUNCTION", "DELETE", "held"}), "+OK",
          "FUNCTION DELETE held");
 }
@@ -1189,7 +1241,8 @@ int main(int argc, char** argv) {
 
     TestReadOnlyScriptReads(client);
     TestConcurrentFunctionsAndNewScripts(port);
-    TestCachedScriptsDuringCatalogChange(port, hold_path, log_path);
+    TestFunctionVersionsNeverGoBack(port);
+    TestScriptsDuringCatalogChange(port, hold_path, log_path);
     TestScriptLimits(client, port);
 
     // Persistent workers must not let one invocation alter shared libraries

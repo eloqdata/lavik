@@ -8895,21 +8895,20 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
   const std::size_t argv_begin = 3 + key_count;
   const auto script_argv = request.args_.View().subspan(argv_begin);
   const auto admission_started = bycorf::ReadCycleCounter();
-  std::unique_ptr<FunctionCatalogOperationGuard> function_catalog_guard;
   for (;;) {
     (void)co_await BeginLuaExecution(request.latency_trace_);
-    if (!function_kind) break;
-    // Never wait for the VM while holding the Function guard: an uncached EVAL
-    // owns its VM when it takes the guard to publish the compiled script, so
-    // the two would deadlock. Do not wait for the guard while owning the VM
-    // either, because a catalog change would then hold up cached scripts too.
-    function_catalog_guard = TryAcquireFunctionCatalogOperation();
-    if (function_catalog_guard != nullptr) break;
+    // A Function is looked up below without suspending, in this worker's own
+    // runtime. That needs no Function guard: the guard is taken again and again
+    // while clients change the catalog or publish new scripts, and an FCALL
+    // that needed it together with its turn for the VM would hardly ever run.
+    // Only the swap to a new catalog must not overlap. Do not wait for its end
+    // while owning the VM, because it needs every worker and cached scripts
+    // would wait too.
+    if (!function_kind || !FunctionCatalogSwapActive()) break;
     g_lua_execution_active = false;
     TraceSpanScope admission(request.latency_trace_,
                              TraceStage::kAdmissionWait);
-    // Give the guard back at once and queue for the VM again.
-    (void)co_await AcquireFunctionCatalogOperation();
+    while (FunctionCatalogSwapActive()) co_await Yield(*ThisWorker().self_);
   }
   *admission_ticks += bycorf::ReadCycleCounter() - admission_started;
   LuaExecutionGuard lua_execution;
@@ -8985,14 +8984,9 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
           CommandErrorReason::kOom);
     }
   }
-  if (function_kind) {
-    // The callback is rooted on this coroutine's stack, and LuaExecution owns
-    // the worker runtime that created the thread. Catalog replacement can
-    // therefore retire that whole VM without invalidating the in-flight call.
-    // Keep the catalog barrier only around lookup instead of serializing all
-    // FCALL execution process-wide.
-    function_catalog_guard.reset();
-  }
+  // A Function's callback is rooted on this coroutine's stack, and LuaExecution
+  // owns the worker runtime that created the thread. Catalog replacement can
+  // therefore retire that whole VM without invalidating the in-flight call.
   if (source_kind && !source_cached && !sha.empty()) {
     const bool cached = co_await CacheLuaScriptOnAllWorkers(
         sha, (*execution)->bytecode(), script_flags);
