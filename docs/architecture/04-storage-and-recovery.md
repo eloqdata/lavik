@@ -387,10 +387,15 @@ updates one UUID-to-location entry after the new copy is durable. Ordinary
 record defrag never interprets KeyRecords as user entries.
 
 Recovery hashes each original key while rebuilding the UUID registry. The
-registry keeps its digest, length and storage location. Once all physical
-owners are known, recovery verifies that copies of a UUID have identical
-bytes. For distinct UUIDs with matching digests and lengths, it compares
-originals one pair at a time. Only byte-equal keys share a recovery identity.
+registry keeps its digest, length and storage location. After the KeyRecord
+scan, each owner advances any remaining registry expansion before attaching
+checkpoint references or scanning roots. If memory admission blocks migration,
+both tables remain readable and periodic maintenance retries online.
+
+Once all physical owners are known, recovery verifies that copies of a UUID
+have identical bytes. For distinct UUIDs with matching digests and lengths,
+it compares originals one pair at a time. Only byte-equal keys share a
+recovery identity.
 Only digests with multiple distinct originals need a UUID per index winner.
 The root and child scans use this same classification while each physical
 record pins its own UUID. Each nonempty KeyRecord block holds a recovery
