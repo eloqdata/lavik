@@ -844,9 +844,9 @@ StorageEngine::Impl::CommitFunctionCatalog(
   }
   co_await system_state_mutex_.Lock();
   UnlockGuard unlock(&system_state_mutex_, bycorf::ThisWorker().self_);
-  if (import_active_.load())
+  if (import_active_.load() || slot_capture_active_.load())
     co_return absl::FailedPreconditionError(
-        "catalog change during slot import");
+        "catalog change during slot migration");
   if (system_state_.catalog_token_.catalog_generation_ ==
       std::numeric_limits<std::uint64_t>::max()) {
     co_return absl::ResourceExhaustedError(
@@ -1051,8 +1051,8 @@ Task<absl::Status> StorageEngine::Impl::BeginReplicaFullSync(
     co_return co_await bycorf::SubmitTaskTo(
         0, [this, session_id]() { return BeginReplicaFullSync(session_id); });
   }
-  if (import_active_.load())
-    co_return absl::FailedPreconditionError("FULL during slot import");
+  if (import_active_.load() || slot_capture_active_.load())
+    co_return absl::FailedPreconditionError("FULL during slot migration");
   ++db_changes_;
   absl::Cleanup changing = [this] { --db_changes_; };
   auto paused = co_await BeginPopulationChange(session_id);

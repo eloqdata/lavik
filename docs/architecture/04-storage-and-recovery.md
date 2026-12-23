@@ -1410,6 +1410,17 @@ path, and UUIDs remain a `retired-unreclaimed` dependency until
 the parent record block's allocation bit is durably clear; allocator capacity
 excludes both forms of debt until they actually reach the cold-free state.
 
+### Source slot capture
+
+[Slot migration capture](05-replication.md#slot-migration-source) reuses the
+owner-local RDB before-image map and block pins only for selected partitions.
+The map and its reader belong exclusively to the capture. Physical relocation
+and transaction compensation generate no tail events. A disk-full expiration
+that retires a key without appending a tombstone still preserves the pre-cut
+value and publishes the logical delete. While capture is active the storage
+engine excludes target imports, public RDB snapshots, FULL, DB and partition
+resets and catalog replacement. Capture leaves the system root unchanged.
+
 ### Target slot imports
 
 A target with an established common system root can reserve one batch in

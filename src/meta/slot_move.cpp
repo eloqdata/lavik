@@ -422,6 +422,30 @@ absl::StatusOr<SlotImportWork> ProjectSlotImport(
   return work;
 }
 
+absl::StatusOr<storage::SlotCapturePlan> ProjectSlotCapture(
+    const MetaStores& stores, const MetaAssignmentId& local_assignment) {
+  const auto& move = stores.operation_.ActiveMove();
+  if (!move || move->task_.source_.owner_assignment_ != local_assignment)
+    return MetaDomainRejectError("no slot move for this source");
+  const auto op = stores.operation_.FindOperation(move->operation_id_);
+  if (!op || op->kind_phase_blob_ != "Claimed")
+    return MetaDomainRejectError(
+        "slot capture requires a committed Claim receipt");
+  const auto& task = move->task_;
+  auto target = ProjectSlotImport(stores, task.target_.owner_assignment_);
+  if (!target.ok()) return target.status();
+  if (!target->view_)
+    return MetaDomainRejectError("slot capture cannot follow Abort");
+  return storage::SlotCapturePlan{
+      .claim_ = std::move(target->claim_),
+      .source_assignment_ = local_assignment,
+      .source_owned_ = target->view_->source_owned_,
+      .log_bytes_ = task.limits_.log_bytes_,
+      .staging_bytes_ = task.limits_.staging_bytes_,
+      .bytes_per_second_ = task.limits_.bytes_per_second_,
+      .max_write_pause_ms_ = task.limits_.max_write_pause_ms_};
+}
+
 absl::Status ValidateRestoredMove(const MetaStores& stores) {
   if (stores.operation_.ResizeHighWater() &&
       (stores.topology_.ClusterLifecycle().state_ !=

@@ -597,8 +597,8 @@ void StorageEngine::Impl::RemoveFullSyncCoverageEntry(
 absl::StatusOr<FullSyncSessionStart> StorageEngine::Impl::BeginFullSyncSession(
     std::uint64_t session_id) {
   WorkerStore& store = CurrentStore();
-  if (import_active_.load())
-    return absl::FailedPreconditionError("FULL export during slot import");
+  if (import_active_.load() || slot_capture_active_.load())
+    return absl::FailedPreconditionError("FULL export during slot migration");
   auto [session, inserted] = store.fullsync_sessions_.try_emplace(session_id);
   if (!inserted) {
     if (session->second.db_epoch_invalidated_) {
@@ -1388,8 +1388,8 @@ StorageEngine::Impl::ResetReplicaPartitions(
   WorkerStore::PopulationReadFence population_fence(store);
   co_await store.replica_apply_mutex_.Lock();
   UnlockGuard replica_unlock(&store.replica_apply_mutex_, store.worker_);
-  if (import_active_.load())
-    co_return absl::FailedPreconditionError("FULL reset during slot import");
+  if (import_active_.load() || slot_capture_active_.load())
+    co_return absl::FailedPreconditionError("FULL reset during slot migration");
   std::array<bool, kLogicalStorageShards> seen{};
   std::array<std::uint64_t, kLogicalDatabaseCount> local_db_epochs{};
   for (std::uint8_t db_id = 0; db_id < kLogicalDatabaseCount; ++db_id) {
@@ -1517,9 +1517,9 @@ Task<absl::Status> StorageEngine::Impl::ResetPartitionsDetach(
         });
   }
 
-  if (import_active_.load())
+  if (import_active_.load() || slot_capture_active_.load())
     co_return absl::FailedPreconditionError(
-        "partition reset during slot import");
+        "partition reset during slot migration");
   ++db_changes_;
   absl::Cleanup changing = [this] { --db_changes_; };
   std::array<bool, kLogicalStorageShards> seen{};

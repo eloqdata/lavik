@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
+#include "absl/cleanup/cleanup.h"
 #include "impl.h"
 #include "lavik/error_detail.h"
+#include "slot_capture.h"
 
 namespace lavik::storage {
 namespace {
@@ -50,7 +52,8 @@ std::string SnapshotMapKey(std::uint8_t db_id, std::string_view key) {
 
 template <typename Map>
 std::optional<MemoryReservation> ReserveSnapshotMapInsert(
-    Map& map, const Digest& digest, std::string_view key) noexcept {
+    Map& map, const Digest& digest, std::string_view key, SlotCaptureFlow* flow,
+    std::uint16_t slot, std::size_t pins = 0) noexcept {
   if (!map.CanAllocateEntry(key, /*has_extra=*/false)) {
     return std::nullopt;
   }
@@ -60,6 +63,12 @@ std::optional<MemoryReservation> ReserveSnapshotMapInsert(
   if (required == std::numeric_limits<std::size_t>::max()) {
     return std::nullopt;
   }
+  // The process reservation covers allocator growth. Independently bound
+  // retained slot-capture state, including inserts that reuse arena pages.
+  // Count the pin list until the slot is done, even after early release.
+  if (flow && !flow->ReserveShadow(
+                  slot, sizeof(typename Map::Entry) + key.size() + pins + 128))
+    return std::nullopt;
   return TryReserveMemory(required);
 }
 
@@ -221,6 +230,10 @@ absl::Status StorageEngine::Impl::BeginRdbSnapshot(
       ScanHashMapEntryArena::kMaximumPageId,
       /*externally_admitted=*/true);
   for (auto& partition : store.partitions_) {
+    // Unselected partitions must never pay for before-images, even if
+    // their keys are overwritten during the migration scan.
+    if (store.slot_capture_ && !store.slot_capture_->Includes(partition.id_))
+      continue;
     auto& capture = partition.rdb_snapshot_.emplace(
         WorkerStore::PartitionStore::RdbSnapshotCapture{
             .session_id_ = session_id,
@@ -371,6 +384,16 @@ Task<absl::Status> StorageEngine::Impl::CaptureRdbSnapshotBeforeWriteLocked(
       store.rdb_snapshot_->invalidated_) {
     co_return absl::OkStatus();
   }
+  // A broken before-image on this owner invalidates the whole migration,
+  // including flows currently waiting for an ACK on another worker.
+  absl::Cleanup propagate = [&store] {
+    if (store.slot_capture_ && store.rdb_snapshot_ &&
+        store.rdb_snapshot_->invalidated_)
+      store.slot_capture_->state_->Fail(SlotCaptureState::Failure::kGap);
+  };
+  if (store.slot_capture_ && store.slot_capture_->state_->failure_.load() !=
+                                 SlotCaptureState::Failure::kNone)
+    co_return absl::OkStatus();
   const std::string map_key = SnapshotMapKey(db_id, key);
   const Digest map_digest = ComputeDigest(map_key);
   if (capture->dirty_keys_.Find(map_digest, map_key) != nullptr) {
@@ -393,7 +416,8 @@ Task<absl::Status> StorageEngine::Impl::CaptureRdbSnapshotBeforeWriteLocked(
         current->value_.mutation_sequence_ > capture->cut_sequence_ ||
         IsExpired(*current, capture->snapshot_time_ms_)) {
       auto reservation =
-          ReserveSnapshotMapInsert(capture->dirty_keys_, map_digest, map_key);
+          ReserveSnapshotMapInsert(capture->dirty_keys_, map_digest, map_key,
+                                   store.slot_capture_.get(), partition.id_);
       if (!reservation.has_value()) {
         // The write has already entered snapshot capture and must remain
         // available to make progress near maxmemory. Losing the ABSENT marker
@@ -514,8 +538,9 @@ Task<absl::Status> StorageEngine::Impl::CaptureRdbSnapshotBeforeWriteLocked(
     current = *resolved;
     if (current != nullptr &&
         MaterializeIndexLocation(*current).SamePhysicalRecord(old.location_)) {
-      auto reservation =
-          ReserveSnapshotMapInsert(capture->dirty_keys_, map_digest, map_key);
+      auto reservation = ReserveSnapshotMapInsert(
+          capture->dirty_keys_, map_digest, map_key, store.slot_capture_.get(),
+          partition.id_, old.block_pins_->charge_.bytes());
       if (!reservation.has_value()) {
         // No map entry took ownership of the pin. Release it before settling
         // capture_admissions_; EndRdbSnapshot waits on that count before it
@@ -594,7 +619,8 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
       if (current == nullptr || current->value_.kind() != RecordKind::kValue ||
           IsExpired(*current, capture->snapshot_time_ms_)) {
         auto reservation =
-            ReserveSnapshotMapInsert(capture->dirty_keys_, map_digest, map_key);
+            ReserveSnapshotMapInsert(capture->dirty_keys_, map_digest, map_key,
+                                     store.slot_capture_.get(), partition.id_);
         if (!reservation.has_value()) {
           RecordMemoryRejection();
           store.rdb_snapshot_->invalidated_ = true;
@@ -650,8 +676,9 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
         store.rdb_snapshot_->invalidated_ = true;
         co_return prepared;
       }
-      auto reservation =
-          ReserveSnapshotMapInsert(capture->dirty_keys_, map_digest, map_key);
+      auto reservation = ReserveSnapshotMapInsert(
+          capture->dirty_keys_, map_digest, map_key, store.slot_capture_.get(),
+          partition.id_, candidate.block_pins_->charge_.bytes());
       if (!reservation.has_value()) {
         RecordMemoryRejection();
         store.rdb_snapshot_->invalidated_ = true;
@@ -699,6 +726,15 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
   }
 
   const SavedValue physical = saved->value_;
+  // A grouped String may span many blocks. Reject an oversized image before
+  // LoadValue materializes it. EndRdbSnapshot still owns the inflight pins.
+  if (store.slot_capture_ &&
+      physical.location_.value_type() == ValueType::kString &&
+      physical.location_.logical_size_ >
+          store.slot_capture_->state_->plan_.staging_bytes_) {
+    store.slot_capture_->state_->Fail(SlotCaptureState::Failure::kOverflow);
+    co_return store.slot_capture_->state_->Status();
+  }
   if (physical.grouped_ != nullptr &&
       physical.location_.value_type() != ValueType::kString) {
     // The dirty-map entry remains Inflight until Finish/End. Its immutable
@@ -736,6 +772,7 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
                 .value_type_ = physical.location_.value_type(),
             },
         .collection_token_ = *token,
+        .mutation_sequence_ = physical.location_.mutation_sequence_,
     });
   }
   auto loaded = co_await LoadValue(store, partition, db_id, key, digest,
@@ -764,6 +801,7 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
       .db_id_ = db_id,
       .key_ = std::move(key),
       .value_ = std::move(raw),
+      .mutation_sequence_ = physical.location_.mutation_sequence_,
   });
 }
 
@@ -822,6 +860,11 @@ StorageEngine::Impl::ReadRdbSnapshotBatch(std::uint64_t session_id,
   while (result.values_.size() < count && logical_bytes < max_bytes &&
          result.cursor_.partition_index_ < store.partitions_.size()) {
     auto& partition = store.partitions_[result.cursor_.partition_index_];
+    if (store.slot_capture_ && !store.slot_capture_->Includes(partition.id_)) {
+      ++result.cursor_.partition_index_;
+      if (++partitions_visited >= kMaxEmptyPartitionsPerBatch) break;
+      continue;
+    }
     auto* capture =
         partition.rdb_snapshot_ ? &*partition.rdb_snapshot_ : nullptr;
     if (capture == nullptr || capture->session_id_ != session_id) {
@@ -921,6 +964,7 @@ StorageEngine::Impl::ReadRdbSnapshotBatch(std::uint64_t session_id,
       });
       if (old_remains) continue;
       capture->dirty_keys_.Clear();
+      if (store.slot_capture_) store.slot_capture_->FinishShadow(partition.id_);
       partition.rdb_snapshot_.reset();
       ++result.cursor_.partition_index_;
       result.cursor_.db_id_ = 0;

@@ -533,6 +533,43 @@ TEST_F(SlotMoveTest, EmergencyFenceStopsClaimWhileAllowingRetirement) {
   EXPECT_FALSE(stores_.operation_.ActiveMove());
 }
 
+TEST_F(SlotMoveTest, SourceCaptureRequiresClaimedTargetAndOriginalGrants) {
+  const auto begin = Begin();
+  const auto source = begin.task_.source_.owner_assignment_;
+  const auto target = begin.task_.target_.owner_assignment_;
+  Accept(begin);
+  EXPECT_FALSE(ProjectSlotCapture(stores_, source).ok());
+  AdvanceMoveClaim command{
+      {}, {}, kMoveId, 1, 1, 1, MoveClaimStep::kClaiming, target, 701};
+  Accept(command);
+  EXPECT_FALSE(ProjectSlotCapture(stores_, source).ok());
+  command.claim_index_ = index_;
+  command.expected_revision_ = 2;
+  command.step_ = MoveClaimStep::kClaimed;
+  Accept(command);
+  Restore();
+  EXPECT_FALSE(ProjectSlotCapture(stores_, target).ok());
+  const auto capture = ProjectSlotCapture(stores_, source);
+  ASSERT_TRUE(capture.ok()) << capture.status();
+  const auto receiver = ProjectSlotImport(stores_, target);
+  ASSERT_TRUE(receiver.ok());
+  EXPECT_EQ(capture->claim_, receiver->claim_);
+  ASSERT_TRUE(receiver->view_);
+  EXPECT_EQ(capture->source_owned_, receiver->view_->source_owned_);
+  EXPECT_EQ(capture->max_write_pause_ms_, kRequest.limits_.max_write_pause_ms_);
+  EXPECT_EQ(capture->log_bytes_, kRequest.limits_.log_bytes_);
+  EXPECT_EQ(capture->staging_bytes_, kRequest.limits_.staging_bytes_);
+  EXPECT_EQ(capture->bytes_per_second_, kRequest.limits_.bytes_per_second_);
+  auto saved = stores_;
+  Accept(FenceGroup{{}, {}, "b", 1, 2});
+  EXPECT_FALSE(ProjectSlotCapture(stores_, source).ok());
+  stores_ = std::move(saved);
+  auto abort = Abort();
+  abort.expected_revision_ = 3;
+  Accept(abort);
+  EXPECT_FALSE(ProjectSlotCapture(stores_, source).ok());
+}
+
 TEST_F(SlotMoveTest, ClaimedBatchRequiresMatchingRetirement) {
   const auto begin = Begin();
   Accept(begin);

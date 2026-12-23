@@ -24,6 +24,7 @@
 
 #include "lavik/meta/population_manifest_store.h"
 #include "lavik/meta/topology_store.h"
+#include "lavik/storage/slot_capture_plan.h"
 #include "lavik/storage/slot_import.h"
 
 namespace lavik::meta {
@@ -95,6 +96,11 @@ struct SlotImportWork {
 // Project from a single immutable cut. The caller supplies the assignment
 // installed at the recipient, independently of the approved target.
 absl::StatusOr<SlotImportWork> ProjectSlotImport(
+    const MetaStores& stores, const MetaAssignmentId& local_assignment);
+
+// Only a durable Claim receipt permits the source to begin copying.
+// The projection binds both sides to the same ordered slots and decision.
+absl::StatusOr<storage::SlotCapturePlan> ProjectSlotCapture(
     const MetaStores& stores, const MetaAssignmentId& local_assignment);
 
 // Only the original pair of active grants permits a Claim or its ACK.

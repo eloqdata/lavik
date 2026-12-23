@@ -1,0 +1,703 @@
+/*
+ * Copyright (C) 2026 EloqData Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "../src/storage/engine/impl.h"
+#include "bycorf/net/server.h"
+#include "gtest/gtest.h"
+#include "lavik/command.h"
+#include "lavik/metrics.h"
+#include "lavik/storage/engine.h"
+#include "lavik/storage/slot_capture.h"
+#include "support/test_data_path.h"
+
+namespace lavik::storage {
+
+// Exercise the real owner-local expiration path without relying on when the
+// background sampler happens to visit the selected partition.
+class ExpirationAuthorityTestPeer {
+ public:
+  static Task<absl::Status> Expire(StorageEngine& engine,
+                                   const std::string& key,
+                                   std::uint64_t sequence,
+                                   std::uint64_t deadline, bool disk_full) {
+    auto& e = *engine.impl_;
+    engine.SetExpirationAuthority(true);
+    auto& store = e.CurrentStore();
+    StorageEngine::Impl::WorkerStore::ExpireCandidate candidate{
+        .partition_id_ = RedisSlot(key),
+        .digest_ = ComputeDigest(key),
+        .mutation_sequence_ = sequence,
+        .expire_at_ms_ = deadline,
+        .key_ = key,
+        .expiration_authority_ = e.CurrentExpirationAuthority(store)};
+#if LAVIK_FAULTS_ENABLED
+    bool fallback = false;
+    using Point = StorageEngine::Impl::ExpirationTestPoint;
+    if (disk_full) {
+      e.expiration_test_hook_ =
+          [&](Point point) -> std::optional<absl::Status> {
+        if (point == Point::kBeforeDurableAppend)
+          return absl::ResourceExhaustedError("test disk full");
+        fallback = true;
+        return std::nullopt;
+      };
+    }
+#endif
+    auto result = co_await e.ExpireCandidate(store, std::move(candidate));
+#if LAVIK_FAULTS_ENABLED
+    e.expiration_test_hook_ = {};
+    EXPECT_EQ(fallback, disk_full);
+#else
+    EXPECT_FALSE(disk_full);
+#endif
+    co_return result;
+  }
+};
+
+namespace {
+
+using namespace std::chrono_literals;
+using Source = SlotCaptureSource;
+using Kind = SlotCaptureKind;
+
+std::string Key(std::uint16_t slot) {
+  for (unsigned i = 0;; ++i) {
+    auto candidate = std::to_string(i);
+    if (RedisSlot(candidate) == slot) return candidate;
+  }
+}
+
+SlotCapturePlan Plan() {
+  SlotImportClaim claim;
+  claim.id_ = {
+      .cluster_root_ = {1},
+      .genesis_commit_index_ = 7,
+      .operation_id_ = {2},
+      .resize_seq_ = 1,
+      .batch_id_ = 1,
+      .attempt_ = 1,
+      .source_group_ = "a",
+      .target_group_ = "b",
+      .target_assignment_ = {3},
+      .plan_digest_ = {4},
+      .storage_set_id_ = 71,
+      .claim_index_ = 20,
+  };
+  for (unsigned slot = 8000; slot <= 8191; ++slot) claim.slots_.push_back(slot);
+  SlotCapturePlan plan;
+  plan.claim_ = std::move(claim);
+  plan.source_assignment_[0] = 7;
+  for (unsigned slot = 0; slot < 8192; ++slot) plan.source_owned_.set(slot);
+  plan.log_bytes_ = 4 * kMiB;
+  plan.staging_bytes_ = 4 * kMiB;
+  plan.bytes_per_second_ = 1024 * kMiB;
+  plan.max_write_pause_ms_ = 2000;
+  return plan;
+}
+
+SlotCaptureView View() {
+  SlotCaptureView view{.local_assignment_ = {7}, .boot_ = {8}, .history_ = {9}};
+  for (unsigned slot = 0; slot < 8192; ++slot) view.owned_.set(slot);
+  view.manifest_ = view.owned_;
+  return view;
+}
+
+enum class Action {
+  kCut,
+  kTransaction,
+  kTransactionDuringScan,
+  kLargeBaseline,
+  kOversized,
+  kOwners,
+  kConflict,
+  kOverflow,
+  kShadowOverflow,
+  kPacedCancel,
+  kExpiry,
+  kDiskFull,
+  kCancel,
+  kCrash,
+  kRestart,
+  kGrouped
+};
+
+Task<absl::Status> Put(StorageEngine& s, const std::string& key,
+                       std::string_view value, std::uint64_t ttl = 0) {
+  auto result = co_await s.Set(0, key, value, {.expire_at_ms_ = ttl});
+  co_return result.status();
+}
+
+// An in-process consumer observes the same retry and whole-frame boundaries
+// that a transport must implement. Indices advance only after a matching Ack.
+Task<absl::StatusOr<Source::Frame>> Take(StorageEngine& s,
+                                         const SlotCaptureToken& token,
+                                         Kind kind, unsigned flow = 0) {
+  auto frame = co_await Source::Peek(s, token, flow);
+  if (!frame.ok()) co_return frame.status();
+  if (!*frame || (*frame)->kind_ != kind)
+    co_return absl::InternalError(
+        "expected capture kind " + std::to_string(static_cast<unsigned>(kind)) +
+        ", received " +
+        (*frame ? std::to_string(static_cast<unsigned>((*frame)->kind_))
+                : "no frame"));
+  auto number = (*frame)->number_;
+  EXPECT_EQ((*frame)->flow_, flow);
+  EXPECT_FALSE(Source::Ack(s, token, flow, number + 1).ok());
+  auto retry = co_await Source::Peek(s, token, flow);
+  if (!retry.ok()) co_return retry.status();
+  EXPECT_EQ(*frame, *retry);
+  auto ack = Source::Ack(s, token, flow, number);
+  if (!ack.ok()) co_return ack;
+  EXPECT_TRUE(Source::Ack(s, token, flow, number).ok());
+  co_return *frame;
+}
+
+class CaptureService final : public bycorf::Service {
+ public:
+  CaptureService(StorageEngine& storage, Action action)
+      : storage_(storage), action_(action) {}
+  void Prepare(unsigned) override {}
+  void Stop() noexcept override {}
+  void FinalizeWorker(bycorf::Worker& worker) noexcept override {
+    storage_.FinalizeWorker(worker);
+  }
+
+  Task<absl::Status> Run(bycorf::Worker& worker,
+                         bycorf::ServiceContext) override {
+    BindMemoryAccountingShard(worker.id());
+    tx::TxRuntime::Get()->shard(worker.id()).Bind(worker);
+    auto init = co_await storage_.InitializeWorker(worker);
+    if (!init.ok()) {
+      std::cerr << init << std::endl;
+      std::_Exit(51);
+    }
+    ready_.fetch_add(1, std::memory_order_release);
+    if (worker.id() == 0) {
+      while (ready_.load(std::memory_order_acquire) != 2)
+        (co_await bycorf::SleepFor(worker, 1ms)).IgnoreError();
+      result_ = co_await Exercise();
+      finished_.store(true, std::memory_order_release);
+    } else {
+      while (!finished_.load(std::memory_order_acquire))
+        (co_await bycorf::SleepFor(worker, 1ms)).IgnoreError();
+    }
+    worker.RequestStop();
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> Transaction(const SlotCaptureToken& token, bool rollback) {
+    auto& s = storage_;
+    const auto tag = "{" + Key(8000) + "}";
+    std::string first_key;
+    if (action_ == Action::kTransactionDuringScan) {
+      auto first = co_await Take(s, token, Kind::kSnapshot);
+      if (!first.ok()) co_return first.status();
+      const auto& old = (*first)->records_.at(0);
+      first_key = old.key_;
+      EXPECT_EQ(old.value_, "old");
+    }
+    const auto id = StorageEngine::AllocateWriteTxid();
+    TxShardWrites tx;
+    s.InitializeTxWrites(id, std::span(&tx, 1));
+    tx.collect_undo_ = true;
+    for (const auto& key : {tag + "a", tag + "b"}) {
+      auto write =
+          co_await s.SetLocked(0, key, ComputeDigest(key),
+                               rollback ? "rollback" : "committed", {}, &tx);
+      if (!write.ok()) co_return write.status();
+      auto p = Source::Progress(s, token, 0);
+      if (!p.ok()) co_return p.status();
+      EXPECT_EQ(p->pending_transactions_, 1u);
+      if (!first_key.empty()) {
+        // Advance the scan while the first key has an undecided write.
+        // Both sides of this cursor must see the pre-transaction image.
+        auto other = co_await Take(s, token, Kind::kSnapshot);
+        if (!other.ok()) co_return other.status();
+        const auto& old = (*other)->records_.at(0);
+        EXPECT_NE(old.key_, first_key);
+        EXPECT_EQ(old.value_, "old");
+        auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+        if (!end.ok()) co_return end.status();
+        first_key.clear();
+      }
+      auto early = co_await Source::Peek(s, token, 0);
+      if (!early.ok()) co_return early.status();
+      EXPECT_FALSE(*early);
+    }
+    auto finished = co_await s.FinishTxLocal(tx, rollback);
+    if (!finished.ok()) co_return finished;
+    if (rollback) {
+      auto pending = co_await Source::Peek(s, token, 0);
+      if (!pending.ok()) co_return pending.status();
+      EXPECT_FALSE(*pending);
+      co_return absl::OkStatus();
+    }
+    std::vector<TxShardWrites*> shards{&tx};
+    auto committed = co_await s.CommitTxWrites(id, std::move(shards));
+    if (!committed.ok()) co_return committed;
+    auto next = co_await Take(s, token, Kind::kDelta);
+    if (!next.ok()) co_return next.status();
+    const auto& event = **next;
+    EXPECT_EQ(event.txid_, id);
+    EXPECT_EQ(event.next_, event.first_ + 1);
+    if (event.records_.size() != 2)
+      co_return absl::DataLossError("partial transaction");
+    EXPECT_EQ(event.records_[0].key_, tag + "a");
+    EXPECT_EQ(event.records_[1].key_, tag + "b");
+    for (const auto& v : event.records_) EXPECT_EQ(v.value_, "committed");
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> ConcurrentWrites(const SlotCaptureCut& cut) {
+    auto& s = storage_;
+    const auto& token = cut.token_;
+    const auto key = Key(8000);
+    const auto other = Key(7998);
+    const auto deadline = cut.time_ms_ + 100000;
+    auto status = co_await Put(s, key, "101", deadline);
+    if (!status.ok()) co_return status;
+    for (unsigned i = 0; i < 5; ++i) {
+      status = co_await Put(s, other, "unrelated");
+      if (!status.ok()) co_return status;
+    }
+    auto removed = co_await s.Delete(0, key);
+    if (!removed.ok()) co_return removed.status();
+    EXPECT_TRUE(*removed);
+    auto baseline = co_await Take(s, token, Kind::kSnapshot);
+    if (!baseline.ok()) co_return baseline.status();
+    const auto& old = (*baseline)->records_.at(0);
+    EXPECT_EQ(old.key_, key);
+    EXPECT_EQ(old.value_, "100");
+    EXPECT_EQ(old.mutation_sequence_, cut.baseline_.front());
+    EXPECT_EQ(old.db_epoch_, cut.db_epoch_);
+    status = co_await Put(s, key, "recreated");
+    if (!status.ok()) co_return status;
+    auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+    if (!end.ok()) co_return end.status();
+    auto delta = co_await Take(s, token, Kind::kDelta);
+    if (!delta.ok()) co_return delta.status();
+    const auto& value = (*delta)->records_.at(0);
+    EXPECT_EQ(value.key_, key);
+    EXPECT_EQ(value.value_, "101");
+    EXPECT_EQ(value.expire_at_ms_, deadline);
+    EXPECT_GT(value.mutation_sequence_, old.mutation_sequence_);
+    EXPECT_EQ((*delta)->first_, 0u);
+    auto skipped = co_await Take(s, token, Kind::kSkip);
+    if (!skipped.ok()) co_return skipped.status();
+    EXPECT_TRUE((*skipped)->records_.empty());
+    EXPECT_EQ((*skipped)->first_, 1u);
+    EXPECT_EQ((*skipped)->next_, 6u);
+    auto tomb = co_await Take(s, token, Kind::kDelta);
+    if (!tomb.ok()) co_return tomb.status();
+    EXPECT_EQ((*tomb)->records_.at(0).kind_, SnapshotRecord::Kind::kDelete);
+    EXPECT_EQ((*tomb)->records_.at(0).key_, key);
+    auto last = co_await Take(s, token, Kind::kDelta);
+    if (!last.ok()) co_return last.status();
+    EXPECT_EQ((*last)->records_.at(0).value_, "recreated");
+    EXPECT_EQ((*last)->next_, 8u);
+    auto empty = co_await Source::Peek(s, token, 0);
+    if (!empty.ok()) co_return empty.status();
+    EXPECT_FALSE(*empty);
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> Exercise() {
+    auto& s = storage_;
+    auto plan = Plan();
+    auto view = View();
+    const auto key = Key(8000);
+    absl::Status status;
+    std::uint64_t expires = 0;
+    const auto tag = "{" + key + "}";
+    std::string binary, large;
+    if (action_ == Action::kLargeBaseline || action_ == Action::kOversized) {
+      binary = tag + std::string(kInlineKeyMaxBytes + 100, '\0');
+      large.assign(kMiB, 'f');
+      large[large.size() / 2] = '\0';
+      if (action_ == Action::kOversized) plan.staging_bytes_ = 64 * 1024;
+      status = co_await Put(s, binary, large);
+      if (!status.ok()) co_return status;
+    }
+    if (action_ == Action::kTransactionDuringScan) {
+      for (const auto& name : {tag + "a", tag + "b"}) {
+        status = co_await Put(s, name, "old");
+        if (!status.ok()) co_return status;
+      }
+    }
+    if (action_ == Action::kExpiry || action_ == Action::kDiskFull) {
+      // First-write allocation and device initialization can take longer
+      // than the TTL on a busy host. Warm a different slot before starting
+      // the clock so the tested key has no predecessor to shield.
+      status = co_await Put(s, Key(7998), "warm");
+      if (!status.ok()) co_return status;
+      expires = UnixTimeMillis() + 1500;
+      status = co_await Put(s, key, "live-at-cut", expires);
+      if (!status.ok()) co_return status;
+    }
+    if (action_ == Action::kCut) {
+      status = co_await Put(s, key, "100");
+      if (!status.ok()) co_return status;
+      status = co_await Put(s, Key(7998), "must not be scanned");
+      if (!status.ok()) co_return status;
+    }
+    if (action_ == Action::kConflict) {
+      auto wrong = view;
+      wrong.local_assignment_[0]++;
+      auto bad = co_await Source::Begin(s, plan, wrong);
+      EXPECT_FALSE(bad.ok());
+      wrong = view;
+      wrong.manifest_.reset(8191);
+      bad = co_await Source::Begin(s, plan, wrong);
+      EXPECT_FALSE(bad.ok());
+      wrong = view;
+      wrong.manifest_.reset(7999);
+      wrong.owned_.reset(7999);
+      bad = co_await Source::Begin(s, plan, wrong);
+      EXPECT_FALSE(bad.ok());
+      EXPECT_TRUE(TryBeginCommandDbOperation(0));
+      auto brief = plan;
+      brief.max_write_pause_ms_ = 5;
+      bad = co_await Source::Begin(s, brief, view);
+      EndCommandDbOperation(0);
+      EXPECT_TRUE(absl::IsUnavailable(bad.status()));
+      status = co_await bycorf::SubmitTo(
+          1, [&s] { return s.BeginRdbSnapshot(80, 1); });
+      if (!status.ok()) co_return status;
+      bad = co_await Source::Begin(s, plan, view);
+      EXPECT_FALSE(bad.ok());
+      // A failed second owner must unwind the already registered first one.
+      EXPECT_TRUE(s.BeginRdbSnapshot(81, 1).ok());
+      status = co_await s.EndRdbSnapshot(81);
+      if (!status.ok()) co_return status;
+      status = co_await bycorf::SubmitTaskTo(
+          1, [&s] { return s.EndRdbSnapshot(80); });
+      if (!status.ok()) co_return status;
+    }
+    if (action_ == Action::kOverflow) plan.log_bytes_ = 32;
+    if (action_ == Action::kShadowOverflow) plan.staging_bytes_ = 32;
+    if (action_ == Action::kPacedCancel) plan.bytes_per_second_ = 1;
+    if (action_ == Action::kRestart) view.boot_[0]++;
+    auto started = co_await Source::Begin(s, plan, view);
+    if (!started.ok()) co_return started.status();
+    const auto& token = started->token_;
+    EXPECT_EQ(started->baseline_.size(), 192u);
+    EXPECT_EQ(started->flows_, 2u);
+    auto retried = co_await Source::Begin(s, plan, view);
+    if (!retried.ok()) co_return retried.status();
+    EXPECT_EQ(*started, *retried);
+    auto stale = token;
+    stale.history_[0]++;
+    EXPECT_FALSE(Source::Progress(s, stale, 0).ok());
+    EXPECT_FALSE(Source::Progress(s, token, 1).ok());
+    if (action_ == Action::kCut) {
+      status = co_await ConcurrentWrites(*started);
+      if (!status.ok()) co_return status;
+    } else if (action_ == Action::kConflict) {
+      EXPECT_FALSE(s.BeginFullSyncSession(50).ok());
+      EXPECT_FALSE(s.BeginRdbSnapshot(51, 1).ok());
+      auto db = co_await s.FlushDbDetach(0);
+      EXPECT_FALSE(db.ok());
+      auto full = co_await s.BeginReplicaFullSync(52);
+      EXPECT_FALSE(full.ok());
+      auto catalog = co_await s.CommitFunctionCatalog("conflicting");
+      EXPECT_FALSE(catalog.ok());
+      auto snapshot = co_await s.EndRdbSnapshot(token.generation_);
+      EXPECT_FALSE(snapshot.ok());
+      EXPECT_TRUE(Source::Progress(s, token, 0).ok());
+    } else if (action_ == Action::kOverflow || action_ == Action::kGrouped ||
+               action_ == Action::kShadowOverflow) {
+      const auto value =
+          std::string(action_ == Action::kGrouped ? kMiB : 96, 'v');
+      status = co_await Put(s, key, value);
+      if (!status.ok()) co_return status;
+      auto actual = co_await s.Get(0, key);
+      if (!actual.ok()) co_return actual.status();
+      EXPECT_EQ(actual->value_bytes().size(), value.size());
+      auto p = Source::Progress(s, token, 0);
+      EXPECT_FALSE(p.ok());
+      if (action_ == Action::kGrouped)
+        EXPECT_TRUE(absl::IsUnimplemented(p.status()));
+      else
+        EXPECT_TRUE(absl::IsResourceExhausted(p.status()));
+      auto peer = co_await bycorf::SubmitTo(
+          1, [&s, &token] { return Source::Progress(s, token, 1).status(); });
+      EXPECT_EQ(peer, p.status());
+      co_return co_await Source::Cancel(s, token);
+    } else if (action_ == Action::kCrash) {
+      status = co_await Put(s, key, "durable");
+      if (!status.ok()) co_return status;
+      DurabilityFrontier frontier{"test", {1, 1}};
+      status = co_await s.MakeDurable(frontier, {});
+      if (!status.ok()) co_return status;
+      std::_Exit(86);
+    } else if (action_ == Action::kRestart) {
+      auto previous = token;
+      previous.boot_[0]--;
+      EXPECT_FALSE(Source::Ack(s, previous, 0, 1).ok());
+      auto old = co_await Take(s, token, Kind::kSnapshot);
+      if (!old.ok()) co_return old.status();
+      EXPECT_EQ((*old)->records_.at(0).value_, "durable");
+    } else if (action_ == Action::kOwners) {
+      auto peer = [&s, &token]() -> Task<absl::Status> {
+        const auto key = Key(8001);
+        auto written = co_await Put(s, key, "worker-one");
+        if (!written.ok()) co_return written;
+        auto end = co_await Take(s, token, Kind::kSnapshotEnd, 1);
+        if (!end.ok()) co_return end.status();
+        auto frame = co_await Take(s, token, Kind::kDelta, 1);
+        if (!frame.ok()) co_return frame.status();
+        EXPECT_EQ((*frame)->records_.at(0).value_, "worker-one");
+        co_return absl::OkStatus();
+      };
+      status = co_await bycorf::SubmitTaskTo(1, peer);
+      if (!status.ok()) co_return status;
+      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+      if (!end.ok()) co_return end.status();
+    } else if (action_ == Action::kLargeBaseline) {
+      const auto after = std::string("a\0b", 3);
+      status = co_await Put(s, binary, after);
+      if (!status.ok()) co_return status;
+      auto image = co_await Take(s, token, Kind::kSnapshot);
+      if (!image.ok()) co_return image.status();
+      const auto& v = (*image)->records_.at(0);
+      EXPECT_EQ(v.key_, binary);
+      EXPECT_EQ(v.value_.size(), large.size());
+      EXPECT_TRUE(v.value_ == large);
+      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+      if (!end.ok()) co_return end.status();
+      auto delta = co_await Take(s, token, Kind::kDelta);
+      if (!delta.ok()) co_return delta.status();
+      EXPECT_EQ((*delta)->records_.at(0).key_, binary);
+      EXPECT_EQ((*delta)->records_.at(0).value_, after);
+    } else if (action_ == Action::kOversized) {
+      auto image = co_await Source::Peek(s, token, 0);
+      EXPECT_TRUE(absl::IsResourceExhausted(image.status())) << image.status();
+      EXPECT_FALSE(Source::Progress(s, token, 0).ok());
+      status = co_await Source::Cancel(s, token);
+      if (!status.ok()) co_return status;
+      auto current = co_await s.Get(0, binary);
+      if (!current.ok()) co_return current.status();
+      EXPECT_EQ(current->value_bytes().size(), large.size());
+      co_return absl::OkStatus();
+    } else if (action_ == Action::kTransactionDuringScan) {
+      status = co_await Transaction(token, false);
+      if (!status.ok()) co_return status;
+    } else if (action_ == Action::kTransaction) {
+      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+      if (!end.ok()) co_return end.status();
+      status = co_await Transaction(token, false);
+      if (!status.ok()) co_return status;
+      status = co_await Transaction(token, true);
+      if (!status.ok()) co_return status;
+    } else if (action_ == Action::kExpiry || action_ == Action::kDiskFull) {
+      if (started->time_ms_ >= expires)
+        co_return absl::DeadlineExceededError(
+            "key expired before the test cut");
+      while (UnixTimeMillis() <= expires) {
+        status = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_, 5ms);
+        if (!status.ok()) co_return status;
+      }
+      status = co_await ExpirationAuthorityTestPeer::Expire(
+          s, key, started->baseline_.front(), expires,
+          action_ == Action::kDiskFull);
+      if (!status.ok()) co_return status;
+      auto old = co_await Take(s, token, Kind::kSnapshot);
+      if (!old.ok()) co_return old.status();
+      EXPECT_EQ((*old)->records_.at(0).value_, "live-at-cut");
+      EXPECT_EQ((*old)->records_.at(0).expire_at_ms_, expires);
+      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+      if (!end.ok()) co_return end.status();
+      auto tomb = co_await Take(s, token, Kind::kDelta);
+      if (!tomb.ok()) co_return tomb.status();
+      EXPECT_EQ((*tomb)->records_.at(0).kind_, SnapshotRecord::Kind::kDelete);
+      EXPECT_EQ((*tomb)->records_.at(0).key_, key);
+    } else if (action_ == Action::kPacedCancel) {
+      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+      if (!end.ok()) co_return end.status();
+      status = co_await Put(s, key, "queued");
+      if (!status.ok()) co_return status;
+      // One byte/sec would make the next read take minutes. Revocation
+      // must wake the reader without consuming or returning the event.
+      bool reading = false;
+      bool finished = false;
+      auto read = [&]() -> Task<absl::Status> {
+        reading = true;
+        auto slow = co_await Source::Peek(s, token, 0);
+        EXPECT_TRUE(absl::IsCancelled(slow.status()));
+        finished = true;
+        co_return absl::OkStatus();
+      };
+      auto& worker = *bycorf::ThisWorker().self_;
+      worker.Spawn(read());
+      while (!reading) co_await bycorf::Yield(worker);
+      auto concurrent = co_await Source::Peek(s, token, 0);
+      EXPECT_TRUE(absl::IsFailedPrecondition(concurrent.status()));
+      EXPECT_FALSE(finished);
+      status = co_await Source::Cancel(s, token);
+      EXPECT_TRUE(finished);
+      co_return status;
+    } else if (action_ == Action::kCancel) {
+      auto held = co_await Source::Peek(s, token, 0);
+      if (!held.ok()) co_return held.status();
+      status = co_await Source::Cancel(s, token);
+      if (!status.ok()) co_return status;
+      status = co_await Source::Cancel(s, token);
+      if (!status.ok()) co_return status;
+      auto late = co_await Source::Begin(s, plan, view);
+      EXPECT_FALSE(late.ok());
+      ++plan.claim_.id_.resize_seq_;
+      ++plan.claim_.id_.claim_index_;
+      ++plan.claim_.id_.operation_id_[0];
+      auto next = co_await Source::Begin(s, plan, view);
+      if (!next.ok()) co_return next.status();
+      EXPECT_FALSE(Source::Ack(s, token, 0, (*held)->number_).ok());
+      status = co_await Source::Cancel(s, token);
+      EXPECT_FALSE(status.ok());
+      EXPECT_TRUE(Source::Progress(s, next->token_, 0).ok());
+      co_return co_await Source::Cancel(s, next->token_);
+    }
+    auto p = Source::Progress(s, token, 0);
+    if (!p.ok()) co_return p.status();
+    EXPECT_EQ(p->retained_bytes_, 0);
+    EXPECT_EQ(p->pending_transactions_, 0);
+    EXPECT_EQ(p->produced_position_, p->acknowledged_position_);
+    status = co_await Source::Cancel(s, token);
+    if (!status.ok()) co_return status;
+    EXPECT_FALSE(Source::Progress(s, token, 0).ok());
+    EXPECT_TRUE(s.BeginRdbSnapshot(82, 1).ok());
+    co_return co_await s.EndRdbSnapshot(82);
+  }
+
+  StorageEngine& storage_;
+  Action action_;
+  std::atomic<unsigned> ready_{0};
+  std::atomic<bool> finished_{false};
+  absl::Status result_ = absl::UnknownError("service did not run");
+};
+
+void RunChild(const std::vector<std::string>& files, Action action) {
+  unsetenv("LAVIK_CRASH_POINT");
+  InitWorkerMetrics(2);
+  ASSERT_TRUE(InitMemoryLimit(1024 * kMiB, 2).ok());
+  tx::TxRuntime::Create(2);
+  StorageEngineOptions options;
+  options.data_files_ = files;
+  options.database_count_ = 1;
+  options.tomb_raider_interval_ms_ = 0;
+  options.buffers_.registered_bytes_ = 64 * kMiB;
+  options.defrag_paused_ = true;
+  options.flush_max_ms_ = 60 * 60 * 1000;
+  StorageEngine storage(std::move(options));
+  auto prepared = storage.Prepare(2);
+  if (!prepared.ok()) std::cerr << prepared << std::endl;
+  ASSERT_TRUE(prepared.ok()) << prepared;
+  CaptureService service(storage, action);
+  bycorf::Server server;
+  server.AddService(&service);
+  bycorf::ServerOptions runtime;
+  runtime.thread_count_ = 2;
+  runtime.pin_workers_ = false;
+  runtime.recv_buffer_count_ = 0;
+  auto started = server.Start(runtime);
+  ASSERT_TRUE(started.ok()) << started;
+  server.WaitUntilStopped();
+  if (!service.result_.ok()) std::cerr << service.result_ << std::endl;
+  EXPECT_TRUE(service.result_.ok()) << service.result_;
+}
+
+class SlotCaptureTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    for (int dev = 0; dev < 2; ++dev) {
+      std::string path =
+          test::TestDataPath("slot-capture-" + std::to_string(getpid()) + "-" +
+                             std::to_string(dev) + ".data");
+      auto fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+      ASSERT_GE(fd, 0);
+      files_.push_back(path);
+      auto result = ftruncate(fd, 256 * kMiB);
+      close(fd);
+      ASSERT_EQ(result, 0);
+    }
+  }
+  void TearDown() override {
+    for (const auto& path : files_) unlink(path.c_str());
+  }
+
+  void Boot(Action action) {
+    SCOPED_TRACE(std::to_string(static_cast<int>(action)));
+    // Each cold start needs its own Bycorf workers and TxRuntime.
+    ASSERT_EXIT(
+        {
+          RunChild(files_, action);
+          std::_Exit(testing::Test::HasFailure() ? 1 : 0);
+        },
+        testing::ExitedWithCode(action == Action::kCrash ? 86 : 0), "");
+  }
+  std::vector<std::string> files_;
+};
+
+TEST_F(SlotCaptureTest, OverwriteDeleteRecreateAndUnrelatedGap) {
+  Boot(Action::kCut);
+}
+TEST_F(SlotCaptureTest, CommitIsOneFrameRollbackIsInvisible) {
+  Boot(Action::kTransaction);
+}
+TEST_F(SlotCaptureTest, TransactionSpansTheSnapshotCursor) {
+  Boot(Action::kTransactionDuringScan);
+}
+TEST_F(SlotCaptureTest, BinaryLongKeyAndLargePreCutString) {
+  Boot(Action::kLargeBaseline);
+}
+TEST_F(SlotCaptureTest, OversizedBaselineReleasesThePinnedString) {
+  Boot(Action::kOversized);
+}
+TEST_F(SlotCaptureTest, EmptyAndNonemptyOwnersAdvanceSeparately) {
+  Boot(Action::kOwners);
+}
+TEST_F(SlotCaptureTest, ConflictsUnwindAnIncompleteCut) {
+  Boot(Action::kConflict);
+}
+TEST_F(SlotCaptureTest, OverflowStopsAllFlowsButAllowsClientWrite) {
+  Boot(Action::kOverflow);
+}
+TEST_F(SlotCaptureTest, AbsoluteExpiryKeepsTheCutAndPublishesADelete) {
+  Boot(Action::kExpiry);
+}
+#if LAVIK_FAULTS_ENABLED
+TEST_F(SlotCaptureTest, DiskFullExpiryStillPreservesTheBeforeImage) {
+  Boot(Action::kDiskFull);
+}
+#endif
+TEST_F(SlotCaptureTest, ShadowBudgetCannotBlockAClientWrite) {
+  Boot(Action::kShadowOverflow);
+}
+TEST_F(SlotCaptureTest, CancellationDrainsAPacedReader) {
+  Boot(Action::kPacedCancel);
+}
+TEST_F(SlotCaptureTest, OldAcksCannotConsumeANewCut) { Boot(Action::kCancel); }
+TEST_F(SlotCaptureTest, RestartRequiresFreshBaseline) {
+  Boot(Action::kCrash);
+  Boot(Action::kRestart);
+}
+TEST_F(SlotCaptureTest, GroupedRootsNeverEscapeAsLogicalRecords) {
+  Boot(Action::kGrouped);
+}
+}  // namespace
+}  // namespace lavik::storage

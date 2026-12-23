@@ -344,8 +344,11 @@ the Claim. A matching receipt advances it to `Claimed`. An emergency fence
 prevents starting or acknowledging a Claim while cleanup remains possible.
 A local projection derives the authorized slots, staging limit and target
 identity from that decision. It uses the current slot map and the original
-target manifest for independent ownership checks. After Abort the only
-possible projection is a retirement request for the same batch.
+target manifest for independent ownership checks. Only `Claimed` permits
+the original source Owner to obtain a [capture plan](05-replication.md#slot-migration-source).
+It repeats the grant checks and binds the same batch and slots to the
+approved log, staging and rate limits. After Abort the only possible
+projection is a retirement request for the same batch.
 
 `AbortMove` checks the UUID, resize sequence, attempt and revision. A
 `Reserved` abort releases both Groups immediately. From `Claiming` or

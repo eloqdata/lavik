@@ -25,6 +25,7 @@
 #include "lavik/metrics.h"
 #include "lavik/object_store/database_archive.h"
 #include "lavik/replication_command.h"
+#include "slot_capture.h"
 #include "tx_commit_test_hook.h"
 
 namespace lavik::storage {
@@ -1248,6 +1249,13 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     bool discard_uncommitted_absent, TxUndoLog* retained_prefix,
     bool grouped_root_only) {
   WorkerStore& store = CurrentStore();
+  if (store.slot_capture_ && store.slot_capture_->pending_.contains(txid))
+      [[unlikely]] {
+    if (retained_prefix || grouped_root_only)
+      store.slot_capture_->state_->Fail(SlotCaptureState::Failure::kGap);
+    else
+      store.slot_capture_->Rollback(txid);
+  }
   co_await store.store_state_mutex_.Lock();
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   std::vector<RecordIndex::WriteGuard> index_writes;
@@ -2895,6 +2903,10 @@ void StorageEngine::Impl::PublishCommittedFullSyncEffects(
     TxShardWrites* shard) {
   if (shard == nullptr) return;
   WorkerStore& store = CurrentStore();
+  // This is the participant-local decision under the command key locks.
+  // The asynchronous physical commit can run later on another worker.
+  if (store.slot_capture_) [[unlikely]]
+    store.slot_capture_->Commit(*shard);
   for (const TxShardWrites::FullSyncEffect& effect : shard->fullsync_effects_) {
     auto& partition = PartitionFor(store, effect.partition_id_);
     for (std::uint64_t session_id : effect.session_ids_) {
@@ -4428,6 +4440,22 @@ acquire_active_stream:
   staging_state->record_count_ = updated.record_count_;
   staging_state->max_lsn_ = updated.max_lsn_;
   state.live_bytes_ += append_bytes;
+  // Copy the actual encoded result at the no-suspend publication boundary.
+  // Looking up a key later would race the next overwrite. Compensations,
+  // auxiliary records and physical relocation are not new logical effects.
+  if (store.slot_capture_ && partition_ptr && !request.for_defrag_ &&
+      !request.replacement_undo_ && !auxiliary && !request.explicit_root_)
+      [[unlikely]] {
+    const auto bytes =
+        request.external_
+            ? external_payload
+            : std::string_view(reinterpret_cast<const char*>(payload_output),
+                               payload_bytes);
+    store.slot_capture_->Record(
+        partition_ptr->id_, request.key_, bytes, request.value_type_,
+        logical_size, request.expire_at_ms_, mutation_sequence, txid,
+        request.kind_ == RecordKind::kTombstone, grouped_root);
+  }
   // Queued partial flushes remain queued across later appends. Queue ownership
   // belongs to RequestFlush/the flusher; it does not mean the stream is sealed.
   if (transaction_append && updated.committed_bytes_ == kStorageBlockBytes)

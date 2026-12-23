@@ -227,7 +227,7 @@ Task<absl::Status> StorageEngine::ClaimImportPartitions(
   // system root torn across devices has no common predecessor to recover.
   if (!e.system_state_.generation_ || e.RuntimeFailureLatched() ||
       e.db_changes_ || e.import_retiring_.load() ||
-      e.system_state_.full_sync_session_id_)
+      e.slot_capture_active_.load() || e.system_state_.full_sync_session_id_)
     co_return Conflict();
   if (const auto& prev = e.system_state_.slot_import_; prev) {
     if (prev->claim_ == claim && prev->phase_ == Phase::kImporting)

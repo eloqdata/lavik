@@ -1244,6 +1244,8 @@ struct RdbSnapshotValue {
   std::string key_;
   RawValue value_;
   std::uint64_t collection_token_ = 0;
+  // The version of the pinned image, even when the live key has changed.
+  std::uint64_t mutation_sequence_ = 0;
 };
 
 // Byte offsets are zero-based. Read ranges use Redis' inclusive, signed bounds;
@@ -2345,6 +2347,7 @@ class StorageEngine {
   friend class TxCleanerPipelineTestPeer;
   friend class WriteBufferTestPeer;
   friend class SlotImportTestPeer;
+  friend class SlotCaptureSource;
   friend class RedisExportBufferTestPeer;
   class Impl;
   std::unique_ptr<Impl> impl_;

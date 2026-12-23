@@ -957,6 +957,36 @@ blind replay of a possibly committed non-idempotent suffix. See the
 [import runbook](../operations/redis-import.md) for pinned versions, object
 compatibility, TTL semantics, verification and rerun steps.
 
+## Slot migration source
+
+A [claimed slot move](08-meta-control-plane.md) authorizes an internal
+storage capture for a subset of the source's DB0 slots. Worker zero checks
+the local assignment, boot, history, ownership and manifest. It closes
+command admission, drains outstanding operations and expiration, then
+installs a filtered RDB snapshot and a change queue on every source worker.
+A failed installation unwinds the owners already visited. Each selected
+partition's mutation sequence is the inclusive snapshot boundary. The
+before-image and queue are installed together before writes resume.
+
+Each worker streams its snapshot and an explicit end marker, including on
+an empty worker. Subsequent positions count committed events on that worker
+since the cut. A selected event carries complete after-images with absolute
+expiry times or deletes. A same-slot transaction publishes one event at the
+local decision and rollback discards its pending effects. Unrelated events
+advance the position and produce a contiguous Skip without key data. These
+positions and acknowledgements are independent of native replication and
+`WAIT`. Only the outstanding frame can advance a flow. Until acknowledged,
+retries return that same frame.
+
+The approved limits bound retained snapshot state, queued changes and send
+rate. Slow readers wait on their own flows. Lost coverage, admission failure
+or an unsupported logical image invalidates the capture across all workers.
+Cancellation revokes the session before releasing readers, pins and queues.
+The controller must cancel on loss of the grant or a change of installed
+identity. Restart requires a fresh cut. There is no durable migration cursor,
+network sender, seal or change of serving authority. Grouped collection
+cursors and grouped write roots cannot be exported as complete after-images.
+
 ## Full-sync lifecycle
 
 Full sync destructively rebuilds one target population in place. It neither
@@ -1641,6 +1671,7 @@ streamed complete events larger than 1 GiB.
 
 | Claim | Repository source |
 |---|---|
+| Slot capture, progress, cancellation and failure isolation | `include/lavik/storage/slot_capture.h`, `src/storage/engine/slot_capture.cpp`, `tests/storage_slot_capture_test.cpp` |
 | Public roles, options, status, and manager boundary | `include/lavik/replication.h` |
 | Single-group rebuild identity, safe-source authorization, logical/local epoch mapping, manifest/reset proof, readiness, clean recovery, and fail-stop contract | `include/lavik/replication_group.h`, `src/replication/replication_group.cpp`, `src/replication/population_recovery.h` |
 | Callable cluster directive/status/source-authorization, failover prepare/activation, source pause, and follow-owner adapters; native control/data protocol, duplex online flow, role lifecycle, Function full sync, and reconnect behavior | `include/lavik/replication.h`, `src/replication/replication.cpp` |

@@ -153,9 +153,9 @@ Task<absl::Status> StorageEngine::Impl::DetachDbEpochs(
   }
   // Worker zero admits the entire persistence + detach interval. Claim
   // observes the counter before it can suspend for its first owner visit.
-  if (import_active_.load())
+  if (import_active_.load() || slot_capture_active_.load())
     co_return absl::FailedPreconditionError(
-        "database reset during slot import");
+        "database reset during slot migration");
   ++db_changes_;
   absl::Cleanup changing = [this] { --db_changes_; };
   std::array<bool, kLogicalDatabaseCount> changed{};
@@ -212,9 +212,9 @@ Task<absl::Status> StorageEngine::Impl::DetachDbEpoch(
   }
   // Worker zero admits the entire persistence + detach interval. Claim
   // observes the counter before it can suspend for its first owner visit.
-  if (import_active_.load())
+  if (import_active_.load() || slot_capture_active_.load())
     co_return absl::FailedPreconditionError(
-        "database reset during slot import");
+        "database reset during slot migration");
   ++db_changes_;
   absl::Cleanup changing = [this] { --db_changes_; };
   const std::uint64_t current = DbEpoch(db_id);

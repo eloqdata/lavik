@@ -20,6 +20,7 @@
 
 #include "absl/strings/cord.h"
 #include "impl.h"
+#include "slot_capture.h"
 
 namespace lavik::storage {
 
@@ -387,6 +388,14 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   if (durable.ok() || durable.code() != absl::StatusCode::kResourceExhausted)
     co_return durable;
 
+  // An out-of-space append can fail before the ordinary before-image hook.
+  // The fallback still removes a key that was live at the snapshot time.
+  // The hook deduplicates an earlier successful capture of this key.
+  if (partition.rdb_snapshot_) {
+    (void)co_await CaptureRdbSnapshotBeforeWriteLocked(
+        store, partition, candidate.db_id_, candidate.key_, candidate.digest_);
+  }
+
   // Append may release store_state_mutex_ while acquiring space or pinning
   // transaction dependencies. The key hold excludes logical writes, but GC
   // may replace the index entry and the group's physical coordinates.
@@ -442,6 +451,11 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   tx::CurrentTxShard().MarkWatched(candidate.db_id_,
                                    tx::FingerprintOf(candidate.digest_));
   const std::uint64_t sequence = ++partition.mutation_sequence_;
+  // A disk-full expiry can retire an unshielded value without an append.
+  if (store.slot_capture_) [[unlikely]]
+    store.slot_capture_->Record(partition.id_, candidate.key_, {},
+                                ValueType::kNone, 0, 0, sequence, 0, true,
+                                false);
   if (!partition.fullsync_subscribers_.empty()) [[unlikely]] {
     FullSyncOnCommit(store, partition,
                      SnapshotRecord{

@@ -93,6 +93,8 @@ using bycorf::Task;
 using bycorf::Worker;
 
 class GroupReadLimiter;
+struct SlotCaptureFlow;
+struct SlotCaptureState;
 struct HashFieldLookup;
 
 // A selected operation owns its mutable physical sidecars. Parallel pages and
@@ -1928,6 +1930,9 @@ class StorageEngine::Impl {
       std::unique_ptr<RdbCollectionReadState> collection_;
     };
     std::optional<RdbSnapshotSession> rdb_snapshot_;
+    // The owner holds this through the last snapshot read and write hook.
+    // Remote workers only share the immutable cut and cancellation flag.
+    std::shared_ptr<SlotCaptureFlow> slot_capture_;
     // Serializes replica apply/reset work on this worker across sessions. A
     // disconnected session may still be suspended in storage IO; a new full
     // sync must not reset a partition until that stale apply has completed.
@@ -3540,6 +3545,7 @@ class StorageEngine::Impl {
   friend class TxCleanerPipelineTestPeer;
   friend class WriteBufferTestPeer;
   friend class SlotImportTestPeer;
+  friend class SlotCaptureSource;
   friend class RedisExportBufferTestPeer;
   friend class StorageEngine::RemoteReadAwaitable;
 
@@ -5188,6 +5194,9 @@ class StorageEngine::Impl {
   std::uint64_t storage_set_id_ = 0;
   // A worker-zero transition closes admission before visiting any worker.
   // Local replica_apply_mutex_ joins writes already admitted on each owner.
+  // Worker zero serializes source lifetime against population changes.
+  std::shared_ptr<SlotCaptureState> slot_capture_state_;
+  std::atomic<bool> slot_capture_active_{false};
   std::atomic<bool> import_active_{false};
   std::atomic<bool> import_retiring_{false};
   unsigned db_changes_ = 0;  // worker zero only
