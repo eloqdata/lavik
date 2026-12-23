@@ -1048,7 +1048,7 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
       const std::size_t read_bytes =
           (record_span + direct_io_alignment_ - 1) & ~direct_io_mask;
       auto* state = FindBlockState(store, location.block_id());
-      if (!state || !state->allocated_ || state->freeing_ ||
+      if (!state || !state->AcceptsLocalPin() ||
           state->allocation_epoch_ != location.allocation_epoch() ||
           !state->IsDurable(location)) {
         fallbacks.push_back(candidate.result_index_);
@@ -1972,7 +1972,7 @@ absl::StatusOr<LocalIndirectKeyHandle> StorageEngine::Impl::PinRecordKey(
     WorkerStore& store, const RecordLocation& location) {
   assert(location.block_owner() == store.worker_->id());
   auto* state = FindBlockState(store, location.block_id());
-  if (state == nullptr || !state->allocated_ || state->freeing_ ||
+  if (state == nullptr || !state->AcceptsLocalPin() ||
       state->allocation_epoch_ != location.allocation_epoch())
     return absl::AbortedError("indirect key record moved");
   auto block = store.indirect_key_references_.find(
@@ -2350,7 +2350,7 @@ void StorageEngine::Impl::LoadValueAwaitable::PrepareLocal() {
   // flush/defrag retire it. The staged copy itself never suspends, so only
   // disk I/O needs a physical pin.
   auto* state = engine_.FindBlockState(store_, location_.block_id());
-  if (!state || !state->allocated_ || state->freeing_ ||
+  if (!state || !state->AcceptsLocalPin() ||
       state->allocation_epoch_ != location_.allocation_epoch()) {
     ready_.emplace(absl::AbortedError("stale index block epoch"));
     return;
