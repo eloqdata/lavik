@@ -1283,6 +1283,12 @@ joins both flow-local coroutines and every detached transaction task before
 replacement, so no task can retain the old stream or storage mutation
 lifetime.
 
+An event that a closing session drops before its apply began changed nothing,
+so the applied cursors still describe the dataset. It is not an apply failure:
+the next session continues from these cursors, and a cluster target keeps its
+ready proof. A transaction whose apply fails records the failure itself, because
+after a disconnect no flow reads its result.
+
 Multi-participant writes carry a binary V1 `LTX1` metadata argument on every
 participant flow. Its little-endian layout is the four-byte magic, transaction
 ID (`u64`), payload flow (`u16`), participant-bitmap length (`u16`), and the
