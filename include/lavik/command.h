@@ -823,6 +823,8 @@ Task<absl::Status> ApplyFullSyncCommand(const ReplicatedCommand& command,
 // The single-command caller builds metadata once and retains the request and
 // its argument owner until this await completes, including cross-worker work.
 Task<absl::Status> ApplyRedisReplicatedCommand(CommandRequest& request);
+// Names a command that a Redis source sent and Lavik cannot replay.
+absl::Status UnsupportedRedisSourceCommand(std::string_view name);
 Task<absl::Status> ApplyRedisReplicatedTransaction(
     std::span<const ReplicatedCommand> commands);
 

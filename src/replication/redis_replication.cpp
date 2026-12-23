@@ -1070,8 +1070,11 @@ auto ReplicationManager::ReplicationGroup::BeginRedisFullSyncAttempt(
 }
 
 auto ReplicationManager::ReplicationGroup::WaitForRedisFullSyncActivation(
-    const std::shared_ptr<RedisSource>& source) -> Task<absl::Status> {
+    TcpStream& stream, const std::shared_ptr<RedisSource>& source)
+    -> Task<absl::Status> {
+  RedisLoadKeepalive keepalive(&stream);
   while (storage_->ReplicaRecoveryFenced()) {
+    if (keepalive.Due()) (void)co_await keepalive.Send();
     {
       AssertStateOwner();
       if (replication_shutdown_requested_ || !RedisSourceRegistered(source) ||
@@ -1314,6 +1317,7 @@ auto ReplicationManager::ReplicationGroup::RedisCoordinator(
       AssertStateOwner();
       StoreRedisLink(source, false);
       source->syncing_ = false;
+      source->last_error_ = std::string(connected.message());
       if (source->session_ == session) source->session_.reset();
     }
     RefreshRedisRole();
@@ -1342,9 +1346,15 @@ auto ReplicationManager::ReplicationGroup::RedisCoordinator(
   co_return absl::OkStatus();
 }
 
+Task<bool> RedisLoadKeepalive::Send() {
+  next_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  const std::string newline("\n");
+  co_return (co_await WriteText(*stream_, newline)).ok();
+}
+
 auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
-    const std::string& path, const std::shared_ptr<RedisSource>& source)
-    -> Task<absl::Status> {
+    const std::string& path, RedisLoadKeepalive& keepalive,
+    const std::shared_ptr<RedisSource>& source) -> Task<absl::Status> {
   auto reader = rdb::FileReader::Open(path);
   if (!reader.ok()) co_return reader.status();
 
@@ -1352,6 +1362,7 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
   std::uint64_t skipped = 0;
   std::vector<std::string> function_libraries;
   while (true) {
+    if (keepalive.Due()) (void)co_await keepalive.Send();
     auto next = reader->NextStreaming();
     if (!next.ok()) co_return next.status();
     if (!next->has_value()) break;
@@ -1375,6 +1386,7 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
                                       bycorf::ThisWorker().self_);
 
   while (!CloseAllCommandDbGates()) {
+    if (keepalive.Due()) (void)co_await keepalive.Send();
     absl::Status waited = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!waited.ok()) co_return waited;
@@ -1383,6 +1395,7 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
     ~CommandGateGuard() { OpenAllCommandDbGates(); }
   } command_gate_guard;
   while (CommandDbOperationsActive()) {
+    if (keepalive.Due()) (void)co_await keepalive.Send();
     absl::Status waited = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!waited.ok()) co_return waited;
@@ -1404,6 +1417,7 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
   std::uint64_t imported = 0;
   std::uint64_t expired = 0;
   while (true) {
+    if (keepalive.Due()) (void)co_await keepalive.Send();
     auto next = reader->NextStreaming();
     if (!next.ok()) {
       (void)co_await storage_->ResetPartitionsDetach(slots);
@@ -1430,6 +1444,12 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
       co_return absl::FailedPreconditionError(absl::StrCat(
           "Redis RDB key belongs to slot ", slot, " outside source ownership"));
     }
+    LAVIK_FAULT_INJECT(
+        if (LAVIK_FAULT_MATCHES("LAVIK_SLOW_REDIS_IMPORT", "1")) {
+          auto paused = co_await bycorf::SleepFor(
+              *bycorf::ThisWorker().self_, std::chrono::milliseconds(100));
+          if (!paused.ok()) co_return paused;
+        });
     auto result = co_await rdb::RestoreFileEntry(storage_, &*reader, entry);
     if (!result.ok() || result->busy_) {
       const absl::Status failure =
@@ -1509,7 +1529,7 @@ auto ReplicationManager::ReplicationGroup::ValidateRedisSourceCommand(
     return absl::OkStatus();
   }
   if (request.spec_ == nullptr) {
-    return absl::InvalidArgumentError("unknown Redis replication command");
+    return UnsupportedRedisSourceCommand(request.args_.front());
   }
   auto keys = DetermineKeys(*request.spec_, request.args_);
   if (!keys.ok() || keys->count() == 0) {
@@ -1614,6 +1634,15 @@ auto ReplicationManager::ReplicationGroup::ConsumeRedisCommandStream(
       if (!acked.ok()) co_return acked;
       continue;
     }
+    if (EqualCaseInsensitive(name, "SPUBLISH")) {
+      // A message, not a write. Lavik has no sharded subscribers to receive it.
+      if (in_multi) {
+        transaction_bytes += wire->bytes_;
+      } else {
+        source->offset_.fetch_add(wire->bytes_, std::memory_order_acq_rel);
+      }
+      continue;
+    }
     if (EqualCaseInsensitive(name, "MULTI")) {
       if (in_multi || wire->command_.args_.size() != 1) {
         co_return absl::InvalidArgumentError(
@@ -1673,6 +1702,7 @@ auto ReplicationManager::ReplicationGroup::ConsumeRedisCommandStream(
     // Keep the owner here through apply and error formatting: name borrows
     // its bytes, and the stream's embedded storage cannot be reused yet.
     absl::Status applied = co_await ApplyRedisReplicatedCommand(*request);
+    if (absl::IsUnimplemented(applied)) co_return applied;
     if (!applied.ok()) {
       co_return absl::Status(
           applied.code(), absl::StrCat("failed to apply Redis command '", name,
@@ -1741,7 +1771,8 @@ auto ReplicationManager::ReplicationGroup::RedisFollowerOnline(
   if (role_epoch_.load(std::memory_order_acquire) != source->role_epoch_) {
     co_return absl::CancelledError("replication role epoch was replaced");
   }
-  absl::Status activated = co_await WaitForRedisFullSyncActivation(source);
+  absl::Status activated =
+      co_await WaitForRedisFullSyncActivation(stream, source);
   if (!activated.ok()) co_return activated;
   StoreRedisLink(source, true);
   source->syncing_ = false;
@@ -1764,7 +1795,8 @@ auto ReplicationManager::ReplicationGroup::CompleteRedisFullSync(
   if (!full_sync_session.ok()) co_return full_sync_session.status();
   auto rdb_path = co_await ReceiveRedisRdb(stream);
   if (!rdb_path.ok()) co_return rdb_path.status();
-  absl::Status status = co_await ImportRedisRdb(*rdb_path, source);
+  RedisLoadKeepalive keepalive(&stream);
+  absl::Status status = co_await ImportRedisRdb(*rdb_path, keepalive, source);
   (void)::unlink(rdb_path->c_str());
   if (!status.ok()) co_return status;
 

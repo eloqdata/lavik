@@ -1997,6 +1997,23 @@ struct PreparedRedisConnection {
   RedisPsyncReply reply_;
 };
 
+// Keeps a Redis source from dropping its replica while the replica loads an
+// RDB. The source answers nothing, but any byte it receives restarts its
+// repl-timeout; Redis replicas send the same newline while they load.
+class RedisLoadKeepalive {
+ public:
+  explicit RedisLoadKeepalive(TcpStream* stream) : stream_(stream) {}
+
+  bool Due() const { return std::chrono::steady_clock::now() >= next_; }
+  // Whether the source could be told. Callers go on either way: if it is gone
+  // the load is still worth finishing, as a reconnect can continue from there.
+  Task<bool> Send();
+
+ private:
+  TcpStream* const stream_;
+  std::chrono::steady_clock::time_point next_{};
+};
+
 struct RedisSource {
   std::shared_ptr<PreparedRedisConnection> prepared_;
   ReplicaOfConfig upstream_;
@@ -2017,6 +2034,8 @@ struct RedisSource {
   std::atomic<std::uint64_t> link_state_changed_nanos_{SteadyNanos()};
   std::atomic<bool> syncing_{false};
   bool coordinator_started_ = false;
+  // Coordinator-owned reason why the previous connection ended.
+  std::string last_error_;
 };
 
 // Immutable identity plus connection-worker-owned progress and tasks. Only
@@ -2503,7 +2522,7 @@ class ReplicationManager::ReplicationGroup {
       const std::shared_ptr<RedisSource>& source);
 
   Task<absl::Status> WaitForRedisFullSyncActivation(
-      const std::shared_ptr<RedisSource>& source);
+      TcpStream& stream, const std::shared_ptr<RedisSource>& source);
 
   void RefreshRedisRole();
 
@@ -2524,6 +2543,7 @@ class ReplicationManager::ReplicationGroup {
   Task<absl::Status> Coordinator();
 
   Task<absl::Status> ImportRedisRdb(const std::string& path,
+                                    RedisLoadKeepalive& keepalive,
                                     const std::shared_ptr<RedisSource>& source);
 
   Task<absl::Status> ExpectRedisReply(TcpStream& stream,
