@@ -69,6 +69,8 @@ MetaProposalView::CaptureData MetaProposalView::Extract(
           if constexpr (std::is_same_v<T, BeginUncontrolledFailover>) {
             if (cmd.trigger_reason_ != MetaAutomaticFailoverReason::kManual) {
               data.automatic_.emplace();
+              data.automatic_->slot_move_reserved_ =
+                  stores.operation_.GroupReserved(cmd.group_id_);
               data.automatic_->topology_epoch_ =
                   stores.topology_.TopologyEpoch();
               // Typed getters parse JSON. Extract raw current documents so

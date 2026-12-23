@@ -186,7 +186,7 @@ bool ReceiptMatches(const MetaTerminalReceipt& receipt,
 
 absl::StatusOr<MetaSubmitResult> MetaOperationStore::SubmitOperation(
     const lavik::meta::SubmitOperation& command, std::uint64_t operation_seq) {
-  if (command.kind_ == kSlotMoveOperationKind)
+  if (command.kind_ == kSlotMoveOperationKind && !command.legacy_move_name_)
     return MetaDomainRejectError("slot moves require BeginMove");
   return SubmitImpl(command, operation_seq);
 }
@@ -203,7 +203,7 @@ absl::StatusOr<MetaSubmitResult> MetaOperationStore::SubmitImpl(
   // Retention-window idempotency on the client-provided id, across live
   // records and archive tombstones.
   if (const auto it = live_.find(command.operation_id_); it != live_.end()) {
-    if (it->second.kind_ == kSlotMoveOperationKind ||
+    if (it->second.resize_seq_ ||
         it->second.intent_hash_ != command.intent_hash_ ||
         it->second.intent_ != command.intent_) {
       return MetaDomainRejectError(
@@ -265,7 +265,7 @@ absl::Status MetaOperationStore::ReserveMove(const BeginMove& cmd,
   // validates only new approvals against the current Group state.
   if (auto it = live_.find(cmd.operation_id_); it != live_.end()) {
     const auto& op = it->second;
-    if (op.kind_ != kSlotMoveOperationKind || op.intent_hash_ != hash ||
+    if (op.resize_seq_ != task.resize_seq_ || op.intent_hash_ != hash ||
         op.intent_ != *bytes)
       return MetaDomainRejectError("slot move id reused with another intent");
     return absl::OkStatus();
@@ -296,6 +296,7 @@ absl::Status MetaOperationStore::ReserveMove(const BeginMove& cmd,
   if (!result.ok()) return result.status();
   auto& op = live_.at(cmd.operation_id_);
   op.lifecycle_ = MetaOperationLifecycle::kRunning;
+  op.resize_seq_ = task.resize_seq_;
   op.kind_phase_blob_ = "Reserved";
   op.revision_ = 1;
   resize_high_water_ = task.resize_seq_;
@@ -322,11 +323,10 @@ absl::Status MetaOperationStore::CancelMove(const AbortMove& cmd,
                                      ? "RESULT_PRUNED"
                                      : "unknown slot move");
   auto& op = it->second;
-  if (op.kind_ != kSlotMoveOperationKind)
+  if (!op.resize_seq_)
     return MetaDomainRejectError("operation is not a slot move");
   if (op.lifecycle_ == MetaOperationLifecycle::kAborted) {
-    const auto task = DecodeSlotMoveTask(op.intent_);
-    if (task.ok() && task->resize_seq_ == cmd.resize_seq_ &&
+    if (op.resize_seq_ == cmd.resize_seq_ &&
         op.revision_ == cmd.expected_revision_ + 1)
       return absl::OkStatus();
     return MetaDomainRejectError("wrong aborted slot move");
@@ -468,7 +468,7 @@ absl::Status MetaOperationStore::TransitionOperationPhase(
     return MetaDomainRejectError("unknown operation id");
   }
   MetaOperationRecord& record = it->second;
-  if (record.kind_ == kSlotMoveOperationKind)
+  if (record.resize_seq_)
     return MetaDomainRejectError("slot moves require typed commands");
   if (command.expected_revision_ == std::numeric_limits<std::uint64_t>::max()) {
     return MetaDomainRejectError("expected_revision overflow");
@@ -556,7 +556,7 @@ absl::Status MetaOperationStore::CompleteOperation(
     return MetaDomainRejectError("unknown operation id");
   }
   MetaOperationRecord& record = it->second;
-  if (record.kind_ == kSlotMoveOperationKind)
+  if (record.resize_seq_)
     return MetaDomainRejectError("slot moves require typed commands");
   if (command.expected_revision_ == std::numeric_limits<std::uint64_t>::max()) {
     return MetaDomainRejectError("expected_revision overflow");
@@ -595,7 +595,7 @@ absl::Status MetaOperationStore::AbortOperation(
     return MetaDomainRejectError("unknown operation id");
   }
   MetaOperationRecord& record = it->second;
-  if (record.kind_ == kSlotMoveOperationKind)
+  if (record.resize_seq_)
     return MetaDomainRejectError("slot moves require typed commands");
   if (command.expected_revision_ == std::numeric_limits<std::uint64_t>::max()) {
     return MetaDomainRejectError("expected_revision overflow");
@@ -768,8 +768,7 @@ absl::Status MetaOperationStore::ArchiveOperations(
     summary.operation_seq_ = record.operation_seq_;
     summary.intent_hash_ = record.intent_hash_;
     // Move records enter the journal only after strict admission or restore.
-    if (record.kind_ == kSlotMoveOperationKind)
-      summary.resize_seq_ = DecodeSlotMoveTask(record.intent_)->resize_seq_;
+    summary.resize_seq_ = record.resize_seq_;
     summary.actor_ = record.actor_;
     summary.terminal_lifecycle_ = record.lifecycle_;
     summary.terminal_result_ = record.terminal_result_;
@@ -913,7 +912,8 @@ absl::StatusOr<MetaTerminalReceipt> ReadTerminalReceipt(MetaReader& r) {
   return receipt;
 }
 
-void WriteRecord(MetaWriter& w, const MetaOperationRecord& record) {
+void WriteRecord(MetaWriter& w, const MetaOperationRecord& record,
+                 bool resize_format) {
   WriteFixedArray(w, record.operation_id_);
   w.WriteU64(record.operation_seq_);
   w.WriteString(record.kind_);
@@ -932,9 +932,11 @@ void WriteRecord(MetaWriter& w, const MetaOperationRecord& record) {
   w.WriteString(record.terminal_result_);
   w.WriteBool(record.data_loss_possible_);
   WriteActorContext(w, record.actor_);
+  if (resize_format) w.WriteU64(record.resize_seq_);
 }
 
-absl::StatusOr<MetaOperationRecord> ReadRecord(MetaReader& r) {
+absl::StatusOr<MetaOperationRecord> ReadRecord(MetaReader& r,
+                                               bool resize_format) {
   MetaOperationRecord record;
   auto id = ReadFixedArray<16>(r);
   if (!id.ok()) return id.status();
@@ -988,6 +990,11 @@ absl::StatusOr<MetaOperationRecord> ReadRecord(MetaReader& r) {
   auto actor = ReadActorContext(r);
   if (!actor.ok()) return actor.status();
   record.actor_ = std::move(*actor);
+  if (resize_format) {
+    auto seq = r.ReadU64();
+    if (!seq.ok()) return seq.status();
+    record.resize_seq_ = *seq;
+  }
   return record;
 }
 
@@ -1099,8 +1106,8 @@ void MetaOperationStore::WriteSnapshot(MetaWriter& w) const {
                                 : kMetaOperationStoreFormatVersion);
   if (resize_high_water_) {
     w.WriteU64(resize_high_water_);
-    // A missing or unrecognized operation kind must never silently unlock
-    // the Groups on restore. Only the id is redundant, not the plan or phase.
+    // A missing or damaged type marker must never silently unlock the
+    // Groups on restore. Only the id is redundant, not the plan or phase.
     w.WriteOptional(active_move_,
                     [](MetaWriter& out, const SlotMoveReservation& move) {
                       WriteFixedArray(out, move.operation_id_);
@@ -1108,7 +1115,7 @@ void MetaOperationStore::WriteSnapshot(MetaWriter& w) const {
   }
   w.WriteCount(static_cast<std::uint32_t>(live_.size()));
   for (const auto& [id, record] : live_) {
-    WriteRecord(w, record);
+    WriteRecord(w, record, resize_high_water_ != 0);
   }
   w.WriteCount(static_cast<std::uint32_t>(archived_.size()));
   for (const auto& [id, summary] : archived_) {
@@ -1154,7 +1161,7 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
       static_cast<std::uint64_t>(max_active) + max_archived;
   auto live_records = r.ReadList<MetaOperationRecord>(
       static_cast<std::uint32_t>(max_live),
-      [](MetaReader& rr) { return ReadRecord(rr); });
+      [&](MetaReader& rr) { return ReadRecord(rr, *resize_format); });
   if (!live_records.ok()) return live_records.status();
   auto summaries = r.ReadList<MetaOperationArchiveSummary>(
       max_archived,
@@ -1205,9 +1212,11 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
     if (IsTerminal(record.lifecycle_) && !record.current_directives_.empty()) {
       return MetaFailStopError("terminal operation retains current directives");
     }
-    if (record.kind_ == kSlotMoveOperationKind) {
+    if (record.resize_seq_) {
       auto task = DecodeSlotMoveTask(record.intent_);
-      if (!task.ok() || !IsCanonicalSlotMoveTask(*task) ||
+      if (record.kind_ != kSlotMoveOperationKind || !task.ok() ||
+          task->resize_seq_ != record.resize_seq_ ||
+          !IsCanonicalSlotMoveTask(*task) ||
           record.operation_seq_ <= task->genesis_commit_index_ ||
           task->resize_seq_ > store.resize_high_water_ ||
           !resize_sequences.insert(task->resize_seq_).second ||

@@ -1250,9 +1250,12 @@ absl::Status ValidateSlotMapAuthorityTransition(const MetaStores& current,
     if (before.has_value()) affected_groups.insert(*before);
     if (!after.empty()) affected_groups.insert(std::string(after));
   }
-  // Even two fenced Groups cannot change ownership without installing both
-  // new manifest references atomically. Genesis still uses SetSlotMap.
-  if (current.topology_.ClusterLifecycle().state_ ==
+  // Tag 7 must replay the original fenced replacement after an upgrade,
+  // regardless of the snapshot cut. No legacy WAL can follow a reservation.
+  // New maps require a typed cutover after Genesis, even with both grants
+  // fenced.
+  if ((!command.legacy_replay_ || current.operation_.ResizeHighWater() != 0) &&
+      current.topology_.ClusterLifecycle().state_ ==
           MetaClusterLifecycle::kCreated &&
       (!affected_groups.empty() ||
        command.new_topology_epoch_ != current.topology_.TopologyEpoch()))
@@ -1481,10 +1484,11 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
                              member.role_ == cmd.role_;
                     });
     if (!replay) {
-      return Rejected(
-          "group membership change is blocked by an active failover transition "
-          "or slot move",
-          std::move(summary));
+      return Rejected(target->failover_transition_
+                          ? "group membership change is blocked by an active "
+                            "failover transition"
+                          : "group membership change is blocked by a slot move",
+                      std::move(summary));
     }
   }
   return FromStatus(stores.topology_.Apply(cmd), std::move(summary));
@@ -1522,10 +1526,11 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
         target->revision_ == cmd.expected_revision_ + 1 &&
         stores.topology_.TopologyEpoch() == cmd.new_topology_epoch_;
     if (!replay) {
-      return Rejected(
-          "group membership change is blocked by an active failover transition "
-          "or slot move",
-          std::move(summary));
+      return Rejected(target->failover_transition_
+                          ? "group membership change is blocked by an active "
+                            "failover transition"
+                          : "group membership change is blocked by a slot move",
+                      std::move(summary));
     }
   }
   return FromStatus(stores.topology_.Apply(cmd), std::move(summary));
@@ -1565,8 +1570,10 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
         stores.topology_.TopologyEpoch() == cmd.new_topology_epoch_;
     if (!replay) {
       return Rejected(
-          "group replication-state change is blocked by an active failover "
-          "transition or slot move",
+          group->failover_transition_
+              ? "group replication-state change is blocked by an active "
+                "failover transition"
+              : "group replication-state change is blocked by a slot move",
           std::move(summary));
     }
   }
@@ -2397,7 +2404,8 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
       absl::StrCat("BeginMove id=", HexBytes(cmd.operation_id_),
                    " resize_seq=", cmd.task_.resize_seq_,
                    " source=", cmd.task_.source_.group_id_,
-                   " target=", cmd.task_.target_.group_id_);
+                   " target=", cmd.task_.target_.group_id_,
+                   " plan=", HexBytes(cmd.task_.plan_digest_));
   // Retained ids and consumed sequences cannot create a reservation. Resolve
   // them before looking at a possibly much newer topology.
   if (stores.operation_.OperationKnown(cmd.operation_id_) ||
@@ -2407,17 +2415,28 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
   if (auto st = ValidateMoveApproval(stores, cmd.task_); !st.ok())
     return Rejected(st, std::move(summary));
 
+  // A rejected Begin changes only audit. Bounded rotation can evict a larger
+  // record and free enough bytes for this same entry on replay. Preserve the
+  // decision at that index only, never across a new proposal. Append still
+  // checks the complete audit record. With audit disabled no bytes change.
+  constexpr std::string_view kBudgetRejection =
+      "slot move exceeds remaining snapshot budget";
+  if (auto previous = stores.audit_.Find(log_index);
+      previous && previous->verdict_ == MetaAuditVerdict::kRejected &&
+      previous->command_summary_ == summary &&
+      previous->verdict_detail_ == kBudgetRejection)
+    return Rejected(std::string(kBudgetRejection), std::move(summary));
+
   MetaApplyRollback rollback(stores, cmd);
   if (auto st = stores.operation_.ReserveMove(cmd, actor, log_index); !st.ok())
     return Rejected(st, std::move(summary));
-  // First admission can also upgrade retained archive summaries. Count the
-  // actual new layout and leave headroom for a cancellation and both audits.
+  // First admission upgrades all live records and archive summaries. Count
+  // the new layout and leave headroom for a cancellation and both audits.
   const auto bytes =
       SnapshotBytesWithPopulationManifest(stores, stores.population_manifest_);
   if (bytes + 2 * kMaximumAuditSnapshotGrowth + kMaxMetaAbortReasonBytes >
       kMaxMetaSnapshotBytes)
-    return Rejected("slot move exceeds remaining snapshot budget",
-                    std::move(summary));
+    return Rejected(std::string(kBudgetRejection), std::move(summary));
   rollback.Commit();
   return Accepted(std::move(summary));
 }
@@ -3097,7 +3116,8 @@ absl::StatusOr<MetaApplyResult> DecodeMetaApplyResult(std::string_view bytes) {
   if (!command_tag.ok()) return command_tag.status();
   if (*command_tag <
           static_cast<std::uint16_t>(MetaCommandTag::kRegisterNode) ||
-      *command_tag > static_cast<std::uint16_t>(MetaCommandTag::kAbortMove)) {
+      *command_tag >
+          static_cast<std::uint16_t>(MetaCommandTag::kSetSlotMapV2)) {
     return MetaFailStopError("unknown apply-result command tag");
   }
   auto detail = r.ReadString(kMaxMetaAuditDetailBytes);

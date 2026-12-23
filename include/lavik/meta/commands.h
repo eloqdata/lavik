@@ -201,9 +201,8 @@ enum class MetaAuditPolicy : std::uint8_t {
   kStrictExport = 2,
 };
 
-// The Raft command/WAL envelope uses the current unreleased v1 layout only.
-// Equal markers do not promise compatibility with earlier development WALs;
-// incompatible data directories must be recreated. Removed tags stay reserved.
+// The v1 WAL envelope is shared with v0.8.0. A change to committed apply
+// semantics needs a distinct tag even when the command body is unchanged.
 inline constexpr std::uint16_t kMetaCommandFormatVersion = 1;
 
 // Wire tag per command. Tags are append-only and never reused.
@@ -214,7 +213,7 @@ enum class MetaCommandTag : std::uint16_t {
   kCreateGroup = 4,
   kAssignNodeToGroup = 5,
   kRemoveNodeFromGroup = 6,
-  kSetSlotMap = 7,
+  kSetSlotMap = 7,  // v0.8.0 WAL replay only
   kBeginGroupTerm = 8,
   // 9 was GrantAuthority and remains reserved.
   kActivateAuthority = 10,
@@ -249,6 +248,7 @@ enum class MetaCommandTag : std::uint16_t {
   kStartCandidateRecovery = 38,
   kBeginMove = 39,
   kAbortMove = 40,
+  kSetSlotMapV2 = 41,
 };
 
 // ---------------------------------------------------------------------------
@@ -346,6 +346,9 @@ struct SetSlotMap {
   // only allows replay of the installed map at its current epoch.
   std::vector<MetaSlotAssignment> ranges_;
   std::uint64_t new_topology_epoch_ = 0;  // absolute
+  // Derived from tag 7 on decode only. Never encode a new proposal with the
+  // legacy fenced-replacement semantics.
+  bool legacy_replay_ = false;
   bool operator==(const SetSlotMap&) const = default;
 };
 
@@ -838,6 +841,9 @@ struct SubmitOperation {
   // All-zero means no replication-history binding. Population tasks use
   // this committed history to bind their target identity.
   MetaReplicationHistoryId replication_history_id_{};
+  // Old WALs could submit a generic operation under the now-reserved move
+  // name. Only the decoder admits those entries, always as generic records.
+  bool legacy_move_name_ = false;
   bool operator==(const SubmitOperation&) const = default;
 };
 
@@ -1056,14 +1062,12 @@ using MetaCommand = std::variant<
     DegradeControlledFailover, CommitControlledFailover,
     CommitUncontrolledFailover, StartCandidateRecovery, BeginMove, AbortMove>;
 
-// Returns the append-only wire tag for a command alternative. The variant is
-// kept in tag order, while removed tag values remain permanent holes; callers
-// must use this helper instead of deriving a tag directly from variant index.
+// Returns the wire tag, including the historical tag on replay. Removed
+// values remain permanent holes and a variant may have multiple wire tags.
 MetaCommandTag MetaCommandTagOf(const MetaCommand& command) noexcept;
 
-// Encode produces the full envelope. Fails (kDomainReject class) when a field
-// exceeds its cap or the total exceeds kMaxMetaCommandBytes; the encoding is
-// never silently truncated.
+// Encode produces a new proposal envelope. Replay-only commands, over-cap
+// fields and totals above kMaxMetaCommandBytes return kDomainReject.
 absl::StatusOr<std::string> EncodeMetaCommand(const MetaCommand& command);
 
 // Decode is strict: unknown version/tag, truncation, over-cap fields, and

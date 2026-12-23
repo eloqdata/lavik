@@ -420,6 +420,7 @@ absl::StatusOr<MetaAutomaticFailoverStateMachine::Input> BuildInput(
       .leader_authority_eligible_ = runtime.leader_authority_eligible_,
       .suspect_after_ms_ = automatic.suspect_after_ms_,
       .owner_serviceability_ = EvaluateOwnerServiceability(cut),
+      .slot_move_reserved_ = group.slot_move_reserved_,
   };
 }
 
@@ -600,6 +601,11 @@ absl::Status ValidateAutomaticProposal(
     return absl::FailedPreconditionError(
         "automatic failover Begin disagrees with detector admission");
   }
+  // A move may commit between the detector poll and proposal admission.
+  // It excludes a concurrent transition, including an uncertain Begin retry.
+  if (view.automatic_policies().slot_move_reserved_)
+    return absl::FailedPreconditionError(
+        "automatic failover blocked by a slot move");
   // Once an append outcome becomes uncertain, health or Policy changes must
   // not make a retry use a new identity or abandon reconciliation. Durable
   // Group/authority CAS still rejects an obsolete command at apply.
@@ -961,7 +967,11 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
     // new edge. A matching transition is definitive even when the proposal
     // reply was lost.
     for (auto it = core->pending_.begin(); it != core->pending_.end();) {
-      if (proposals.Contains(it->first)) {
+      const auto group = detection.FindGroup(it->first);
+      // The proposal window owns in-flight commands independently. A
+      // committed reservation revokes admission even before the reply.
+      if (proposals.Contains(it->first) &&
+          !(group && group->slot_move_reserved_)) {
         ++it;
         continue;
       }
@@ -977,8 +987,8 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
         it = core->pending_.erase(it);
         continue;
       }
-      const auto group = detection.FindGroup(it->first);
-      if (group != nullptr && group->transition_.has_value()) {
+      if (group != nullptr &&
+          (group->transition_.has_value() || group->slot_move_reserved_)) {
         spdlog::info(
             "automatic failover proposal superseded group={} transition={}",
             it->first, Hex(it->second.command_.transition_id_));
@@ -999,8 +1009,9 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
         runtime.leader_term_ != 0) {
       for (const MetaAutomaticGroupFacts& group : detection.groups_) {
         live_groups.insert(group.group_id_);
-        if (core->pending_.contains(group.group_id_) ||
-            proposals.Contains(group.group_id_))
+        if (!group.slot_move_reserved_ &&
+            (core->pending_.contains(group.group_id_) ||
+             proposals.Contains(group.group_id_)))
           continue;
         if (!automatic.has_value() || !lease.has_value()) {
           if (last_error !=

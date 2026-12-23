@@ -377,6 +377,8 @@ absl::Status CheckSlotRange(const MetaSlotAssignment& range) {
 }
 
 absl::Status WriteCommandBody(MetaWriter& w, const SetSlotMap& cmd) {
+  if (cmd.legacy_replay_)
+    return MetaDomainRejectError("legacy SetSlotMap is replay-only");
   if (auto st = CheckCap("ranges", cmd.ranges_.size(), kMaxMetaSlotRangeCount);
       !st.ok()) {
     return st;
@@ -389,7 +391,7 @@ absl::Status WriteCommandBody(MetaWriter& w, const SetSlotMap& cmd) {
       return st;
     }
   }
-  if (auto st = WriteCommandHeader(w, MetaCommandTag::kSetSlotMap,
+  if (auto st = WriteCommandHeader(w, MetaCommandTag::kSetSlotMapV2,
                                    cmd.request_id_, cmd.actor_);
       !st.ok()) {
     return st;
@@ -1839,6 +1841,8 @@ absl::StatusOr<PutPolicy> ReadPutPolicyBody(MetaReader& r) {
 // ---------------------------------------------------------------------------
 
 absl::Status WriteCommandBody(MetaWriter& w, const SubmitOperation& cmd) {
+  if (cmd.kind_ == kSlotMoveOperationKind || cmd.legacy_move_name_)
+    return MetaDomainRejectError("slot moves require BeginMove");
   if (auto st = CheckCap("kind", cmd.kind_.size(), kMaxMetaOperationKindBytes);
       !st.ok()) {
     return st;
@@ -1874,6 +1878,7 @@ absl::StatusOr<SubmitOperation> ReadSubmitOperationBody(MetaReader& r) {
   SubmitOperation cmd;
   cmd.operation_id_ = *operation_id;
   cmd.kind_ = std::move(*kind);
+  cmd.legacy_move_name_ = cmd.kind_ == kSlotMoveOperationKind;
   cmd.intent_ = std::move(*intent);
   cmd.intent_hash_ = *intent_hash;
   cmd.replication_history_id_ = *replication_history;
@@ -2404,6 +2409,9 @@ absl::StatusOr<std::string> EncodeMetaCommand(const MetaCommand& command) {
 
 MetaCommandTag MetaCommandTagOf(const MetaCommand& command) noexcept {
   static_assert(std::variant_size_v<MetaCommand> == 37);
+  if (const auto* map = std::get_if<SetSlotMap>(&command))
+    return map->legacy_replay_ ? MetaCommandTag::kSetSlotMap
+                               : MetaCommandTag::kSetSlotMapV2;
   const std::size_t index = command.index();
   if (index < 8) return static_cast<MetaCommandTag>(index + 1);
   if (index == 8) return MetaCommandTag::kActivateAuthority;
@@ -2437,7 +2445,12 @@ absl::StatusOr<MetaCommand> DecodeMetaCommand(std::string_view bytes) {
       return ReadCommand(r, ReadAssignNodeToGroupBody);
     case MetaCommandTag::kRemoveNodeFromGroup:
       return ReadCommand(r, ReadRemoveNodeFromGroupBody);
-    case MetaCommandTag::kSetSlotMap:
+    case MetaCommandTag::kSetSlotMap: {
+      auto command = ReadCommand(r, ReadSetSlotMapBody);
+      if (command.ok()) std::get<SetSlotMap>(*command).legacy_replay_ = true;
+      return command;
+    }
+    case MetaCommandTag::kSetSlotMapV2:
       return ReadCommand(r, ReadSetSlotMapBody);
     case MetaCommandTag::kBeginGroupTerm:
       return ReadCommand(r, ReadBeginGroupTermBody);

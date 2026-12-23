@@ -48,6 +48,7 @@
 #include "lavik/meta/proposal_executor.h"
 #include "lavik/meta/state_machine.h"
 #include "support/meta_raft.h"
+#include "support/meta_slot_move.h"
 #include "support/meta_stores.h"
 #include "support/test_data_path.h"
 
@@ -752,6 +753,112 @@ class MetaAutomaticFailoverReconcilerTimeoutTest
     coordinator_->BecomeLeader(server_->get_term());
   }
 };
+
+class SlotMoveAutomaticFailoverTest
+    : public MetaAutomaticFailoverReconcilerTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(SlotMoveAutomaticFailoverTest,
+       BlocksBothOwnersAndDiscardsPendingRetries) {
+  for (const auto& cmd : test::SlotMoveClusterCommands())
+    ASSERT_NO_FATAL_FAILURE(ProposeAccepted(cmd));
+  const auto request = test::SlotMoveExample();
+  auto plan = BuildMovePlan(machine_->CaptureSlotMoveView(request), request);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const BeginMove begin{{}, {}, {42}, plan->task_};
+  auto ids = std::make_shared<std::atomic<int>>(0);
+  // Inject an uncertain outcome for each Group before the reservation in
+  // one case. The other starts with no pending proposals at all.
+  auto timeouts = std::make_shared<std::atomic<int>>(0);
+  auto inject = std::make_shared<std::atomic<bool>>(GetParam());
+  coordinator_->AddValidateHook([timeouts, inject](const MetaCommand& cmd,
+                                                   const MetaProposalView&,
+                                                   const MetaObservationStore&,
+                                                   std::int64_t) {
+    if (inject->load() &&
+        std::holds_alternative<BeginUncontrolledFailover>(cmd)) {
+      ++*timeouts;
+      return absl::DeadlineExceededError("injected automatic Begin timeout");
+    }
+    return absl::OkStatus();
+  });
+  auto polls = std::make_shared<std::atomic<int>>(0);
+  InstallReconciler(
+      [ids] {
+        return Bytes<16>(static_cast<std::uint8_t>(0x70 + ids->fetch_add(1)));
+      },
+      /*grace_ms=*/0, /*observation_ttl_ms=*/1000,
+      [this, polls] {
+        const auto now = now_steady_ms_.load();
+        ++*polls;
+        return now;
+      });
+  StartEligibleTerm();
+  const auto both = [&](MetaAutomaticFailoverState state,
+                        MetaAutomaticFailoverBlocker blocker) {
+    const auto snapshot = diagnostics_->Snapshot();
+    return snapshot.evaluated_applied_index_ == machine_->last_commit_index() &&
+           snapshot.statuses_.size() == 2 &&
+           std::ranges::all_of(snapshot.statuses_, [&](const auto& status) {
+             return status.state_ == state && status.blocker_ == blocker &&
+                    status.accumulated_suspect_ms_ == 0;
+           });
+  };
+  const auto suspect = [&] {
+    return both(MetaAutomaticFailoverState::kSuspect,
+                MetaAutomaticFailoverBlocker::kNone);
+  };
+  ASSERT_TRUE(WaitUntil(suspect));
+  const int previous_ids = GetParam() ? 4 : 0;
+  if (GetParam()) {
+    now_steady_ms_ += 5000;
+    ASSERT_TRUE(WaitUntil([&] { return timeouts->load() == 2; }));
+  }
+  ASSERT_EQ(ids->load(), previous_ids);
+  ASSERT_NO_FATAL_FAILURE(ProposeAccepted(begin));
+  for (const auto& id : {"a", "b"}) {
+    BeginUncontrolledFailover automatic;
+    automatic.group_id_ = id;
+    automatic.trigger_reason_ = MetaAutomaticFailoverReason::kSessionMissing;
+    EXPECT_TRUE(machine_->CaptureProposal(automatic)
+                    .automatic_policies()
+                    .slot_move_reserved_);
+  }
+  const auto blocked = [&] {
+    return both(MetaAutomaticFailoverState::kBlocked,
+                MetaAutomaticFailoverBlocker::kSlotMoveReserved);
+  };
+  ASSERT_TRUE(WaitUntil(blocked));
+  const auto index = machine_->last_commit_index();
+  const auto audit = machine_->CaptureRecoveryStores().stores_.audit_.size();
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    now_steady_ms_ += 5000;
+    const auto observed = polls->load();
+    ASSERT_TRUE(WaitUntil([&] { return polls->load() >= observed + 2; }));
+    EXPECT_TRUE(blocked());
+    EXPECT_EQ(ids->load(), previous_ids);
+    EXPECT_EQ(machine_->last_commit_index(), index);
+  }
+  EXPECT_EQ(machine_->CaptureRecoveryStores().stores_.audit_.size(), audit);
+  EXPECT_EQ(timeouts->load(), GetParam() ? 2 : 0);
+  inject->store(false);
+  ASSERT_NO_FATAL_FAILURE(ProposeAccepted(
+      AbortMove{{}, {}, begin.operation_id_, begin.task_.resize_seq_, 1, 1}));
+  ASSERT_TRUE(WaitUntil(suspect));
+  EXPECT_EQ(ids->load(), previous_ids);
+  now_steady_ms_ += 5000;
+  ASSERT_TRUE(WaitUntil([&] {
+    const auto view = machine_->CaptureAutomaticDetectionView();
+    return view.groups_.size() == 2 &&
+           std::ranges::all_of(view.groups_, [](const auto& group) {
+             return group.transition_.has_value() && !group.slot_move_reserved_;
+           });
+  }));
+  EXPECT_EQ(ids->load(), previous_ids + 4);
+}
+
+INSTANTIATE_TEST_SUITE_P(Reservation, SlotMoveAutomaticFailoverTest,
+                         ::testing::Bool());
 
 TEST_F(MetaAutomaticFailoverReconcilerTest,
        IndependentGroupsFillBoundedProposalWindowBeforeEarlierAppendReturns) {

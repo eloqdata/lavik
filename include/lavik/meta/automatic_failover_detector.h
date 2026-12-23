@@ -59,9 +59,8 @@ enum class MetaAutomaticFailoverState : std::uint8_t {
   kTriggering = 5,
 };
 
-// Fixed detector diagnostics. The first four preserve explicit
-// Owner-Serviceability blockers; the final three classify Indeterminate input
-// without treating it as an exact failure.
+// Detector diagnostics distinguish serviceability evidence from a committed
+// slot reservation, which prevents a trigger regardless of Owner health.
 enum class MetaAutomaticFailoverBlocker : std::uint8_t {
   kNone = 0,
   kLeaderIneligible = 1,
@@ -71,6 +70,7 @@ enum class MetaAutomaticFailoverBlocker : std::uint8_t {
   kStaleOwnerAnchor = 5,
   kCausalLeasePending = 6,
   kIndeterminateEvidence = 7,
+  kSlotMoveReserved = 8,
 };
 
 struct MetaAutomaticFailoverStatus {
@@ -155,6 +155,7 @@ class MetaAutomaticFailoverStateMachine {
     bool leader_authority_eligible_ = false;
     std::uint64_t suspect_after_ms_ = 0;
     MetaOwnerServiceabilityDecision owner_serviceability_;
+    bool slot_move_reserved_ = false;
   };
 
   // Result of one Advance call. The edge is deliberately separate from the

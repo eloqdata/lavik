@@ -154,6 +154,9 @@ struct MetaOperationRecord {
   std::string terminal_result_;  // Completed: result; Aborted: reason
   bool data_loss_possible_ = false;
   ActorContext actor_;  // submitter, copied from the command
+  // Durable type discriminator in v2. Zero (including every v1 record)
+  // denotes an ordinary operation even if its user-supplied kind matches.
+  std::uint64_t resize_seq_ = 0;
   bool operator==(const MetaOperationRecord&) const = default;
 };
 
