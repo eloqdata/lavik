@@ -89,6 +89,13 @@ absl::StatusOr<control::BootstrapReply> QueryMode(
       return status;
   } else if (!hello.directory.empty() ||
              reply.disposition == control::BootstrapDisposition::kReady) {
+    // Cluster creation commits member identities one by one, so a member can
+    // answer while the directory lists only its peers. Learn nothing from that
+    // answer and ask again. A member that is not listed cannot decide anything.
+    if (reply.disposition == control::BootstrapDisposition::kRetry) {
+      return absl::UnavailableError(
+          "Meta member is not in the committed directory yet");
+    }
     return absl::PermissionDeniedError(
         "bootstrap Meta identity absent from committed directory");
   }
