@@ -90,6 +90,9 @@ a TLS connection is closed without plaintext output or handshake work. Pending
 TLS and replication handshakes consume slots because their eventual role is not
 known before protocol negotiation. Every session owns its slot through TLS
 setup and serving, so handshake failures and all disconnect paths release it.
+An admitted socket gets TCP keepalive with a first probe after 300 idle seconds
+and a close after three unanswered ones, so a client host that vanished cannot
+keep its slot.
 `CONFIG SET maxclients` changes admission immediately; lowering it below the
 active count leaves existing connections intact and rejects new ones until the
 count falls below the new limit. Lavik keeps 256 file descriptors outside the
