@@ -323,7 +323,10 @@ remain eligible for retry, with dial capacity reserved for them so blackholed
 addresses cannot occupy every slot while a responsive peer becomes leader.
 The directory is refreshed after each handshake. Only the selected transport
 may authenticate and install a session, after every losing dial has retired.
-Discovery state is discarded after an established session ends. Retries wait
+Discovery state is discarded after an established session ends. A peer that
+missed a protocol deadline goes behind the other members, even if it is the last
+known leader: the kernel of a frozen Meta process still accepts connections, so
+it would win the next race and cost a whole handshake deadline. Retries wait
 100 ms with bounded jitter from 80 to 120 ms; a just-tried peer is not eligible
 again for 120 ms. Failures do not accumulate backoff: control loss closes
 serving admission, so an available Meta leader must remain promptly discoverable.

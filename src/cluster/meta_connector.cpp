@@ -113,6 +113,17 @@ void MetaConnectSchedule::SessionEnded(
   candidates_[index].retry_at_ = retry_at;
 }
 
+void MetaConnectSchedule::PeerWentSilent(const MetaControlEndpoint& peer) {
+  ++next_attempt_;
+  for (Candidate& candidate : candidates_) {
+    // The same address can be listed as a seed and as a learned member.
+    if (candidate.endpoint_.host_ == peer.host_ &&
+        candidate.endpoint_.port_ == peer.port_) {
+      candidate.last_attempt_ = next_attempt_;
+    }
+  }
+}
+
 bycorf::Task<absl::StatusOr<std::unique_ptr<ConnectedMetaEndpoint>>>
 MetaConnectSchedule::Connect(bycorf::Worker& worker,
                              const std::atomic<bool>& stopping,
