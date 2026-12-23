@@ -59,6 +59,9 @@ replacements, and splits publish their neighbour links and retirement evidence
 with the root. The existing grouped transaction decision, undo, recovery winner
 selection, TTL, population-reset and garbage-collection rules apply to Streams.
 An append or delivery wakes blocked readers only after successful publication.
+A delete, an expiration or an overwrite with another type wakes every blocked
+`XREADGROUP` on the key, which then ends with `NOGROUP` or `WRONGTYPE`, as in
+Redis 7.2. A blocked `XREAD` keeps waiting for a new stream.
 
 ## Access and mutation
 
