@@ -2073,6 +2073,10 @@ endforeach()
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_ack_e2e.py
               $<TARGET_FILE:lavik>)
     set_tests_properties(lavik_native_ack_e2e PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    add_test(NAME lavik_native_transaction_cut_e2e
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_transaction_cut_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_native_transaction_cut_e2e PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     add_test(NAME lavik_data_file_lock_e2e
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data_file_lock_e2e.py
               $<TARGET_FILE:lavik>)

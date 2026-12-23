@@ -7995,8 +7995,7 @@ auto ReplicationManager::ReplicationGroup::CancelAndWaitForReplicaFlows(
           ++it;
           continue;
         }
-        arrival->status_ =
-            absl::CancelledError("replication session cancelled");
+        arrival->status_ = DroppedBeforeApply("replication session cancelled");
         arrivals.push_back(std::move(arrival));
         const auto discarded = it++;
         transactions.erase(discarded);
@@ -8362,6 +8361,7 @@ auto ReplicationManager::ReplicationGroup::ApplyReadyReplicaTransaction(
   // active_transaction_applies_. Transport cancellation discards only
   // incomplete arrivals; this task must publish its cursor into the frozen
   // frontier before the role transition can continue.
+  const bool apply_started = status.ok();
   LAVIK_FAULT_INJECT(if (status.ok()) status =
                          co_await MaybePauseBeforeReplicaTransactionApply(););
   if (status.ok()) status = co_await ApplyReplicatedCommand(command);
@@ -8372,6 +8372,12 @@ auto ReplicationManager::ReplicationGroup::ApplyReadyReplicaTransaction(
     // storage; a successful commit must still enter the frozen frontier.
     status = session->replay_->PublishAfterApply(
         owner, frontier_updates, std::move(arrival->canonical_records_));
+  }
+  if (apply_started && !status.ok()) {
+    // The flows of a closing session no longer read this result. Record the
+    // failure here, because the command may have committed a prefix that the
+    // cursors do not cover.
+    (void)co_await InvalidateReplicaContinuation(session);
   }
   arrival->status_ = std::move(status);
   auto& transactions = session->transaction_owners_[owner]->transactions_;
@@ -8419,7 +8425,7 @@ auto ReplicationManager::ReplicationGroup::RegisterReplicaTransactionOnOwner(
     -> absl::StatusOr<std::shared_ptr<ReplicaTransactionArrival>> {
   assert(owner == bycorf::ThisWorker().id_);
   if (session->cancelled()) {
-    return absl::CancelledError(
+    return DroppedBeforeApply(
         "replication session ended before transaction arrival");
   }
   auto& transactions = session->transaction_owners_[owner]->transactions_;
@@ -8527,7 +8533,7 @@ auto ReplicationManager::ReplicationGroup::ApplyReplicaControl(
   {
     std::lock_guard lock(session->control_mutex_);
     if (session->cancelled()) {
-      co_return absl::CancelledError(
+      co_return DroppedBeforeApply(
           "replication session ended before control barrier arrival");
     }
     auto [it, inserted] = session->controls_.try_emplace(barrier_id);
@@ -8719,7 +8725,8 @@ auto ReplicationManager::ReplicationGroup::StageReplicaOnlineCommands(
       }
     }
     if (!applied.ok()) {
-      (void)co_await InvalidateReplicaContinuation(session);
+      if (!WasDroppedBeforeApply(applied))
+        (void)co_await InvalidateReplicaContinuation(session);
       co_return applied;
     }
     if (!transaction && !control) {
@@ -8791,7 +8798,8 @@ auto ReplicationManager::ReplicationGroup::AckReplicaOnlineCommands(
         applied = co_await WaitForReplicaTransaction(pending.transaction_);
       }
       if (!applied.ok()) {
-        (void)co_await InvalidateReplicaContinuation(session);
+        if (!WasDroppedBeforeApply(applied))
+          (void)co_await InvalidateReplicaContinuation(session);
         co_return applied;
       }
 
@@ -10090,9 +10098,16 @@ auto ReplicationManager::ReplicationGroup::
   const auto parsed =
       std::from_chars(configured, configured + length, milliseconds);
   if (parsed.ec != std::errc{} || parsed.ptr != configured + length ||
-      milliseconds == 0 || milliseconds > 60000 ||
-      replication_transaction_apply_pause_used_.exchange(
+      milliseconds == 0 || milliseconds > 60000) {
+    co_return absl::OkStatus();
+  }
+  if (replication_transaction_apply_pause_used_.exchange(
           true, std::memory_order_acq_rel)) {
+    // A transaction behind the paused one can fail after its session closed.
+    if (std::getenv("LAVIK_REPLICATION_FAIL_TRANSACTION_AFTER_PAUSE") !=
+        nullptr) {
+      co_return absl::InternalError("injected transaction apply failure");
+    }
     co_return absl::OkStatus();
   }
   spdlog::info(
