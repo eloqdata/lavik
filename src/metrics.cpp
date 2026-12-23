@@ -1278,6 +1278,9 @@ bycorf::Task<absl::Status> RenderPrometheusMetrics(
       "# HELP lavik_storage_available_bytes Space available to foreground "
       "writes after preserving the defrag reserve.\n"
       "# TYPE lavik_storage_available_bytes gauge\n"
+      "# HELP lavik_storage_quarantined_blocks Free blocks that stay unused "
+      "until a restart because a read of them failed.\n"
+      "# TYPE lavik_storage_quarantined_blocks gauge\n"
       "# HELP lavik_filesystem_available_bytes Space available on the data "
       "file's filesystem.\n"
       "# TYPE lavik_filesystem_available_bytes gauge\n");
@@ -1506,7 +1509,9 @@ bycorf::Task<absl::Status> RenderPrometheusMetrics(
     AppendMetricText(&output, "lavik_storage_capacity_bytes{", labels, "} ",
                      device.capacity_bytes_, "\n",
                      "lavik_storage_available_bytes{", labels, "} ",
-                     device.available_bytes_, "\n");
+                     device.available_bytes_, "\n",
+                     "lavik_storage_quarantined_blocks{", labels, "} ",
+                     device.quarantined_blocks_, "\n");
     if (device.filesystem_available_bytes_.has_value()) {
       AppendMetricText(&output, "lavik_filesystem_available_bytes{", labels,
                        "} ", *device.filesystem_available_bytes_, "\n");

@@ -246,6 +246,7 @@ Task<StorageDiagnosticsSnapshot> StorageEngine::Impl::CollectDiagnostics(
 Task<StorageMetricsSnapshot> StorageEngine::Impl::CollectMetrics() const {
   struct AllocatorMetrics {
     std::uint64_t available_blocks_ = 0;
+    std::uint64_t quarantined_blocks_ = 0;
   };
 
   StorageMetricsSnapshot result;
@@ -266,6 +267,8 @@ Task<StorageMetricsSnapshot> StorageEngine::Impl::CollectMetrics() const {
           return AllocatorMetrics{
               .available_blocks_ = pristine + state.ready_blocks_.size() +
                                    state.cold_free_.size(),
+              .quarantined_blocks_ =
+                  state.quarantined_blocks_.load(std::memory_order_relaxed),
           };
         });
     const std::uint64_t reserve = DefragReserveForDevice(index);
@@ -278,6 +281,7 @@ Task<StorageMetricsSnapshot> StorageEngine::Impl::CollectMetrics() const {
         .device_id_ = device.id_,
         .capacity_bytes_ = device.data_block_count_ * kStorageBlockBytes,
         .available_bytes_ = foreground_blocks * kStorageBlockBytes,
+        .quarantined_blocks_ = allocator.quarantined_blocks_,
         .filesystem_available_bytes_ = std::nullopt,
     };
     if (!device.is_block_device_) {

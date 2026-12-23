@@ -1241,6 +1241,13 @@ cursor is derived from currently set bitmap bits, not a durable historical
 high-water mark; a retired tail can retain old records after restart. Unused
 ready-pool entries therefore have no recoverable header from an earlier life.
 
+A block with a failed device read is not placed in either free pool again while
+the process lives, because values written to it could be accepted and then be
+unreadable. The mark is runtime state: the allocation bit is clear, so recovery
+neither reads nor remembers the block. At most 1% of the blocks of a device, and
+at least one, are held back; beyond that, blocks are reused and the limit is
+logged.
+
 A destructive replica reset makes the prior records logically obsolete by
 epoch; it does not make their blocks immediately allocatable. Partial-attempt
 blocks and retired-but-unreclaimed blocks remain excluded from reported

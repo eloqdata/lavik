@@ -304,6 +304,8 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     allocator->owner_ = 0;
     // The bits are already clear, so retirement needs no metadata write.
     allocator->scan_bitmap_.resize(1);
+    allocator->read_failed_ = std::vector<std::atomic<bool>>(3);
+    allocator->next_pristine_ = 3;
     engine.device_allocators_.push_back(std::move(allocator));
     promotion_blocks_[1].Reset(0, 7);
     promotion_blocks_[1].allocated_ = true;
@@ -324,6 +326,27 @@ class TxCleanerPipelineTestPeer : public testing::Test {
 
   std::size_t ReclaimedBlocks() const {
     return storage_.impl_->device_allocators_[0]->cold_free_.size();
+  }
+
+  void NoteReadError(std::uint64_t block_id, const absl::Status& status) {
+    storage_.impl_->NoteReadError(block_id, status);
+  }
+
+  absl::Status ReturnBlock(std::uint64_t block_id) {
+    auto task = storage_.impl_->ReturnColdBlocks({block_id});
+    StartTask(task, 0);
+    if (!PumpUntil([&] { return task.done(); }))
+      return absl::DeadlineExceededError("block was not returned");
+    return std::move(task).TakeResult();
+  }
+
+  absl::Status RefillFreeBlocks() {
+    auto task = storage_.impl_->RefillReadyBlocksLocal(
+        0, *storage_.impl_->device_allocators_[0]);
+    StartTask(task, 0);
+    if (!PumpUntil([&] { return task.done(); }))
+      return absl::DeadlineExceededError("free blocks were not refilled");
+    return std::move(task).TakeResult();
   }
 
   bool AnotherRoundRequested() const {
@@ -1573,6 +1596,37 @@ TEST_F(TxCleanerPipelineTestPeer, FullDeviceStillRetiresPromotedBlocks) {
   // A round without any progress reports the reason.
   EXPECT_TRUE(absl::IsResourceExhausted(CleanerRound()));
   EXPECT_EQ(Store(0).tx_blocks_.size(), 1);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, BlockWithReadErrorIsNotReused) {
+  PreparePromotionWithSpaceForOne();
+  // These say nothing about the medium.
+  NoteReadError(1, absl::CancelledError("fixture"));
+  NoteReadError(1, absl::ResourceExhaustedError("fixture"));
+  NoteReadError(1, absl::InternalError("fixture"));
+  ASSERT_EQ(ReturnBlock(1), absl::OkStatus());
+  EXPECT_EQ(ReclaimedBlocks(), 1);
+  EXPECT_EQ(storage_.QuarantinedBlocks(), 0);
+
+  // An error that is reported when the block is already free still counts.
+  NoteReadError(1, absl::UnknownError("fixture read failure"));
+  ASSERT_EQ(RefillFreeBlocks(), absl::OkStatus());
+  EXPECT_EQ(ReclaimedBlocks(), 0);
+  EXPECT_EQ(storage_.QuarantinedBlocks(), 1);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, QuarantineIsBounded) {
+  PreparePromotionWithSpaceForOne();
+  NoteReadError(1, absl::UnknownError("fixture read failure"));
+  NoteReadError(2, absl::UnknownError("fixture read failure"));
+  ASSERT_EQ(ReturnBlock(1), absl::OkStatus());
+  EXPECT_EQ(ReclaimedBlocks(), 0);
+  EXPECT_EQ(storage_.QuarantinedBlocks(), 1);
+
+  // A device this small gives up one block, not all of them.
+  ASSERT_EQ(ReturnBlock(2), absl::OkStatus());
+  EXPECT_EQ(ReclaimedBlocks(), 1);
+  EXPECT_EQ(storage_.QuarantinedBlocks(), 1);
 }
 
 TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockWaitsForCooldown) {

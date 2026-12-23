@@ -5375,6 +5375,8 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
     info += "tx_commit_queue_high_watermark:" +
             std::to_string(tx_commit_batches.queue_high_watermark_) +
             "\r\n\r\n";
+    info += "storage_quarantined_blocks:" +
+            std::to_string(g_storage->QuarantinedBlocks()) + "\r\n";
     info += "storage_dirty_staging_bytes:" +
             std::to_string(durability.dirty_staging_bytes_) + "\r\n";
     const auto& flights = diagnostics.read_flights_;
