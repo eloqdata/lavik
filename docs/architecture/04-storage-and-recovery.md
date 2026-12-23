@@ -1466,6 +1466,14 @@ any outstanding destination durability obligations. Accounting or dependency
 progress permits another scan; rollback that restores earlier winners also
 invalidates remembered scans before those winners can be overlooked.
 
+A Tx block whose records cannot be read or decoded stays allocated together
+with the commit decisions it needs. The cleaner logs the failure, counts it,
+leaves that block alone for one cooldown, and goes on with the other blocks, so
+damage to one block does not refuse later grouped writes. The shutdown drain
+reads the block once more without waiting for the cooldown. If that fails too,
+no shutdown checkpoint is published, and the next start scans every allocated
+block and refuses to serve until the block is readable again.
+
 Each worker keeps one transaction append stream. The active append block does
 not count toward the reported sealed Tx-record backlog. That backlog describes
 cleanup work rather than a write-admission limit. A sealed block can return its

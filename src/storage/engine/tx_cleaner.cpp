@@ -269,6 +269,10 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
   (void)request;
   auto* worker = bycorf::ThisWorker().self_;
   constexpr std::uint64_t kRetryMs = 50;
+  // An unreadable block keeps its backlog for as long as it stays damaged, and
+  // so do the blocks that hold its commit decisions. Polling them at kRetryMs
+  // would cost CPU for no progress; newly sealed blocks can wait this long.
+  constexpr std::uint64_t kUnreadableRetryMs = 1000;
   std::uint64_t failure_delay_ms = kRetryMs;
   for (;;) {
     if (shutdown_flush_requested_.load(std::memory_order_acquire) ||
@@ -310,6 +314,10 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
         failure_delay_ms = std::min<std::uint64_t>(
             std::max(failure_delay_ms * 2, kRetryMs), cooldown);
       }
+      const std::uint64_t progress_delay_ms =
+          tx_cleaner_unreadable_.load(std::memory_order_acquire)
+              ? kUnreadableRetryMs
+              : kRetryMs;
       const auto wait_started = MonotonicMillis();
 #if LAVIK_FAULTS_ENABLED
       std::optional<std::uint64_t> observed_delay;
@@ -322,7 +330,9 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
             cooldown == 0 || !HasSealedTxBacklog())
           co_return status;
         const auto delay_ms =
-            status.ok() ? kRetryMs
+            status.ok() ? std::min<std::uint64_t>(
+                              progress_delay_ms,
+                              std::max<std::uint64_t>(cooldown, kRetryMs))
                         : std::min<std::uint64_t>(failure_delay_ms, cooldown);
 #if LAVIK_FAULTS_ENABLED
         if (observed_delay != delay_ms) {
@@ -481,6 +491,7 @@ Task<absl::Status> StorageEngine::Impl::MaybeRunTxCleaner(bool force) {
   } guard{this};
 
   tx_cleaner_dirty_.store(false, std::memory_order_release);
+  tx_cleaner_unreadable_.store(false, std::memory_order_release);
   tx_cleaner_next_run_ms_.store(now + static_cast<std::int64_t>(cooldown),
                                 std::memory_order_release);
   tx_cleaner_rounds_.fetch_add(1, std::memory_order_relaxed);
@@ -616,6 +627,17 @@ Task<absl::Status> StorageEngine::Impl::PromoteTxBlockLocal(
     co_return absl::FailedPreconditionError(
         "transaction block changed before promotion");
   }
+  // The shutdown drain ignores cooldowns: the block may be readable again, and
+  // without it there is no index checkpoint.
+  if (!shutdown_drain && tx_block->second.live_tagged_bytes_ != 0 &&
+      tx_block->second.scan_failed_ms_ != 0 &&
+      MonotonicMillis() - tx_block->second.scan_failed_ms_ <
+          tx_cleaner_cooldown_ms_.load(std::memory_order_acquire)) {
+    tx_cleaner_unreadable_.store(true, std::memory_order_release);
+    store.store_state_mutex_.Unlock(*store.worker_);
+    co_return absl::FailedPreconditionError(
+        "transaction block is waiting for another read attempt");
+  }
   source->CloseRemotePins();
   if (source->pin_count() != 0) {
     source->OpenRemotePins();
@@ -655,8 +677,22 @@ Task<absl::Status> StorageEngine::Impl::PromoteTxBlockLocal(
               MaintenanceReadKind::kTxCleaner),
           committed, !shutdown_drain);
   }
+  // Any other error comes from this block's own bytes or from a key they name.
+  // It says nothing about the other blocks or about new writes, so it must not
+  // end the round.
+  const bool scan_failed = !promoted.ok() && !absl::IsCancelled(promoted) &&
+                           !absl::IsFailedPrecondition(promoted) &&
+                           !absl::IsAborted(promoted) &&
+                           !absl::IsResourceExhausted(promoted) &&
+                           !store.write_failed_ && !RuntimeFailureLatched();
   std::vector<RelocationDurabilityFence> fences;
   co_await store.store_state_mutex_.Lock();
+  if (scan_needed) {
+    if (const auto current = store.tx_blocks_.find(block.block_id_);
+        current != store.tx_blocks_.end() &&
+        current->second.allocation_epoch_ == block.allocation_epoch_)
+      current->second.scan_failed_ms_ = scan_failed ? MonotonicMillis() : 0;
+  }
   if (const auto owed = store.pending_relocation_fences_.find(block.block_id_);
       owed != store.pending_relocation_fences_.end())
     fences = owed->second;
@@ -665,6 +701,19 @@ Task<absl::Status> StorageEngine::Impl::PromoteTxBlockLocal(
       current->allocation_epoch_ == block.allocation_epoch_)
     current->defragging_ = false;
   store.store_state_mutex_.Unlock(*store.worker_);
+  if (scan_failed) {
+    // The block keeps its live tagged bytes, so its allocation and every
+    // commit decision it depends on stay in place.
+    tx_cleaner_unreadable_.store(true, std::memory_order_release);
+    tx_cleaner_failures_.fetch_add(1, std::memory_order_relaxed);
+    spdlog::warn(
+        "worker[{}] transaction cleaner cannot process block {} (file {}, "
+        "offset {}), leaving it in place: {}",
+        store.worker_->id(), block.block_id_, file_id, offset,
+        promoted.message());
+    co_return absl::FailedPreconditionError(
+        "transaction block could not be read");
+  }
   if (!promoted.ok()) co_return promoted;
   for (const RelocationDurabilityFence& destination : fences) {
     const absl::Status durable = co_await AwaitRelocationDurable(destination);
@@ -930,10 +979,15 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCleanerForShutdown() {
   // of fixed-point passes, not their I/O duration: returning an error leaves
   // the durable transaction records intact for normal cold recovery.
   constexpr unsigned kMaxShutdownCleanerRounds = 8;
+  tx_cleaner_unreadable_.store(false, std::memory_order_release);
   for (unsigned round = 0; round < kMaxShutdownCleanerRounds; ++round) {
     tx_cleaner_dirty_.store(false, std::memory_order_release);
     tx_cleaner_rounds_.fetch_add(1, std::memory_order_relaxed);
     absl::Status status = co_await RunTxCleaner(true);
+    // One attempt for each block is enough: more rounds cannot help.
+    if (status.ok() && tx_cleaner_unreadable_.load(std::memory_order_acquire))
+      status = absl::FailedPreconditionError(
+          "a transaction block cannot be read at shutdown");
     if (!status.ok()) {
       tx_cleaner_failures_.fetch_add(1, std::memory_order_relaxed);
       tx_cleaner_dirty_.store(true, std::memory_order_release);
