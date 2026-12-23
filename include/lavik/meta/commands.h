@@ -249,6 +249,7 @@ enum class MetaCommandTag : std::uint16_t {
   kBeginMove = 39,
   kAbortMove = 40,
   kSetSlotMapV2 = 41,
+  kBeginUncontrolledFailoverV2 = 42,
 };
 
 // ---------------------------------------------------------------------------
@@ -673,6 +674,10 @@ struct BeginUncontrolledFailover {
   std::uint64_t expected_population_manifest_revision_ = 0;
   MetaHash256 expected_population_manifest_digest_{};
   std::uint64_t expected_partition_replication_epoch_ = 0;
+  // Automatic triggers must not revoke authority on evidence predating a
+  // completed reservation. Tag 31 implies zero, tag 42 carries a nonzero
+  // sequence. Manual recovery is independent of the detector clock.
+  std::uint64_t expected_last_released_move_seq_ = 0;
   bool operator==(const BeginUncontrolledFailover&) const = default;
 };
 

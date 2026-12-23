@@ -1002,6 +1002,9 @@ absl::Status ValidateCommand(const BeginUncontrolledFailover& command) {
   }
   const bool automatic =
       command.trigger_reason_ != MetaAutomaticFailoverReason::kManual;
+  if (!automatic && command.expected_last_released_move_seq_)
+    return MetaDomainRejectError(
+        "manual failover cannot carry a detector reservation sequence");
   if (command.candidate_action_.has_value()) {
     if (automatic) {
       return MetaDomainRejectError(
@@ -1301,12 +1304,17 @@ absl::StatusOr<BeginControlledFailover> ReadBeginControlledFailoverBody(
   return command;
 }
 
+MetaCommandTag UncontrolledBeginTag(const BeginUncontrolledFailover& command) {
+  return command.expected_last_released_move_seq_
+             ? MetaCommandTag::kBeginUncontrolledFailoverV2
+             : MetaCommandTag::kBeginUncontrolledFailover;
+}
+
 absl::Status WriteCommandBody(MetaWriter& writer,
                               const BeginUncontrolledFailover& command) {
   if (auto status = ValidateCommand(command); !status.ok()) return status;
-  if (auto status =
-          WriteCommandHeader(writer, MetaCommandTag::kBeginUncontrolledFailover,
-                             command.request_id_, command.actor_);
+  if (auto status = WriteCommandHeader(writer, UncontrolledBeginTag(command),
+                                       command.request_id_, command.actor_);
       !status.ok()) {
     return status;
   }
@@ -1327,9 +1335,12 @@ absl::Status WriteCommandBody(MetaWriter& writer,
         nested.WriteU64(*command.expected_preempted_operation_revision_);
       });
   WriteFailoverGroupAnchorsUnchecked(writer, command);
+  if (command.expected_last_released_move_seq_)
+    writer.WriteU64(command.expected_last_released_move_seq_);
   return absl::OkStatus();
 }
 
+template <bool WithReleaseSequence>
 absl::StatusOr<BeginUncontrolledFailover> ReadBeginUncontrolledFailoverBody(
     MetaReader& reader) {
   auto group_id = ReadGroupId(reader);
@@ -1370,6 +1381,12 @@ absl::StatusOr<BeginUncontrolledFailover> ReadBeginUncontrolledFailoverBody(
   }
   if (auto status = ReadFailoverGroupAnchors(reader, command); !status.ok()) {
     return status;
+  }
+  if constexpr (WithReleaseSequence) {
+    auto seq = reader.ReadU64();
+    if (!seq.ok()) return seq.status();
+    if (!*seq) return MetaFailStopError("zero slot release sequence");
+    command.expected_last_released_move_seq_ = *seq;
   }
   if (auto status = FailStopDecodedFailover(ValidateCommand(command));
       !status.ok()) {
@@ -2412,6 +2429,8 @@ MetaCommandTag MetaCommandTagOf(const MetaCommand& command) noexcept {
   if (const auto* map = std::get_if<SetSlotMap>(&command))
     return map->legacy_replay_ ? MetaCommandTag::kSetSlotMap
                                : MetaCommandTag::kSetSlotMapV2;
+  if (const auto* begin = std::get_if<BeginUncontrolledFailover>(&command))
+    return UncontrolledBeginTag(*begin);
   const std::size_t index = command.index();
   if (index < 8) return static_cast<MetaCommandTag>(index + 1);
   if (index == 8) return MetaCommandTag::kActivateAuthority;
@@ -2493,7 +2512,9 @@ absl::StatusOr<MetaCommand> DecodeMetaCommand(std::string_view bytes) {
     case MetaCommandTag::kBeginControlledFailover:
       return ReadCommand(r, ReadBeginControlledFailoverBody);
     case MetaCommandTag::kBeginUncontrolledFailover:
-      return ReadCommand(r, ReadBeginUncontrolledFailoverBody);
+      return ReadCommand(r, ReadBeginUncontrolledFailoverBody<false>);
+    case MetaCommandTag::kBeginUncontrolledFailoverV2:
+      return ReadCommand(r, ReadBeginUncontrolledFailoverBody<true>);
     case MetaCommandTag::kSetUncontrolledCandidate:
       return ReadCommand(r, ReadSetUncontrolledCandidateBody);
     case MetaCommandTag::kAuthorizeFailoverPrepare:

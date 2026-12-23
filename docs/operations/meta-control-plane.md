@@ -460,9 +460,11 @@ exists. `cluster-status` requires `--allow-plaintext-admin` for TCP without TLS.
 Each Group also reports `automatic_failover_state`, an exact current failure
 reason when present, elapsed debounce milliseconds, the effective threshold,
 and a blocker code when blocked. The `triggering` state records that a Begin is
-being submitted. These fields are leader-local diagnostics: they contain no
-Policy document, identity, or version and do not independently make the
-cluster unready.
+being submitted. A `slot_move_reserved` blocker clears accumulated suspicion
+for the participating Groups. Once released, each Group needs a full new
+suspicion interval before automatic failover can trigger. These leader-local
+diagnostics contain no Policy document, identity, or version and do not
+independently make the cluster unready.
 Supplying `--tls-ca`, `--tls-cert`, and `--tls-key` together enables mTLS for
 every TCP connection, with the address verified against the server
 certificate's IP SAN. These credentials can accompany a Unix seed and secure
@@ -1414,7 +1416,8 @@ upgrade, stop Meta, replace all Meta binaries together and restart with the
 existing directories. Keep the cluster on a compatible reader thereafter.
 Even a rejected `setslotmap` can write a new Raft command tag before the
 first slot reservation. The first reservation also upgrades the operation
-snapshot to v2. Cancelling the reservation retains the resize history.
+snapshot to v2. Cancellation retains the resize history and records the
+release sequence for both Groups.
 Do not run v0.8.0 against directories written by the new version.
 
 Meta has no mixed-format window or in-band switch. Only for binary changes

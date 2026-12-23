@@ -857,6 +857,94 @@ TEST_P(SlotMoveAutomaticFailoverTest,
   EXPECT_EQ(ids->load(), previous_ids + 4);
 }
 
+TEST_P(SlotMoveAutomaticFailoverTest,
+       ReservationBetweenPollsInvalidatesOnlyParticipatingGroups) {
+  for (const auto& cmd : test::SlotMoveClusterCommands())
+    ASSERT_NO_FATAL_FAILURE(ProposeAccepted(cmd));
+  // In the timer case a third, uninvolved Group must still hit the original
+  // deadline. In the retry case both participating Groups have timed out.
+  const bool pending = GetParam();
+  if (!pending) ASSERT_NO_FATAL_FAILURE(AddOwnerGroup(3));
+  const auto request = test::SlotMoveExample();
+  const auto plan =
+      BuildMovePlan(machine_->CaptureSlotMoveView(request), request);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const BeginMove begin{{}, {}, {42}, plan->task_};
+  const AbortMove abort{{}, {}, {42}, plan->task_.resize_seq_, 1, 1};
+  auto ids = std::make_shared<std::atomic<int>>(0);
+  auto attempts = std::make_shared<std::atomic<int>>(0);
+  coordinator_->AddValidateHook(
+      [attempts, pending](const MetaCommand& cmd, const MetaProposalView&,
+                          const MetaObservationStore&, std::int64_t) {
+        if (std::holds_alternative<BeginUncontrolledFailover>(cmd) &&
+            ++*attempts <= 2 && pending)
+          return absl::DeadlineExceededError("injected uncertain Begin");
+        return absl::OkStatus();
+      });
+  InstallReconciler(
+      [ids] {
+        return Bytes<16>(static_cast<std::uint8_t>(0x70 + ids->fetch_add(1)));
+      },
+      /*grace_ms=*/0);
+  StartEligibleTerm();
+  const auto suspect = [&](std::uint64_t elapsed) {
+    const auto cut = diagnostics_->Snapshot();
+    if (cut.evaluated_applied_index_ != machine_->last_commit_index() ||
+        cut.statuses_.size() != (pending ? 2u : 3u))
+      return false;
+    return std::ranges::all_of(cut.statuses_, [&](const auto& status) {
+      if (status.anchor_.group_id_ == "g3" && status.anchor_.group_term_ == 2)
+        return true;
+      return status.state_ == MetaAutomaticFailoverState::kSuspect &&
+             status.accumulated_suspect_ms_ == elapsed;
+    });
+  };
+  ASSERT_TRUE(WaitUntil([&] { return suspect(0); }));
+  now_steady_ms_ += 4999;
+  ASSERT_TRUE(WaitUntil([&] { return suspect(4999); }));
+  if (pending) {
+    ++now_steady_ms_;
+    ASSERT_TRUE(WaitUntil([&] { return attempts->load() == 2; }));
+  }
+  // The coordinator resumes its caller on the paused worker. Append directly
+  // to the real Raft server so both commits complete without a detector poll.
+  ASSERT_NO_FATAL_FAILURE(BlockReconcilerExecutor());
+  for (const MetaCommand& command : {MetaCommand{begin}, MetaCommand{abort}}) {
+    const auto bytes = MetaStateMachine::EncodeCommand(command);
+    ASSERT_TRUE(bytes.ok()) << bytes.status();
+    auto result = server_->append_entries({*bytes}, CurrentTerm());
+    ASSERT_TRUE(result && WaitUntil([&] { return result->has_result(); }));
+    ASSERT_TRUE(result->get_accepted());
+    auto audit = machine_->CaptureAuditExport().Find(result->index());
+    ASSERT_TRUE(audit.has_value());
+    ASSERT_EQ(audit->verdict_, MetaAuditVerdict::kAccepted)
+        << audit->verdict_detail_;
+  }
+  now_steady_ms_ += pending ? 1000 : 1;
+  ReleaseReconcilerExecutor();
+  ASSERT_TRUE(WaitUntil([&] { return suspect(0); }));
+  const int earlier_attempts = pending ? 2 : 1;
+  EXPECT_EQ(attempts->load(), earlier_attempts);
+  EXPECT_EQ(ids->load(), 2 * earlier_attempts);
+  const auto released = machine_->CaptureAutomaticDetectionView();
+  for (const auto& group : released.groups_) {
+    EXPECT_EQ(group.record_.group_term_, group.group_id_ == "g3" ? 2 : 1);
+    EXPECT_EQ(group.last_released_move_seq_, group.group_id_ == "g3" ? 0 : 1);
+  }
+  now_steady_ms_ += 4999;
+  ASSERT_TRUE(WaitUntil([&] { return suspect(4999); }));
+  EXPECT_EQ(attempts->load(), earlier_attempts);
+  ++now_steady_ms_;
+  ASSERT_TRUE(WaitUntil([&] {
+    const auto cut = machine_->CaptureAutomaticDetectionView();
+    return std::ranges::all_of(cut.groups_, [](const auto& group) {
+      return group.record_.group_term_ == 2 && group.transition_.has_value();
+    });
+  }));
+  EXPECT_EQ(attempts->load(), earlier_attempts + 2);
+  EXPECT_EQ(ids->load(), 2 * (earlier_attempts + 2));
+}
+
 INSTANTIATE_TEST_SUITE_P(Reservation, SlotMoveAutomaticFailoverTest,
                          ::testing::Bool());
 

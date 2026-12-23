@@ -38,6 +38,11 @@ namespace {
 // tombstone is pruned. Both v2 envelopes include resize_seq on summaries.
 constexpr std::uint16_t kResizeFormatVersion = 2;
 constexpr std::string_view kAbortPrefix = "slot-move-aborted@";
+// BeginMove reserves this budget for cancellation. The result adds at most
+// 20 decimal digits after the prefix. Release can insert two length-prefixed
+// Group ids and their sequences, while the phase string shrinks.
+static_assert(kAbortPrefix.size() + 20 + 2 * (4 + kMaxMetaGroupIdBytes + 8) <=
+              kMaxMetaAbortReasonBytes);
 
 bool ValidMoveAbort(std::string_view result, std::uint64_t operation_seq) {
   if (!result.starts_with(kAbortPrefix)) return false;
@@ -345,6 +350,12 @@ absl::Status MetaOperationStore::CancelMove(const AbortMove& cmd,
   op.terminal_result_ = absl::StrCat(kAbortPrefix, log_index);
   ++op.revision_;
   --active_count_;
+  // The resize sequence is monotonic across pruning. Only the first
+  // committed release reaches this point, so retries cannot restart an
+  // unrelated or later suspicion interval.
+  const auto& task = active_move_->task_;
+  released_moves_[task.source_.group_id_] = task.resize_seq_;
+  released_moves_[task.target_.group_id_] = task.resize_seq_;
   active_move_.reset();
   return absl::OkStatus();
 }
@@ -1112,6 +1123,11 @@ void MetaOperationStore::WriteSnapshot(MetaWriter& w) const {
                     [](MetaWriter& out, const SlotMoveReservation& move) {
                       WriteFixedArray(out, move.operation_id_);
                     });
+    w.WriteCount(static_cast<std::uint32_t>(released_moves_.size()));
+    for (const auto& [group, seq] : released_moves_) {
+      w.WriteString(group);
+      w.WriteU64(seq);
+    }
   }
   w.WriteCount(static_cast<std::uint32_t>(live_.size()));
   for (const auto& [id, record] : live_) {
@@ -1154,6 +1170,24 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
         [](MetaReader& reader) { return ReadFixedArray<16>(reader); });
     if (!id.ok()) return id.status();
     reserved_id = *id;
+    const auto last_release = *high_water - reserved_id.has_value();
+    auto count = r.ReadCount(kMaxMetaGroups);
+    if (!count.ok()) return count.status();
+    // Only the latest released pair must still be present together. Later
+    // moves can supersede either participant of an older pair independently.
+    std::map<std::uint64_t, unsigned> participants;
+    for (std::uint32_t i = 0; i < *count; ++i) {
+      auto group = r.ReadString(kMaxMetaGroupIdBytes);
+      if (!group.ok()) return group.status();
+      auto seq = r.ReadU64();
+      if (!seq.ok()) return seq.status();
+      if (group->empty() || !*seq || *seq > last_release ||
+          ++participants[*seq] > 2 ||
+          !store.released_moves_.emplace(*group, *seq).second)
+        return MetaFailStopError("invalid Group slot release sequence");
+    }
+    if (last_release && participants[last_release] != 2)
+      return MetaFailStopError("missing latest slot release pair");
   }
   // The live set (terminal records included) never exceeds the joint bound
   // enforced at submit; the decode cap doubles as the allocation guard.
@@ -1238,6 +1272,10 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
         store.active_move_ =
             SlotMoveReservation{record.operation_id_, std::move(*task)};
       } else if (record.lifecycle_ != MetaOperationLifecycle::kAborted ||
+                 store.LastReleasedMoveSeq(task->source_.group_id_) <
+                     task->resize_seq_ ||
+                 store.LastReleasedMoveSeq(task->target_.group_id_) <
+                     task->resize_seq_ ||
                  record.revision_ != 2 ||
                  record.kind_phase_blob_ != "Aborted" ||
                  !ValidMoveAbort(record.terminal_result_,

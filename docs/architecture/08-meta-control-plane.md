@@ -339,8 +339,10 @@ A capacity rejection is stable at its committed index even if appending its
 audit record rotates out a larger record. A new index reevaluates capacity.
 
 `AbortMove` checks the UUID, resize sequence, attempt and Reserved revision,
-records the decision index and releases both Groups together. Generic journal
-commands cannot create or advance these operations. Neither command issues
+records the decision index and releases both Groups together. That decision
+sets each participant's last released resize sequence exactly once. The
+sequence survives archival and pruning. Generic journal commands cannot
+create or advance these operations. Neither command issues
 Data work, publishes candidate manifests, changes slot ownership or restores
 a revoked grant. There is no Admin entry for executing a slot move.
 Exact retries resolve from the retained operation or summary. Pruning leaves
@@ -573,8 +575,9 @@ operation and complete observation-facts domain from one state-change cut.
 Uncontrolled recovery also retains the current CandidateRecovery Policy.
 Automatic detection retains lifecycle, compact facts for all Groups including
 their slot reservations, and the current automatic and lease Policies. The
-reservation flags come from the journal at the same committed index. Only a
-trigger captures submitted failover operations for pristine-request selection.
+reservation flags and last released resize sequences come from the journal
+at the same committed index. Only a trigger captures submitted failover
+operations for pristine-request selection.
 That capture must match the detection state-change cut before the detector
 latches the trigger or allocates command identities; a mismatch preserves the
 previous debounce state and causes a fresh read. Pending outcomes use transition
@@ -754,8 +757,13 @@ never changes readiness or serving authority by itself.
 A committed slot reservation puts both Groups in `BLOCKED` with reason
 `slot_move_reserved`. It clears suspicion and supersedes pending triggers.
 The detector allocates no new proposal identities for either Group while
-reserved. Release starts a fresh observation interval. Proposal admission
-and apply both check the reservation to cover concurrent commits.
+reserved. Each Group's detector clock is bound to its last released resize
+sequence. Even if an entire reservation falls between polls, a changed
+sequence discards elapsed suspicion and pending retries, including uncertain
+attempts. The first fresh failure observation starts a full interval. Other
+Groups keep their clocks. Proposal admission and Raft apply both check the
+reservation flag and sequence so a queued automatic Begin cannot fence an
+Owner using evidence from before a release.
 
 At the threshold, only while the current classification is exact
 Unserviceable, the detector enters `TRIGGERING`, creates stable request and
@@ -1175,16 +1183,21 @@ The Meta/Data control wire, Raft command envelope, operation intents, Admin
 binary payloads and cluster-status JSON schema use v1. Meta restores v0.8.0
 snapshots and WAL. Historical `SetSlotMap` tag 7 retains its fenced replacement
 semantics on replay so the snapshot cut cannot change the resulting topology.
-New proposals use tag 41. New tags and snapshot formats require compatible
-readers across all Meta members, including during recovery.
+New map proposals use tag 41. A `BeginUncontrolledFailover` with tag 31
+implies release sequence zero. After a Group's first slot release, automatic
+proposals for that Group use tag 42 and carry the nonzero sequence. Manual
+recovery remains independent of the detector clock. New tags and snapshot
+formats require compatible readers across all Meta members, including during
+recovery.
 
 The operation store writes v1 until the first slot reservation. Its v2
 snapshot persists the resize high-water mark, an optional active UUID checked
-against the reconstructed reservation, and a resize sequence on each live
-record and archive summary. A nonzero sequence identifies a typed move and
-must match the retained task when present. Legacy generic operations keep
-sequence zero even when their kind is `slot-move-v1`. New generic submissions
-cannot use that name. Archive exports use v2 when they contain a move summary.
+against the reconstructed reservation, the latest released resize sequence
+for each participating Group and a resize sequence on each live record and
+archive summary. A nonzero record sequence identifies a typed move and must
+match the retained task when present. Legacy generic operations keep sequence
+zero even when their kind is `slot-move-v1`. New generic submissions cannot
+use that name. Archive exports use v2 when they contain a move summary.
 Both readers accept v1 and reject unknown versions.
 
 The aggregate snapshot contains six stores. Each Topology Group stores its

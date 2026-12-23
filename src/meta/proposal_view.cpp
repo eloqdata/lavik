@@ -71,6 +71,8 @@ MetaProposalView::CaptureData MetaProposalView::Extract(
               data.automatic_.emplace();
               data.automatic_->slot_move_reserved_ =
                   stores.operation_.GroupReserved(cmd.group_id_);
+              data.automatic_->last_released_move_seq_ =
+                  stores.operation_.LastReleasedMoveSeq(cmd.group_id_);
               data.automatic_->topology_epoch_ =
                   stores.topology_.TopologyEpoch();
               // Typed getters parse JSON. Extract raw current documents so

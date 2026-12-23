@@ -1828,6 +1828,14 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
           : std::string("none"));
   if (stores.operation_.GroupReserved(cmd.group_id_))
     return Rejected("failover conflicts with a slot move", std::move(summary));
+  // A queued automatic Begin can reach the log after both reservation and
+  // release. Neither changes the term or membership CAS, so check this
+  // Group's release sequence before any authority or preemption effect.
+  if (cmd.trigger_reason_ != MetaAutomaticFailoverReason::kManual &&
+      cmd.expected_last_released_move_seq_ !=
+          stores.operation_.LastReleasedMoveSeq(cmd.group_id_))
+    return Rejected("automatic failover predates a slot move release",
+                    std::move(summary));
   // Typed failover commands are meaningful only after Genesis has reached
   // Created. This is a deterministic apply gate, not merely a proposer-side
   // convenience, so a new Meta leader cannot resume work in another cluster
@@ -3116,8 +3124,8 @@ absl::StatusOr<MetaApplyResult> DecodeMetaApplyResult(std::string_view bytes) {
   if (!command_tag.ok()) return command_tag.status();
   if (*command_tag <
           static_cast<std::uint16_t>(MetaCommandTag::kRegisterNode) ||
-      *command_tag >
-          static_cast<std::uint16_t>(MetaCommandTag::kSetSlotMapV2)) {
+      *command_tag > static_cast<std::uint16_t>(
+                         MetaCommandTag::kBeginUncontrolledFailoverV2)) {
     return MetaFailStopError("unknown apply-result command tag");
   }
   auto detail = r.ReadString(kMaxMetaAuditDetailBytes);

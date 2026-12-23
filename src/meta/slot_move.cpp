@@ -371,6 +371,10 @@ absl::Status ValidateRestoredMove(const MetaStores& stores) {
        stores.topology_.ClusterLifecycle().client_mode_ !=
            ClientMode::kCluster))
     return MetaFailStopError("resize history outside a Created Cluster");
+  for (const auto& [id, seq] : stores.operation_.ReleasedMoves()) {
+    if (!stores.topology_.GroupExists(id))
+      return MetaFailStopError("slot release references a missing Group");
+  }
   const auto& active = stores.operation_.ActiveMove();
   if (!active) return absl::OkStatus();
   const auto& task = active->task_;

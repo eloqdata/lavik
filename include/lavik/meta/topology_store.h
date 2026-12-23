@@ -207,6 +207,7 @@ struct MetaAutomaticGroupFacts {
   std::optional<MetaFailoverTransitionRef> transition_;
   // Joined from the operation journal at the same committed index.
   bool slot_move_reserved_ = false;
+  std::uint64_t last_released_move_seq_ = 0;
 };
 
 class MetaTopologyStore {

@@ -601,6 +601,85 @@ TEST_F(SlotMoveTest, ArchivedRetriesAndPruningNeverReopenAnOldSequence) {
   Accept(Abort());
 }
 
+TEST_F(SlotMoveTest, SnapshotRejectsInvalidGroupReleaseSequences) {
+  Accept(Begin());
+  Accept(Abort());
+  const auto image = stores_.operation_.Serialize().value();
+  MetaReader reader(image);
+  ASSERT_EQ(reader.ReadU16().value(), 2);
+  ASSERT_EQ(reader.ReadU64().value(), 1);
+  ASSERT_FALSE(reader.ReadBool("active move").value());
+  ASSERT_EQ(reader.ReadCount(kMaxMetaGroups).value(), 2);
+  ASSERT_EQ(reader.ReadString(kMaxMetaGroupIdBytes).value(), "a");
+  const auto seq_offset = image.size() - reader.remaining();
+  for (const auto seq : {0, 2}) {
+    auto damaged = image;
+    damaged[seq_offset] = static_cast<char>(seq);
+    EXPECT_FALSE(MetaOperationStore::Deserialize(damaged).ok());
+  }
+}
+
+TEST_F(SlotMoveTest, QueuedAutomaticBeginCannotCrossAReleaseEvenAfterPruning) {
+  const auto first = Begin();
+  const auto& group = first.task_.source_;
+  BeginUncontrolledFailover automatic;
+  automatic.group_id_ = group.group_id_;
+  automatic.transition_id_ = {70};
+  automatic.trigger_reason_ = MetaAutomaticFailoverReason::kSessionMissing;
+  automatic.suspect_duration_ms_ = 5000;
+  automatic.expected_owner_node_id_ = group.before_.owner_;
+  automatic.expected_owner_assignment_id_ = group.owner_assignment_;
+  automatic.expected_membership_revision_ = group.membership_revision_;
+  automatic.expected_group_term_ = group.before_.group_term_;
+  automatic.target_term_ = group.before_.group_term_ + 1;
+  automatic.expected_population_manifest_revision_ =
+      group.before_.population_manifest_revision_;
+  automatic.expected_population_manifest_digest_ =
+      group.before_.population_manifest_digest_;
+  automatic.expected_partition_replication_epoch_ =
+      group.before_.partition_replication_epoch_;
+
+  // Admit an automatic Begin before a move but delay its Raft append.
+  // The first iteration carries tag 31, subsequent evidence uses tag 42.
+  auto begin = first;
+  for (std::uint64_t seq : {1u, 2u}) {
+    const auto queued = EncodeMetaCommand(automatic);
+    ASSERT_TRUE(queued.ok()) << queued.status();
+    const auto old = DecodeMetaCommand(*queued);
+    ASSERT_TRUE(old.ok()) << old.status();
+    EXPECT_EQ(MetaCommandTagOf(*old),
+              seq == 1 ? MetaCommandTag::kBeginUncontrolledFailover
+                       : MetaCommandTag::kBeginUncontrolledFailoverV2);
+    Accept(begin);
+    const auto submit_index = index_;
+    const auto abort = AbortMove{{}, {}, begin.operation_id_, seq, 1, 1};
+    Accept(abort);
+    Accept(abort);
+    Accept(ArchiveOperations{{}, {}, {submit_index}});
+    Accept(PruneOperationArchive{{}, {}, {submit_index}});
+    Restore();
+    EXPECT_EQ(stores_.operation_.LastReleasedMoveSeq("a"), seq);
+    EXPECT_EQ(stores_.operation_.LastReleasedMoveSeq("b"), seq);
+    Reject(*old, "predates a slot move release");
+    EXPECT_TRUE(stores_.topology_.AuthorityFor("a")->grant_.has_value());
+    EXPECT_EQ(stores_.topology_.AuthorityFor("a")->group_term_, 1);
+    automatic.expected_last_released_move_seq_ = seq;
+    if (seq == 1) {
+      begin = Begin();
+      begin.operation_id_ = {43};
+    }
+  }
+  const auto current =
+      DecodeMetaCommand(EncodeMetaCommand(automatic).value()).value();
+  const auto applied = Apply(current);
+  ASSERT_EQ(applied.verdict_, MetaAuditVerdict::kAccepted) << applied.detail_;
+  EXPECT_EQ(DecodeMetaApplyResult(EncodeMetaApplyResult(applied)).value(),
+            applied);
+  EXPECT_EQ(ApplyCommitted(stores_, index_, current, "operator", "now"),
+            applied);
+  EXPECT_EQ(stores_.topology_.AuthorityFor("a")->group_term_, 2);
+}
+
 TEST_F(SlotMoveTest, SnapshotRejectsBrokenReservationAndMissingOldManifest) {
   auto begin = Begin();
   Accept(begin);

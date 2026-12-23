@@ -48,6 +48,8 @@ struct MetaAutomaticFailoverAnchor {
   std::uint64_t group_term_ = 0;
   std::uint64_t automatic_failover_policy_version_ = 0;
   std::uint64_t authority_lease_policy_version_ = 0;
+  // A complete reserve/release interval may fall between two leader polls.
+  std::uint64_t last_released_move_seq_ = 0;
 
   bool operator==(const MetaAutomaticFailoverAnchor&) const = default;
 };

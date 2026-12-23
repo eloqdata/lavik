@@ -236,6 +236,15 @@ class MetaOperationStore {
     return active_move_ && (active_move_->task_.source_.group_id_ == group_id ||
                             active_move_->task_.target_.group_id_ == group_id);
   }
+  // The last reservation released by this Group, or zero before its first
+  // release. Together with GroupReserved this distinguishes a full move
+  // between polls, even after the operation has been archived and pruned.
+  std::uint64_t LastReleasedMoveSeq(std::string_view group_id) const {
+    const auto it = released_moves_.find(group_id);
+    return it == released_moves_.end() ? 0 : it->second;
+  }
+  // Aggregate restore checks this bounded index against permanent Group ids.
+  const auto& ReleasedMoves() const { return released_moves_; }
   // committed_index becomes each newly installed directive's
   // directive_revision; exact phase-transition replay preserves it.
   absl::Status TransitionOperationPhase(const TransitionOperationPhase& command,
@@ -339,6 +348,7 @@ class MetaOperationStore {
   std::uint32_t active_count_ = 0;  // live_ entries in Submitted/Running
   std::uint64_t resize_high_water_ = 0;
   std::optional<SlotMoveReservation> active_move_;
+  std::map<std::string, std::uint64_t, std::less<>> released_moves_;
 };
 
 // Decoded archive export blob (see MetaOperationStore::ExportArchive).

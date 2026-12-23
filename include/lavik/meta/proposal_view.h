@@ -25,6 +25,7 @@ struct MetaProposalAutomaticPolicies {
   std::optional<MetaAutomaticUncontrolledFailoverPolicy> automatic_;
   std::optional<MetaAuthorityLeasePolicy> lease_;
   bool slot_move_reserved_ = false;
+  std::uint64_t last_released_move_seq_ = 0;
 };
 
 // Owned admission state from one committed cut. Retaining this view never
