@@ -483,6 +483,7 @@ A kill connection accepted by that same worker cannot be read until the
 invocation yields; callers must retry through another connection while this
 worker-affinity limitation remains. An invocation that has written or came
 from replication cannot be killed in a way that would expose partial effects.
+Process shutdown follows the same rule and waits for such an invocation.
 
 ## Pub/Sub mode
 
@@ -609,7 +610,11 @@ Replication publisher admission occurs before database gates and key locks so
 a slow replica cannot suspend a write while holding state required by
 `FLUSHDB` or a full-sync cut. Memory-growing commands use the sampled memory
 guard before execution. Graceful shutdown closes admission, drains active
-requests, and only then asks storage for its final durable flush. After Bycorf
+requests, and only then asks storage for its final durable flush. A client that
+does not read its reply or waits in a blocking command, or a script that only
+reads, cannot hold it back: after 5 seconds the client sockets are shut down and
+such scripts end with the `SCRIPT KILL` error. A script that has written still delays shutdown until it
+ends. After Bycorf
 has torn down a worker's I/O and coroutine frames, its native-thread service
 finalizer releases that worker's remaining `StorageEngine` state; worker-owned
 indexes are never destroyed from the shutdown thread.

@@ -9102,8 +9102,8 @@ Task<CommandReply> ExecuteScript(const CommandRequest& request,
         co_return BuiltReply(reply_builder.AppendError(
             "UNKILLABLE Sorry the script already executed write commands "
             "against the dataset. You can either wait the script termination "
-            "or kill the server in a hard way using the SHUTDOWN NOSAVE "
-            "command."));
+            "or kill the server process with SIGKILL, which also loses "
+            "other writes that are not on disk yet."));
       case LuaScriptKillResult::kUnkillableReplication:
         co_return BuiltReply(reply_builder.AppendError(
             "UNKILLABLE The busy script was sent by a master instance in the "
@@ -9112,7 +9112,7 @@ Task<CommandReply> ExecuteScript(const CommandRequest& request,
         co_return BuiltReply(reply_builder.AppendError(
             CommandErrorReason::kBusy,
             "BUSY Redis is busy running a script. You can only call FUNCTION "
-            "KILL or SHUTDOWN NOSAVE."));
+            "KILL."));
     }
   }
   if (CmpCaseInsensitive(subcommand, "load")) {
@@ -9561,8 +9561,8 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
     if (running.has_value() && !running->is_function_) {
       co_return BuiltReply(reply_builder.AppendError(
           CommandErrorReason::kBusy,
-          "BUSY Redis is busy running a script. You can only call SCRIPT KILL "
-          "or SHUTDOWN NOSAVE."));
+          "BUSY Redis is busy running a script. You can only call SCRIPT "
+          "KILL."));
     }
     const std::vector<LuaFunctionLibrary> libraries =
         SnapshotLuaFunctionLibraries();
@@ -9609,8 +9609,8 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
         co_return BuiltReply(reply_builder.AppendError(
             "UNKILLABLE Sorry the script already executed write commands "
             "against the dataset. You can either wait the script termination "
-            "or kill the server in a hard way using the SHUTDOWN NOSAVE "
-            "command."));
+            "or kill the server process with SIGKILL, which also loses "
+            "other writes that are not on disk yet."));
       case LuaScriptKillResult::kUnkillableReplication:
         co_return BuiltReply(reply_builder.AppendError(
             "UNKILLABLE The busy script was sent by a master instance in the "
@@ -9619,8 +9619,7 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
         co_return BuiltReply(
             reply_builder.AppendError(CommandErrorReason::kBusy,
                                       "BUSY Redis is busy running a script. "
-                                      "You can only call SCRIPT KILL "
-                                      "or SHUTDOWN NOSAVE."));
+                                      "You can only call SCRIPT KILL."));
     }
   }
 
@@ -13193,9 +13192,9 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
         CommandErrorReason::kBusy,
         running.has_value() && running->is_function_
             ? "BUSY Redis is busy running a script. You can only call FUNCTION "
-              "KILL or SHUTDOWN NOSAVE."
+              "KILL."
             : "BUSY Redis is busy running a script. You can only call SCRIPT "
-              "KILL or SHUTDOWN NOSAVE."));
+              "KILL."));
   }
   if (g_replication != nullptr && !LoadingAllowedCommand(request)) {
     const auto state = g_replication->dataset_read_state();
