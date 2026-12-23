@@ -51,6 +51,14 @@ AcquireFunctionCatalogOperation() {
       new FunctionCatalogOperationGuard());
 }
 
+std::unique_ptr<FunctionCatalogOperationGuard>
+TryAcquireFunctionCatalogOperation() {
+  if (g_function_catalog_operation.test_and_set(std::memory_order_acquire))
+    return nullptr;
+  return std::unique_ptr<FunctionCatalogOperationGuard>(
+      new FunctionCatalogOperationGuard());
+}
+
 bool FunctionCatalog::SameLibrary(const LuaFunctionLibrary& left,
                                   const LuaFunctionLibrary& right) noexcept {
   if (left.name_ != right.name_ || left.engine_ != right.engine_ ||

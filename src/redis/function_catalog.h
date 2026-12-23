@@ -37,6 +37,8 @@ class FunctionCatalogOperationGuard {
  private:
   friend bycorf::Task<std::unique_ptr<FunctionCatalogOperationGuard>>
   AcquireFunctionCatalogOperation();
+  friend std::unique_ptr<FunctionCatalogOperationGuard>
+  TryAcquireFunctionCatalogOperation();
   FunctionCatalogOperationGuard() = default;
 };
 
@@ -48,6 +50,10 @@ class FunctionCatalogOperationGuard {
 // holding the guard: a script that owns its VM may be waiting for the guard.
 bycorf::Task<std::unique_ptr<FunctionCatalogOperationGuard>>
 AcquireFunctionCatalogOperation();
+
+// Returns null instead of waiting. For a caller that owns its worker's Lua VM.
+std::unique_ptr<FunctionCatalogOperationGuard>
+TryAcquireFunctionCatalogOperation();
 
 // Owns the process-global Redis Function catalog lifecycle. A mutation builds
 // a complete hidden registry on every worker, persists its canonical

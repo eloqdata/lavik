@@ -32,6 +32,7 @@
 #include <future>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1072,6 +1073,43 @@ TEST_F(CommandResultsE2eTest, LuaVmAdmissionIsExcludedFromParentAndExecChild) {
     EXPECT_GT(std::stoull(held_stats.substr(held_stats.find(",usec=") + 6)),
               400000);
   }
+}
+
+// The read pause keeps each script in the worker's Lua VM long enough for all
+// later ones to queue behind it.
+TEST_F(CommandResultsE2eTest, ScriptsEnterTheLuaVmInArrivalOrder) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires list read pause hook";
+#endif
+  ASSERT_EQ(client_->Command({"LPUSH", "lua:held", "value"}), ":1");
+  client_.reset();
+  server_->Stop();
+  ASSERT_EQ(::setenv("LAVIK_LIST_READ_PAUSE_MS", "200", 1), 0);
+  server_ = std::make_unique<ServerProcess>(
+      g_lavik_binary, port_, metrics_port_, data_path_, log_path_, 1);
+  ::unsetenv("LAVIK_LIST_READ_PAUSE_MS");
+  client_ = std::make_unique<RespClient>(port_);
+  constexpr int kScripts = 6;
+  std::vector<std::unique_ptr<RespClient>> clients;
+  for (int i = 0; i < kScripts; ++i) {
+    clients.push_back(std::make_unique<RespClient>(port_));
+  }
+  std::mutex mutex;
+  std::vector<int> finished;
+  std::vector<std::future<void>> scripts;
+  for (int i = 0; i < kScripts; ++i) {
+    scripts.push_back(std::async(std::launch::async, [&, i] {
+      EXPECT_EQ(clients[i]->Command({"EVAL_RO",
+                                     "return redis.call('LINDEX',KEYS[1],0)",
+                                     "1", "lua:held"}),
+                "$5\r\nvalue");
+      std::lock_guard lock(mutex);
+      finished.push_back(i);
+    }));
+    std::this_thread::sleep_for(20ms);
+  }
+  for (auto& script : scripts) script.get();
+  EXPECT_EQ(finished, (std::vector<int>{0, 1, 2, 3, 4, 5}));
 }
 
 TEST_F(CommandResultsE2eTest, FunctionsObserveCaughtScriptChildren) {

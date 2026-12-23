@@ -56,6 +56,7 @@
 #include "bycorf/io/storage.h"
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/cycle_clock.h"
+#include "bycorf/runtime/sync.h"
 #include "bycorf/runtime/worker.h"
 #include "client_limit.h"
 #include "cluster_command.h"
@@ -124,8 +125,20 @@ std::string g_server_config_file;
 std::chrono::steady_clock::time_point g_server_start;
 // Cached closures share the worker VM's KEYS/ARGV globals. Keep Lua scripts
 // serialized across redis.call() yields on a worker; ordinary commands are
-// not subject to this gate.
+// not subject to this gate. Scripts wait in arrival order: the next one polls
+// the flag, the others wait for its turn. One poller keeps the worker from
+// going to sleep between the short steps of a script on other workers, which
+// costs more than the poll, and the rest do not take part in every round.
+thread_local AsyncMutex g_lua_turn_mutex;
 thread_local bool g_lua_execution_active = false;
+
+class LuaExecutionGuard {
+ public:
+  LuaExecutionGuard() = default;
+  LuaExecutionGuard(const LuaExecutionGuard&) = delete;
+  LuaExecutionGuard& operator=(const LuaExecutionGuard&) = delete;
+  ~LuaExecutionGuard() { g_lua_execution_active = false; }
+};
 
 struct ClientConnectionRecord {
   enum class Type { kNormal, kReplica, kPubSub };
@@ -8696,21 +8709,14 @@ Task<EncodedCommandReply> ExecuteLuaRedisCall(
 }
 
 Task<bool> BeginLuaExecution(OnlineLatencyTrace* diagnostics = nullptr) {
-  while (g_lua_execution_active) {
-    TraceSpanScope admission(diagnostics, TraceStage::kAdmissionWait);
-    co_await Yield(*ThisWorker().self_);
-  }
+  TraceSpanScope admission(diagnostics, TraceStage::kAdmissionWait);
+  bycorf::Worker& worker = *ThisWorker().self_;
+  co_await g_lua_turn_mutex.Lock();
+  UnlockGuard turn(&g_lua_turn_mutex, &worker);
+  while (g_lua_execution_active) co_await Yield(worker);
   g_lua_execution_active = true;
   co_return true;
 }
-
-class LuaExecutionGuard {
- public:
-  LuaExecutionGuard() = default;
-  LuaExecutionGuard(const LuaExecutionGuard&) = delete;
-  LuaExecutionGuard& operator=(const LuaExecutionGuard&) = delete;
-  ~LuaExecutionGuard() { g_lua_execution_active = false; }
-};
 
 Task<bool> CacheLuaScriptOnAllWorkers(const std::string& sha,
                                       std::string_view bytecode) {
@@ -8889,23 +8895,23 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
   const auto script_argv = request.args_.View().subspan(argv_begin);
   const auto admission_started = bycorf::ReadCycleCounter();
   std::unique_ptr<FunctionCatalogOperationGuard> function_catalog_guard;
-  while (function_kind && function_catalog_guard == nullptr) {
+  for (;;) {
+    (void)co_await BeginLuaExecution(request.latency_trace_);
+    if (!function_kind) break;
     // Never wait for the VM while holding the Function guard: an uncached EVAL
     // owns its VM when it takes the guard to publish the compiled script, so
     // the two would deadlock. Do not wait for the guard while owning the VM
     // either, because a catalog change would then hold up cached scripts too.
-    while (g_lua_execution_active) {
-      TraceSpanScope admission(request.latency_trace_,
-                               TraceStage::kAdmissionWait);
-      co_await Yield(*ThisWorker().self_);
-    }
-    function_catalog_guard = co_await AcquireFunctionCatalogOperation();
-    if (g_lua_execution_active) function_catalog_guard.reset();
+    function_catalog_guard = TryAcquireFunctionCatalogOperation();
+    if (function_catalog_guard != nullptr) break;
+    g_lua_execution_active = false;
+    TraceSpanScope admission(request.latency_trace_,
+                             TraceStage::kAdmissionWait);
+    // Give the guard back at once and queue for the VM again.
+    (void)co_await AcquireFunctionCatalogOperation();
   }
-  // A Function finds the VM idle here, so it does not suspend with the guard.
-  (void)co_await BeginLuaExecution(request.latency_trace_);
-  LuaExecutionGuard lua_execution;
   *admission_ticks += bycorf::ReadCycleCounter() - admission_started;
+  LuaExecutionGuard lua_execution;
   TraceSpanScope script_prepare(request.latency_trace_,
                                 TraceStage::kScriptPrepare);
   const bool source_cached =
