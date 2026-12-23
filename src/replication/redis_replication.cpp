@@ -1435,6 +1435,9 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
             entry.db_id_, entry.key_.size());
       } else if (entry.kind_ == rdb::FileEntryKind::kSkippedModuleAux) {
         spdlog::warn("Redis PSYNC skipped unsupported Module auxiliary data");
+      } else if (entry.kind_ == rdb::FileEntryKind::kSkippedEmptyCollection) {
+        spdlog::warn("Redis PSYNC skipped empty collection db={} key-bytes={}",
+                     entry.db_id_, entry.key_.size());
       }
       continue;
     }

@@ -35,6 +35,8 @@ enum class FileEntryKind : std::uint8_t {
   kValue,
   kSkippedModuleValue,
   kSkippedModuleAux,
+  // A key whose collection has no elements. Redis does not load it either.
+  kSkippedEmptyCollection,
   kFunctionLibrary,
 };
 

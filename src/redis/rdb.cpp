@@ -1419,6 +1419,65 @@ absl::StatusOr<double> ReadCollectionScore(Reader* reader, std::uint8_t type) {
   return score;
 }
 
+// Redis drops a key whose collection has no elements and loads the rest of the
+// file. Consume such a value and return true. Otherwise leave the reader alone:
+// the decoders report a damaged value, and like Redis they count an empty
+// intset or zipmap as one.
+bool SkipEmptyCollection(Reader* input, std::uint8_t type) {
+  constexpr std::string_view kEmptyZiplist("\x0b\0\0\0\x0a\0\0\0\0\0\xff", 11);
+  constexpr std::string_view kEmptyListpack("\x07\0\0\0\0\0\xff", 7);
+  Reader reader = *input;
+  auto skip_empty = [&](std::string_view empty) {
+    char blob[kEmptyZiplist.size()];
+    auto size = ReadLength(&reader);
+    return size.ok() && !size->encoded && size->value == empty.size() &&
+           reader.Read(empty.size(), blob) &&
+           std::string_view(blob, empty.size()) == empty;
+  };
+  switch (type) {
+    case kList:
+    case kSet:
+    case kHash:
+    case kZSet:
+    case kZSet2: {
+      auto count = ReadLength(&reader);
+      if (!count.ok() || count->encoded || count->value != 0) return false;
+      break;
+    }
+    case kListZiplist:
+    case kHashZiplist:
+    case kZSetZiplist:
+      if (!skip_empty(kEmptyZiplist)) return false;
+      break;
+    case kHashListpack:
+    case kZSetListpack:
+    case kSetListpack:
+      if (!skip_empty(kEmptyListpack)) return false;
+      break;
+    case kListQuicklist:
+    case kListQuicklist2: {
+      auto nodes = ReadLength(&reader);
+      if (!nodes.ok() || nodes->encoded) return false;
+      for (std::uint64_t i = 0; i < nodes->value; ++i) {
+        if (type == kListQuicklist2) {
+          // A plain node always holds one element.
+          auto container = ReadLength(&reader);
+          if (!container.ok() || container->encoded || container->value != 2)
+            return false;
+        }
+        if (!skip_empty(type == kListQuicklist ? kEmptyZiplist
+                                               : kEmptyListpack))
+          return false;
+      }
+      break;
+    }
+    default:
+      return false;
+  }
+  *input = reader;
+  return true;
+}
+
 // The RDB wire orders global PEL rows before owner associations and puts the
 // Stream header after all listpacks. Spool portable logical records, then merge
 // them into the canonical graph order. Memory depends on a listpack/record and
@@ -2776,6 +2835,16 @@ absl::StatusOr<std::optional<FileEntry>> FileReader::NextImpl(
     }
     if (key->size() > storage::MaxKeyBytes()) {
       return Bad("RDB key exceeds Lavik limits");
+    }
+    if (SkipEmptyCollection(&impl_->reader_, type)) {
+      FileEntry entry{.kind_ = FileEntryKind::kSkippedEmptyCollection,
+                      .db_id_ = impl_->db_id_,
+                      .key_ = std::move(*key),
+                      .value_ = {},
+                      .function_code_ = {}};
+      impl_->expire_at_ms_.reset();
+      impl_->entry_metadata_ = false;
+      return std::optional<FileEntry>(std::move(entry));
     }
     impl_->reader_.ResetExpandedAccounting();
     if (stream_collections &&

@@ -565,6 +565,74 @@ TEST(RdbTest, SkipsSelfDescribingUnsupportedRedisData) {
   EXPECT_EQ((**kept).value_.encoded_, "value");
 }
 
+TEST(RdbTest, FileReaderSkipsEmptyCollections) {
+  const std::string ziplist = RdbString(Ziplist({}));
+  const std::string listpack = RdbString(Hex("070000000000ff"));
+  const std::string two = Hex("02");
+  const std::vector<std::string> empty = {
+      Hex("0100"),  // list, set, zset, hash and zset2 with a count of zero
+      Hex("0200"),
+      Hex("0300"),
+      Hex("0400"),
+      Hex("0500"),
+      Hex("0a") + ziplist,
+      Hex("0c") + ziplist,
+      Hex("0d") + ziplist,
+      Hex("0e00"),  // quicklists without nodes and with empty nodes
+      Hex("0e02") + ziplist + ziplist,
+      Hex("1200"),
+      Hex("1202") + two + listpack + two + listpack,
+      Hex("10") + listpack,
+      Hex("11") + listpack,
+      Hex("14") + listpack,
+  };
+  for (const std::string& object : empty) {
+    SCOPED_TRACE(static_cast<int>(object[0]));
+    // The expiry belongs to the skipped key only.
+    std::string body = Hex("fc0100000000000000");
+    body += object.substr(0, 1) + RdbString("empty") + object.substr(1);
+    body += Hex("00") + RdbString("kept") + RdbString("value");
+    TempFile file(RdbFile(std::move(body), 11));
+    for (const bool streaming : {false, true}) {
+      auto reader = FileReader::Open(file.path());
+      ASSERT_TRUE(reader.ok()) << reader.status();
+      auto next = [&] {
+        return streaming ? reader->NextStreaming() : reader->Next();
+      };
+      auto skipped = next();
+      ASSERT_TRUE(skipped.ok()) << skipped.status();
+      ASSERT_TRUE(skipped->has_value());
+      EXPECT_EQ((**skipped).kind_, FileEntryKind::kSkippedEmptyCollection);
+      EXPECT_EQ((**skipped).key_, "empty");
+      EXPECT_FALSE((**skipped).collection_stream_);
+      auto kept = next();
+      ASSERT_TRUE(kept.ok()) << kept.status();
+      ASSERT_TRUE(kept->has_value());
+      EXPECT_EQ((**kept).key_, "kept");
+      EXPECT_EQ((**kept).value_.expire_at_ms_, 0);
+      auto end = next();
+      ASSERT_TRUE(end.ok()) << end.status();
+      EXPECT_FALSE(end->has_value());
+    }
+    // RESTORE has no key to skip and still refuses the value, as in Redis.
+    EXPECT_FALSE(DecodeDump(Dump(object)).ok());
+  }
+}
+
+TEST(RdbTest, FileReaderKeepsCollectionsWithSomeEmptyNodes) {
+  const std::string body = Hex("12") + RdbString("list") + Hex("0202") +
+                           RdbString(Hex("070000000000ff")) + Hex("02") +
+                           RdbString(Hex("0900000001000501ff"));
+  TempFile file(RdbFile(body, 11));
+  auto reader = FileReader::Open(file.path());
+  ASSERT_TRUE(reader.ok()) << reader.status();
+  auto entry = reader->Next();
+  ASSERT_TRUE(entry.ok()) << entry.status();
+  ASSERT_TRUE(entry->has_value());
+  EXPECT_EQ((**entry).kind_, FileEntryKind::kValue);
+  EXPECT_EQ((**entry).value_.logical_size_, 1);
+}
+
 TEST(RdbTest, EncodesAndDecodesRedisFunctionDump) {
   const std::vector<std::string> libraries = {
       "#!lua name=one\nredis.register_function('one', function() return 1 end)",

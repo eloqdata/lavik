@@ -113,6 +113,9 @@ Task<absl::Status> DataWorkerStartup::ImportRdb() {
         spdlog::warn(
             "skipping unsupported Redis Module auxiliary data from "
             "RDB");
+      } else if (entry.kind_ == rdb::FileEntryKind::kSkippedEmptyCollection) {
+        spdlog::warn("skipping empty collection from RDB db={} key-bytes={}",
+                     entry.db_id_, entry.key_.size());
       }
       continue;
     }
