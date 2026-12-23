@@ -92,6 +92,7 @@
 #include "native_reparent.h"
 #include "native_replay.h"
 #include "observability.h"
+#include "peer_silence.h"
 #include "population_recovery.h"
 #include "replica_applied_frontier.h"
 #include "source_authorization.h"
@@ -221,6 +222,12 @@ Task<absl::Status> WaitAtSourceAdmissionFaultBarrier(
 // for hours. Only a flow that stops making protocol progress is timed out;
 // there is deliberately no wall-clock limit on the whole synchronization.
 constexpr auto kFullSyncStallTimeout = std::chrono::minutes(10);
+// How long a peer host may acknowledge nothing at the TCP level before its
+// connection is given up. A vanished replica pins the backlog, and so blocks
+// writes, for this long. It matches the default repl-timeout of Redis and
+// leaves room for about eight retransmissions. Slow or paused peers still
+// acknowledge and are covered by kFullSyncStallTimeout instead.
+constexpr auto kPeerSilenceTimeout = std::chrono::seconds(60);
 constexpr auto kReconnectDelay = std::chrono::seconds(1);
 // A new Owner may still be opening admission when replicas first reconnect.
 // Keep that transient denial from adding a full second to convergence.
@@ -631,6 +638,13 @@ class ScopedSocketSetMembership {
 };
 
 absl::Status ConfigureConnectedFd(int fd);
+
+// kPeerSilenceTimeout, unless a fault-injection build overrides it.
+std::chrono::milliseconds PeerSilenceTimeout();
+
+// Samples the connection. Returns whether its peer host stayed silent for the
+// timeout of the monitor.
+bool PeerHostVanished(int fd, detail::PeerSilenceMonitor* silence);
 
 // libc name resolution is blocking and cannot be cancelled safely. Recovery
 // gives it detached ownership of only bounded resolver inputs/results, never
