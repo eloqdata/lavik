@@ -836,7 +836,7 @@ RESP3. Deliberately unsupported administrative mutations use stable Lavik
 | First key's slot unbound, or self is its fenced primary | `-CLUSTERDOWN Hash slot not served` |
 | Keys span multiple slots (including an `EXEC` union) | `-CROSSSLOT Keys in request don't hash to the same slot` |
 | No ready committed state | `-LOADING Redis is loading the dataset in memory` |
-| Transient retryable condition (e.g. flush in progress) | `-TRYAGAIN <message>` |
+| Transient retryable condition (e.g. a database of an `EXEC` or `COPY` closed again after the command had waited for it) | `-TRYAGAIN <message>` |
 | `SELECT 0` | `+OK` (a no-op; every other database index is rejected) |
 | `SELECT` with a nonzero index | `-ERR SELECT is not allowed in cluster mode` |
 | `COPY` with a `DB` option | `-ERR Copying to another database is not allowed in cluster mode` |

@@ -3034,6 +3034,9 @@ class MultiDbOperationGuard {
   std::vector<std::uint8_t> dbs_;
 };
 
+constexpr std::string_view kDatabaseHeld =
+    "another operation is holding the database";
+
 class DbCloseGuard {
  public:
   explicit DbCloseGuard(std::uint8_t db_id) : db_id_(db_id) {}
@@ -3124,8 +3127,7 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
     for (const std::uint8_t db_id : dbs) {
       if (!reopen.Add(db_id)) {
         co_return BuiltReply(reply_builder.AppendRejectedError(
-            CommandErrorReason::kBusy,
-            "BUSY another database flush is already running"));
+            CommandErrorReason::kBusy, absl::StrCat("BUSY ", kDatabaseHeld)));
       }
     }
 
@@ -3564,8 +3566,7 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
   const std::uint8_t db = request.db_id_;
   if (!CloseDbGate(db)) {
     co_return BuiltReply(reply_builder.AppendRejectedError(
-        CommandErrorReason::kBusy,
-        "BUSY another operation is holding the database"));
+        CommandErrorReason::kBusy, absl::StrCat("BUSY ", kDatabaseHeld)));
   }
   std::optional<KeysCut> cut(std::in_place, db);
   LAVIK_FAULT_INJECT({
@@ -3970,9 +3971,14 @@ Task<CommandReply> ExecuteNegativeRandomStream(
   auto state = std::make_shared<NegativeRandomStreamState>(
       db, std::move(options), std::string(request.args_[1]), owner);
   state->state_charge_.Adopt(&*admission, state_bytes);
-  if (!TryBeginDbOperation(db)) {
-    co_return BuiltReply(
-        AppendTryAgainError(reply_builder, "database flush is in progress"));
+  while (!TryBeginDbOperation(db)) {
+    absl::Status waited = co_await bycorf::SleepFor(
+        *ThisWorker().self_, std::chrono::milliseconds(1));
+    if (!waited.ok()) {
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReasonForStatus(waited),
+          absl::StrCat("ERR database admission failed: ", waited.message())));
+    }
   }
   DbOperationGuard initial_db_guard(db);
   if (const char* error = CommandServingGenerationError(request);
@@ -6409,6 +6415,28 @@ absl::StatusOr<CopyOptions> ParseCopyOptions(const CommandRequest& request) {
   return options;
 }
 
+// Waits while KEYS, a backup cut or a flush has closed a database that one of
+// `requests` enters. EXEC and COPY enter all their databases at once and cannot
+// wait there: they own transaction gates and cluster in-flight guards by then,
+// which other operations drain. They wait here first, before taking any of
+// them, and only report a database that closes again in between.
+Task<absl::Status> WaitForOpenDatabases(
+    std::span<const CommandRequest> requests) {
+  const auto closed = [](const CommandRequest& request) {
+    if (!request.serving_generation_valid_) return false;
+    if (DbGateClosed(request.db_id_)) return true;
+    if (request.kind_ != CommandKind::kCopy) return false;
+    const auto options = ParseCopyOptions(request);
+    return options.ok() && DbGateClosed(options->destination_db_);
+  };
+  while (std::any_of(requests.begin(), requests.end(), closed)) {
+    absl::Status waited = co_await bycorf::SleepFor(
+        *ThisWorker().self_, std::chrono::milliseconds(1));
+    if (!waited.ok()) co_return waited;
+  }
+  co_return absl::OkStatus();
+}
+
 struct CopyContext {
   const CommandRequest* request_ = nullptr;
   CopyOptions options_;
@@ -6497,8 +6525,7 @@ Task<CommandReply> ExecuteCopy(const CommandRequest& request,
       request.db_id_ == options->destination_db_ ? 1 : 2);
   while (!db_guard.TryAcquire(gate_dbs)) {
     if (!request.replication_origin_) {
-      co_return BuiltReply(
-          AppendTryAgainError(reply_builder, "database flush is in progress"));
+      co_return BuiltReply(AppendTryAgainError(reply_builder, kDatabaseHeld));
     }
     // A local backup cut must not invalidate an otherwise valid replication
     // stream. Wait before taking key locks or applying any mutation.
@@ -10738,8 +10765,8 @@ Task<CommandReply> ExecuteExecBody(
          !db_guard.TryAcquire(gate_dbs)) {
     if (!ctx.strict_replication_apply_) {
       co_await DropWatches(ctx);
-      co_return finalize_exec_reply(BuiltReply(
-          AppendTryAgainError(reply_builder, "database flush is in progress")));
+      co_return finalize_exec_reply(
+          BuiltReply(AppendTryAgainError(reply_builder, kDatabaseHeld)));
     }
     LAVIK_FAULT_INJECT(
         // The backup fixture waits for target-side contention, not merely a
@@ -11705,6 +11732,16 @@ Task<CommandReply> ExecuteExec(ConnectionContext& ctx,
     for (auto& command : ctx.queued_) command.exclusive_db_access_ = true;
     co_return absl::OkStatus();
   };
+  if (!needs_pattern_cut && !ctx.multi_dirty_) {
+    absl::Status opened = co_await WaitForOpenDatabases(ctx.queued_);
+    if (!opened.ok()) {
+      ctx.ResetMulti();
+      co_await DropWatches(ctx);
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReasonForStatus(opened),
+          absl::StrCat("ERR database admission failed: ", opened.message())));
+    }
+  }
   std::optional<std::uint64_t> write_admission_role_epoch;
   if (g_replication != nullptr &&
       std::any_of(ctx.queued_.begin(), ctx.queued_.end(),
@@ -13138,6 +13175,15 @@ CommandReply ClusterValidatorFailureReply(
   return ClusterAuthorityChangedReply(slots, connection_tls, reply_builder);
 }
 
+// A latched storage failure closes serving with the same error code as loading,
+// but only a restart ends it, so the text must send the operator to the log.
+const char* PopulationClosedError() noexcept {
+  return g_storage != nullptr && g_storage->RuntimeFailureLatched()
+             ? "LOADING Lavik stopped serving after a storage failure; see the "
+               "server log, then restart it"
+             : "LOADING Lavik is loading the dataset from the primary";
+}
+
 const char* CommandServingGenerationError(
     const CommandRequest& request) noexcept {
   if (request.replication_origin_ || !request.serving_generation_valid_ ||
@@ -13149,7 +13195,7 @@ const char* CommandServingGenerationError(
   // here: a queued or blocked request must never observe a replaced dataset.
   const auto read_state = g_replication->dataset_read_state();
   if (read_state == ReplicationManager::DatasetReadState::kLoading) {
-    return "LOADING Lavik is loading the dataset from the primary";
+    return PopulationClosedError();
   }
   if (read_state == ReplicationManager::DatasetReadState::kStaleDisabled) {
     return "MASTERDOWN Link with primary is down and replica-serve-stale-data "
@@ -13159,7 +13205,7 @@ const char* CommandServingGenerationError(
     return nullptr;
   }
   return g_replication->is_loading()
-             ? "LOADING Lavik is loading the dataset from the primary"
+             ? PopulationClosedError()
              : "TRYAGAIN Lavik dataset changed while the command was queued "
                "or blocked";
 }
@@ -13223,7 +13269,7 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
           state == ReplicationManager::DatasetReadState::kStaleDisabled
               ? "MASTERDOWN Link with primary is down and "
                 "replica-serve-stale-data is set to no"
-              : "LOADING Lavik is loading the dataset from the primary"));
+              : PopulationClosedError()));
     }
   }
   if (cluster::MetaManaged()) {
@@ -13604,6 +13650,15 @@ Task<CommandReply> ExecuteCommandBody(
   if (request.kind_ == CommandKind::kFlushDb ||
       request.kind_ == CommandKind::kFlushAll) {
     co_return co_await ExecuteFlush(request, reply_builder);
+  }
+
+  if (request.kind_ == CommandKind::kCopy && !replication_origin) {
+    absl::Status opened = co_await WaitForOpenDatabases(std::span(&request, 1));
+    if (!opened.ok()) {
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReasonForStatus(opened),
+          absl::StrCat("ERR database admission failed: ", opened.message())));
+    }
   }
 
   const bool uses_db = (cmd_flags & kCmdUsesDbGate) != 0;

@@ -1021,6 +1021,64 @@ TEST_F(CommandResultsE2eTest, ExclusiveCommandsExcludeDatabaseDrainAdmission) {
   }
 }
 
+TEST_F(CommandResultsE2eTest, HeldDatabaseDelaysTransactions) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires database gate hold hooks";
+#endif
+  client_.reset();
+  server_->Stop();
+  const std::string marker = data_path_ + ".marker";
+  FileCleanup marker_cleanup(marker);
+  constexpr const char* kBoundary = "LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE";
+  ASSERT_EQ(::setenv(kBoundary, marker.c_str(), 1), 0);
+  server_ = std::make_unique<ServerProcess>(
+      g_lavik_binary, port_, metrics_port_, data_path_, log_path_);
+  ::unsetenv(kBoundary);
+  client_ = std::make_unique<RespClient>(port_);
+  ASSERT_EQ(client_->Command({"HSET", "hash", "f", "v"}), ":1");
+
+  // Returns the reply to `args`, sent while KEYS holds the database for `hold`.
+  auto while_held = [&](std::chrono::milliseconds hold,
+                        const std::vector<std::string_view>& args) {
+    const auto log_start = std::ifstream(log_path_, std::ios::ate).tellg();
+    {
+      std::ofstream file(marker);
+    }
+    auto keys = std::async(std::launch::async, [&] {
+      RespClient client(port_);
+      return client.RawCommand({"KEYS", "none"});
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    std::string log;
+    while (log.find(kBoundary) == std::string::npos &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(5ms);
+      std::ifstream file(log_path_);
+      file.seekg(log_start);
+      log.assign(std::istreambuf_iterator<char>(file), {});
+    }
+    EXPECT_NE(log.find(kBoundary), std::string::npos);
+    auto release = std::async(std::launch::async, [&] {
+      std::this_thread::sleep_for(hold);
+      ::unlink(marker.c_str());
+    });
+    std::string reply = client_->RawCommand(args);
+    release.get();
+    EXPECT_EQ(keys.get(), "*0\r\n");
+    return reply;
+  };
+
+  EXPECT_EQ(while_held(300ms, {"COPY", "hash", "copy"}), ":1\r\n");
+  EXPECT_TRUE(while_held(300ms, {"HRANDFIELD", "hash", "-5000"})
+                  .starts_with("*5000\r\n$1\r\nf\r\n"));
+  ASSERT_EQ(client_->Command({"MULTI"}), "+OK");
+  ASSERT_EQ(client_->Command({"HLEN", "copy"}), "+QUEUED");
+  EXPECT_EQ(while_held(300ms, {"EXEC"}), "*1\r\n:1\r\n");
+  EXPECT_EQ(while_held(300ms, {"FLUSHDB"}),
+            "-BUSY another operation is holding the database\r\n");
+  EXPECT_EQ(client_->Command({"HLEN", "hash"}), ":1");
+}
+
 TEST_F(CommandResultsE2eTest, LuaVmAdmissionIsExcludedFromParentAndExecChild) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires list read pause hook";
