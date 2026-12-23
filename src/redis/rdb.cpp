@@ -2487,7 +2487,8 @@ void EncodeStreamRdb(std::string* out, const Stream& stream) {
   }
 }
 
-absl::StatusOr<std::string> EncodeRdbObject(const LogicalValue& logical) {
+// The type byte and body shared by RDB files and DUMP payloads.
+absl::StatusOr<std::string> EncodeRdbBody(const LogicalValue& logical) {
   std::string out;
   if (logical.type == storage::ValueType::kString) {
     out.push_back(kString);
@@ -2527,8 +2528,6 @@ absl::StatusOr<std::string> EncodeRdbObject(const LogicalValue& logical) {
     EncodeStreamRdb(&out, std::get<Stream>(logical.value));
   } else
     return Bad("unsupported Lavik type");
-  PutLe16(&out, kVersion);
-  PutLe64(&out, Crc64(out));
   return out;
 }
 
@@ -2998,7 +2997,11 @@ absl::Status FileWriter::Finish() {
 absl::StatusOr<std::string> EncodeDump(const storage::RawValue& value) {
   auto logical = DecodeRaw(value);
   if (!logical.ok()) return logical.status();
-  return EncodeRdbObject(*logical);
+  auto dump = EncodeRdbBody(*logical);
+  if (!dump.ok()) return dump.status();
+  PutLe16(&*dump, kVersion);
+  PutLe64(&*dump, Crc64(*dump));
+  return dump;
 }
 
 absl::StatusOr<std::string> EncodeFileEntry(std::uint8_t db_id,
@@ -3008,22 +3011,23 @@ absl::StatusOr<std::string> EncodeFileEntry(std::uint8_t db_id,
       key.size() > storage::MaxKeyBytes()) {
     return absl::InvalidArgumentError("invalid RDB file entry");
   }
-  auto dump = EncodeDump(value);
-  if (!dump.ok()) return dump.status();
-  if (dump->size() < 11) {
-    return absl::InternalError("encoded RDB object is truncated");
-  }
+  auto logical = DecodeRaw(value);
+  if (!logical.ok()) return logical.status();
+  // The file writer checksums the whole file. A DUMP footer computed here
+  // would only cost the data worker time.
+  auto body = EncodeRdbBody(*logical);
+  if (!body.ok()) return body.status();
   std::string output;
-  output.reserve(key.size() + dump->size() + 24);
+  output.reserve(key.size() + body->size() + 24);
   output.push_back(static_cast<char>(kSelectDb));
   WriteLength(&output, db_id);
   if (value.expire_at_ms_ != 0) {
     output.push_back(static_cast<char>(kExpireTimeMs));
     PutLe64(&output, value.expire_at_ms_);
   }
-  output.push_back((*dump)[0]);
+  output.push_back((*body)[0]);
   WriteString(&output, key);
-  output.append(dump->data() + 1, dump->size() - 11);
+  output.append(*body, 1);
   return output;
 }
 
