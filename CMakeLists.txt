@@ -1960,6 +1960,7 @@ if (BUILD_TESTING)
     tests/config_test.cpp
     tests/control_protocol_test.cpp
     tests/control_transport_test.cpp
+    tests/data_bootstrap_test.cpp
     tests/cross_core_active_sender_test.cpp
     tests/cross_worker_mutex_test.cpp
     tests/data_file_lock_test.cpp
