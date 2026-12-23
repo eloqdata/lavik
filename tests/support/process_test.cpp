@@ -87,9 +87,9 @@ TEST(ProcessSupportTest, DefaultsToTmpForEmptyConfiguredRoot) {
 TEST(ProcessSupportTest, SpawnsWithEnvironmentAndControlsLifecycle) {
   TempDirectory directory("process-support");
   const std::filesystem::path log = directory.path() / "child.log";
-  ChildProcess child(
-      {"/bin/sh", "-c", "printf '%s\\n' \"$LAVIK_PROCESS_TEST\"; sleep 60"},
-      log, {{"LAVIK_PROCESS_TEST", "ready"}});
+  ChildProcess child({"/bin/sh", "-c",
+                      "printf '%s\\n' \"$LAVIK_PROCESS_TEST\"; exec sleep 60"},
+                     log, {{"LAVIK_PROCESS_TEST", "ready"}});
 
   WaitUntil("child output", std::chrono::seconds(2), [&] {
     return std::filesystem::exists(log) &&
