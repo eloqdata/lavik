@@ -178,11 +178,14 @@ stop_server "${source_pid}"
 source_pid=
 
 truncate -s 1G "${case_dir}/import.data"
+# A write past the file size limit set below must fail, not kill the process.
+trap '' XFSZ
 "${lavik_bin}" --logtostderr --port "${import_port}" --threads 3 --no-pin-workers \
   --recv-buffers-per-worker 0 --data-file "${case_dir}/import.data" \
   --load-rdb "${case_dir}/dump.rdb" --rdb-dir "${case_dir}" \
   --dbfilename imported.rdb >"${case_dir}/import.log" 2>&1 &
 import_pid=$!
+trap - XFSZ
 wait_ready "${import_port}"
 import_commits=$("${redis_cli}" -p "${import_port}" info stats |
   awk -F: '/^storage_tx_commits_pending:/ {gsub("\r", "", $2); print $2}')
@@ -235,6 +238,31 @@ done
 ((completed_now == completed_before + 1))
 [[ $("${redis_cli}" -p "${import_port}" bgsave not-a-mode 2>&1) == \
   "ERR syntax error" ]]
+
+# A failed save names the cause and leaves the previous file alone. A file size
+# limit stands in for a full disk.
+for _ in $(seq 1 1000); do
+  pending=$("${redis_cli}" -p "${import_port}" info |
+    awk -F: '/^storage_durability_pending:/ {gsub("\r", "", $2); print $2}')
+  if [[ ${pending} == 0 ]]; then break; fi
+  sleep 0.01
+done
+previous_dump=$(sha256sum "${case_dir}/imported.rdb")
+prlimit --pid "${import_pid}" --fsize=1048576:
+[[ $("${redis_cli}" -p "${import_port}" save 2>&1) == \
+  "ERR RDB save failed: cannot write RDB temporary file: File too large" ]]
+[[ $("${redis_cli}" -p "${import_port}" bgsave) == "Background saving started" ]]
+for _ in $(seq 1 3000); do
+  failed=$(grep -c "RDB backup failed: .*File too large" \
+    "${case_dir}/import.log" || true)
+  if ((failed == 2)); then break; fi
+  sleep 0.01
+done
+((failed == 2))
+[[ $(sha256sum "${case_dir}/imported.rdb") == "${previous_dump}" ]]
+[[ -z $(find "${case_dir}" -name '.imported.rdb.tmp.*') ]]
+prlimit --pid "${import_pid}" --fsize=unlimited:
+[[ $("${redis_cli}" -p "${import_port}" save) == OK ]]
 
 stop_server "${import_pid}"
 import_pid=

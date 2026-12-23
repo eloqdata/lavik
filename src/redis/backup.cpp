@@ -368,7 +368,7 @@ class BackupJob : public std::enable_shared_from_this<BackupJob> {
               return storage_->EndRdbSnapshot(session_id_);
             });
           }
-          co_return absl::InternalError("RDB output writer failed");
+          co_return output_.result();
         }
         absl::Status yielded = co_await bycorf::SleepFor(
             *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
@@ -417,8 +417,10 @@ class BackupJob : public std::enable_shared_from_this<BackupJob> {
           *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
       if (!yielded.ok()) co_return yielded;
     }
-    absl::Status output_status = output_.result();
-    co_return scan_status.ok() ? output_status : scan_status;
+    // The sink keeps the first error. That is its own, or the scan error passed
+    // to RequestAbort. A producer that the sink stopped does not know the
+    // cause.
+    co_return output_.result();
   }
 
   bool synchronous() const noexcept { return synchronous_; }
