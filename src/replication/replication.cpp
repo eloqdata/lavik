@@ -6081,6 +6081,7 @@ auto ReplicationManager::ReplicationGroup::status() const
           .link_up_ = source->link_up_.load(std::memory_order_acquire),
           .dataset_valid_ =
               source->dataset_valid_.load(std::memory_order_acquire),
+          .last_error_ = source->last_error_,
       });
       result.replica_repl_offset_ +=
           source->offset_.load(std::memory_order_acquire);
