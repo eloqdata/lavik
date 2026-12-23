@@ -31,13 +31,17 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/strip.h"
 #include "lavik/resp.h"
 #include "spdlog/spdlog.h"
 
@@ -143,9 +147,7 @@ struct FunctionLoadContext {
 
 void RawGetField(lua_State* state, int table, const char* field);
 
-std::optional<std::uint64_t> ParseFunctionFlag(std::string_view flag) {
-  const std::string folded = FoldFunctionName(flag);
-  flag = folded;
+std::optional<std::uint64_t> ParseScriptFlag(std::string_view flag) {
   if (flag == "no-writes") return kLuaFunctionNoWrites;
   if (flag == "allow-oom") return kLuaFunctionAllowOom;
   if (flag == "allow-stale") return kLuaFunctionAllowStale;
@@ -154,6 +156,10 @@ std::optional<std::uint64_t> ParseFunctionFlag(std::string_view flag) {
     return kLuaFunctionAllowCrossSlotKeys;
   }
   return std::nullopt;
+}
+
+std::optional<std::uint64_t> ParseFunctionFlag(std::string_view flag) {
+  return ParseScriptFlag(FoldFunctionName(flag));
 }
 
 void RawGetFieldCaseInsensitive(lua_State* state, int table,
@@ -667,6 +673,7 @@ void InstallProtectedGlobalMetatable(lua_State* state) {
 struct CachedLuaFunction {
   std::string_view bytecode_;
   int registry_ref_ = LUA_NOREF;
+  std::uint64_t flags_ = 0;
 };
 
 struct LocalLuaFunction {
@@ -835,7 +842,8 @@ class LuaWorkerRuntime {
     }
   }
 
-  bool Cache(std::string_view sha, std::string_view bytecode) {
+  bool Cache(std::string_view sha, std::string_view bytecode,
+             std::uint64_t flags) {
     if (sha.size() != ScriptKey{}.size()) return false;
     const ScriptKey key(sha);
     if (scripts_.contains(key)) return true;
@@ -845,14 +853,16 @@ class LuaWorkerRuntime {
       return false;
     }
     const int function_ref = luaL_ref(root_, LUA_REGISTRYINDEX);
-    scripts_.emplace(key, CachedLuaFunction{bytecode, function_ref});
+    scripts_.emplace(key, CachedLuaFunction{bytecode, function_ref, flags});
     return true;
   }
 
-  bool PushCached(lua_State* thread, std::string_view sha) {
+  bool PushCached(lua_State* thread, std::string_view sha,
+                  std::uint64_t* flags) {
     if (sha.size() != ScriptKey{}.size()) return false;
     const auto found = scripts_.find(ScriptKey(sha));
     if (found == scripts_.end()) return false;
+    *flags = found->second.flags_;
     lua_rawgeti(root_, LUA_REGISTRYINDEX, found->second.registry_ref_);
     lua_xmove(root_, thread, 1);
     return true;
@@ -880,7 +890,7 @@ class LuaWorkerRuntime {
     }
     for (const auto& [key, script] : scripts_) {
       if (!target->Cache(std::string_view(key.data(), key.size()),
-                         script.bytecode_)) {
+                         script.bytecode_, script.flags_)) {
         return absl::InternalError("failed to clone Lua script cache");
       }
     }
@@ -1560,7 +1570,7 @@ struct LuaExecution::Impl {
   bool active_registered_ = false;
   RespVersion client_resp_version_ = RespVersion::k2;
   int initial_args_ = 0;
-  std::uint64_t function_flags_ = 0;
+  std::uint64_t flags_ = 0;
   bool is_function_ = false;
 
   ~Impl() {
@@ -1678,12 +1688,45 @@ LuaExecution::LuaExecution(std::unique_ptr<Impl> impl)
 
 LuaExecution::~LuaExecution() = default;
 
+absl::StatusOr<LuaScriptHeader> ParseLuaScriptHeader(std::string_view script) {
+  if (!script.starts_with("#!")) return LuaScriptHeader{};
+  const std::size_t newline = script.find('\n');
+  if (newline == std::string_view::npos) {
+    return absl::InvalidArgumentError("Invalid script shebang");
+  }
+  const std::vector<std::string_view> parts = absl::StrSplit(
+      script.substr(0, newline), absl::ByAnyChar(" \t\r"), absl::SkipEmpty());
+  if (parts.front() != "#!lua") {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unexpected engine in script shebang: ", parts.front()));
+  }
+  LuaScriptHeader header{.flags_ = 0, .size_ = newline};
+  for (std::string_view option : std::span(parts).subspan(1)) {
+    std::string_view flags = option;
+    if (!absl::ConsumePrefix(&flags, "flags=")) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unknown lua shebang option: ", option));
+    }
+    if (flags.empty()) continue;
+    for (std::string_view name : absl::StrSplit(flags, ',')) {
+      const auto flag = ParseScriptFlag(name);
+      if (!flag.has_value()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Unexpected flag in script shebang: ", name));
+      }
+      header.flags_ |= *flag;
+    }
+  }
+  return header;
+}
+
 absl::StatusOr<std::unique_ptr<LuaExecution>> LuaExecution::Create(
     std::string_view script, CommandArgsView keys, CommandArgsView argv,
-    RespVersion client_resp_version) {
+    RespVersion client_resp_version, std::uint64_t flags) {
   auto runtime = WorkerLuaRuntime();
   if (!runtime.ok()) return runtime.status();
   auto impl = std::make_unique<Impl>();
+  impl->flags_ = flags;
   impl->client_resp_version_ = client_resp_version;
   impl->runtime_ = *runtime;
   impl->state_ = (*runtime)->NewThread(&impl->thread_ref_);
@@ -1714,7 +1757,7 @@ absl::StatusOr<std::unique_ptr<LuaExecution>> LuaExecution::CreateCached(
   lua_sethook(state, ScriptInstructionHook, LUA_MASKCOUNT, 100000);
   SetStringArray(state, "KEYS", keys);
   SetStringArray(state, "ARGV", argv);
-  if (!(*runtime)->PushCached(state, sha)) {
+  if (!(*runtime)->PushCached(state, sha, &impl->flags_)) {
     return absl::NotFoundError("script is not present in the worker cache");
   }
   return std::unique_ptr<LuaExecution>(new LuaExecution(std::move(impl)));
@@ -1733,7 +1776,7 @@ absl::StatusOr<std::unique_ptr<LuaExecution>> LuaExecution::CreateFunction(
   lua_sethook(state, ScriptInstructionHook, LUA_MASKCOUNT, 100000);
   SetGlobalNil(state, "KEYS");
   SetGlobalNil(state, "ARGV");
-  if (!(*runtime)->PushFunction(state, name, &impl->function_flags_)) {
+  if (!(*runtime)->PushFunction(state, name, &impl->flags_)) {
     return absl::NotFoundError("function is not present in the worker catalog");
   }
   impl->is_function_ = true;
@@ -1822,9 +1865,7 @@ RespVersion LuaExecution::resp_version() const {
   return impl_->run_control_.resp_version_;
 }
 
-std::uint64_t LuaExecution::function_flags() const {
-  return impl_->function_flags_;
-}
+std::uint64_t LuaExecution::flags() const { return impl_->flags_; }
 
 std::string LuaScriptSha1(std::string_view script) {
   std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
@@ -1857,9 +1898,10 @@ std::string_view StoreLuaScript(std::string_view sha,
   return *found->second;
 }
 
-bool CacheLuaScriptLocally(std::string_view sha, std::string_view bytecode) {
+bool CacheLuaScriptLocally(std::string_view sha, std::string_view bytecode,
+                           std::uint64_t flags) {
   auto runtime = WorkerLuaRuntime();
-  return runtime.ok() && (*runtime)->Cache(sha, bytecode);
+  return runtime.ok() && (*runtime)->Cache(sha, bytecode, flags);
 }
 
 std::optional<std::string_view> FindCachedLuaScript(std::string_view sha) {
