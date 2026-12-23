@@ -5568,6 +5568,15 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
                   ",link=" + (source.link_up_ ? "up" : "down") +
                   ",offset=" + std::to_string(source.offset_) +
                   ",slots=" + source.slots_ + "\r\n";
+          if (!source.link_up_ && !source.last_error_.empty()) {
+            // The text can quote the source, so keep it on one line.
+            std::string error = source.last_error_;
+            std::replace_if(
+                error.begin(), error.end(),
+                [](unsigned char c) { return std::iscntrl(c) != 0; }, ' ');
+            info += absl::StrCat("lavik_redis_source", index,
+                                 "_last_error:", error, "\r\n");
+          }
         }
       }
       info += std::string("slave_read_only:") +
@@ -14627,6 +14636,12 @@ Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command) {
   co_return absl::OkStatus();
 }
 
+absl::Status UnsupportedRedisSourceCommand(std::string_view name) {
+  return absl::UnimplementedError(
+      absl::StrCat("the Redis source sent '", name.substr(0, 64),
+                   "', which Lavik cannot replicate"));
+}
+
 Task<absl::Status> ApplyRedisReplicatedCommand(CommandRequest& request) {
   if (g_storage != nullptr && request.db_id_ >= g_storage->database_count()) {
     co_return absl::InvalidArgumentError("replicated database is not enabled");
@@ -14655,8 +14670,7 @@ Task<absl::Status> ApplyRedisReplicatedCommand(CommandRequest& request) {
     }
   }
   if (!replayable) {
-    co_return absl::InvalidArgumentError(
-        "Redis replication command is not a replayable write");
+    co_return UnsupportedRedisSourceCommand(request.args_.front());
   }
 
   ReplyBuilder reply_builder;
@@ -14701,8 +14715,7 @@ Task<absl::Status> ApplyRedisReplicatedTransaction(
         request->kind_ == CommandKind::kWatch ||
         request->kind_ == CommandKind::kUnwatch ||
         request->kind_ == CommandKind::kSelect) {
-      co_return absl::InvalidArgumentError(
-          "unsupported command in Redis replicated transaction");
+      co_return UnsupportedRedisSourceCommand(request->args_.front());
     }
     if ((request->spec_->flags_ & kCmdWrite) != 0) {
       auto keys = DetermineKeys(*request->spec_, request->args_);

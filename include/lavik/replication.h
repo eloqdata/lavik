@@ -163,6 +163,7 @@ struct RedisSourceStatus {
   std::uint64_t offset_ = 0;
   bool link_up_ = false;
   bool dataset_valid_ = false;
+  std::string last_error_;
 };
 
 // Identity used to bind control sessions. The local source history may change
