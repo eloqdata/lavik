@@ -729,6 +729,39 @@ int main(int argc, char** argv) {
     Expect(client.Command({"FLUSHDB", "SYNC"}), "+OK", "flush activated DB");
     Expect(client.Command({"SELECT", "0"}), "+OK", "restore default DB");
 
+    // A script header declares flags for EVAL, EVALSHA and SCRIPT LOAD alike.
+    constexpr std::string_view kReadHeader =
+        "#!lua flags=no-writes\nreturn redis.call('GET', KEYS[1])";
+    constexpr std::string_view kDeclaredReadThatWrites =
+        "#!lua flags=no-writes\nreturn redis.call('SET', KEYS[1], '2')";
+    constexpr std::string_view kWriteHeader =
+        "#!lua\nreturn redis.call('SET', KEYS[1], '1')";
+    Expect(client.Command({"EVAL", kWriteHeader, "1", "header"}), "+OK",
+           "EVAL with a header");
+    for (std::string_view command : {"EVAL", "EVAL_RO"}) {
+      Expect(client.Command({command, kReadHeader, "1", "header"}), Bulk("1"),
+             "no-writes script reads");
+      ExpectContains(
+          client.Command({command, kDeclaredReadThatWrites, "1", "header"}),
+          "Write commands are not allowed from read-only scripts",
+          "no-writes script writes");
+    }
+    const std::string sha = BulkPayload(
+        client.Command({"SCRIPT", "LOAD",
+                        "#!lua flags=no-writes\nreturn redis.call('DEL', "
+                        "KEYS[1])"}));
+    ExpectContains(client.Command({"EVALSHA", sha, "1", "header"}),
+                   "Write commands are not allowed from read-only scripts",
+                   "EVALSHA keeps the flags of the loaded script");
+    Expect(client.Command({"EVAL_RO", kWriteHeader, "1", "header"}),
+           "-ERR Can not execute a script with write flag using *_ro command.",
+           "EVAL_RO needs no-writes from a script with a header");
+    Expect(client.Command({"EVAL", "#!lua flags=typo\nreturn 1", "0"}),
+           "-ERR Unexpected flag in script shebang: typo", "unknown flag");
+    ExpectContains(client.Command({"EVAL", "#!lua\nreturn x y", "0"}),
+                   "user_script:2:", "error lines count the header");
+    Expect(client.Command({"DEL", "header"}), ":1", "header cleanup");
+
     constexpr std::string_view invalid_function_library =
         "#!lua name=invalid_named_arg\n"
         "redis.register_function{function_name='invalid_named_arg', "

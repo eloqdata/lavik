@@ -39,7 +39,21 @@ enum LuaFunctionFlag : std::uint64_t {
   kLuaFunctionAllowStale = 1ULL << 2,
   kLuaFunctionNoCluster = 1ULL << 3,
   kLuaFunctionAllowCrossSlotKeys = 1ULL << 4,
+  // Internal: an EVAL script without a "#!" header. It declares nothing, so
+  // each of its commands is checked on its own instead of the whole script.
+  kLuaScriptWithoutHeader = 1ULL << 5,
 };
+
+struct LuaScriptHeader {
+  std::uint64_t flags_ = kLuaScriptWithoutHeader;
+  // Bytes before the Lua source. The newline stays with the source, so line
+  // numbers in error messages count the header.
+  std::size_t size_ = 0;
+};
+
+// Parses the optional "#!lua flags=..." first line of an EVAL script. Errors
+// carry the message that Redis sends.
+absl::StatusOr<LuaScriptHeader> ParseLuaScriptHeader(std::string_view script);
 
 struct LuaFunctionInfo {
   std::string name_;
@@ -97,9 +111,11 @@ struct LuaRunningInvocation {
 
 class LuaExecution {
  public:
+  // `script` starts after its header, whose flags are passed separately.
   static absl::StatusOr<std::unique_ptr<LuaExecution>> Create(
       std::string_view script, CommandArgsView keys, CommandArgsView argv,
-      RespVersion client_resp_version = RespVersion::k2);
+      RespVersion client_resp_version = RespVersion::k2,
+      std::uint64_t flags = kLuaScriptWithoutHeader);
   static absl::StatusOr<std::unique_ptr<LuaExecution>> CreateCached(
       std::string_view sha, CommandArgsView keys, CommandArgsView argv,
       RespVersion client_resp_version = RespVersion::k2);
@@ -124,7 +140,8 @@ class LuaExecution {
   // Returns false if SCRIPT KILL won the race before this write started.
   bool MarkWriteCommand();
   RespVersion resp_version() const;
-  std::uint64_t function_flags() const;
+  // Declared by the Function registration or by the header of the script.
+  std::uint64_t flags() const;
 
  private:
   struct Impl;
@@ -140,7 +157,8 @@ std::string_view StoreLuaScript(std::string_view sha,
 
 // Each worker keeps a persistent Lua VM and one registry function per SHA.
 // The bytecode view refers to StoreLuaScript-owned immutable storage.
-bool CacheLuaScriptLocally(std::string_view sha, std::string_view bytecode);
+bool CacheLuaScriptLocally(std::string_view sha, std::string_view bytecode,
+                           std::uint64_t flags);
 std::optional<std::string_view> FindCachedLuaScript(std::string_view sha);
 void ClearLocalLuaScriptCache();
 void ClearStoredLuaScripts();

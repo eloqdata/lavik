@@ -8436,7 +8436,7 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
   }
   const bool write = (flags & kCmdWrite) != 0;
   if ((IsLuaReadOnlyKind(eval_request.kind_) ||
-       (lua_execution->function_flags() & kLuaFunctionNoWrites) != 0) &&
+       (lua_execution->flags() & kLuaFunctionNoWrites) != 0) &&
       (flags & (kCmdWrite | kCmdMayReplicate)) != 0) {
     co_return EncodeCommandRejection(
         "ERR Write commands are not allowed from read-only scripts.",
@@ -8450,10 +8450,10 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
         "READONLY You can't write against a read only replica.",
         CommandErrorReason::kReadOnly);
   }
-  const bool function_allows_oom =
-      (lua_execution->function_flags() &
+  const bool script_allows_oom =
+      (lua_execution->flags() &
        (kLuaFunctionAllowOom | kLuaFunctionNoWrites)) != 0;
-  if (write && !function_allows_oom && MayGrowMemory(command) &&
+  if (write && !script_allows_oom && MayGrowMemory(command) &&
       RejectForMemory(0)) {
     co_return EncodeCommandRejection(
         "OOM command not allowed when used memory > 'maxmemory'.",
@@ -8719,13 +8719,14 @@ Task<bool> BeginLuaExecution(OnlineLatencyTrace* diagnostics = nullptr) {
 }
 
 Task<bool> CacheLuaScriptOnAllWorkers(const std::string& sha,
-                                      std::string_view bytecode) {
+                                      std::string_view bytecode,
+                                      std::uint64_t flags) {
   auto operation = co_await AcquireFunctionCatalogOperation();
   bytecode = StoreLuaScript(sha, bytecode);
   if (bytecode.empty()) co_return false;
   for (unsigned worker = 0; worker < g_storage->worker_count(); ++worker) {
-    auto cache = [sha, bytecode] {
-      return CacheLuaScriptLocally(sha, bytecode);
+    auto cache = [sha, bytecode, flags] {
+      return CacheLuaScriptLocally(sha, bytecode, flags);
     };
     bool cached = false;
     if (worker == ThisWorker().id_) {
@@ -8916,13 +8917,24 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
                                 TraceStage::kScriptPrepare);
   const bool source_cached =
       source_kind && !sha.empty() && FindCachedLuaScript(sha).has_value();
+  LuaScriptHeader header;
+  if (source_kind && !source_cached) {
+    auto parsed = ParseLuaScriptHeader(script);
+    if (!parsed.ok()) {
+      co_return EncodeCommandError(
+          absl::StrCat("ERR ", parsed.status().message()),
+          CommandErrorReasonForStatus(parsed.status()));
+    }
+    header = *parsed;
+  }
   absl::StatusOr<std::unique_ptr<LuaExecution>> execution =
       function_kind
           ? LuaExecution::CreateFunction(request.args_[1], declared_keys,
                                          script_argv, request.resp_version_)
       : source_kind && !source_cached
-          ? LuaExecution::Create(script, declared_keys, script_argv,
-                                 request.resp_version_)
+          ? LuaExecution::Create(script.substr(header.size_), declared_keys,
+                                 script_argv, request.resp_version_,
+                                 header.flags_)
           : LuaExecution::CreateCached(sha, declared_keys, script_argv,
                                        request.resp_version_);
   if (!execution.ok()) {
@@ -8937,39 +8949,43 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
                      execution.status().message()),
         CommandErrorReasonForStatus(execution.status()));
   }
-  if (function_kind && cluster::IsClusterClientMode() &&
-      ((*execution)->function_flags() & kLuaFunctionNoCluster) != 0) {
-    // Redis refuses no-cluster functions on cluster nodes (script.c; the text
+  const std::uint64_t script_flags = (*execution)->flags();
+  // Functions, and scripts with a header, state in advance what they do.
+  const bool declares_flags = (script_flags & kLuaScriptWithoutHeader) == 0;
+  if (declares_flags && cluster::IsClusterClientMode() &&
+      (script_flags & kLuaFunctionNoCluster) != 0) {
+    // Redis refuses no-cluster scripts on cluster nodes (script.c; the text
     // is verbatim and addReplyError prefixes "-ERR "). The check sits after
-    // function resolution (the flags are only known then) and before any
-    // execution. It precedes the *_ro write-flag check so FCALL_RO on a
-    // no-cluster function reports the cluster reason first.
+    // script resolution (the flags are only known then) and before any
+    // execution. It precedes the *_ro write-flag check so a *_RO call of a
+    // no-cluster script reports the cluster reason first.
     co_return EncodeCommandError(
         "ERR Can not run script on cluster, 'no-cluster' flag is set.");
   }
-  if (request.kind_ == CommandKind::kFCallRo &&
-      (((*execution)->function_flags() & kLuaFunctionNoWrites) == 0)) {
+  if (declares_flags && IsLuaReadOnlyKind(request.kind_) &&
+      (script_flags & kLuaFunctionNoWrites) == 0) {
     co_return EncodeCommandError(
         "ERR Can not execute a script with write flag using *_ro command.");
   }
-  if (function_kind) {
-    const std::uint64_t flags = (*execution)->function_flags();
+  if (declares_flags) {
     const bool reject_writes = g_replication != nullptr
                                    ? g_replication->reject_writes()
                                    : g_replica_read_only;
     if (!request.replication_origin_ && reject_writes &&
-        (flags & kLuaFunctionNoWrites) == 0) {
+        (script_flags & kLuaFunctionNoWrites) == 0) {
       co_return EncodeCommandError(
           "READONLY Can not run script with write flag on readonly replica",
           CommandErrorReason::kReadOnly);
     }
-    if ((flags & (kLuaFunctionAllowOom | kLuaFunctionNoWrites)) == 0 &&
+    if ((script_flags & (kLuaFunctionAllowOom | kLuaFunctionNoWrites)) == 0 &&
         RejectForMemory(0)) {
       co_return EncodeCommandError(
           "OOM allow-oom flag is not set on the script, can not run it when "
           "used memory > 'maxmemory'",
           CommandErrorReason::kOom);
     }
+  }
+  if (function_kind) {
     // The callback is rooted on this coroutine's stack, and LuaExecution owns
     // the worker runtime that created the thread. Catalog replacement can
     // therefore retire that whole VM without invalidating the in-flight call.
@@ -8978,8 +8994,8 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
     function_catalog_guard.reset();
   }
   if (source_kind && !source_cached && !sha.empty()) {
-    const bool cached =
-        co_await CacheLuaScriptOnAllWorkers(sha, (*execution)->bytecode());
+    const bool cached = co_await CacheLuaScriptOnAllWorkers(
+        sha, (*execution)->bytecode(), script_flags);
     if (!cached) {
       co_return EncodeCommandError("ERR unable to cache compiled Lua script");
     }
@@ -9231,14 +9247,24 @@ Task<CommandReply> ExecuteScript(const CommandRequest& request,
     if (FindCachedLuaScript(sha).has_value()) {
       co_return BuiltReply(reply_builder.AppendBulkString(sha));
     }
-    auto execution = LuaExecution::Create(request.args_[2], empty, empty);
+    const std::string_view script = request.args_[2];
+    const auto header = ParseLuaScriptHeader(script);
+    if (!header.ok()) {
+      co_return BuiltReply(reply_builder.AppendError(
+          CommandErrorReasonForStatus(header.status()),
+          absl::StrCat("ERR ", header.status().message())));
+    }
+    auto execution =
+        LuaExecution::Create(script.substr(header->size_), empty, empty,
+                             RespVersion::k2, header->flags_);
     if (!execution.ok()) {
       co_return BuiltReply(reply_builder.AppendError(
           CommandErrorReasonForStatus(execution.status()),
           absl::StrCat("ERR Error compiling script: ",
                        execution.status().message())));
     }
-    if (!(co_await CacheLuaScriptOnAllWorkers(sha, (*execution)->bytecode()))) {
+    if (!(co_await CacheLuaScriptOnAllWorkers(sha, (*execution)->bytecode(),
+                                              header->flags_))) {
       co_return BuiltReply(
           reply_builder.AppendError("ERR unable to cache compiled Lua script"));
     }
