@@ -847,6 +847,8 @@ so every participant of a cross-flow transaction can reach its rendezvous;
 socket backpressure bounds outstanding output. A full-sync flow that stalls, or
 an online flow with unacknowledged work whose ACK cursor stops advancing, is
 eventually cancelled. A progressing full sync has no overall wall-clock limit.
+A peer host that answers nothing at the TCP level for a minute is treated as
+gone and disconnected without waiting for those progress deadlines.
 
 ## Runtime backlog and backpressure
 

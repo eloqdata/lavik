@@ -1465,8 +1465,17 @@ auto ReplicationManager::ReplicationGroup::MonitorRedisExport(
                                             std::chrono::milliseconds(1));
     if (!waited.ok()) break;
   }
+  const std::chrono::milliseconds silence_timeout = PeerSilenceTimeout();
+  detail::PeerSilenceMonitor silence(detail::PeerSilenceMonitor::Clock::now(),
+                                     silence_timeout);
   while (context->admitted_.load(std::memory_order_acquire) &&
          RedisExportValid(*context)) {
+    if (PeerHostVanished(stream->NativeFd(), &silence)) {
+      spdlog::warn(
+          "Redis export {}: the consumer host acknowledged nothing for {} ms",
+          context->id_, silence_timeout.count());
+      break;
+    }
     {
       const bool current = co_await bycorf::SubmitTo(0, [this, context] {
         if (history_id_ != context->history_) return false;
