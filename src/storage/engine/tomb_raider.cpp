@@ -532,11 +532,14 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
     std::uint64_t allocation_epoch_ = 0;
     std::uint32_t disk_bytes_ = 0;
     std::uint32_t committed_bytes_ = 0;
+    bool transaction_ = false;
   };
   // Later appends publish an unclaimed=false index entry, withdrawing that
   // key's candidate. Relocation only moves index-current records and likewise
   // clears the mark; older, obsolete values are dropped rather than moved.
   // Thus neither later blocks nor later tails extend this round's proof.
+  // Transaction blocks count too: until the cleaner retires one, recovery
+  // still replays the committed values in it.
   // A retiring block can already be absent from this runtime walk while
   // recovery still sees its allocated bitmap bit. Wait for its durable
   // retirement before taking the snapshot, without discarding this round's
@@ -555,11 +558,14 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
     if (!waited.ok()) co_return waited;
   }
   if (!TombRaiderRoundValid(round, &store)) co_return absl::OkStatus();
+  const auto holds_values = [](const BlockState& state) {
+    return state.kind_ == BlockKind::kRecords ||
+           state.kind_ == BlockKind::kTransaction;
+  };
   std::vector<BlockSnapshot> blocks;
   std::vector<std::size_t> staged_blocks;
   ForEachOwnedBlock(store, [&](std::uint64_t block_id, BlockState& state) {
-    if (state.kind_ == BlockKind::kRecords &&
-        state.committed_bytes_ > kBlockHeaderBytes) {
+    if (holds_values(state) && state.committed_bytes_ > kBlockHeaderBytes) {
       const auto* slot = StagingFor(store, state);
       const auto durable = slot ? slot->durable_bytes_ : state.committed_bytes_;
       if (durable < state.committed_bytes_)
@@ -569,6 +575,7 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
           .allocation_epoch_ = state.allocation_epoch_,
           .disk_bytes_ = durable,
           .committed_bytes_ = state.committed_bytes_,
+          .transaction_ = state.kind_ == BlockKind::kTransaction,
       });
     }
   });
@@ -577,7 +584,7 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
     const auto* state = FindBlockState(store, snapshot.block_id_);
     return state != nullptr &&
            state->allocation_epoch_ == snapshot.allocation_epoch_ &&
-           state->kind_ == BlockKind::kRecords && !state->freeing_;
+           holds_values(*state) && !state->freeing_;
   };
   // Defrag may retire any snapshot block while we yield. Preserve the scan's
   // progress and wait only for the durability evidence needed to skip it.
@@ -590,7 +597,7 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
         // Reuse is published only after the old bitmap clear is durable.
         if (state->allocation_epoch_ != snapshot.allocation_epoch_)
           co_return false;
-        if (state->kind_ != BlockKind::kRecords) {
+        if (!holds_values(*state)) {
           // A kind change without a new allocation cannot prove retirement.
           round.cancelled_.store(true, std::memory_order_release);
           co_return false;
@@ -841,10 +848,30 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
             *store.worker_, store.files_[file_id], part,
             store.buffers_.workspace_registered(part),
             block_offset + read_offset);
-        if (!read.ok()) co_return read.status();
-        if (*read != part.size_) {
-          co_return absl::Status(absl::StatusCode::kInternal,
-                                 "short block read during tomb raider sweep");
+#if LAVIK_FAULTS_ENABLED
+        if (snapshot.transaction_ && tomb_raider_test_hook_) {
+          const auto injected = co_await tomb_raider_test_hook_(
+              TombRaiderTestPoint::kTransactionBlockRead);
+          if (!injected.ok()) read = injected;
+        }
+#endif
+        if (!read.ok() || *read != part.size_) {
+          const absl::Status failed =
+              read.ok() ? absl::InternalError(
+                              "short block read during tomb raider sweep")
+                        : read.status();
+          if (!snapshot.transaction_ || absl::IsCancelled(failed))
+            co_return failed;
+          // The transaction cleaner leaves an unreadable block in place and the
+          // engine goes on. Values in it can still need any tombstone, so give
+          // up the round and keep them all, but do not stop the engine.
+          spdlog::warn(
+              "worker[{}] tomb raider cannot read transaction block {} (file "
+              "{}, offset {}), giving up this round: {}",
+              store.worker_->id(), snapshot.block_id_, file_id, block_offset,
+              failed.message());
+          round.cancelled_.store(true, std::memory_order_release);
+          co_return absl::OkStatus();
         }
         if (!TombRaiderRoundValid(round, &store)) co_return absl::OkStatus();
       }

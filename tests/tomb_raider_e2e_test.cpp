@@ -75,7 +75,8 @@ class TombRaiderTestPeer {
     kPinned,
     kPrefixClaim,
     kRepeated,
-    kCancelledWait
+    kCancelledWait,
+    kTransactionBlock
   };
 
   static bycorf::Task<absl::Status> Run(StorageEngine& storage) {
@@ -374,6 +375,158 @@ class TombRaiderTestPeer {
     co_return absl::OkStatus();
   }
 
+  // Runs a task in the background so that a test can act while it is parked.
+  class Started {
+   public:
+    explicit Started(bycorf::Task<absl::Status> task)
+        : handle_(std::move(task).ReleaseHandle()), task_(handle_) {
+      task_.SetCompletionCallback(&finished_, [](void* context, auto) noexcept {
+        static_cast<bycorf::AsyncNotification*>(context)->NotifyAll(
+            *bycorf::ThisWorker().self_);
+      });
+      handle_.resume();
+    }
+    bool done() const { return task_.done(); }
+    bycorf::Task<absl::Status> Join() {
+      while (!task_.done()) co_await finished_.Wait();
+      co_return std::move(task_).TakeResult();
+    }
+
+   private:
+    using Handle =
+        decltype(std::declval<bycorf::Task<absl::Status>>().ReleaseHandle());
+    Handle handle_;
+    bycorf::Task<absl::Status> task_;
+    bycorf::AsyncNotification finished_;
+  };
+
+  // A committed value in a transaction block is replayed by recovery until the
+  // block's allocation bit is durably clear. Its key must keep its tombstone
+  // while the block is listed, and also while the block is being retired.
+  static bycorf::Task<absl::Status> VerifyTransactionBlockSweep(
+      StorageEngine& storage) {
+    auto* impl = storage.impl_.get();
+    auto& store = impl->CurrentStore();
+    auto& worker = *store.worker_;
+    // The test runs the only cleaner round itself.
+    impl->tx_cleaner_round_for_test_ = []() -> bycorf::Task<absl::Status> {
+      co_return absl::OkStatus();
+    };
+    auto status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kOff});
+    if (!status.ok()) co_return status;
+    status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kBlockSleep, .value_ = 0});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+
+    const std::string key = "transaction-old-value";
+    // A grouped value is always written through a transaction block.
+    const std::string value(16 * 1024, 'v');
+    auto wrote = co_await storage.Set(0, key, value);
+    if (!wrote.ok()) co_return wrote.status();
+    std::optional<std::uint64_t> block;
+    impl->ForEachOwnedBlock(store, [&](std::uint64_t id, BlockState& state) {
+      if (state.kind_ == BlockKind::kTransaction) block = id;
+    });
+    if (!block.has_value())
+      co_return absl::FailedPreconditionError("value has no transaction block");
+    auto removed = co_await storage.Delete(0, key);
+    if (!removed.ok()) co_return removed.status();
+
+    const auto require_kept =
+        [&](std::string_view context) -> bycorf::Task<absl::Status> {
+      auto kept = co_await IsTombstone(storage, 0, key);
+      if (!kept.ok()) co_return kept.status();
+      if (!*kept)
+        co_return absl::FailedPreconditionError(std::string(context) +
+                                                " lost a necessary tombstone");
+      co_return absl::OkStatus();
+    };
+    // First the value is still in the write buffer, then it is on disk.
+    status = co_await Run(storage);
+    if (status.ok()) status = co_await require_kept("staged transaction value");
+    if (status.ok()) status = co_await SealForSweep(storage);
+    if (status.ok()) status = co_await Run(storage);
+    if (status.ok())
+      status = co_await require_kept("durable transaction value");
+    if (!status.ok()) co_return status;
+
+    // An unreadable block can hold values that need any tombstone. The round
+    // keeps all of them and ends, but it is not a storage failure.
+    SetHook(storage, [](Point point) -> bycorf::Task<absl::Status> {
+      if (point == Point::kTransactionBlockRead)
+        co_return absl::UnknownError("fixture read failure");
+      co_return absl::OkStatus();
+    });
+    const auto unread = storage.TombRaiderStats();
+    status = co_await Run(storage);
+    SetHook(storage, {});
+    if (status.ok() && (storage.TombRaiderStats().rounds_ != unread.rounds_ ||
+                        storage.TombRaiderStats().reaped_ != unread.reaped_))
+      status = absl::FailedPreconditionError(
+          "round completed without reading a transaction block");
+    if (status.ok())
+      status = co_await require_kept("unreadable transaction value");
+    if (!status.ok()) co_return status;
+
+    // Park the retirement between dropping the runtime block and clearing its
+    // allocation bit.
+    auto& allocator =
+        *impl->device_allocators_[impl->DeviceIndexForBlock(*block)];
+    co_await allocator.mutex_.Lock();
+    Started cleaner(impl->RunTxCleaner());
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (status.ok() && impl->FindBlockState(store, *block) != nullptr &&
+           !cleaner.done() && std::chrono::steady_clock::now() < deadline) {
+      status = co_await bycorf::SleepFor(worker, std::chrono::milliseconds(1));
+    }
+    if (status.ok() && (impl->FindBlockState(store, *block) != nullptr ||
+                        !impl->BitmapBit(allocator, LocalBlockId(*block))))
+      status = absl::FailedPreconditionError(
+          "cleaner did not pause before durable retirement");
+    bool waited = false;
+    SetHook(storage, [&](Point point) -> bycorf::Task<absl::Status> {
+      if (point == Point::kBeforeRetirementWait) waited = true;
+      co_return absl::OkStatus();
+    });
+    const auto before = storage.TombRaiderStats();
+    std::optional<Started> round;
+    if (status.ok()) {
+      round.emplace(Run(storage));
+      while (status.ok() && !waited && !round->done() &&
+             std::chrono::steady_clock::now() < deadline) {
+        status =
+            co_await bycorf::SleepFor(worker, std::chrono::milliseconds(1));
+      }
+      if (status.ok() && (!waited || round->done()))
+        status = absl::FailedPreconditionError(
+            "sweep did not wait for transaction block retirement");
+      if (status.ok())
+        status = co_await require_kept("retiring transaction block");
+    }
+    // Always release the waiters before returning a failure.
+    allocator.mutex_.Unlock(worker);
+    auto cleaned = co_await cleaner.Join();
+    if (status.ok()) status = cleaned;
+    if (round.has_value()) {
+      auto finished = co_await round->Join();
+      if (status.ok()) status = finished;
+    }
+    SetHook(storage, {});
+    if (!status.ok()) co_return status;
+    // Nothing on disk can bring the value back now, so the same round reaps.
+    if (impl->BitmapBit(allocator, LocalBlockId(*block)) ||
+        store.pending_record_block_retirements_ != 0 ||
+        storage.TombRaiderStats().rounds_ != before.rounds_ + 1 ||
+        storage.TombRaiderStats().reaped_ != before.reaped_ + 1)
+      co_return absl::FailedPreconditionError(
+          "durable retirement did not permit reclamation");
+    co_return absl::OkStatus();
+  }
+
   static bycorf::Task<absl::Status> FlushWhileReapWaitsForKey(
       StorageEngine& storage, std::uint8_t database, std::string_view key) {
     auto& worker = *bycorf::ThisWorker().self_;
@@ -584,6 +737,8 @@ class TombRaiderControllerService final : public bycorf::Service {
   bycorf::Task<absl::Status> ExerciseSelectedScenario() {
 #if LAVIK_FAULTS_ENABLED
     if (retirement_scenario_.has_value()) {
+      if (*retirement_scenario_ == Peer::RetirementScenario::kTransactionBlock)
+        co_return co_await Peer::VerifyTransactionBlockSweep(*storage_);
       co_return co_await Peer::VerifyPendingBlockRetirement(
           *storage_, *retirement_scenario_);
     }
@@ -1033,9 +1188,10 @@ void VerifyTombRaiderController(
 void VerifyRetirementRaces(const std::string& prefix) {
 #if LAVIK_FAULTS_ENABLED
   using Scenario = lavik::storage::TombRaiderTestPeer::RetirementScenario;
-  for (Scenario scenario : {Scenario::kBeforeSnapshot, Scenario::kAfterRead,
-                            Scenario::kPinned, Scenario::kPrefixClaim,
-                            Scenario::kRepeated, Scenario::kCancelledWait}) {
+  for (Scenario scenario :
+       {Scenario::kBeforeSnapshot, Scenario::kAfterRead, Scenario::kPinned,
+        Scenario::kPrefixClaim, Scenario::kRepeated, Scenario::kCancelledWait,
+        Scenario::kTransactionBlock}) {
     const std::string path = prefix + ".retirement-" +
                              std::to_string(static_cast<unsigned>(scenario));
     struct Cleanup {
@@ -1693,6 +1849,14 @@ int main(int argc, char** argv) {
       // the only thing standing between it and resurrection.
       Expect(client.Command({"SET", "kept", "v"}), "+OK", "kept SET");
       Expect(client.Command({"DEL", "kept"}), ":1", "kept DEL");
+      // Neither are these: MSET and a large SET leave the buried value in a
+      // transaction block, which recovery replays as well.
+      Expect(client.Command({"MSET", "kept-mset", "v", "other-mset", "v"}),
+             "+OK", "kept MSET");
+      Expect(client.Command({"DEL", "kept-mset"}), ":1", "kept MSET DEL");
+      Expect(client.Command({"SET", "kept-large", std::string(16 * 1024, 'v')}),
+             "+OK", "kept large SET");
+      Expect(client.Command({"DEL", "kept-large"}), ":1", "kept large DEL");
       // Untouched live key, as a control across the restart below.
       Expect(client.Command({"SET", "control", "c"}), "+OK", "control SET");
 
@@ -1732,6 +1896,10 @@ int main(int argc, char** argv) {
       ServerProcess server(argv[1], port, data_path, log_path);
       RespClient client = Connect(port);
       Expect(client.Command({"GET", "kept"}), "$-1", "restart kept GET");
+      Expect(client.Command({"GET", "kept-mset"}), "$-1",
+             "restart kept MSET GET");
+      Expect(client.Command({"GET", "kept-large"}), "$-1",
+             "restart kept large GET");
       Expect(client.Command({"GET", "reapable"}), "$-1",
              "restart reapable GET");
       Expect(client.Command({"GET", "control"}), "$1\r\nc",

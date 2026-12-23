@@ -5012,6 +5012,7 @@ class StorageEngine::Impl {
     kAfterStagingPin,
     kAfterStagingSweep,
     kAfterSweepRead,
+    kTransactionBlockRead,
     kBeforeRetirementWait,
   };
   using TombRaiderTestHook =
