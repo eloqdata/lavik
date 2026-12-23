@@ -1753,6 +1753,55 @@ TEST(GroupedHashWriteE2e, SetUsesSameGroupedLifecycleWithSetType) {
   }
 }
 
+// A restart gives the process a new digest seed while grouped roots keep the
+// one they were written with. The deletes shrink the value to its compact form
+// in the middle of the scan, so the cursor crosses from one seed to the other.
+TEST(GroupedHashWriteE2e, ScanCursorSurvivesDemotionAfterRestart) {
+  PrivateDisk disk;
+  constexpr unsigned kOld = 2000, kKept = 60;
+  {
+    Server server(disk);
+    Client client(server.port());
+    std::vector<std::string> hset{"HSET", "hash"}, sadd{"SADD", "set"};
+    for (unsigned i = 0; i < kOld + kKept; ++i) {
+      const auto member =
+          i < kOld ? "old:" + std::to_string(i) : "new:" + std::to_string(i);
+      hset.insert(hset.end(), {member, "v"});
+      sadd.push_back(member);
+    }
+    const auto total = std::to_string(kOld + kKept);
+    ASSERT_EQ(client.Command(hset).text_, total);
+    ASSERT_EQ(client.Command(sadd).text_, total);
+    client.Durable();
+    // Without a shutdown checkpoint, the next process draws its own seed.
+  }
+  Server recovered(disk, 3);
+  Client client(recovered.port());
+  for (const bool hash : {true, false}) {
+    const std::string key = hash ? "hash" : "set";
+    std::string cursor = "0";
+    unsigned calls = 0;
+    do {
+      const auto reply = client.Command({hash ? "HSCAN" : "SSCAN", key, cursor,
+                                         "MATCH", "old:*", "COUNT", "100"});
+      ASSERT_EQ(reply.items_.size(), 2U) << reply.text_ << recovered.Log();
+      std::vector<std::string> remove{hash ? "HDEL" : "SREM", key};
+      const auto& found = reply.items_[1].items_;
+      for (std::size_t i = 0; i < found.size(); i += hash ? 2 : 1)
+        remove.push_back(found[i].text_);
+      if (remove.size() > 2) {
+        ASSERT_EQ(client.Command(remove).text_,
+                  std::to_string(remove.size() - 2));
+      }
+      cursor = reply.items_[0].text_;
+      ASSERT_LT(++calls, 1024U);
+    } while (cursor != "0");
+    // Only the members the pattern excludes are left.
+    EXPECT_EQ(client.Command({hash ? "HLEN" : "SCARD", key}).text_,
+              std::to_string(kKept));
+  }
+}
+
 TEST(GroupedHashWriteE2e, BatchedMembersSurviveGrowthAndDuplicateLookup) {
   PrivateDisk disk;
   std::vector<std::string> members;

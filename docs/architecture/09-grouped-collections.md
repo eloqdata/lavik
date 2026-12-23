@@ -608,7 +608,9 @@ persisted seed as cursors. Their temporary index borrows fields and values from
 the retained payload; only returned entries become owned strings.
 COUNT is a hint; equal-digest fields remain in one
 response, and empty routing leaves still advance the cursor. Deleting earlier
-fields does not shift later fields behind a rank-based cursor. Random field
+fields does not shift later fields behind a rank-based cursor. A compact value
+has no persisted seed: HSCAN/SSCAN return it whole and end the scan, so a cursor
+taken before demotion cannot skip fields. Random field
 and member reads sample global ranks using directory counts and load only
 selected leaves, retaining draw order and duplicate draws. Only selected entries
 are copied. Large negative-count random replies release key intent before
