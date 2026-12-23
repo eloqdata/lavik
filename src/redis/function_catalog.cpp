@@ -35,6 +35,8 @@ namespace {
 
 std::unique_ptr<FunctionCatalog> g_function_catalog;
 std::atomic_flag g_function_catalog_operation = ATOMIC_FLAG_INIT;
+// Written under the Function guard only.
+std::atomic<bool> g_function_catalog_swap_active = false;
 
 }  // namespace
 
@@ -51,12 +53,8 @@ AcquireFunctionCatalogOperation() {
       new FunctionCatalogOperationGuard());
 }
 
-std::unique_ptr<FunctionCatalogOperationGuard>
-TryAcquireFunctionCatalogOperation() {
-  if (g_function_catalog_operation.test_and_set(std::memory_order_acquire))
-    return nullptr;
-  return std::unique_ptr<FunctionCatalogOperationGuard>(
-      new FunctionCatalogOperationGuard());
+bool FunctionCatalogSwapActive() noexcept {
+  return g_function_catalog_swap_active.load(std::memory_order_seq_cst);
 }
 
 bool FunctionCatalog::SameLibrary(const LuaFunctionLibrary& left,
@@ -201,6 +199,10 @@ bycorf::Task<absl::Status> FunctionCatalog::CommitStagedCatalog(
   if (enable_crash_points) {
     LAVIK_MAYBE_CRASH_AT("function-catalog-before-runtime-swap");
   }
+  struct SwapMark {
+    SwapMark() { g_function_catalog_swap_active.store(true); }
+    ~SwapMark() { g_function_catalog_swap_active.store(false); }
+  } swap_mark;
   for (unsigned worker = 0; worker < storage_->worker_count(); ++worker) {
     auto commit = [] {
       CommitStagedLuaFunctionCatalogLocally();

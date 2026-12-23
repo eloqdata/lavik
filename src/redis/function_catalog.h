@@ -38,13 +38,12 @@ class FunctionCatalogOperationGuard {
  private:
   friend bycorf::Task<std::unique_ptr<FunctionCatalogOperationGuard>>
   AcquireFunctionCatalogOperation();
-  friend std::unique_ptr<FunctionCatalogOperationGuard>
-  TryAcquireFunctionCatalogOperation();
   FunctionCatalogOperationGuard() = default;
 };
 
-// Serializes catalog observers/mutators with FCALL and promotion capture.
-// Holding the returned lease is the existing process-wide Function guard.
+// Serializes catalog observers and mutators with each other and with promotion
+// capture. Holding the returned lease is the process-wide Function guard. FCALL
+// does not take it, see FunctionCatalogSwapActive().
 //
 // It is the innermost admission step. Take database gates, publisher admission
 // and key locks first, and never wait for them or for a worker's Lua VM while
@@ -52,9 +51,12 @@ class FunctionCatalogOperationGuard {
 bycorf::Task<std::unique_ptr<FunctionCatalogOperationGuard>>
 AcquireFunctionCatalogOperation();
 
-// Returns null instead of waiting. For a caller that owns its worker's Lua VM.
-std::unique_ptr<FunctionCatalogOperationGuard>
-TryAcquireFunctionCatalogOperation();
+// True while a committed catalog replaces the worker runtimes one by one. An
+// FCALL resolves its Function in its own worker's runtime and does not suspend
+// meanwhile, so this is the only part of a catalog change that it must not
+// overlap: it could still see the old catalog after another worker has shown
+// the new one. Staging and the durable write do not matter to it.
+bool FunctionCatalogSwapActive() noexcept;
 
 // Owns the process-global Redis Function catalog lifecycle. A mutation builds
 // a complete hidden registry on every worker, persists its canonical
