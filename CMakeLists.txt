@@ -1628,6 +1628,7 @@ if (BUILD_TESTING)
         one-way-partition
         two-way-partition
         leader-threshold
+        leader-freeze
         leader-proposal
         leader-commit
       )
