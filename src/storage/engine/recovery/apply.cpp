@@ -79,6 +79,14 @@ Task<absl::Status> StorageEngine::Impl::ApplyRecoveryBatches(
 
 Task<absl::Status> StorageEngine::Impl::ResolveRecoveryKeyIdentities(
     WorkerStore& store) {
+  // The last KeyRecord can start a resize. Recovery lookups are read-only,
+  // so release the old UUID table before checkpoint references and root
+  // batches compete for the same budget. If an overflow allocation is
+  // denied, both tables stay searchable and periodic flush can retry.
+  while (store.indirect_keys_.rehashing()) {
+    if (!store.indirect_keys_.Maintain()) break;
+  }
+
   // All KeyRecord and extent blocks now have owners. A relocated copy must
   // contain exactly the same key, even when its checksum was disabled.
   for (const auto& copy : store.recovery_.key_copies_) {
