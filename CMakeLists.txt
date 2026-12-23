@@ -242,7 +242,7 @@ endfunction()
 lavik_add_libxml2()
 
 add_library(lavik_object_store_protocol STATIC src/object_store/protocol_common.cpp)
-target_link_libraries(lavik_object_store_protocol PRIVATE absl::statusor absl::strings LibXml2::LibXml2)
+target_link_libraries(lavik_object_store_protocol PRIVATE lavik::http_client absl::statusor absl::strings LibXml2::LibXml2)
 
 add_library(lavik_s3_client STATIC src/object_store/s3_client.cpp)
 add_library(lavik::s3_client ALIAS lavik_s3_client)
@@ -887,7 +887,8 @@ if (BUILD_TESTING)
 
   add_executable(lavik_s3_protocol_test tests/object_store/s3_protocol_test.cpp)
   target_include_directories(lavik_s3_protocol_test PRIVATE src/object_store)
-  target_link_libraries(lavik_s3_protocol_test PRIVATE lavik::s3_client absl::time GTest::gtest_main)
+  target_link_libraries(lavik_s3_protocol_test PRIVATE lavik::s3_client lavik_object_store_protocol
+    LibXml2::LibXml2 absl::time GTest::gtest_main)
   add_test(NAME lavik_s3_protocol COMMAND lavik_s3_protocol_test)
 
   add_executable(lavik_record_block_objects_test tests/object_store/record_block_objects_test.cpp
@@ -2414,6 +2415,13 @@ endforeach()
               $<TARGET_FILE:lavik>
     )
     set_tests_properties(lavik_remote_get_e2e PROPERTIES TIMEOUT 180)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_test(NAME lavik_archive_retry_e2e
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/object_store/retry_e2e.py
+                $<TARGET_FILE:lavik>)
+      set_tests_properties(lavik_archive_retry_e2e PROPERTIES TIMEOUT 180)
+    endif()
     add_test(NAME lavik_string_pin_e2e
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/string_pin_e2e.py

@@ -28,6 +28,7 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "bycorf/base/local_shared_ptr.h"
@@ -545,7 +546,7 @@ bycorf::Task<absl::StatusOr<HttpResponse>> Exchange(
     bycorf::TcpStream& stream, const HttpEndpoint& endpoint,
     const HttpRequest& request, const std::string& head,
     HttpRequestOptions options, std::chrono::steady_clock::time_point deadline,
-    ExchangeDeadline& timer, bool fresh, bool& reusable) {
+    ExchangeDeadline& timer, bool fresh, bool& sent, bool& reusable) {
   if (fresh && endpoint.tls_) {
     auto status = co_await stream.StartTls(
         endpoint.tls_, false,
@@ -555,6 +556,7 @@ bycorf::Task<absl::StatusOr<HttpResponse>> Exchange(
   if (std::chrono::steady_clock::now() >= deadline)
     co_return absl::DeadlineExceededError(
         "HTTP request timed out before sending headers");
+  sent = true;
   auto status = co_await stream.WriteAll(std::as_bytes(std::span(head)));
   if (!status.ok()) co_return status;
   if (request.BodySize() == 0)
@@ -571,9 +573,9 @@ bycorf::Task<absl::StatusOr<HttpResponse>> Exchange(
     timer.Disarm();
   const bool finished_sending = upload.await_ready();
   if (!finished_sending) stream.Abort();
-  auto sent = co_await upload;
-  reusable &= finished_sending && sent.ok();
-  if (!response.ok() && finished_sending && !sent.ok()) co_return sent;
+  auto uploaded = co_await upload;
+  reusable &= finished_sending && uploaded.ok();
+  if (!response.ok() && finished_sending && !uploaded.ok()) co_return uploaded;
   co_return response;
 }
 }  // namespace
@@ -611,6 +613,42 @@ std::optional<std::string_view> HttpResponse::Header(
   return std::nullopt;
 }
 
+namespace {
+constexpr std::string_view kRetryPayload = "lavik/http-retry";
+
+// Network failures pass by themselves. A TLS error such as a wrong certificate,
+// an invalid request or an oversized response has another code and does not.
+HttpRetry ClassifyFailure(const absl::Status& status, HttpMethod method,
+                          bool sent) {
+  switch (status.code()) {
+    case absl::StatusCode::kUnavailable:
+    case absl::StatusCode::kDeadlineExceeded:
+    case absl::StatusCode::kDataLoss:  // truncated or malformed response
+    case absl::StatusCode::kUnknown:   // other socket errors, such as a reset
+      break;
+    default:
+      return HttpRetry::kNo;
+  }
+  const bool reads = method == HttpMethod::kGet || method == HttpMethod::kHead;
+  return sent && !reads ? HttpRetry::kIfRepeatable : HttpRetry::kAlways;
+}
+}  // namespace
+
+absl::Status MarkHttpRetry(absl::Status status, HttpRetry retry) {
+  if (!status.ok() && !status.GetPayload(kRetryPayload)) {
+    status.SetPayload(kRetryPayload,
+                      absl::Cord(std::string(1, static_cast<char>(retry))));
+  }
+  return status;
+}
+
+HttpRetry GetHttpRetry(const absl::Status& status) {
+  const auto payload = status.GetPayload(kRetryPayload);
+  return payload && payload->size() == 1
+             ? static_cast<HttpRetry>(std::string(*payload)[0])
+             : HttpRetry::kNo;
+}
+
 HttpClient::HttpClient(HttpEndpoint endpoint)
     : endpoint_(std::make_shared<const HttpEndpoint>(std::move(endpoint))) {}
 
@@ -629,19 +667,24 @@ bycorf::Task<absl::StatusOr<HttpResponse>> HttpClient::Send(
   const auto deadline = now + options.timeout_;
   auto head = RequestHead(*endpoint_, request);
   if (!head.ok()) co_return head.status();
+  bool sent = false;
+  auto failed = [&](absl::Status status) {
+    const auto retry = ClassifyFailure(status, request.method_, sent);
+    return MarkHttpRetry(std::move(status), retry);
+  };
   auto* slot = http_pool.TryAcquire(endpoint_);
   absl::Cleanup release = [&] {
     if (slot) http_pool.Release(*slot);
   };
   if (!slot) {
     auto status = co_await http_pool.Wait(*worker, deadline, slot);
-    if (!status.ok()) co_return status;
+    if (!status.ok()) co_return failed(std::move(status));
   }
   auto connection = TakeIdle(*worker, endpoint_, *slot);
   const bool fresh = !connection;
   if (fresh) {
     auto stream = co_await DialEndpoint(*worker, *endpoint_, deadline);
-    if (!stream.ok()) co_return stream.status();
+    if (!stream.ok()) co_return failed(stream.status());
     connection = std::make_unique<HttpConnection>(*std::move(stream));
     // One-shot reads keep idle bytes visible at checkout instead of allowing
     // an outstanding multishot receive to consume them between worker polls.
@@ -654,17 +697,18 @@ bycorf::Task<absl::StatusOr<HttpResponse>> HttpClient::Send(
   // Connect may have succeeded while this worker was descheduled. The timer
   // runs on this worker too, so check before submitting TLS or HTTP bytes.
   if (std::chrono::steady_clock::now() >= deadline)
-    co_return absl::DeadlineExceededError(
-        "HTTP request timed out before sending headers");
+    co_return failed(absl::DeadlineExceededError(
+        "HTTP request timed out before sending headers"));
   worker->Spawn(Expire(*worker, state, deadline));
   bool reusable = false;
   auto result =
       co_await Exchange(connection->stream, *endpoint_, request, *head, options,
-                        deadline, *state, fresh, reusable);
-  if (!state->failure.ok()) co_return state->failure;
+                        deadline, *state, fresh, sent, reusable);
+  if (!state->failure.ok()) co_return failed(state->failure);
   if (state->stream && std::chrono::steady_clock::now() >= deadline)
-    co_return absl::DeadlineExceededError("HTTP request timed out");
+    co_return failed(absl::DeadlineExceededError("HTTP request timed out"));
   state->Disarm();
+  if (!result.ok()) co_return failed(result.status());
   if (result.ok() && reusable)
     Park(*worker, endpoint_, std::move(connection), *slot);
   co_return result;

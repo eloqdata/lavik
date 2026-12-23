@@ -187,6 +187,7 @@ bycorf::Task<absl::StatusOr<HttpResponse>> AzureBlobClient::Send(
   auto status =
       internal::SignAzureRequest(request, query, account_, key_, absl::Now());
   if (!status.ok()) co_return status;
+  const auto method = request.method_;
   auto response = co_await http_.Send(std::move(request), options_);
   if (!response.ok()) co_return response.status();
   // Azure can report a create-only PUT collision as BlobAlreadyExists
@@ -194,7 +195,8 @@ bycorf::Task<absl::StatusOr<HttpResponse>> AzureBlobClient::Send(
   if (expected == 201 && response->status_ == 409 &&
       response->Header("x-ms-error-code") == "BlobAlreadyExists")
     co_return absl::FailedPreconditionError("Azure blob already exists");
-  status = internal::CheckResponse("Azure Blob", response->status_, expected);
+  status = internal::CheckResponse("Azure Blob", method, response->status_,
+                                   expected);
   if (!status.ok()) co_return status;
   co_return std::move(response);
 }

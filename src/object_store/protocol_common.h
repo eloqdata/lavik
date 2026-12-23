@@ -22,13 +22,16 @@
 #include <string_view>
 
 #include "absl/status/statusor.h"
+#include "lavik/net/http_client.h"
 
 namespace lavik::object_store::internal {
 
 std::string Encode(std::string_view value, bool keep_slashes = false);
 absl::StatusOr<std::string> DecodeKey(std::string_view encoded);
-absl::Status CheckResponse(std::string_view provider, unsigned status,
-                           unsigned expected);
+// Maps an unexpected HTTP status to an error, marked with net::MarkHttpRetry
+// when the service asks the client to try again.
+absl::Status CheckResponse(std::string_view provider, net::HttpMethod method,
+                           unsigned status, unsigned expected);
 
 // Look up a unique child and read scalar text without traversing entity
 // references or nested elements. An absent optional child returns nullptr.
