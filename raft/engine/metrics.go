@@ -201,6 +201,7 @@ func (c runtimeCollector) Collect(ch chan<- prometheus.Metric) {
 	emit(ch, "peer_send_failures_total", "Outbound dial or write failures; excludes inbound protocol errors.", prometheus.CounterValue, float64(s.RPCFailures))
 	emit(ch, "vote_responses_total", "Vote and pre-vote responses handed to transport, not delivery acknowledgements.", prometheus.CounterValue, float64(s.VoteGrants), "result", "granted")
 	emit(ch, "vote_responses_total", "Vote and pre-vote responses handed to transport, not delivery acknowledgements.", prometheus.CounterValue, float64(s.VoteRejections), "result", "rejected")
+	emit(ch, "beyond_log_messages_total", "Ignored peer messages that claim entries missing from the local log.", prometheus.CounterValue, float64(s.BeyondLog))
 	for _, member := range s.Members {
 		id := strconv.FormatUint(member.ID, 10)
 		emit(ch, "member", "Current member directory and learner status.", prometheus.GaugeValue, 1, "peer_id", id, "kind", memberKind(s.Learners[member.ID]))
