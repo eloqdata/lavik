@@ -1017,8 +1017,10 @@ old live-byte accounting while the read finishes. Defrag closes remote pin
 admission before inspecting the count; the last pin on a pending block asks its
 owner to reconsider reclamation. Flush uses the same close-before-count order
 when retiring a sealed staging buffer: either it releases the buffer immediately
-or the last pin notifies the owner to finish the release. Local fallback reads
-retain their existing pin rules. Database/replication epoch and population-generation
+or the last pin notifies the owner to finish the release. A backup or full sync
+pins the blocks of its index snapshot and reads them later. The owner therefore
+admits new local pins on a record block whose release has begun for as long as
+another pin holds it, and refuses them once none is left. Database/replication epoch and population-generation
 changes invalidate an in-flight payload read. Worker shutdown drains I/O and
 destroys suspended frames on all workers before destroying any remotely
 referenced index, arena or block state. After that all-worker barrier, storage
