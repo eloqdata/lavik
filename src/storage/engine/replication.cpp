@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "absl/cleanup/cleanup.h"
 #include "impl.h"
 
 namespace lavik::storage {
@@ -596,6 +597,8 @@ void StorageEngine::Impl::RemoveFullSyncCoverageEntry(
 absl::StatusOr<FullSyncSessionStart> StorageEngine::Impl::BeginFullSyncSession(
     std::uint64_t session_id) {
   WorkerStore& store = CurrentStore();
+  if (import_active_.load())
+    return absl::FailedPreconditionError("FULL export during slot import");
   auto [session, inserted] = store.fullsync_sessions_.try_emplace(session_id);
   if (!inserted) {
     if (session->second.db_epoch_invalidated_) {
@@ -1385,6 +1388,8 @@ StorageEngine::Impl::ResetReplicaPartitions(
   WorkerStore::PopulationReadFence population_fence(store);
   co_await store.replica_apply_mutex_.Lock();
   UnlockGuard replica_unlock(&store.replica_apply_mutex_, store.worker_);
+  if (import_active_.load())
+    co_return absl::FailedPreconditionError("FULL reset during slot import");
   std::array<bool, kLogicalStorageShards> seen{};
   std::array<std::uint64_t, kLogicalDatabaseCount> local_db_epochs{};
   for (std::uint8_t db_id = 0; db_id < kLogicalDatabaseCount; ++db_id) {
@@ -1512,6 +1517,11 @@ Task<absl::Status> StorageEngine::Impl::ResetPartitionsDetach(
         });
   }
 
+  if (import_active_.load())
+    co_return absl::FailedPreconditionError(
+        "partition reset during slot import");
+  ++db_changes_;
+  absl::Cleanup changing = [this] { --db_changes_; };
   std::array<bool, kLogicalStorageShards> seen{};
   std::vector<std::vector<std::uint16_t>> by_worker(worker_count_);
   for (const std::uint16_t partition_id : partition_ids) {
@@ -2060,15 +2070,45 @@ Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecordsLocked(
   co_return absl::OkStatus();
 }
 
+Task<absl::Status> StorageEngine::Impl::FlushAcceptedPrefixLocal(
+    WorkerStore& store) {
+  // RequestFlush coalesces with an older in-flight snapshot. Its completion
+  // can empty the queue while a below-threshold tail is still dirty. Fence
+  // the accepted prefix of each stream before checking queue quiescence.
+  std::array<RelocationDurabilityFence, 3> prefixes;
+  unsigned count = 0;
+  {
+    co_await store.store_state_mutex_.Lock();
+    UnlockGuard write_unlock(&store.store_state_mutex_, store.worker_);
+    for (const auto* active :
+         {&store.active_block_, &store.active_indirect_key_block_,
+          &store.active_tx_block_}) {
+      if (!*active) continue;
+      auto block = (*active)->block_id_;
+      const auto* state = FindBlockState(store, block);
+      if (state && state->committed_bytes_ > kBlockHeaderBytes) {
+        prefixes[count++] = {
+            .block_id_ = block,
+            .allocation_epoch_ = state->allocation_epoch_,
+            .block_owner_ = static_cast<std::uint16_t>(store.worker_->id()),
+            .committed_bytes_ = state->committed_bytes_};
+      }
+    }
+    FlushActiveBlock(store);
+  }
+  for (unsigned i = 0; i < count; ++i) {
+    auto status = co_await AwaitRelocationDurableLocal(store, prefixes[i]);
+    if (!status.ok()) co_return status;
+  }
+  co_return absl::OkStatus();
+}
+
 Task<absl::Status> StorageEngine::Impl::DrainReplicaRootWritesLocal(
     WorkerStore& store) {
   co_await store.replica_apply_mutex_.Lock();
   UnlockGuard replica_unlock(&store.replica_apply_mutex_, store.worker_);
-  {
-    co_await store.store_state_mutex_.Lock();
-    UnlockGuard write_unlock(&store.store_state_mutex_, store.worker_);
-    FlushActiveBlock(store);
-  }
+  auto status = co_await FlushAcceptedPrefixLocal(store);
+  if (!status.ok()) co_return status;
   while (true) {
     bool done = false;
     bool failed = false;

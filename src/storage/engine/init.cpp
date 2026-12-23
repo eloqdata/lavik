@@ -814,6 +814,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   spdlog::info("storage flush trigger={} bytes maximum submission={} bytes",
                options_.flush_size_bytes_, options_.max_flush_write_bytes_);
 
+  storage_set_id_ = storage_set_id;
   absl::Status system_state = LoadSystemState(startup_read);
   if (!system_state.ok()) return system_state;
 
@@ -980,9 +981,13 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
                   [](const std::unique_ptr<DeviceAllocator>& allocator) {
                     return allocator->checkpoint_bitmap_valid_;
                   });
+  // Reconcile the journal before copying maxima into device owners and
+  // before either recovery path can interpret a partition's records.
+  if (auto st = PrepareImportRecovery(); !st.ok()) return st;
   checkpoint_active_.store(
-      ShutdownCheckpointEnabled() && checkpoint_root_coherent_ &&
-          checkpoint_root_valid && checkpoint_bitmaps_valid,
+      !import_active_.load() && ShutdownCheckpointEnabled() &&
+          checkpoint_root_coherent_ && checkpoint_root_valid &&
+          checkpoint_bitmaps_valid,
       std::memory_order_relaxed);
   epoch_values_[kCheckpointGenerationIndex] = checkpoint_root_.generation_;
   epoch_values_[kCheckpointConsumedGenerationIndex] =
@@ -1316,7 +1321,10 @@ absl::Status StorageEngine::Impl::FlushForShutdown() {
   // change this process's policy. Publish one latched decision to every worker;
   // letting workers sample the live atomic independently could split barrier
   // participation and deadlock shutdown.
-  shutdown_checkpoint_for_flush_ = ShutdownCheckpointEnabled();
+  // Checkpoints do not encode hidden indexes. Keep every import on the
+  // ordinary cold-recovery path until its durable retirement.
+  shutdown_checkpoint_for_flush_ =
+      ShutdownCheckpointEnabled() && !import_active_.load();
   shutdown_flush_requested_.store(true, std::memory_order_release);
   unsigned completed =
       shutdown_flush_completed_.load(std::memory_order_acquire);

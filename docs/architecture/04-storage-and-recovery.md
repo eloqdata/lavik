@@ -216,7 +216,9 @@ The system-state root is a separate, process-global A/B pointer at a fixed,
 capacity-independent offset before the bitmap ranges and mirrored on every
 configured device. It names one copy-on-write manifest extent containing
 the complete Function-catalog extent list, local catalog generation and CRC64,
-full-sync readiness and population state, and the latest promotion base.
+full-sync readiness and population state, the latest promotion base and
+an optional slot import journal. A flag identifies its versioned suffix.
+A v0.8.0 root without the flag has no import history.
 Worker zero is the only manifest writer. A generation is recoverable only when
 the same valid root exists on every device; recovery chooses the highest such
 generation, so a torn multi-device update falls back to the previous common
@@ -1408,6 +1410,43 @@ path, and UUIDs remain a `retired-unreclaimed` dependency until
 the parent record block's allocation bit is durably clear; allocator capacity
 excludes both forms of debt until they actually reach the cold-free state.
 
+### Target slot imports
+
+A target with an established common system root can reserve one batch in
+the existing DB0 indexes. Its controller
+supplies the committed identity, old source ownership and target manifest.
+The partition owners check that the slots are locally empty, including
+tombstones and grouped dependencies. Claim conflicts with catalog changes,
+DB resets, native FULL, RDB capture and other partition resets. Normal writes
+continue outside the batch. No serving authority follows from local storage.
+
+Worker zero commits the storage set, assignment, plan, claim index, DB epoch
+and the absolute reserved epoch for each slot to the common system root.
+It then synchronizes those epochs on every device before enabling import
+writes. Only owner-local writes for that identity and generation can publish
+candidate records. The initial receiver accepts complete ungrouped Strings
+and tombstones. It leaves DB0 and unrelated partitions at their current
+epochs. The same physical index remains reachable by storage maintenance
+while business lookup, remote reads, enumeration, expiration and visible key
+counts exclude it.
+
+Abort persists the decision index and retirement intent before advancing
+each reserved epoch once more. Owner-local admission and accepted record
+prefixes drain before detach. Each flush barrier, including `MakeDurable`,
+waits for the captured allocation epoch and byte boundary of each active
+stream. Completion of an older in-flight flush cannot satisfy a newer prefix.
+The retired root prevents delayed Claim messages from recreating a batch,
+including when Abort arrived first. Physical reclamation follows the
+ordinary detached-index and allocation-epoch rules.
+
+Recovery verifies each device against the common intent and completes the
+same absolute epoch on lagging devices before scanning records. Unexpected
+epochs or a changed storage identity stop recovery. An outstanding import
+uses cold recovery because the checkpoint does not describe hidden indexes.
+Recovery accounts physical references and withdraws candidate counts before
+opening reads. A retirement in progress excludes the old generation during
+the scan and finishes the retirement root once allocators are available.
+
 Epoch invalidation is durable, but cluster readiness is not a storage property.
 After restart, storage may recover records from the latest local epochs while
 the replication layer constructs a new boot-scoped `NOT_READY` group and keeps
@@ -1618,6 +1657,7 @@ current source code are authoritative for present storage behavior.
 | Extent reclaim, defrag candidate selection, relocation durability fences, source retirement, and pacing | `src/storage/engine/defrag.cpp` |
 | Lazy and active expiration, permanent and finite authority capabilities, nestable quiescence, durable tombstones, and the full-device escape valve | `include/lavik/storage/engine.h`, `src/storage/engine/expire.cpp`, `src/cluster/node_control.cpp`, `src/replication/replication.cpp` |
 | Tombstone and shielding mark/sweep/reap lifecycle, storage-owned scheduling, population eligibility, and generation-checked FLUSH concurrency | `include/lavik/storage/engine.h`, `src/storage/engine/tomb_raider.cpp`, `src/storage/engine/recovery/startup.cpp`, `src/storage/engine/init.cpp`, `src/storage/engine/flush_db.cpp`, `src/replication/replication.cpp`, `src/replication/redis_replication.cpp` |
+| Slot claim, owner-local import, recovery and retirement | `include/lavik/storage/slot_import.h`, `src/storage/engine/slot_import.cpp`, `src/storage/engine/system_state.cpp`, `src/storage/engine/recovery/startup.cpp`, `tests/storage_slot_import_test.cpp` |
 | Durable database and replica-partition epoch advance, bounded index detach, replica reset/promotion/abort, and detached-index reclaim | `src/storage/engine/flush_db.cpp`, `src/storage/engine/replication.cpp` |
 | Transaction-block promotion, commit-decision lifetime, and cold retirement | `src/storage/engine/tx_cleaner.cpp` |
 | Device, durability, recovery, storage-I/O, Defrag, Tomb Raider, and transaction-cleaner observability | `include/lavik/storage/engine.h`, `src/storage/engine/metrics.cpp`, `src/storage/engine/recovery/scan.cpp`, `src/metrics.cpp` |

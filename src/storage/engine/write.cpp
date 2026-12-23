@@ -1996,8 +1996,8 @@ StorageEngine::Impl::WriteExtentValueLocked(
     absl::StatusOr<ReservedBlock> reserved =
         absl::UnknownError("allocation not dispatched");
     if (shutdown_metadata) {
-      // Only the final system-state certificate uses this bounded allocation
-      // after foreground admission closes. It cannot reopen a record stream,
+      // System-state certificates and slot import decisions need bounded
+      // allocation. They cannot reopen a record stream,
       // wait for defrag, or start allocator prefetch behind the shutdown drain.
       store.store_state_mutex_.Unlock(*store.worker_);
       reserved =
@@ -2255,6 +2255,8 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     co_return absl::FailedPreconditionError(
         "storage writer is stopped after an IO failure");
   }
+  if (partition.indexes_.hidden_) [[unlikely]]
+    co_return absl::FailedPreconditionError("business write to imported slot");
   const auto activation = EnsureDatabaseIndexes(store, db_id);
   if (!activation.ok()) co_return activation;
   const auto value_bytes =
@@ -3110,6 +3112,18 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
                  : &PartitionForKey(store, request.key_));
   assert(request.known_partition_ == nullptr || request.key_indirect_ ||
          request.known_partition_->id_ == RedisSlot(request.key_));
+  const auto entry_epoch =
+      partition_ptr ? partition_ptr->replication_epoch_ : 0;
+  auto import_conflict = [&] {
+    if (!partition_ptr || request.for_defrag_) return false;
+    const bool importing =
+        request.explicit_root_ && request.explicit_root_->importing_;
+    return partition_ptr->indexes_.hidden_ != importing ||
+           (importing && import_retiring_.load()) ||
+           partition_ptr->replication_epoch_ != entry_epoch;
+  };
+  if (import_conflict()) [[unlikely]]
+    co_return absl::FailedPreconditionError("partition unavailable for write");
   if (partition_ptr != nullptr) {
     const auto activation = EnsureDatabaseIndexes(store, request.db_id_);
     if (!activation.ok()) co_return activation;
@@ -3864,6 +3878,11 @@ acquire_active_stream:
   // This is the last no-await cut before the staging buffer and key index can
   // change. An explicit empty precondition is meaningful: rollback uses it to
   // bypass the stale admission inherited from its TxShardWrites receipt.
+  // Acquiring staging space can release the writer lock. A Claim and
+  // even its retirement may have completed while this append waited.
+  if (import_conflict()) [[unlikely]]
+    co_return absl::FailedPreconditionError(
+        "partition changed before publication");
   const MutationPrecondition* effective_precondition =
       request.mutation_precondition_;
   if (effective_precondition == nullptr && request.tx_ != nullptr) {

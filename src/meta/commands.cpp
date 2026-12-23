@@ -1789,6 +1789,55 @@ absl::StatusOr<BeginMove> ReadBeginMoveBody(MetaReader& r) {
   return cmd;
 }
 
+absl::Status WriteCommandBody(MetaWriter& w, const AdvanceMoveClaim& cmd) {
+  if (cmd.step_ < MoveClaimStep::kClaiming ||
+      cmd.step_ > MoveClaimStep::kRetired)
+    return MetaDomainRejectError("unknown slot claim step");
+  if (auto st = WriteCommandHeader(w, MetaCommandTag::kAdvanceMoveClaim,
+                                   cmd.request_id_, cmd.actor_);
+      !st.ok())
+    return st;
+  WriteFixedArray(w, cmd.operation_id_);
+  w.WriteU64(cmd.resize_seq_);
+  w.WriteU64(cmd.attempt_);
+  w.WriteU64(cmd.expected_revision_);
+  w.WriteU8(static_cast<std::uint8_t>(cmd.step_));
+  WriteFixedArray(w, cmd.target_assignment_);
+  w.WriteU64(cmd.storage_set_id_);
+  w.WriteU64(cmd.claim_index_);
+  w.WriteU64(cmd.abort_index_);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<AdvanceMoveClaim> ReadMoveClaimBody(MetaReader& r) {
+  AdvanceMoveClaim cmd;
+  auto id = ReadFixedArray<16>(r);
+  if (!id.ok()) return id.status();
+  cmd.operation_id_ = *id;
+  for (auto* field :
+       {&cmd.resize_seq_, &cmd.attempt_, &cmd.expected_revision_}) {
+    auto v = r.ReadU64();
+    if (!v.ok()) return v.status();
+    *field = *v;
+  }
+  auto step = r.ReadU8();
+  if (!step.ok()) return step.status();
+  cmd.step_ = static_cast<MoveClaimStep>(*step);
+  if (cmd.step_ < MoveClaimStep::kClaiming ||
+      cmd.step_ > MoveClaimStep::kRetired)
+    return MetaFailStopError("unknown slot claim step");
+  auto assignment = ReadFixedArray<16>(r);
+  if (!assignment.ok()) return assignment.status();
+  cmd.target_assignment_ = *assignment;
+  for (auto* field :
+       {&cmd.storage_set_id_, &cmd.claim_index_, &cmd.abort_index_}) {
+    auto v = r.ReadU64();
+    if (!v.ok()) return v.status();
+    *field = *v;
+  }
+  return cmd;
+}
+
 absl::Status WriteCommandBody(MetaWriter& w, const AbortMove& cmd) {
   if (auto st = WriteCommandHeader(w, MetaCommandTag::kAbortMove,
                                    cmd.request_id_, cmd.actor_);
@@ -2425,12 +2474,14 @@ absl::StatusOr<std::string> EncodeMetaCommand(const MetaCommand& command) {
 }
 
 MetaCommandTag MetaCommandTagOf(const MetaCommand& command) noexcept {
-  static_assert(std::variant_size_v<MetaCommand> == 37);
+  static_assert(std::variant_size_v<MetaCommand> == 38);
   if (const auto* map = std::get_if<SetSlotMap>(&command))
     return map->legacy_replay_ ? MetaCommandTag::kSetSlotMap
                                : MetaCommandTag::kSetSlotMapV2;
   if (const auto* begin = std::get_if<BeginUncontrolledFailover>(&command))
     return UncontrolledBeginTag(*begin);
+  if (std::holds_alternative<AdvanceMoveClaim>(command))
+    return MetaCommandTag::kAdvanceMoveClaim;
   const std::size_t index = command.index();
   if (index < 8) return static_cast<MetaCommandTag>(index + 1);
   if (index == 8) return MetaCommandTag::kActivateAuthority;
@@ -2527,6 +2578,8 @@ absl::StatusOr<MetaCommand> DecodeMetaCommand(std::string_view bytes) {
       return ReadCommand(r, ReadCommitControlledFailoverBody);
     case MetaCommandTag::kBeginMove:
       return ReadCommand(r, ReadBeginMoveBody);
+    case MetaCommandTag::kAdvanceMoveClaim:
+      return ReadCommand(r, ReadMoveClaimBody);
     case MetaCommandTag::kAbortMove:
       return ReadCommand(r, ReadAbortMoveBody);
     case MetaCommandTag::kStartCandidateRecovery:

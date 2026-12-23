@@ -414,18 +414,28 @@ absl::Status ValidateFailSafeRecovery(const MetaCommand& command,
     return absl::OkStatus();
   }
   if (const auto* abort = std::get_if<AbortMove>(&command)) {
-    // A reservation may itself occupy the last active-operation slot. Allow
-    // the one effective cancellation through the durability gate. A retry
-    // that would only add another audit record must still be refused.
+    // A cancellation can release only the source and leave an outstanding
+    // target receipt. Both transitions must make real recovery progress.
     const auto& move = stores.operation_.ActiveMove();
     if (!move || move->operation_id_ != abort->operation_id_)
       return IneffectiveFailSafeRecovery("AbortMove has no live reservation");
     MetaOperationStore candidate = stores.operation_;
-    if (!candidate.CancelMove(*abort, applied_index + 1).ok() ||
-        candidate.ActiveMove() ||
-        candidate.ActiveCount() + 1 != stores.operation_.ActiveCount())
+    if (move->source_released_ ||
+        !candidate.CancelMove(*abort, applied_index + 1).ok() ||
+        candidate.GroupReserved(move->task_.source_.group_id_))
       return IneffectiveFailSafeRecovery(
           "AbortMove does not release the reservation");
+    return absl::OkStatus();
+  }
+  if (const auto* receipt = std::get_if<AdvanceMoveClaim>(&command);
+      receipt && receipt->step_ == MoveClaimStep::kRetired) {
+    const auto& move = stores.operation_.ActiveMove();
+    MetaOperationStore candidate = stores.operation_;
+    if (!move || !move->source_released_ ||
+        !candidate.AdvanceClaim(*receipt, applied_index + 1).ok() ||
+        candidate.ActiveMove())
+      return IneffectiveFailSafeRecovery(
+          "slot retirement does not release the target");
     return absl::OkStatus();
   }
   if (const auto* abort = std::get_if<AbortControlledFailover>(&command)) {

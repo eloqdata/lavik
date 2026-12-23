@@ -1510,12 +1510,18 @@ class StorageEngine::Impl {
     std::array<T*, kLogicalDatabaseCount>* bases_ = nullptr;
     std::size_t offset_ = 0;
 
+    // Physical maintenance owns the same index during import. Only serving
+    // lookups and enumeration see an absent partition.
+    bool hidden_ = false;
     T* Get(std::uint8_t db) const noexcept {
+      return hidden_ ? nullptr : Physical(db);
+    }
+    T* Physical(std::uint8_t db) const noexcept {
       T* base = (*bases_)[db];
       return base ? base + offset_ : nullptr;
     }
     T& operator[](std::uint8_t db) const noexcept {
-      T* index = Get(db);
+      T* index = Physical(db);
       assert(index != nullptr);
       return *index;
     }
@@ -1801,6 +1807,8 @@ class StorageEngine::Impl {
         bool stream_failed_ = false;
       };
 
+      // Installed on the owner only after all epoch writes complete.
+      std::shared_ptr<const SlotImportId> import_id_;
       std::uint16_t id_ = 0;
       // Prepare binds the views once. Each DB array is created on demand and
       // keeps its address until worker teardown, including across FLUSHDB.
@@ -3433,6 +3441,9 @@ class StorageEngine::Impl {
   void SetReplicaLoading(bool loading) noexcept {
     replica_loading_.store(loading, std::memory_order_release);
   }
+  // Caller owns the replica apply gate. Later foreground traffic need not
+  // quiesce for a bounded flush of the accepted prefix.
+  Task<absl::Status> FlushAcceptedPrefixLocal(WorkerStore& store);
   Task<absl::Status> DrainReplicaRootWritesLocal(WorkerStore& store);
 
   absl::Status FlushForShutdown();
@@ -3528,6 +3539,7 @@ class StorageEngine::Impl {
   friend class RemoteGetTestPeer;
   friend class TxCleanerPipelineTestPeer;
   friend class WriteBufferTestPeer;
+  friend class SlotImportTestPeer;
   friend class RedisExportBufferTestPeer;
   friend class StorageEngine::RemoteReadAwaitable;
 
@@ -3541,11 +3553,23 @@ class StorageEngine::Impl {
     std::optional<PromotionBase> promotion_base_;
     std::string population_identity_;
     std::string clean_shutdown_proof_;
+    std::shared_ptr<const SlotImportManifest> slot_import_;
     PopulationToken population_token_{};
     std::uint64_t full_sync_session_id_ = 0;
     bool catalog_ready_ = false;
   };
 
+  enum class ImportStep { kReserve, kUnhide, kInstall, kDrain, kDetach };
+  Task<absl::Status> VisitImportOwners(SlotImportManifest& manifest,
+                                       ImportStep step);
+  Task<absl::Status> VisitImportLocal(SlotImportManifest& manifest,
+                                      ImportStep step,
+                                      std::span<const std::size_t> positions);
+  absl::Status PrepareImportRecovery();
+  Task<absl::Status> RecoverImportPartitions();
+  Task<absl::Status> FinishImportRetirement();
+  Task<absl::Status> WriteImportEpochs(const SlotImportManifest& manifest);
+  Task<absl::Status> CommitImport(const SlotImportManifest& manifest);
   absl::Status LoadSystemState(FixedBuffer read_buffer);
   Task<absl::Status> CommitSystemState(
       DurableSystemState next, std::string_view catalog_dump,
@@ -4549,6 +4573,7 @@ class StorageEngine::Impl {
     std::size_t* expiring_key_count_ = nullptr;
     std::uint64_t replication_epoch_ = 0;
     std::uint64_t db_epoch_ = 0;
+    bool importing_ = false;
     bool reject_older_sequence_ = false;
     // Snapshot records reject equal sequence duplicates. A serialized replay
     // command envelope may intentionally mutate one key repeatedly at the
@@ -5160,6 +5185,12 @@ class StorageEngine::Impl {
   // All catalog and promotion updates serialize through worker zero and this
   // mutex. The manifest is always rewritten from the current state so one
   // field update cannot erase the other.
+  std::uint64_t storage_set_id_ = 0;
+  // A worker-zero transition closes admission before visiting any worker.
+  // Local replica_apply_mutex_ joins writes already admitted on each owner.
+  std::atomic<bool> import_active_{false};
+  std::atomic<bool> import_retiring_{false};
+  unsigned db_changes_ = 0;  // worker zero only
   AsyncMutex system_state_mutex_;
   DurableSystemState system_state_;
   std::string staged_clean_shutdown_proof_;

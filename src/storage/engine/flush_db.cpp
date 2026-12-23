@@ -16,6 +16,7 @@
 
 #include <memory>
 
+#include "absl/cleanup/cleanup.h"
 #include "impl.h"
 #include "lavik/fault_pause.h"
 
@@ -150,6 +151,13 @@ Task<absl::Status> StorageEngine::Impl::DetachDbEpochs(
           co_return co_await DetachDbEpochs(next, mutation_precondition);
         });
   }
+  // Worker zero admits the entire persistence + detach interval. Claim
+  // observes the counter before it can suspend for its first owner visit.
+  if (import_active_.load())
+    co_return absl::FailedPreconditionError(
+        "database reset during slot import");
+  ++db_changes_;
+  absl::Cleanup changing = [this] { --db_changes_; };
   std::array<bool, kLogicalDatabaseCount> changed{};
   std::vector<std::pair<std::size_t, std::uint64_t>> updates;
   updates.reserve(kLogicalDatabaseCount);
@@ -202,6 +210,13 @@ Task<absl::Status> StorageEngine::Impl::DetachDbEpoch(
           co_return co_await DetachDbEpoch(db_id, next, mutation_precondition);
         });
   }
+  // Worker zero admits the entire persistence + detach interval. Claim
+  // observes the counter before it can suspend for its first owner visit.
+  if (import_active_.load())
+    co_return absl::FailedPreconditionError(
+        "database reset during slot import");
+  ++db_changes_;
+  absl::Cleanup changing = [this] { --db_changes_; };
   const std::uint64_t current = DbEpoch(db_id);
   if (next < current) {
     co_return absl::Status(absl::StatusCode::kFailedPrecondition,

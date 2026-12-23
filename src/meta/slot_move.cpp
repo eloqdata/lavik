@@ -364,6 +364,64 @@ absl::Status ValidateMoveApproval(const MetaStores& stores,
   return absl::OkStatus();
 }
 
+bool SlotMoveGrantsActive(const MetaStores& stores, const SlotMoveTask& task) {
+  for (const auto* side : {&task.source_, &task.target_}) {
+    const auto authority = stores.topology_.AuthorityFor(side->group_id_);
+    if (!authority || !authority->grant_ ||
+        authority->grant_->owner_ != side->before_.owner_ ||
+        authority->group_term_ != side->before_.group_term_)
+      return false;
+  }
+  return true;
+}
+
+absl::StatusOr<SlotImportWork> ProjectSlotImport(
+    const MetaStores& stores, const MetaAssignmentId& local_assignment) {
+  const auto& move = stores.operation_.ActiveMove();
+  if (!move) return MetaDomainRejectError("no active slot move");
+  const auto& task = move->task_;
+  auto op = stores.operation_.FindOperation(move->operation_id_);
+  if (!op || !op->claim_.claim_index_ ||
+      op->claim_.target_assignment_ != local_assignment)
+    return MetaDomainRejectError("no committed Claim for this assignment");
+
+  SlotImportWork work;
+  work.claim_.id_ = {.cluster_root_ = task.cluster_root_,
+                     .genesis_commit_index_ = task.genesis_commit_index_,
+                     .operation_id_ = move->operation_id_,
+                     .resize_seq_ = task.resize_seq_,
+                     .batch_id_ = task.batch_id_,
+                     .attempt_ = task.attempt_,
+                     .source_group_ = task.source_.group_id_,
+                     .target_group_ = task.target_.group_id_,
+                     .target_assignment_ = op->claim_.target_assignment_,
+                     .plan_digest_ = task.plan_digest_,
+                     .storage_set_id_ = op->claim_.storage_set_id_,
+                     .claim_index_ = op->claim_.claim_index_};
+  for (const auto& range : task.ranges_)
+    for (auto slot = range.first_slot_; slot <= range.last_slot_; ++slot)
+      work.claim_.slots_.push_back(static_cast<std::uint16_t>(slot));
+  work.abort_index_ = op->claim_.abort_index_;
+  if (work.abort_index_) return work;
+
+  if (!SlotMoveGrantsActive(stores, task))
+    return MetaDomainRejectError("slot claim requires both original grants");
+  const auto target = stores.population_manifest_.Find(
+      task.target_.before_.population_manifest_digest_);
+  if (!target) return MetaFailStopError("missing target manifest for Claim");
+  auto& view = work.view_.emplace();
+  view.local_assignment_ = local_assignment;
+  view.staging_bytes_ = task.limits_.staging_bytes_;
+  for (const auto& range : stores.topology_.SlotRanges()) {
+    if (range.group_id_ != task.source_.group_id_) continue;
+    for (unsigned slot = range.first_slot_; slot <= range.last_slot_; ++slot)
+      view.source_owned_.set(slot);
+  }
+  for (const auto& entry : target->entries_)
+    view.target_manifest_.set(entry.partition_id_);
+  return work;
+}
+
 absl::Status ValidateRestoredMove(const MetaStores& stores) {
   if (stores.operation_.ResizeHighWater() &&
       (stores.topology_.ClusterLifecycle().state_ !=
@@ -379,8 +437,33 @@ absl::Status ValidateRestoredMove(const MetaStores& stores) {
   if (!active) return absl::OkStatus();
   const auto& task = active->task_;
   const auto request = RequestFor(task);
-  auto plan =
-      BuildPlan(ExtractSlotMoveView(stores, request, 0), request, &task);
+  const auto view = ExtractSlotMoveView(stores, request, 0);
+  if (active->source_released_) {
+    // Abort permanently rules out installing this plan. The source can
+    // already have a different Owner or a failover in progress. Only the
+    // target is still pinned to the claim until its retirement receipt.
+    SlotSet target;
+    for (const auto& range : view.slots_) {
+      if (range.group_id_ != request.target_group_) continue;
+      for (unsigned slot = range.first_slot_; slot <= range.last_slot_; ++slot)
+        target.set(slot);
+    }
+    auto b = CheckGroup(view.target_, request.target_group_,
+                        request.target_copies_, target, &task.target_);
+    if (b.ok()) b->next_manifest_digest_ = task.target_.next_manifest_digest_;
+    if (!b.ok() || *b != task.target_ ||
+        task.cluster_root_ != view.lifecycle_.root_operation_id_ ||
+        task.genesis_commit_index_ != view.lifecycle_.genesis_commit_index_ ||
+        task.topology_epoch_ > view.topology_epoch_ ||
+        task.lease_policy_version_ != view.lease_policy_version_)
+      return MetaFailStopError("aborting slot claim lost its target");
+    for (const auto& range : task.ranges_)
+      for (auto slot = range.first_slot_; slot <= range.last_slot_; ++slot)
+        if (stores.topology_.SlotOwner(slot) != request.source_group_)
+          return MetaFailStopError("aborted slot no longer belongs to source");
+    return absl::OkStatus();
+  }
+  auto plan = BuildPlan(view, request, &task);
   if (!plan.ok() || plan->task_ != task)
     return MetaFailStopError(
         "reserved slot move disagrees with committed state");

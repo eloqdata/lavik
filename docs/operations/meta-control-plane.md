@@ -1416,8 +1416,9 @@ upgrade, stop Meta, replace all Meta binaries together and restart with the
 existing directories. Keep the cluster on a compatible reader thereafter.
 Even a rejected `setslotmap` can write a new Raft command tag before the
 first slot reservation. The first reservation also upgrades the operation
-snapshot to v2. Cancellation retains the resize history and records the
-release sequence for both Groups.
+snapshot to v2. Only v0.8.0 is an upgrade baseline. Intermediate development
+snapshots are unsupported. Cancellation retains the resize history. A target
+with a possible disk claim remains reserved until its retirement is confirmed.
 Do not run v0.8.0 against directories written by the new version.
 
 Meta has no mixed-format window or in-band switch. Only for binary changes

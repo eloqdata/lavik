@@ -498,6 +498,7 @@ add_library(lavik_module
   src/storage/engine/replication.cpp
   src/storage/engine/replication_log.cpp
   src/storage/engine/redis_export_backlog.cpp
+  src/storage/engine/slot_import.cpp
   src/storage/engine/system_state.cpp
   src/storage/engine/tomb_raider.cpp
   src/storage/engine/tx_cleaner.cpp
@@ -1943,6 +1944,13 @@ if (BUILD_TESTING)
   target_link_libraries(lavik_embedded_test PRIVATE lavik::embedded GTest::gtest_main)
   add_test(NAME lavik_embedded_lifecycle COMMAND lavik_embedded_test)
   set_tests_properties(lavik_embedded_lifecycle PROPERTIES TIMEOUT 90)
+
+  # Fresh child processes own both Bycorf worker shards and the process-wide
+  # fault selector across simulated power losses and cold restarts.
+  add_executable(lavik_slot_import_tests tests/storage_slot_import_test.cpp)
+  target_link_libraries(lavik_slot_import_tests PRIVATE lavik::module GTest::gtest_main)
+  add_test(NAME lavik_slot_import COMMAND lavik_slot_import_tests)
+  set_tests_properties(lavik_slot_import PROPERTIES TIMEOUT 180)
 
   add_executable(lavik_unit_tests
     tests/buffer_pool_test.cpp

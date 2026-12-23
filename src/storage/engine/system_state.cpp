@@ -20,9 +20,11 @@
 #include <cstdlib>
 #include <limits>
 
+#include "absl/cleanup/cleanup.h"
 #include "impl.h"
 #include "lavik/fault_pause.h"
 #include "lavik/object_store/database_archive.h"
+#include "slot_import.h"
 
 namespace lavik::storage {
 namespace {
@@ -38,6 +40,7 @@ enum SystemStateFlag : std::uint32_t {
   kPromotionPresent = 1U << 1,
   kFullSyncInProgress = 1U << 2,
   kCatalogReady = 1U << 3,
+  kSlotImport = 1U << 4,
 };
 
 void PutU32(std::string* output, std::uint32_t value) {
@@ -95,6 +98,81 @@ bool GetString(std::string_view input, std::size_t* offset,
   value->assign(input.substr(*offset, bytes));
   *offset += bytes;
   return true;
+}
+
+// Optional suffix of the checksummed system manifest. Old roots have no
+// flag and keep their byte layout. A retired claim is the replay high-water
+// mark, including when Abort reached the member before Claim.
+absl::Status EncodeImport(std::string* out, const SlotImportManifest& m) {
+  if (!ValidSlotImportManifest(m))
+    return absl::InvalidArgumentError("invalid slot import manifest");
+  const auto& id = m.claim_.id_;
+  auto fixed = [out](const auto& bytes) {
+    out->append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  };
+  PutU32(out, 1);
+  PutU32(out, static_cast<std::uint32_t>(m.phase_));
+  fixed(id.cluster_root_);
+  PutU64(out, id.genesis_commit_index_);
+  fixed(id.operation_id_);
+  PutU64(out, id.resize_seq_);
+  PutU64(out, id.batch_id_);
+  PutU64(out, id.attempt_);
+  if (auto st = PutString(out, id.source_group_); !st.ok()) return st;
+  if (auto st = PutString(out, id.target_group_); !st.ok()) return st;
+  fixed(id.target_assignment_);
+  fixed(id.plan_digest_);
+  PutU64(out, id.storage_set_id_);
+  PutU64(out, id.claim_index_);
+  PutU64(out, m.db_epoch_);
+  PutU64(out, m.abort_index_);
+  PutU32(out, static_cast<std::uint32_t>(m.claim_.slots_.size()));
+  for (auto slot : m.claim_.slots_) PutU32(out, slot);
+  // Distinguish an overtaking Abort from a truncated retired epoch list.
+  PutU32(out, static_cast<std::uint32_t>(m.reserved_epochs_.size()));
+  for (auto epoch : m.reserved_epochs_) PutU64(out, epoch);
+  return absl::OkStatus();
+}
+
+bool DecodeImport(std::string_view in, SlotImportManifest& m) {
+  std::size_t pos = 0;
+  auto fixed = [&](auto& bytes) {
+    if (bytes.size() > in.size() - pos) return false;
+    std::memcpy(bytes.data(), in.data() + pos, bytes.size());
+    pos += bytes.size();
+    return true;
+  };
+  auto& id = m.claim_.id_;
+  std::uint32_t version, phase, count;
+  if (!GetU32(in, &pos, &version) || version != 1 ||
+      !GetU32(in, &pos, &phase) || !fixed(id.cluster_root_) ||
+      !GetU64(in, &pos, &id.genesis_commit_index_) ||
+      !fixed(id.operation_id_) || !GetU64(in, &pos, &id.resize_seq_) ||
+      !GetU64(in, &pos, &id.batch_id_) || !GetU64(in, &pos, &id.attempt_) ||
+      !GetString(in, &pos, &id.source_group_) ||
+      !GetString(in, &pos, &id.target_group_) ||
+      !fixed(id.target_assignment_) || !fixed(id.plan_digest_) ||
+      !GetU64(in, &pos, &id.storage_set_id_) ||
+      !GetU64(in, &pos, &id.claim_index_) || !GetU64(in, &pos, &m.db_epoch_) ||
+      !GetU64(in, &pos, &m.abort_index_) || !GetU32(in, &pos, &count) ||
+      !count || count > kLogicalStorageShards)
+    return false;
+  m.phase_ = static_cast<SlotImportPhase>(phase);
+  m.claim_.slots_.resize(count);
+  for (auto& slot : m.claim_.slots_) {
+    std::uint32_t value;
+    if (!GetU32(in, &pos, &value) || value >= kLogicalStorageShards)
+      return false;
+    slot = static_cast<std::uint16_t>(value);
+  }
+  std::uint32_t epochs;
+  if (!GetU32(in, &pos, &epochs) || (epochs && epochs != count)) return false;
+  if (epochs) {
+    m.reserved_epochs_.resize(epochs);
+    for (auto& epoch : m.reserved_epochs_)
+      if (!GetU64(in, &pos, &epoch)) return false;
+  }
+  return pos == in.size() && ValidSlotImportManifest(m);
 }
 
 std::span<const std::byte> AsBytes(std::string_view value) {
@@ -214,6 +292,7 @@ absl::StatusOr<std::string> StorageEngine::Impl::EncodeSystemStateManifest(
   if (state.promotion_base_.has_value()) flags |= kPromotionPresent;
   if (state.full_sync_session_id_ != 0) flags |= kFullSyncInProgress;
   if (state.catalog_ready_) flags |= kCatalogReady;
+  if (state.slot_import_) flags |= kSlotImport;
 
   std::string output;
   output.reserve(kSystemStateManifestHeaderBytes + ref_count * 24 +
@@ -246,6 +325,10 @@ absl::StatusOr<std::string> StorageEngine::Impl::EncodeSystemStateManifest(
   output.append(promotion);
   output.append(state.population_identity_);
   output.append(state.clean_shutdown_proof_);
+  if (state.slot_import_) {
+    auto st = EncodeImport(&output, *state.slot_import_);
+    if (!st.ok()) return st;
+  }
   if (output.size() > kExtentPayloadBytes) {
     return absl::OutOfRangeError(
         "system-state manifest exceeds one storage extent");
@@ -271,7 +354,7 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
       !GetU32(encoded, &offset, &version) || version != kCommonFormatVersion ||
       !GetU32(encoded, &offset, &flags) ||
       (flags & ~(kCatalogPresent | kPromotionPresent | kFullSyncInProgress |
-                 kCatalogReady)) != 0 ||
+                 kCatalogReady | kSlotImport)) != 0 ||
       !GetU64(encoded, &offset, &state.generation_) ||
       !GetU64(encoded, &offset, &state.catalog_token_.catalog_generation_) ||
       !GetU64(encoded, &offset, &state.catalog_token_.dump_crc64_) ||
@@ -314,7 +397,7 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
     }
   }
   if (promotion_bytes > encoded.size() - offset ||
-      encoded.size() - offset !=
+      encoded.size() - offset <
           promotion_bytes + identity_bytes + proof_bytes) {
     return absl::InternalError("durable promotion base length mismatch");
   }
@@ -328,6 +411,17 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
   state.population_identity_ = encoded.substr(offset, identity_bytes);
   offset += identity_bytes;
   state.clean_shutdown_proof_ = encoded.substr(offset, proof_bytes);
+  offset += proof_bytes;
+  if (flags & kSlotImport) {
+    auto import = std::make_shared<SlotImportManifest>();
+    if (!DecodeImport(encoded.substr(offset), *import) ||
+        (import->phase_ != SlotImportPhase::kRetired &&
+         state.full_sync_session_id_))
+      return absl::DataLossError("invalid slot import in system state");
+    state.slot_import_ = std::move(import);
+  } else if (offset != encoded.size()) {
+    return absl::DataLossError("unexpected system manifest suffix");
+  }
   if ((!state.clean_shutdown_proof_.empty() &&
        state.population_identity_.empty()) ||
       (!state.population_identity_.empty() &&
@@ -750,6 +844,9 @@ StorageEngine::Impl::CommitFunctionCatalog(
   }
   co_await system_state_mutex_.Lock();
   UnlockGuard unlock(&system_state_mutex_, bycorf::ThisWorker().self_);
+  if (import_active_.load())
+    co_return absl::FailedPreconditionError(
+        "catalog change during slot import");
   if (system_state_.catalog_token_.catalog_generation_ ==
       std::numeric_limits<std::uint64_t>::max()) {
     co_return absl::ResourceExhaustedError(
@@ -954,6 +1051,10 @@ Task<absl::Status> StorageEngine::Impl::BeginReplicaFullSync(
     co_return co_await bycorf::SubmitTaskTo(
         0, [this, session_id]() { return BeginReplicaFullSync(session_id); });
   }
+  if (import_active_.load())
+    co_return absl::FailedPreconditionError("FULL during slot import");
+  ++db_changes_;
+  absl::Cleanup changing = [this] { --db_changes_; };
   auto paused = co_await BeginPopulationChange(session_id);
   if (!paused.ok()) co_return paused.status();
   const auto generation = paused->generation_;

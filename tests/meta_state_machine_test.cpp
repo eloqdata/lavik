@@ -205,8 +205,8 @@ TEST(MetaApplyResultTest, StartCandidateRecoveryRoundTrips) {
   }
 }
 
-TEST(MetaApplyResultTest, RejectsTagsAboveBeginUncontrolledFailoverV2) {
-  for (std::uint16_t tag : {43, 65535}) {
+TEST(MetaApplyResultTest, RejectsTagsAboveAdvanceMoveClaim) {
+  for (std::uint16_t tag : {44, 65535}) {
     const lavik::meta::MetaApplyResult result{
         MetaAuditVerdict::kAccepted, "", 42,
         static_cast<lavik::meta::MetaCommandTag>(tag)};

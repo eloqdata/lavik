@@ -135,6 +135,9 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
 
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionForKey(store, key);
+  if (partition.indexes_.hidden_)
+    co_return absl::FailedPreconditionError(
+        "collection restore into imported slot");
   if (key.size() > std::numeric_limits<std::size_t>::max() - 4096)
     co_return absl::ResourceExhaustedError("collection key size overflow");
   const auto activation = EnsureDatabaseIndexes(store, db_id);

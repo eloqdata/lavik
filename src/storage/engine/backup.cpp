@@ -194,6 +194,8 @@ absl::Status StorageEngine::Impl::PrepareOrderedRangeSnapshotPins(
 
 absl::Status StorageEngine::Impl::BeginRdbSnapshot(
     std::uint64_t session_id, std::uint64_t snapshot_time_ms) {
+  if (import_active_.load())
+    return absl::FailedPreconditionError("RDB snapshot during slot import");
   if (session_id == 0 || snapshot_time_ms == 0) {
     return absl::InvalidArgumentError("invalid RDB snapshot cut");
   }

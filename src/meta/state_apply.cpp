@@ -2403,7 +2403,7 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
 
 // ---------------------------------------------------------------------------
 // A reservation only changes the operation journal. Never publish the preview
-// documents, grant changes or a replacement map in either of these commands.
+// documents, grant changes or a replacement map in these commands.
 // ---------------------------------------------------------------------------
 
 ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
@@ -2447,6 +2447,42 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
     return Rejected(std::string(kBudgetRejection), std::move(summary));
   rollback.Commit();
   return Accepted(std::move(summary));
+}
+
+ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
+                      const AdvanceMoveClaim& cmd) {
+  auto summary = absl::StrCat(
+      "AdvanceMoveClaim id=", HexBytes(cmd.operation_id_),
+      " resize_seq=", cmd.resize_seq_,
+      " step=", static_cast<unsigned>(cmd.step_),
+      " storage=", cmd.storage_set_id_, " claim=", cmd.claim_index_,
+      " abort=", cmd.abort_index_, " revision=", cmd.expected_revision_);
+  const auto& active = stores.operation_.ActiveMove();
+  if (cmd.step_ != MoveClaimStep::kRetired && active) {
+    // A fence revokes the right to begin Data work. Cleanup must still be
+    // possible without a grant or a responding source.
+    if (!SlotMoveGrantsActive(stores, active->task_))
+      return Rejected("slot claim requires both original grants",
+                      std::move(summary));
+    if (cmd.step_ == MoveClaimStep::kClaiming) {
+      constexpr std::string_view kBudget =
+          "slot claim exceeds remaining snapshot budget";
+      if (auto previous = stores.audit_.Find(log_index);
+          previous && previous->verdict_ == MetaAuditVerdict::kRejected &&
+          previous->command_summary_ == summary &&
+          previous->verdict_detail_ == kBudget)
+        return Rejected(std::string(kBudget), std::move(summary));
+      auto record = stores.operation_.FindOperation(active->operation_id_);
+      if (record && !record->claim_.claim_index_ &&
+          SnapshotBytesWithPopulationManifest(stores,
+                                              stores.population_manifest_) +
+                  4 * kMaximumAuditSnapshotGrowth + kMaxMetaAbortReasonBytes >
+              kMaxMetaSnapshotBytes)
+        return Rejected(std::string(kBudget), std::move(summary));
+    }
+  }
+  return FromStatus(stores.operation_.AdvanceClaim(cmd, log_index),
+                    std::move(summary));
 }
 
 ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
@@ -3124,8 +3160,8 @@ absl::StatusOr<MetaApplyResult> DecodeMetaApplyResult(std::string_view bytes) {
   if (!command_tag.ok()) return command_tag.status();
   if (*command_tag <
           static_cast<std::uint16_t>(MetaCommandTag::kRegisterNode) ||
-      *command_tag > static_cast<std::uint16_t>(
-                         MetaCommandTag::kBeginUncontrolledFailoverV2)) {
+      *command_tag >
+          static_cast<std::uint16_t>(MetaCommandTag::kAdvanceMoveClaim)) {
     return MetaFailStopError("unknown apply-result command tag");
   }
   auto detail = r.ReadString(kMaxMetaAuditDetailBytes);

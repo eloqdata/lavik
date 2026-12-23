@@ -105,7 +105,8 @@
 //      transition's exact pristine operation link.
 //  12. BeginMove validates a single approved batch and reserves both Groups
 //      without changing either authority or slot ownership. Only the matching
-//      AbortMove releases a reservation. Emergency fencing remains available.
+//      AbortMove releases the source. AdvanceMoveClaim gates target work and
+//      retirement. Emergency fencing remains available.
 //
 // MetaStores is the committed aggregate that snapshots serialize as one
 // versioned envelope: per-store length-prefixed versioned blobs in a fixed

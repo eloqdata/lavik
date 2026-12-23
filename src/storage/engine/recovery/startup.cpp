@@ -159,6 +159,11 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   std::vector<std::uint64_t> zero_blocks;
   CheckpointLoadResult& checkpoint_load = checkpoint_load_results_[worker.id()];
   if (worker.id() == 0) {
+    status = co_await RecoverImportPartitions();
+    if (!status.ok()) {
+      Fail(status);
+      co_return status;
+    }
     if (!checkpoint_root_coherent_ ||
         checkpoint_root_.generation_ > checkpoint_root_.consumed_generation_) {
       CheckpointRoot consumed = checkpoint_root_;
@@ -999,7 +1004,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     std::vector<RecoveryExpiredTombstone> batch;
     for (auto& partition : store.partitions_) {
       for (std::uint8_t db_id = 0; db_id < options_.database_count_; ++db_id) {
-        if (partition.expiring_key_count_[db_id] == 0) continue;
+        if (partition.import_id_ || partition.expiring_key_count_[db_id] == 0)
+          continue;
         if (!partition.indexes_.Get(db_id)) continue;
         auto& index = partition.indexes_[db_id];
         std::uint64_t cursor = 0;
@@ -1088,6 +1094,30 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
         "recovery exceeds maxmemory including temporary metadata");
     Fail(status);
     co_return status;
+  }
+  // Recovery uses physical indexes for graph accounting and GC. Withdraw
+  // hidden counts before publishing either local or cross-worker reads.
+  for (auto& p : store.partitions_) {
+    if (!p.import_id_) continue;
+    if (p.live_key_count_[0] > store.live_key_count_[0]) {
+      status = absl::DataLossError("invalid imported key accounting");
+      Fail(status);
+      co_return status;
+    }
+    store.live_key_count_[0] -= p.live_key_count_[0];
+    p.indexes_.hidden_ = true;
+    p.grouped_objects_.hidden_ = true;
+    remote_replication_epochs_[p.id_].store(0, std::memory_order_release);
+  }
+  if (worker.id() == 0 && system_state_.slot_import_ &&
+      system_state_.slot_import_->phase_ == SlotImportPhase::kRetiring) {
+    // The pre-scan repair has excluded the entire aborted generation.
+    // Allocators are now ready to publish the completion root.
+    status = co_await FinishImportRetirement();
+    if (!status.ok()) {
+      Fail(status);
+      co_return status;
+    }
   }
   auto& shard = tx::CurrentTxShard();
   shard.BindReadAdmission({&store,

@@ -47,6 +47,7 @@
 #include "lavik/storage/packed_values.h"
 #include "lavik/storage/read_flight.h"
 #include "lavik/storage/record_block_flush.h"
+#include "lavik/storage/slot_import.h"
 #include "lavik/storage/sorted_set.h"
 
 namespace bycorf {
@@ -1525,6 +1526,26 @@ class StorageEngine {
   // Records a completed cluster population's immutable scope. This never
   // certifies a cursor and invalidates any previous clean-shutdown proof.
   bycorf::Task<absl::Status> CommitPopulationIdentity(std::string identity);
+
+  // Internal controller interface. Query and change the journal on worker
+  // zero. A Claim succeeds only after all device epochs are durable. Abort
+  // requires the matching committed decision, including for a lost Claim.
+  std::uint64_t StorageSetId() const noexcept;
+  std::optional<SlotImportManifest> GetImportState() const;
+  bycorf::Task<absl::Status> ClaimImportPartitions(const SlotImportClaim& claim,
+                                                   const SlotImportView& view);
+  bycorf::Task<absl::Status> AbortImportPartitions(const SlotImportClaim& claim,
+                                                   std::uint64_t abort_index);
+
+  // Owner-worker only. The source record is borrowed through completion.
+  // Complete scalar values and tombstones use the target's current DB0
+  // epoch. No ordinary replication, catalog or serving state is advanced.
+  absl::Status ValidateImportTarget(const SlotImportId& id, std::uint16_t slot,
+                                    std::uint64_t reserved_epoch) const;
+  bycorf::Task<absl::Status> ApplyImportRecord(const SlotImportId& id,
+                                               std::uint16_t slot,
+                                               std::uint64_t reserved_epoch,
+                                               const SnapshotRecord& record);
   // Consumes the clean proof durably before returning it to a new boot. Call
   // once after storage/catalog recovery and before admitting any mutations.
   bycorf::Task<absl::StatusOr<std::optional<PopulationRecoveryRecord>>>
@@ -2323,6 +2344,7 @@ class StorageEngine {
   friend class RemoteGetTestPeer;
   friend class TxCleanerPipelineTestPeer;
   friend class WriteBufferTestPeer;
+  friend class SlotImportTestPeer;
   friend class RedisExportBufferTestPeer;
   class Impl;
   std::unique_ptr<Impl> impl_;
