@@ -8,6 +8,7 @@ import (
 	"math"
 
 	pb "go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
 
 // maxRemoteTerm leaves every member room for more elections than it can ever
@@ -20,7 +21,20 @@ var errInvalidFrame = errors.New("invalid remote Raft frame")
 // holds. RawNode takes these as invariants of a correct peer: it persists any
 // higher term and panics on, or stores, entries that do not form a log.
 func validateFrame(m *pb.Message) error {
-	if m.GetTerm() > maxRemoteTerm || m.GetLogTerm() > maxRemoteTerm {
+	switch m.GetType() {
+	case pb.MsgApp, pb.MsgAppResp, pb.MsgSnap, pb.MsgHeartbeat, pb.MsgHeartbeatResp,
+		pb.MsgVote, pb.MsgVoteResp, pb.MsgPreVote, pb.MsgPreVoteResp, pb.MsgTimeoutNow:
+	default:
+		// Members neither forward proposals nor use the Raft read or transfer
+		// requests. RawNode panics on several of these when they come from a peer.
+		return errInvalidFrame
+	}
+	// RawNode takes a message without a term for a local one and skips its
+	// term checks.
+	if m.GetTerm() == 0 || m.GetTerm() > maxRemoteTerm || m.GetLogTerm() > maxRemoteTerm {
+		return errInvalidFrame
+	}
+	if m.GetType() == pb.MsgSnap && !validSnapshot(m) {
 		return errInvalidFrame
 	}
 	if m.GetType() != pb.MsgApp {
@@ -34,7 +48,7 @@ func validateFrame(m *pb.Message) error {
 		return errInvalidFrame
 	}
 	for _, e := range m.Entries {
-		if e.GetIndex() != index+1 || e.GetTerm() < term {
+		if e.GetIndex() != index+1 || e.GetTerm() < term || !validEntry(e) {
 			return errInvalidFrame
 		}
 		index, term = e.GetIndex(), e.GetTerm()
@@ -43,6 +57,56 @@ func validateFrame(m *pb.Message) error {
 		return errInvalidFrame
 	}
 	return nil
+}
+
+// validSnapshot checks what installing the image would otherwise find out only
+// after RawNode has replaced its log with it.
+func validSnapshot(m *pb.Message) bool {
+	meta := m.GetSnapshot().GetMetadata()
+	if meta.GetIndex() == 0 || meta.GetIndex() > math.MaxInt64 || meta.GetTerm() == 0 || meta.GetTerm() > m.GetTerm() {
+		return false
+	}
+	members, _, err := decodeSnapshot(m.Snapshot.Data)
+	if err != nil || validateSnapshotConfig(meta.ConfState, members) != nil {
+		return false
+	}
+	// Lavik never enters a joint configuration, so every member has one role.
+	conf := meta.ConfState
+	return len(conf.VotersOutgoing) == 0 && len(conf.LearnersNext) == 0 && !conf.GetAutoLeave() &&
+		len(conf.Voters)+len(conf.Learners) == len(members)
+}
+
+// validEntry checks the envelope of an entry. Whether the application can
+// apply its content is known only after it is committed.
+func validEntry(e *pb.Entry) bool {
+	switch e.GetType() {
+	case pb.EntryNormal:
+		if len(e.Data) == 0 {
+			return true
+		}
+		_, _, err := decodeProposal(e.Data)
+		return err == nil
+	case pb.EntryConfChange:
+		var cc pb.ConfChange
+		return proto.Unmarshal(e.Data, &cc) == nil && validMemberChange(cc.GetNodeId(), cc.GetType(), cc.Context)
+	case pb.EntryConfChangeV2:
+		var cc pb.ConfChangeV2
+		if proto.Unmarshal(e.Data, &cc) != nil || len(cc.Changes) != 1 || cc.GetTransition() != pb.ConfChangeTransitionAuto {
+			return false
+		}
+		return validMemberChange(cc.Changes[0].GetNodeId(), cc.Changes[0].GetType(), cc.Context)
+	}
+	return false
+}
+
+// validMemberChange requires the descriptor that a leader proposes with every
+// member it adds or promotes.
+func validMemberChange(id uint64, kind pb.ConfChangeType, descriptor []byte) bool {
+	if kind == pb.ConfChangeRemoveNode {
+		return id != 0
+	}
+	_, err := decodeMember(id, descriptor)
+	return err == nil
 }
 
 // beyondLog reports a message that claims more replicated entries than this
