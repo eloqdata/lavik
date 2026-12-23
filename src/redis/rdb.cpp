@@ -869,18 +869,11 @@ struct Id {
   friend auto operator<=>(const Id&, const Id&) = default;
 };
 
-bool AddStreamIdDelta(std::uint64_t base, std::int64_t delta,
-                      std::uint64_t* result) {
-  if (delta >= 0) {
-    const std::uint64_t amount = static_cast<std::uint64_t>(delta);
-    if (amount > UINT64_MAX - base) return false;
-    *result = base + amount;
-    return true;
-  }
-  const std::uint64_t amount = static_cast<std::uint64_t>(-(delta + 1)) + 1;
-  if (amount > base) return false;
-  *result = base - amount;
-  return true;
+// Redis stores the difference of two unsigned ID halves as a signed listpack
+// integer. A difference outside the int64 range is stored modulo 2^64, so the
+// sum has to wrap as well.
+std::uint64_t AddStreamIdDelta(std::uint64_t base, std::int64_t delta) {
+  return base + static_cast<std::uint64_t>(delta);
 }
 
 struct Entry {
@@ -1001,12 +994,11 @@ absl::StatusOr<std::vector<Entry>> DecodeStreamNode(
       static_cast<std::uint64_t>(live) + static_cast<std::uint64_t>(deleted);
   for (std::uint64_t record = 0; record < records; ++record) {
     std::int64_t flags = 0, ms_delta = 0, seq_delta = 0;
-    Id id;
     if (!integer(&flags) || !integer(&ms_delta) || !integer(&seq_delta) ||
-        flags < 0 || (flags & ~3) != 0 ||
-        !AddStreamIdDelta(master.ms, ms_delta, &id.ms) ||
-        !AddStreamIdDelta(master.seq, seq_delta, &id.seq))
+        flags < 0 || (flags & ~3) != 0)
       return Bad("invalid Stream entry header");
+    const Id id{.ms = AddStreamIdDelta(master.ms, ms_delta),
+                .seq = AddStreamIdDelta(master.seq, seq_delta)};
     Entry entry{.id = id, .fields = {}};
     std::int64_t fields = master_fields;
     const bool same_fields = (flags & 2) != 0;

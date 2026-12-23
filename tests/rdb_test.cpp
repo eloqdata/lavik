@@ -944,6 +944,33 @@ TEST(RdbTest, StreamReaderReturnsItsMemoryFromAnotherWorker) {
   EXPECT_EQ(GetWorkerMemoryStats(1).admission_pending_bytes_, 0);
 }
 
+TEST(RdbTest, AcceptsStreamIdDeltaOutsideInt64) {
+  // DUMP from Redis 7.0 after XADD 1-1 and XADD 1-18446744073709551615. The
+  // second entry stores the sequence difference as the listpack integer -2.
+  const std::string dump =
+      Hex("1301100000000000000001000000000000000129290000000f000201000101018161"
+          "020001020100010001816202040102010001dffe028162020401ff020181ffffffff"
+          "ffffffff0101000002000a00406cdb64cd9dbfd3");
+  auto decoded = DecodeDump(dump);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  EXPECT_EQ(decoded->logical_size_, 2);
+
+  auto streaming = DumpReader::Open(dump);
+  ASSERT_TRUE(streaming.ok()) << streaming.status();
+  std::vector<std::string> ids;
+  for (bool done = false; !done;) {
+    auto page = streaming->ReadCollectionPage();
+    ASSERT_TRUE(page.ok()) << page.status();
+    for (const std::string& row : page->elements_) {
+      if (row.front() == '\1') ids.push_back(row.substr(1, 16));
+    }
+    done = page->done_;
+  }
+  EXPECT_EQ(
+      ids, (std::vector<std::string>{Hex("00000000000000010000000000000001"),
+                                     Hex("0000000000000001ffffffffffffffff")}));
+}
+
 TEST(RdbTest, RejectsChecksumAndMalformedObjects) {
   std::string valid = Dump(Hex("0003666f6f"));
   valid.back() ^= 1;
