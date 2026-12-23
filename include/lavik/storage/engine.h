@@ -2253,6 +2253,13 @@ class StorageEngine {
   // Drop the journal without acting on it (the transaction succeeded).
   bycorf::Task<absl::Status> DiscardTxUndoLocal(std::uint64_t txid);
 
+  // Called on the owner worker when a delete, an expiration or a value of
+  // another type replaces a Stream, and with it its consumer groups. The key's
+  // exclusive lock may still be held. The callback must not suspend or keep the
+  // key view. Set it before the workers start.
+  void SetStreamRemovedCallback(
+      void (*callback)(std::uint8_t db_id, std::string_view key)) noexcept;
+
   // Freeze/unfreeze expiration writes for stable-count scans (KEYS). The
   // caller must already exclude client writes (closed database gate).
   bycorf::Task<absl::Status> QuiesceExpiration();

@@ -5202,6 +5202,9 @@ class StorageEngine::Impl {
   // production builds and never supplies production behavior.
   ExpirationTestHook expiration_test_hook_;
 #endif
+  // Immutable once the workers run.
+  void (*stream_removed_callback_)(std::uint8_t db_id,
+                                   std::string_view key) = nullptr;
   std::atomic<std::uint32_t> expiration_pause_count_{0};
   // Independent process-wide knobs; no worker cursor or candidate queue is
   // mutated by CONFIG. A cycle keeps its sampled budgets across suspensions.

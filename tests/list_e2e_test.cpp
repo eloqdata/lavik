@@ -1344,6 +1344,79 @@ TEST(ListE2eTest, StreamBlockingRegistryBroadcastsAndKeepsGroupFifo) {
   ASSERT_EQ(rewound_group.wait_for(1s), std::future_status::ready);
   EXPECT_TRUE(rewound_group.get().starts_with("*1\r\n"));
 
+  // A group read cannot succeed without its stream, so losing the stream ends
+  // the wait of every consumer. A plain XREAD waits for the key to come back.
+  struct Removal {
+    std::vector<std::vector<std::string_view>> commands_;
+    std::string_view error_ = "-NOGROUP ";
+  };
+  const std::vector<Removal> removals = {
+      {{{"DEL", "gone"}}},
+      {{{"UNLINK", "gone"}}},
+      {{{"PEXPIRE", "gone", "1"}}},
+      {{{"PEXPIRE", "gone", "0"}}},
+      {{{"RENAME", "gone", "elsewhere"}}},
+      {{{"SET", "gone", "text"}}, "-WRONGTYPE "},
+      {{{"MULTI"}, {"DEL", "gone"}, {"RPUSH", "gone", "a"}, {"EXEC"}},
+       "-WRONGTYPE "},
+      {{{"EVAL", "return redis.call('DEL', KEYS[1])", "1", "gone"}}},
+  };
+  for (const Removal& removal : removals) {
+    SCOPED_TRACE(removal.commands_.front().front());
+    ASSERT_EQ(client.Command({"FLUSHALL"}), "+OK");
+    ASSERT_EQ(
+        client.Command({"XGROUP", "CREATE", "gone", "g", "$", "MKSTREAM"}),
+        "+OK");
+    std::vector<std::future<std::string>> consumers;
+    for (const std::string consumer : {"first", "second"}) {
+      consumers.push_back(std::async(std::launch::async, [port, consumer] {
+        RespClient waiting(port);
+        return waiting.Command({"XREADGROUP", "GROUP", "g", consumer, "BLOCK",
+                                "20000", "STREAMS", "gone", ">"});
+      }));
+    }
+    auto reader = std::async(std::launch::async, [port] {
+      RespClient waiting(port);
+      return waiting.Command(
+          {"XREAD", "BLOCK", "20000", "STREAMS", "gone", "$"});
+    });
+    ASSERT_TRUE(wait_for_blocked_clients(3));
+    for (const auto& command : removal.commands_) {
+      EXPECT_FALSE(client.Command(command).starts_with("-"));
+    }
+    for (auto& consumer : consumers) {
+      ASSERT_EQ(consumer.wait_for(15s), std::future_status::ready);
+      const std::string reply = consumer.get();
+      EXPECT_TRUE(reply.starts_with(removal.error_)) << reply;
+    }
+    EXPECT_TRUE(wait_for_blocked_clients(1));
+    EXPECT_FALSE(client.Command({"DEL", "gone"}).starts_with("-"));
+    EXPECT_EQ(client.Command({"XADD", "gone", "9-0", "f", "back"}),
+              Bulk("9-0"));
+    ASSERT_EQ(reader.wait_for(15s), std::future_status::ready);
+    EXPECT_NE(reader.get().find("back"), std::string::npos);
+  }
+
+  // A transaction that puts the group back leaves nothing to report.
+  ASSERT_EQ(client.Command({"FLUSHALL"}), "+OK");
+  ASSERT_EQ(client.Command({"XGROUP", "CREATE", "kept", "g", "$", "MKSTREAM"}),
+            "+OK");
+  auto kept = std::async(std::launch::async, [port] {
+    RespClient waiting(port);
+    return waiting.Command({"XREADGROUP", "GROUP", "g", "c", "BLOCK", "20000",
+                            "STREAMS", "kept", ">"});
+  });
+  ASSERT_TRUE(wait_for_blocked_clients(1));
+  EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+  EXPECT_EQ(client.Command({"DEL", "kept"}), "+QUEUED");
+  EXPECT_EQ(client.Command({"XGROUP", "CREATE", "kept", "g", "$", "MKSTREAM"}),
+            "+QUEUED");
+  EXPECT_FALSE(client.Command({"EXEC"}).starts_with("-"));
+  EXPECT_EQ(kept.wait_for(200ms), std::future_status::timeout);
+  EXPECT_EQ(client.Command({"XADD", "kept", "1-0", "f", "v"}), Bulk("1-0"));
+  ASSERT_EQ(kept.wait_for(15s), std::future_status::ready);
+  EXPECT_TRUE(kept.get().starts_with("*1\r\n"));
+
   server.Stop();
 }
 

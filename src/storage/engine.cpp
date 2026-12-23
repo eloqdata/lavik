@@ -220,6 +220,11 @@ absl::Status StorageEngine::ConfigureActiveExpiration(
   return impl_->ConfigureActiveExpiration(key, value);
 }
 
+void StorageEngine::SetStreamRemovedCallback(
+    void (*callback)(std::uint8_t db_id, std::string_view key)) noexcept {
+  impl_->stream_removed_callback_ = callback;
+}
+
 TombRaiderTotals StorageEngine::TombRaiderStats() const noexcept {
   return impl_->TombRaiderStats();
 }

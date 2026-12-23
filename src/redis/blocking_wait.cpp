@@ -399,6 +399,25 @@ class BlockingWaitRegistry {
     if (lanes->second.empty()) keys_.erase(lanes);
   }
 
+  // Wakes every XREADGROUP on the key: with the stream its groups are gone, so
+  // there is no message to hand out in FIFO order. XREAD keeps waiting for a
+  // new stream, as in Redis, even while the key has another type.
+  void NotifyStreamGroups(std::uint8_t db_id, std::string_view key) {
+    // Every removed stream asks, usually without any waiter.
+    if (keys_.empty()) return;
+    const auto lanes =
+        keys_.find(BlockingKeyView(db_id, key, BlockingValueType::kStream));
+    if (lanes == keys_.end()) return;
+    for (const auto& [lane, queue] : lanes->second) {
+      for (const Entry& entry : queue) {
+        if (entry.policy_ != BlockingQueuePolicy::kFifo) continue;
+        if (const auto waiter = entry.waiter_.lock()) {
+          SignalBlockingReady(waiter, nullptr);
+        }
+      }
+    }
+  }
+
   void NotifyDb(std::uint8_t db_id) {
     for (const auto& [key, lanes] : keys_) {
       if (key.db_id_ != db_id) continue;
@@ -1052,6 +1071,13 @@ BlockingDeadlineFromSeconds(double timeout_seconds) {
 
 void InitBlockingWaitStorage(storage::StorageEngine* engine) {
   g_storage = engine;
+  if (engine == nullptr) return;
+  // Without its stream, a blocked XREADGROUP can only fail. Its next attempt
+  // waits for the key lock and reports the state after the removal.
+  engine->SetStreamRemovedCallback(
+      [](std::uint8_t db_id, std::string_view key) {
+        LocalBlockingWaiters().NotifyStreamGroups(db_id, key);
+      });
 }
 
 void NotifyListBlockingKey(std::uint8_t db_id, std::string_view key,

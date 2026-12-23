@@ -473,6 +473,10 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   if (erased) {
     RemoveFullSyncCoverageEntry(partition, candidate.db_id_, logical_key_bytes);
   }
+  if (dropped.value_type() == ValueType::kStream &&
+      stream_removed_callback_ != nullptr) {
+    stream_removed_callback_(candidate.db_id_, candidate.key_);
+  }
   if (dropped.external()) {
     SpawnExtentReclaim(store, dropped_extents);
   }

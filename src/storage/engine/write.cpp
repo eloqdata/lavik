@@ -4387,6 +4387,11 @@ acquire_active_stream:
       }
     }
   }
+  if (was_live && previous->value_type() == ValueType::kStream &&
+      !(is_live && request.value_type_ == ValueType::kStream) && !auxiliary &&
+      !request.indirect_key_record_ && stream_removed_callback_ != nullptr) {
+    stream_removed_callback_(request.db_id_, request.key_);
+  }
   if (!auxiliary && !request.indirect_key_record_ &&
       was_expiring != is_expiring) {
     if (is_expiring) {
