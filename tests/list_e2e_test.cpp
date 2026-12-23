@@ -5175,6 +5175,15 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
     EXPECT_TRUE(ordered_summary.starts_with("*4\r\n:3\r\n" + Bulk("1-0") +
                                             "\r\n" + Bulk("3-0")))
         << ordered_summary;
+    // Consumers are listed by name, each with its count as a string.
+    EXPECT_EQ(client.Command({"XCLAIM", "claim-order", "ordered", "a-third",
+                              "0", "3-0", "JUSTID"}),
+              "*1\r\n" + Bulk("3-0"));
+    EXPECT_EQ(client.Command({"XPENDING", "claim-order", "ordered"}),
+              "*4\r\n:3\r\n" + Bulk("1-0") + "\r\n" + Bulk("3-0") +
+                  "\r\n*3\r\n*2\r\n" + Bulk("a-third") + "\r\n" + Bulk("1") +
+                  "\r\n*2\r\n" + Bulk("first") + "\r\n" + Bulk("1") +
+                  "\r\n*2\r\n" + Bulk("second") + "\r\n" + Bulk("1"));
     EXPECT_TRUE(
         client
             .Command({"XPENDING", "claim-order", "ordered", "(1-0", "+", "10"})

@@ -84,7 +84,12 @@ def require_value(client, kind, key, source_db, deadline):
         assert client.call("XRANGE", key, "-", "+") == [
             [f"{i}-0", ["f", "s" * 512]] for i in range(1, 65)
         ]
-        assert client.call("XPENDING", key, "g") == [1, "1-0", "1-0", [["consumer", 1]]]
+        assert client.call("XPENDING", key, "g") == [
+            1,
+            "1-0",
+            "1-0",
+            [["consumer", "1"]],
+        ]
         groups = client.call("XINFO", "GROUPS", key)
         assert len(groups) == 1
         group = dict(zip(groups[0][::2], groups[0][1::2]))

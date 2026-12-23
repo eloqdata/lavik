@@ -3347,20 +3347,14 @@ Task<CommandReply> ExecuteImpl(
             out.AppendBulkString(FormatId(info_group.pending_.front().id_));
             out.AppendBulkString(FormatId(info_group.pending_.back().id_));
           }
-          std::vector<std::pair<std::string, std::uint64_t>> counts;
+          // Redis lists the consumers by name.
+          std::map<std::string_view, std::uint64_t> counts;
           if (info_group.summary_)
-            for (const auto& item : info_group.summary_->consumer_pending_)
-              if (item.second != 0) counts.push_back(item);
+            for (const auto& [name, count] :
+                 info_group.summary_->consumer_pending_)
+              if (count != 0) counts.emplace(name, count);
           if (!info_group.summary_)
-            for (const Pending& p : info_group.pending_) {
-              auto it = std::find_if(
-                  counts.begin(), counts.end(),
-                  [&](const auto& x) { return x.first == p.consumer_; });
-              if (it == counts.end())
-                counts.emplace_back(p.consumer_, 1);
-              else
-                ++it->second;
-            }
+            for (const Pending& p : info_group.pending_) ++counts[p.consumer_];
           if (counts.empty()) {
             out.AppendNullArray();
           } else {
@@ -3368,7 +3362,9 @@ Task<CommandReply> ExecuteImpl(
             for (const auto& [name, count] : counts) {
               out.AppendArrayHeader(2);
               out.AppendBulkString(name);
-              out.AppendInteger(count);
+              // The total is an integer, but the count of a consumer is a
+              // string.
+              out.AppendBulkString(absl::StrCat(count));
             }
           }
         } else {
