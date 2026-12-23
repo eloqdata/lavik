@@ -109,6 +109,11 @@ a command changing many PEL rows retains its admitted mutation metadata until
 atomic publication. Consumer-filtered PEL operations scan the group's ID index,
 which has no separate persistent owner index.
 
+An XREAD over several streams holds shared locks on all of them for each
+attempt, so it sees a transaction on those streams completely or not at all. A
+blocked XREAD holds no lock while it waits. XREADGROUP delivers from one stream
+after the other.
+
 Range, XREAD and XREADGROUP replies pin the command-position root and selected
 pages, then drain admitted decoded pages under network backpressure. Continuous
 message ranges may read a bounded window concurrently after their first

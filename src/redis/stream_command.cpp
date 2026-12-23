@@ -41,6 +41,7 @@
 #include "lavik/memory.h"
 #include "lavik/resp.h"
 #include "lavik/storage/detail/stream_records.h"
+#include "lavik/tx/transaction.h"
 #include "lavik/tx/tx_shard.h"
 
 namespace lavik {
@@ -1688,6 +1689,56 @@ Task<absl::Status> CheckReadGroupLocal(
       std::move(access));
 }
 
+// One XREAD attempt over several streams, borrowed by the shard callbacks.
+// Each stream has its own slot in every vector.
+struct ReadStreamsContext {
+  const CommandRequest* request_ = nullptr;
+  std::size_t first_key_ = 0;
+  std::uint64_t count_ = 0;
+  const std::vector<Id>* cursors_ = nullptr;
+  // Streams whose cursor is still "$"; null once the cursors are resolved.
+  const std::vector<bool>* unresolved_ = nullptr;
+  std::vector<ReadOneResult> results_;
+};
+
+Task<absl::Status> ReadStreamsShard(void* opaque, const tx::ShardSlice& slice) {
+  auto* context = static_cast<ReadStreamsContext*>(opaque);
+  const CommandRequest& request = *context->request_;
+  for (const tx::TxKey& key : slice.keys_) {
+    const std::size_t k = key.arg_index_ - context->first_key_;
+    auto one = co_await ReadOneLocal(
+        request.db_id_, std::string(request.args_[key.arg_index_]),
+        (*context->cursors_)[k],
+        context->unresolved_ != nullptr && (*context->unresolved_)[k],
+        /*group_read=*/false, {}, {}, /*new_messages=*/false, /*noack=*/false,
+        context->count_, &key.digest_, nullptr, &request);
+    if (!one.ok()) co_return one.status();
+    context->results_[k] = std::move(*one);
+  }
+  co_return absl::OkStatus();
+}
+
+// Reads all streams under one set of shared key locks. Without it a
+// transaction that appends to two streams could show up in only one of them.
+// The replies pin their own snapshots, so the locks end with the hop.
+Task<absl::Status> ReadStreams(ReadStreamsContext* context) {
+  const CommandRequest& request = *context->request_;
+  tx::Transaction transaction(request.latency_trace_);
+  for (std::size_t k = 0; k < context->results_.size(); ++k) {
+    const std::size_t arg = context->first_key_ + k;
+    const std::string_view key = request.args_[arg];
+    transaction.AddKey(g_storage->OwnerForKey(key), request.db_id_,
+                       storage::ComputeDigest(key),
+                       static_cast<std::uint32_t>(arg), tx::LockMode::kShared,
+                       storage::RedisSlot(key));
+  }
+  transaction.Seal();
+  absl::Status status = co_await transaction.Schedule();
+  if (!status.ok()) co_return status;
+  co_return co_await transaction.Execute(&ReadStreamsShard, context,
+                                         /*release=*/true);
+}
+
 Task<CommandReply> ExecuteRead(
     const CommandRequest& request, ReplyBuilder& builder,
     std::span<const StreamExecKey> locked_keys = {},
@@ -1898,6 +1949,26 @@ Task<CommandReply> ExecuteRead(
           checked = co_await bycorf::SubmitTaskTo(owner, check);
         }
         if (!checked.ok()) co_return checked;
+      }
+      if (!group_read && locked_keys.empty() && key_count > 1) {
+        ReadStreamsContext context{
+            .request_ = &request,
+            .first_key_ = first_key,
+            .count_ = count,
+            .cursors_ = &cursors,
+            .unresolved_ = initialized_dollars ? nullptr : &dollar,
+            .results_ = std::vector<ReadOneResult>(key_count),
+        };
+        const absl::Status read = co_await ReadStreams(&context);
+        if (!read.ok()) co_return read;
+        for (std::size_t k = 0; k < key_count; ++k) {
+          ReadOneResult& one = context.results_[k];
+          cursors[k] = one.cursor_;
+          if (one.stream_ && one.stream_->remaining_ != 0) {
+            found.emplace_back(a[first_key + k], std::move(one));
+          }
+        }
+        co_return absl::OkStatus();
       }
       for (std::size_t k = 0; k < key_count; ++k) {
         std::string key(a[first_key + k]);

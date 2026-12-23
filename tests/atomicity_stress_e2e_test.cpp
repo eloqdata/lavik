@@ -15,8 +15,9 @@
  */
 
 // Serializability stress: writers atomically MSET overlapping key pairs
-// while readers snapshot the keys with MGET and MULTI/EXEC. Any torn or
-// reordered transaction breaks the invariants below.
+// while readers snapshot the keys with MGET and MULTI/EXEC. Another writer
+// appends to two streams in one transaction while XREAD reads both. Any torn
+// or reordered transaction breaks the invariants below.
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -340,7 +341,7 @@ std::string ReadFile(const std::string& path) {
 
 // Bound the append workload independently of host throughput. A timed loop
 // can exhaust the fixed device with outstanding transaction blocks before
-// cleaning catches up, turning the snapshot test into a capacity race. Four
+// cleaning catches up, turning the snapshot test into a capacity race. Five
 // writers each perform this many acknowledged mutations while readers contend.
 constexpr std::uint64_t kWritesPerWriter = 2000;
 std::atomic<bool> stop_flag{false};
@@ -358,9 +359,9 @@ void ReportFailure(const std::string& message) {
 }
 
 struct StressStart {
-  std::latch readers_connected_{4};
+  std::latch readers_connected_{5};
   std::latch run_{1};
-  std::latch readers_observed_{4};
+  std::latch readers_observed_{5};
 };
 
 // Each reader owns one arrival at each checkpoint. Unwinding a failed reader
@@ -528,6 +529,62 @@ void PairReader(std::uint16_t port, std::uint64_t& snapshots,
   }
 }
 
+// Every transaction appends the same entry to both streams, so one XREAD must
+// return the same new entries for both of them.
+void StreamWriter(std::uint16_t port, StressStart& start) {
+  try {
+    RespClient client = Connect(port);
+    start.run_.wait();
+    for (std::uint64_t i = 1;
+         i <= kWritesPerWriter && !stop_flag.load(std::memory_order_acquire);
+         ++i) {
+      const std::string id = std::to_string(i) + "-0";
+      client.Command({"MULTI"});
+      client.Command({"XADD", "xa", id, "f", "v"});
+      client.Command({"XADD", "xb", id, "f", "v"});
+      const std::string reply = client.Command({"EXEC"});
+      if (reply.find(id) == std::string::npos) {
+        ReportFailure("stream writer EXEC failed: " + reply);
+        return;
+      }
+      if (i == 1) start.readers_observed_.wait();
+    }
+  } catch (const std::exception& error) {
+    ReportFailure(std::string("stream writer: ") + error.what());
+  }
+}
+
+void StreamReader(std::uint16_t port, std::uint64_t& snapshots,
+                  StressStart& start) {
+  ReaderProgress progress(start);
+  try {
+    RespClient client = Connect(port);
+    progress.Connected();
+    start.run_.wait();
+    std::string last = "0-0";
+    while (!stop_flag.load(std::memory_order_acquire)) {
+      const std::string reply =
+          client.Command({"XREAD", "STREAMS", "xa", "xb", last, last});
+      ++snapshots;
+      progress.Observed();
+      if (reply == "*-1") continue;
+      const std::size_t a = reply.find("\r\nxa\r\n");
+      const std::size_t b = reply.find("\r\n*2\r\n$2\r\nxb\r\n");
+      if (a == std::string::npos || b == std::string::npos ||
+          reply.substr(a + 6, b - a - 6) != reply.substr(b + 14)) {
+        ReportFailure("torn XREAD after " + last + ": " + reply);
+        return;
+      }
+      // The last entry is [id, [field, value]].
+      const std::size_t end = reply.rfind("-0\r\n");
+      const std::size_t begin = reply.rfind('\n', end) + 1;
+      last = reply.substr(begin, end + 2 - begin);
+    }
+  } catch (const std::exception& error) {
+    ReportFailure(std::string("stream reader: ") + error.what());
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -569,16 +626,18 @@ int main(int argc, char** argv) {
       // Each reader owns one counter; main inspects it only after joining.
       // Connection readiness and actual snapshot progress are separate gates.
       StressStart start;
-      std::array<std::uint64_t, 4> snapshots{};
+      std::array<std::uint64_t, 5> snapshots{};
       std::vector<std::thread> writers, readers;
       writers.emplace_back([&] { Writer(port, "W1:", "sa", "sb", start); });
       writers.emplace_back([&] { Writer(port, "W2:", "sb", "sc", start); });
       writers.emplace_back([&] { PairWriter(port, "P1:", start); });
       writers.emplace_back([&] { PairWriter(port, "P2:", start); });
+      writers.emplace_back([&] { StreamWriter(port, start); });
       readers.emplace_back([&] { MgetReader(port, snapshots[0], start); });
       readers.emplace_back([&] { MgetReader(port, snapshots[1], start); });
       readers.emplace_back([&] { ExecReader(port, snapshots[2], start); });
       readers.emplace_back([&] { PairReader(port, snapshots[3], start); });
+      readers.emplace_back([&] { StreamReader(port, snapshots[4], start); });
 
       start.readers_connected_.wait();
       start.run_.count_down();
@@ -591,10 +650,10 @@ int main(int argc, char** argv) {
       for (auto count : snapshots) {
         if (count == 0) Fail("a reader did not observe any snapshots");
       }
-      std::cout << "completed " << 4 * kWritesPerWriter
+      std::cout << "completed " << 5 * kWritesPerWriter
                 << " writes; reader snapshots=" << snapshots[0] << ','
                 << snapshots[1] << ',' << snapshots[2] << ',' << snapshots[3]
-                << '\n';
+                << ',' << snapshots[4] << '\n';
 
       RespClient final = Connect(port);
       final_values = RespClient::ParseFlatArray(
