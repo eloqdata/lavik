@@ -286,7 +286,7 @@ func TestFollowerApplyStallDoesNotChangeOrdinaryMajorityCompletion(t *testing.T)
 
 func TestInputBudgetPreservesControlCapacity(t *testing.T) {
 	r := &Runtime{cfg: Config{Local: testMembers()[0], MaxPendingBytes: 2 << 20}, ingress: make(chan *pb.Message, 8), control: make(chan *pb.Message, 8), stop: make(chan struct{})}
-	message := &pb.Message{Type: pb.MsgApp.Enum(), From: new(uint64(2)), To: new(uint64(1)), Entries: []*pb.Entry{{Index: new(uint64(1)), Data: make([]byte, 1<<20)}}}
+	message := &pb.Message{Type: pb.MsgApp.Enum(), From: new(uint64(2)), To: new(uint64(1)), Term: new(uint64(1)), Entries: []*pb.Entry{{Index: new(uint64(1)), Data: proposalData(1 << 20)}}}
 	for i := 0; i < 8; i++ {
 		if err := r.Step(message); err != nil {
 			t.Fatal(err)
