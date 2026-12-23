@@ -356,7 +356,10 @@ transaction's completion, so its snapshot includes later transaction writes.
 SAVE is forbidden in MULTI, and SAVE/BGSAVE are forbidden in Lua and Functions.
 A captured backup retains the existing lifecycle across authority and role
 changes; destructive population replacement invalidates any snapshot whose
-indexes it replaces. Failed exports do not publish a partial RDB.
+indexes it replaces. Shutdown cancels a background save and lets SAVE finish.
+The client of a SAVE that runs for more than 5 seconds after the signal still
+loses its connection before the reply, like every client that waits then.
+Failed and cancelled exports do not publish a partial RDB.
 Configured `save <seconds> <changes>` policies are alternatives whose time and change
 thresholds must both hold. If at least one policy exists, a one-second
 worker-zero coroutine evaluates them using low-frequency collection of the
@@ -364,8 +367,8 @@ worker-local change counters; no timer coroutine exists when automatic saves
 are disabled. Successful snapshots advance each worker's saved cut, so
 mutations after the snapshot cut remain eligible for a later automatic save.
 Shutdown disables new policy-driven saves and lets the background policy timer
-exit at its next wakeup, while an active or explicitly scheduled job drains
-before storage flush.
+exit at its next wakeup. It cancels an active or scheduled background job and
+joins it before the storage flush.
 
 ## Session and transaction behavior
 

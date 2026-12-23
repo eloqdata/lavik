@@ -46,9 +46,10 @@ bool SynchronousRdbSaveActive() noexcept;
 Task<absl::Status> WaitForSynchronousRdbSave();
 // Collect a consistent Redis persistence view on the backup coordinator.
 Task<std::string> RdbPersistenceInfo();
-// Stops the policy timer; an active save or an EXEC-scheduled save still
-// drains during orderly shutdown. A sleeping timer observes the stop request
-// at its next one-second wakeup.
+// Stops the policy timer and cancels a background save, including one that EXEC
+// scheduled. The previous RDB file stays. WaitForRdbBackupDrained joins the
+// cancelled job. A sleeping timer observes the stop request at its next
+// one-second wakeup.
 void StopAutomaticRdbBackups() noexcept;
 void WaitForRdbBackupDrained() noexcept;
 

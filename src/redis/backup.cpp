@@ -218,6 +218,9 @@ BackupRequestContext CaptureRequestContext(const CommandRequest& request) {
   };
 }
 
+// Set by an orderly shutdown before it waits for the active save.
+std::atomic<bool> g_automatic_backups_stopped{false};
+
 class BackupJob : public std::enable_shared_from_this<BackupJob> {
  public:
   BackupJob(storage::StorageEngine* storage, std::string target_path,
@@ -445,6 +448,17 @@ class BackupJob : public std::enable_shared_from_this<BackupJob> {
   }
 
  private:
+  // A background save can take longer than a supervisor waits before it kills
+  // the process, and then the shutdown flush is lost. The dataset itself is
+  // durable without the RDB file, so give the save up. SAVE completes, because
+  // its client is an accepted request.
+  absl::Status CheckShutdown() const {
+    if (synchronous_ ||
+        !g_automatic_backups_stopped.load(std::memory_order_acquire))
+      return absl::OkStatus();
+    return absl::CancelledError("cancelled by shutdown");
+  }
+
   static Task<absl::Status> RunOwnedWorker(std::shared_ptr<BackupJob> job,
                                            unsigned worker_id) {
     // Keep this coroutine frame: it owns job until ScanWorker completes.
@@ -459,6 +473,8 @@ class BackupJob : public std::enable_shared_from_this<BackupJob> {
   Task<absl::Status> PushEntrySpan(unsigned worker_id, std::string_view bytes) {
     constexpr std::size_t fragment_bytes = 1024 * 1024;
     while (!bytes.empty()) {
+      auto running = CheckShutdown();
+      if (!running.ok()) co_return running;
       const auto piece = bytes.substr(0, fragment_bytes);
       std::string fragment(piece);
       while (!output_.TryPush(&fragment, worker_id)) {
@@ -514,6 +530,8 @@ class BackupJob : public std::enable_shared_from_this<BackupJob> {
     unsigned reads_since_yield = 0;
     {
       while (status.ok()) {
+        status = CheckShutdown();
+        if (!status.ok()) break;
         // Grouped keys carry only a retained-view token; pages are loaded after
         // this producer acquires exclusive ownership of the file-entry stream.
         auto batch = co_await storage_->ReadRdbSnapshotBatch(
@@ -624,7 +642,6 @@ bool g_last_save_ok = true;
 std::chrono::steady_clock::time_point g_last_successful_save;
 std::chrono::steady_clock::time_point g_next_automatic_attempt;
 std::atomic<bool> g_backup_active{false};
-std::atomic<bool> g_automatic_backups_stopped{false};
 std::atomic<std::uint64_t> g_next_backup_session{1};
 std::atomic<std::uint64_t> g_last_save_seconds{0};
 
