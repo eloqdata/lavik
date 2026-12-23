@@ -248,6 +248,10 @@ class LoadValueAwaitableTestPeer : public testing::Test {
   }
   void ChangeIndexGeneration() { ++Store().index_generations_[0]; }
 
+  void Unpin() {
+    storage_.impl_->UnpinBlock(Store(), block_, location_.block_id());
+  }
+  auto PinKey() { return storage_.impl_->PinRecordKey(Store(), location_); }
   auto ReadLocal() {
     return storage_.impl_->LoadValueLocal(Store(), 0, key_, location_, 1);
   }
@@ -1851,6 +1855,40 @@ TEST_F(LoadValueAwaitableTestPeer, LocalReadReturnsStaleLocationToItsCaller) {
   ASSERT_TRUE(read.await_ready());
   EXPECT_FALSE(HasHelper(read));
   EXPECT_TRUE(absl::IsAborted(read.await_resume().status()));
+}
+
+TEST_F(LoadValueAwaitableTestPeer, SnapshotPinKeepsReleasingBlockReadable) {
+  ASSERT_NO_FATAL_FAILURE(InstallRecord());
+  block_.PinLocal();
+  block_.CloseRemotePins();
+  block_.freeing_ = true;
+  {
+    auto read = ReadLocal();
+    auto task = AwaitExisting(read);
+    Start(task);
+    EXPECT_EQ(block_.pin_count(), 2);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    ExpectValue(std::move(task).TakeResult());
+  }
+  EXPECT_EQ(block_.pin_count(), 1);
+  // The owner may destroy the block from here on.
+  Unpin();
+  auto late = ReadLocal();
+  ASSERT_TRUE(late.await_ready());
+  EXPECT_TRUE(absl::IsAborted(late.await_resume().status()));
+}
+
+TEST_F(LoadValueAwaitableTestPeer, SnapshotPinKeepsIndirectKeyReadable) {
+  // The fixture registers no key, so an accepted block ends in DataLoss.
+  EXPECT_TRUE(absl::IsDataLoss(PinKey().status()));
+  block_.freeing_ = true;
+  EXPECT_TRUE(absl::IsAborted(PinKey().status()));
+  block_.PinLocal();
+  EXPECT_TRUE(absl::IsDataLoss(PinKey().status()));
+  // An extent is never released while pinned, so it has no such window.
+  block_.kind_ = BlockKind::kPayloadExtent;
+  EXPECT_TRUE(absl::IsAborted(PinKey().status()));
+  Unpin();
 }
 
 TEST_F(LoadValueAwaitableTestPeer,
@@ -3517,6 +3555,20 @@ TEST_F(BatchReadFlightTest, DuplicateWaveHasOnePhysicalCompletion) {
   EXPECT_EQ(Flights().size(), 0);
   EXPECT_EQ(Pool().shared_read_bytes(), 0);
   ExpectNoPageLeases();
+}
+
+TEST_F(BatchReadFlightTest, SnapshotPinKeepsReleasingBlockReadable) {
+  ASSERT_NO_FATAL_FAILURE(InstallRecord());
+  block_.PinLocal();
+  block_.CloseRemotePins();
+  block_.freeing_ = true;
+  auto requests = Requests();
+  auto batch = ReadBatch(requests);
+  Start(batch);
+  ASSERT_NO_FATAL_FAILURE(Drain(batch));
+  ExpectBatch(std::move(batch).TakeResult(), requests.size());
+  EXPECT_EQ(block_.pin_count(), 1);
+  Unpin();
 }
 
 TEST_F(BatchReadFlightTest, BatchJoinsGetWithNoAvailableArenaRange) {

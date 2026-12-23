@@ -399,6 +399,14 @@ struct alignas(32) BlockState {
                                          std::memory_order_acquire,
                                          std::memory_order_relaxed);
   }
+  // Whether the owner may take a pin in the same step. A record or key block
+  // whose release has begun is destroyed by its owner in the step that finds no
+  // pin left, so a snapshot that holds one can still read it.
+  // Extents never get there with a pin: they stay closed once freeing.
+  bool AcceptsLocalPin() const noexcept {
+    return allocated_ && (!freeing_ || (kind_ != BlockKind::kPayloadExtent &&
+                                        pin_count() != 0));
+  }
   void CloseRemotePins() noexcept {
     pins_.fetch_or(kRemoteClosed, std::memory_order_acq_rel);
   }
