@@ -3026,10 +3026,8 @@ AcquireReplicationPublisherAdmission(std::size_t logical_bytes,
   co_return admission;
 }
 
-Task<absl::Status> BeginReplicationTransactionOrder(
-    ReplicationTransactionOrderGuard* guard) {
-  co_await g_replication_transaction_order.Acquire(*ThisWorker().self_);
-  guard->Activate();
+Task<absl::Status> MaybeHoldReplicationTransactionOrder(
+    [[maybe_unused]] ReplicationTransactionOrderGuard* guard) {
   LAVIK_FAULT_INJECT(
       // Test-only hold for the order-gate e2e: once per process, keep the
       // freshly acquired gate for the configured span and log a marker the
@@ -3060,6 +3058,13 @@ Task<absl::Status> BeginReplicationTransactionOrder(
         }
       });
   co_return absl::OkStatus();
+}
+
+Task<absl::Status> BeginReplicationTransactionOrder(
+    ReplicationTransactionOrderGuard* guard) {
+  co_await g_replication_transaction_order.Acquire(*ThisWorker().self_);
+  guard->Activate();
+  co_return co_await MaybeHoldReplicationTransactionOrder(guard);
 }
 
 Task<absl::Status> BeginSnapshotTransaction(
@@ -3129,6 +3134,10 @@ class MultiDbOperationGuard {
 constexpr std::string_view kDatabaseHeld =
     "another operation is holding the database";
 
+// How long FLUSHDB, FLUSHALL and KEYS wait for another operation that holds
+// their database, such as a flush, KEYS or a backup cut.
+constexpr std::chrono::seconds kDbCloseLimit{5};
+
 class DbCloseGuard {
  public:
   explicit DbCloseGuard(std::uint8_t db_id) : db_id_(db_id) {}
@@ -3145,21 +3154,37 @@ class MultiDbCloseGuard {
   MultiDbCloseGuard() = default;
   MultiDbCloseGuard(const MultiDbCloseGuard&) = delete;
   MultiDbCloseGuard& operator=(const MultiDbCloseGuard&) = delete;
-  ~MultiDbCloseGuard() {
-    for (std::size_t i = 0; i < count_; ++i) {
-      OpenDbGate(dbs_[i]);
-    }
-  }
+  ~MultiDbCloseGuard() { Release(); }
 
-  bool Add(std::uint8_t db_id) {
-    if (!CloseDbGate(db_id)) {
-      return false;
+  // Closes all of the databases or none.
+  bool TryClose(std::span<const std::uint8_t> db_ids) noexcept {
+    assert(count_ == 0);
+    // Look first, so that a waiting FLUSHALL does not keep closing and
+    // reopening the databases in front of the one that is held.
+    for (const std::uint8_t db_id : db_ids) {
+      if ((LocalDbGate(db_id).load(std::memory_order_acquire) &
+           kDbGateClosed) != 0) {
+        return false;
+      }
     }
-    dbs_[count_++] = db_id;
+    for (const std::uint8_t db_id : db_ids) {
+      if (!CloseDbGate(db_id)) {
+        Release();
+        return false;
+      }
+      dbs_[count_++] = db_id;
+    }
     return true;
   }
 
  private:
+  void Release() noexcept {
+    for (std::size_t i = 0; i < count_; ++i) {
+      OpenDbGate(dbs_[i]);
+    }
+    count_ = 0;
+  }
+
   std::array<std::uint8_t, storage::kLogicalDatabaseCount> dbs_{};
   std::size_t count_ = 0;
 };
@@ -3198,28 +3223,50 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
   absl::Status detached = absl::OkStatus();
   std::array<std::uint64_t, storage::kLogicalDatabaseCount> flushed_epochs{};
   ReplicationTransactionOrderGuard replication_order;
-  if (!request.replication_origin_ && g_storage->ReplicationLogActive()) {
-    // Acquire before closing any DB gate. A transaction takes this order gate
-    // before entering its DB operations; reversing those acquisitions here
-    // would deadlock a transaction waiting for FLUSH and FLUSH waiting for the
-    // transaction's publication slot.
-    detached = co_await BeginReplicationTransactionOrder(&replication_order);
-    if (!detached.ok()) {
-      co_return BuiltReply(reply_builder.AppendRejectedError(
-          CommandErrorReasonForStatus(detached),
-          absl::StrCat("ERR ", detached.message())));
-    }
-  }
   {
     // Close the whole target set before draining any one database. FLUSHALL
     // therefore has one exclusion window across all databases rather than
     // allowing writes into an already-detached database while it advances the
     // remaining epochs.
     MultiDbCloseGuard reopen;
-    for (const std::uint8_t db_id : dbs) {
-      if (!reopen.Add(db_id)) {
+    const auto deadline = std::chrono::steady_clock::now() + kDbCloseLimit;
+    for (;;) {
+      bool order_acquired = true;
+      if (!request.replication_origin_ && g_storage->ReplicationLogActive()) {
+        // Acquire before closing any DB gate. A transaction takes this order
+        // gate before entering its DB operations; reversing those acquisitions
+        // here would deadlock a transaction waiting for FLUSH and FLUSH waiting
+        // for the transaction's publication slot. Poll TryAcquire so the
+        // five-second deadline bounds waiting on the order gate as well.
+        if (g_replication_transaction_order.TryAcquire()) {
+          replication_order.Activate();
+          detached =
+              co_await MaybeHoldReplicationTransactionOrder(&replication_order);
+          if (!detached.ok()) {
+            co_return BuiltReply(reply_builder.AppendRejectedError(
+                CommandErrorReasonForStatus(detached),
+                absl::StrCat("ERR ", detached.message())));
+          }
+        } else {
+          order_acquired = false;
+        }
+      }
+      if (order_acquired && reopen.TryClose(dbs)) break;
+      // Wait without the order gate, which writes to other databases need. A
+      // replicated FLUSH has no client to try again, so it waits as long as it
+      // takes.
+      replication_order.Release();
+      if (!request.replication_origin_ &&
+          std::chrono::steady_clock::now() >= deadline) {
         co_return BuiltReply(reply_builder.AppendRejectedError(
             CommandErrorReason::kBusy, absl::StrCat("BUSY ", kDatabaseHeld)));
+      }
+      absl::Status waited = co_await bycorf::SleepFor(
+          *ThisWorker().self_, std::chrono::milliseconds(1));
+      if (!waited.ok()) {
+        co_return BuiltReply(reply_builder.AppendRejectedError(
+            CommandErrorReasonForStatus(waited),
+            absl::StrCat("ERR ", waited.message())));
       }
     }
 
@@ -3659,9 +3706,19 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
             absl::StrCat("ERR database admission failed: ", paused.message())));
       });
   const std::uint8_t db = request.db_id_;
-  if (!CloseDbGate(db)) {
-    co_return BuiltReply(reply_builder.AppendRejectedError(
-        CommandErrorReason::kBusy, absl::StrCat("BUSY ", kDatabaseHeld)));
+  const auto deadline = std::chrono::steady_clock::now() + kDbCloseLimit;
+  while (!CloseDbGate(db)) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReason::kBusy, absl::StrCat("BUSY ", kDatabaseHeld)));
+    }
+    absl::Status waited = co_await bycorf::SleepFor(
+        *ThisWorker().self_, std::chrono::milliseconds(1));
+    if (!waited.ok()) {
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReasonForStatus(waited),
+          absl::StrCat("ERR ", waited.message())));
+    }
   }
   auto state = std::make_shared<KeysStreamState>(db);
   LAVIK_FAULT_INJECT({
@@ -4075,6 +4132,7 @@ Task<CommandReply> ExecuteNegativeRandomStream(
     co_return BuiltReply(reply_builder.AppendRejectedError(
         CommandErrorReason::kAuthority, error));
   }
+  reply_builder.MarkExecutionStart(bycorf::ReadCycleCounter());
   state->now_ms_ = RedisUnixTimeMillis();
   auto length =
       co_await BeginNegativeRandomStream(state, request.latency_trace_);
