@@ -64,6 +64,7 @@
 #include "absl/crc/crc32c.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "bycorf/net/connection.h"
 #include "bycorf/net/tls.h"
@@ -199,6 +200,21 @@ constexpr std::string_view kFullAdmissionBusyStatus =
     "native FULL admission is busy";
 constexpr std::string_view kFullAdmissionReplyPayload =
     "lavik.replication/full-admission-reply";
+
+// The status of an event that a closing session dropped before its apply began.
+// The event changed nothing, so the applied cursors still describe the dataset.
+constexpr std::string_view kDroppedBeforeApplyPayload =
+    "lavik.replication/dropped-before-apply";
+
+inline absl::Status DroppedBeforeApply(std::string_view reason) {
+  absl::Status status = absl::CancelledError(reason);
+  status.SetPayload(kDroppedBeforeApplyPayload, absl::Cord());
+  return status;
+}
+
+inline bool WasDroppedBeforeApply(const absl::Status& status) {
+  return status.GetPayload(kDroppedBeforeApplyPayload).has_value();
+}
 
 bool IsFullAdmissionBusy(const absl::Status& status);
 
@@ -1424,7 +1440,8 @@ struct ReplicaSession {
     const absl::Status cancelled =
         absl::CancelledError("replication session cancelled");
     for (const auto& arrival : controls) {
-      arrival->completion_.Abort(cancelled);
+      arrival->completion_.Abort(
+          DroppedBeforeApply("replication session cancelled"));
     }
     if (flow_modes_selected_ != nullptr) flow_modes_selected_->Abort(cancelled);
     if (fullsync_begin_complete_ != nullptr)
