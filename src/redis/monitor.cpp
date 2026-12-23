@@ -36,12 +36,12 @@
 #include <vector>
 
 #include "absl/container/inlined_vector.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "bycorf/net/tcp_stream.h"
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/sync.h"
 #include "bycorf/runtime/worker.h"
+#include "command_credentials.h"
 #include "lavik/command.h"
 #include "lavik/command_table.h"
 #include "lavik/session.h"
@@ -285,11 +285,11 @@ std::shared_ptr<const std::string> PrepareMonitorMessage(
   absl::StrAppend(&output, " [", static_cast<unsigned>(db_id), " ",
                   endpoint.empty() ? std::string_view("?:0") : endpoint, "] ");
 
-  const bool redact = absl::EqualsIgnoreCase(args.front(), "AUTH");
   for (std::size_t index = 0; index < args.size(); ++index) {
     if (index != 0) output.push_back(' ');
-    AppendQuoted(redact && index != 0 ? std::string_view("(redacted)")
-                                      : std::string_view(args[index]),
+    AppendQuoted(IsCredentialArgument(args, index)
+                     ? std::string_view("(redacted)")
+                     : std::string_view(args[index]),
                  &output);
   }
   output.append("\r\n");

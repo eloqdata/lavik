@@ -2063,6 +2063,19 @@ TEST(MetricsE2eTest, SlowLogRecordsBoundsQueriesAndDisables) {
       << entries;
   EXPECT_EQ(client.Command({"SLOWLOG", "LEN"}), ":3");
 
+  // A refused CONFIG SET is recorded too, so every password in it is hidden.
+  EXPECT_TRUE(
+      client
+          .Command({"CONFIG", "SET", "slowlog-max-len", "128", "requirepass",
+                    "slowlog-secret", "masterauth", "slowlog-secret"})
+          .starts_with('-'));
+  const std::string redacted = client.RawCommand({"SLOWLOG", "GET", "1"});
+  EXPECT_NE(redacted.find("$11\r\nrequirepass\r\n$10\r\n(redacted)\r\n"
+                          "$10\r\nmasterauth\r\n$10\r\n(redacted)\r\n"),
+            std::string::npos)
+      << redacted;
+  EXPECT_EQ(redacted.find("slowlog-secret"), std::string::npos) << redacted;
+
   // Nothing tells which arguments of an unknown command are passwords.
   EXPECT_EQ(client.Command({"SLOWLOG", "RESET"}), "+OK");
   EXPECT_TRUE(client.Command({"ACL", "SETUSER", "bob", ">slowlog-secret"})
