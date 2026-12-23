@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -54,6 +55,7 @@
 #include "lavik/cluster/meta_control.h"
 #include "lavik/cluster/node_control.h"
 #include "lavik/cluster/topology.h"
+#include "lavik/fault_injection.h"
 #include "lavik/metrics.h"
 #include "lavik/numeric_endpoint.h"
 #include "lavik/replication.h"
@@ -2088,12 +2090,14 @@ struct MetaControlClientService::Impl {
     absl::Status result = absl::OkStatus();
     while (!state->closing_ && state->directive_dispatch_enabled_ &&
            !state->directive_queue_.empty()) {
-      DirectiveWork work = std::move(state->directive_queue_.front());
-      state->directive_queue_.pop_front();
+      // Leave the directive queued until it starts. A control transition that
+      // disables dispatch during the wait below then still finds it and knows
+      // that accepted work was discarded.
+      const NodeDirective::Kind kind =
+          state->directive_queue_.front().normalized_.kind_;
       const bool target_population_work =
-          work.normalized_.kind_ == NodeDirective::Kind::kReplication ||
-          work.normalized_.kind_ ==
-              NodeDirective::Kind::kInitializeEmptyPopulation;
+          kind == NodeDirective::Kind::kReplication ||
+          kind == NodeDirective::Kind::kInitializeEmptyPopulation;
       // Target-population completions may overlap only other target admissions,
       // which is the path ReplicationManager uses for exact replay and rebuild
       // supersession. Source authorization/revocation remains a serialized
@@ -2104,7 +2108,25 @@ struct MetaControlClientService::Impl {
                   : state->directive_completion_tasks_ != 0)) {
         co_await state->tasks_changed_.Wait();
       }
+#if LAVIK_FAULTS_ENABLED
+      // Hold the last queued authorization once, until the first lease grant
+      // stops dispatch, so that a test can let the grant overtake it.
+      if (static bool held = false;
+          !held && state->directive_queue_.size() == 1 &&
+          kind == NodeDirective::Kind::kAuthorizeSource &&
+          std::getenv("LAVIK_TEST_META_HOLD_LAST_AUTHORIZATION") != nullptr) {
+        held = true;
+        spdlog::warn("injected hold of the last source authorization");
+        for (int step = 0; step < 500 && !state->closing_ &&
+                           state->directive_dispatch_enabled_;
+             ++step) {
+          (void)co_await bycorf::SleepFor(*state->worker_, 10ms);
+        }
+      }
+#endif
       if (state->closing_ || !state->directive_dispatch_enabled_) break;
+      DirectiveWork work = std::move(state->directive_queue_.front());
+      state->directive_queue_.pop_front();
       NodeDirectiveCompletion started =
           co_await installer_.StartDirective(std::move(work.normalized_));
       result = co_await state->writer_->Write(
