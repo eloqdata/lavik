@@ -1452,9 +1452,14 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
         --partition.expiring_key_count_[entry.db_id_];
       }
     }
+    // Tomb Raider may have marked this entry before the transaction replaced
+    // it, and passed the older values of the key since then. Such a mark
+    // proves nothing any more.
+    RecordLocation restored_location = *entry.previous_;
+    restored_location.set_unclaimed(false);
     auto restored =
         ReplaceIndexLocation(store, partition.indexes_[entry.db_id_], current,
-                             undo_digest, *entry.previous_, &undo);
+                             undo_digest, restored_location, &undo);
     if (!restored.ok()) {
       LatchRuntimeFailure(store);
       co_return restored.status();
