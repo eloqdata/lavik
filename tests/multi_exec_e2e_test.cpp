@@ -1714,6 +1714,39 @@ int main(int argc, char** argv) {
                      "MONITOR GET order");
       ExpectContains(exec_message, "\"EXEC\"", "MONITOR EXEC order");
 
+      // HELLO carries the same credential as AUTH. EXEC and a subscribed
+      // connection publish it from paths of their own.
+      const auto expect_hidden_hello = [&](const std::string& message,
+                                           std::string_view context) {
+        ExpectContains(message,
+                       "\"HELLO\" \"2\" \"SETNAME\" \"auth\" \"(redacted)\" "
+                       "\"(redacted)\" \"(redacted)\"",
+                       context);
+        if (message.find("monitor-secret") != std::string::npos) {
+          Fail("MONITOR exposed a HELLO credential");
+        }
+      };
+      Expect(client.Command({"MULTI"}), "+OK", "monitored HELLO MULTI");
+      Expect(client.Command({"HELLO", "2", "SETNAME", "auth", "AUTH", "default",
+                             "monitor-secret"}),
+             "+QUEUED", "monitored queued HELLO");
+      ExpectContains(client.Command({"EXEC"}), "*1\r\n",
+                     "monitored HELLO EXEC");
+      ExpectContains(monitor.ReadPush(), "\"MULTI\"", "MONITOR HELLO MULTI");
+      expect_hidden_hello(monitor.ReadPush(), "MONITOR queued HELLO redaction");
+      ExpectContains(monitor.ReadPush(), "\"EXEC\"", "MONITOR HELLO EXEC");
+      {
+        RespClient subscriber = Connect(port);
+        ExpectContains(subscriber.Command({"SUBSCRIBE", "monitor-channel"}),
+                       "subscribe", "monitored SUBSCRIBE");
+        ExpectContains(monitor.ReadPush(), "\"SUBSCRIBE\"",
+                       "MONITOR SUBSCRIBE");
+        (void)subscriber.Command({"HELLO", "2", "SETNAME", "auth", "AUTH",
+                                  "default", "monitor-secret"});
+        expect_hidden_hello(monitor.ReadPush(),
+                            "MONITOR subscribed HELLO redaction");
+      }
+
       // Like Valkey's DENY BLOCKING EXEC state, MONITOR cannot turn a
       // transaction connection into a streaming connection. The ADMIN child
       // is omitted, while MULTI and EXEC remain visible.
