@@ -1333,7 +1333,9 @@ listening port and PSYNC2 capability, and requests either its process-local
 replid/offset or a fresh full synchronization. FULLRESYNC receives a
 length-delimited RDB into a temporary file. Import is serialized, closes and
 drains command database gates, resets the source-owned slots, validates
-ownership, and restores values.
+ownership, and restores values. Until the follower is online it sends the source
+one newline per second, so a load longer than the source's `repl-timeout` does
+not cost the connection.
 Collection input is prevalidated and then consumed as admitted pages on the
 key owner, with one atomic ingest decision per complete key rather than a
 whole-object compact buffer. Packed collections and quicklist nodes are
@@ -1353,7 +1355,12 @@ Function opcode is rejected because it is not safely skippable.
 
 The online stream handles `SELECT`, `PING`, `REPLCONF GETACK`, `PUBLISH`,
 Function mutations, keyed writes, and strict `MULTI`/`EXEC`. `PUBLISH` is
-delivered locally without being forwarded again. The offset advances only
+delivered locally without being forwarded again, and `SPUBLISH` is skipped
+because Lavik has no sharded subscribers. Any other command, for example `PFADD`
+or `SWAPDB`, ends the connection before its offset, and reconnects meet it
+again: later writes do not arrive until a new full synchronization starts after
+that command. `INFO replication` then names the command in
+`lavik_redis_source<N>_last_error`. The offset advances only
 after successful apply. Ordinary commands transfer the parser's argument
 owner into one request retained through source-slot validation and awaited
 execution. Transaction buffering owns its commands independently until `EXEC`.
