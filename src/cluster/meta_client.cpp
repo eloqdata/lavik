@@ -3476,6 +3476,12 @@ bycorf::Task<absl::Status> MetaControlClientService::Run(
       // An established session ends a discovery episode. Start its successor
       // with the directory's normal leader preference and no old retry state.
       if (valid_ack) schedule = detail::MetaConnectSchedule{};
+      if (absl::IsDeadlineExceeded(reported)) {
+        // The last leader hint may name the member that just went silent, so
+        // take that hint before moving the member back.
+        schedule.Refresh(impl_->directory_.Candidates());
+        schedule.PeerWentSilent(endpoint);
+      }
     }
     if (impl_->stopping_.load(std::memory_order_acquire) ||
         worker.stop_requested()) {

@@ -333,6 +333,32 @@ TEST(MetaConnector, ChangedLeaderHintOverridesOldDialOrder) {
       }).ok());
 }
 
+TEST(MetaConnector, SilentPeerIsDialedAfterTheOthers) {
+  Listener leader, follower;
+  ASSERT_TRUE(leader.Open());
+  ASSERT_TRUE(follower.Open());
+  const MetaControlEndpoint seed = leader.Endpoint();
+  // During the session the seed turns out to be the leader.
+  std::vector learned{seed, follower.Endpoint(), seed};
+  learned[0].server_id_ = 1;
+  learned[1].server_id_ = 2;
+  std::atomic<bool> stopping{false};
+  EXPECT_TRUE(
+      RunScenario([&](bycorf::Worker& worker) -> bycorf::Task<absl::Status> {
+        lavik::cluster::detail::MetaConnectSchedule schedule;
+        schedule.Refresh(std::span(&seed, 1));
+        auto connected = co_await schedule.Connect(worker, stopping, nullptr);
+        if (!connected.ok()) co_return connected.status();
+        schedule.Refresh(learned);
+        schedule.PeerWentSilent(seed);
+        schedule.Refresh(learned);
+        connected = co_await schedule.Connect(worker, stopping, nullptr);
+        if (!connected.ok()) co_return connected.status();
+        EXPECT_EQ(schedule.Endpoint((*connected)->index_), learned[1]);
+        co_return absl::OkStatus();
+      }).ok());
+}
+
 TEST(MetaConnector, StopDuringDeferredFollowerRetryCompletesPromptly) {
   Listener dead, follower;
   ASSERT_TRUE(dead.Open(true));
