@@ -254,6 +254,15 @@ def injected(binary, path, checkpoint, failure=None):
             values = stats(client)
             assert values[b"storage_durability_failed"] == b"1"
             assert values[b"storage_tx_commits_pending"] == b"0"
+            # Only a restart helps, so this must not look like a loading state.
+            try:
+                reply = command(client, "GET", "a")
+            except AssertionError as error:
+                refused = error.args[0]
+            else:
+                raise AssertionError(f"GET unexpectedly succeeded: {reply!r}")
+            assert b"stopped serving after a storage failure" in refused, refused
+            assert b"restart" in refused, refused
             port = next(
                 a.split("=", 1)[1]
                 for a in process.args

@@ -752,7 +752,7 @@ def keys_holds_population_until_disconnect(root):
     ) as (meta, source, target, _writer):
         ready(meta)
         # COPY needs both DB gates even when its source is missing. Hold the
-        # destination with KEYS and prove rejection cannot leave a partial key.
+        # destination with KEYS and prove COPY waits until KEYS disconnects.
         owner_scan = Client(source)
         try:
             owner_scan.call("SELECT", 15)
@@ -760,15 +760,20 @@ def keys_holds_population_until_disconnect(root):
             owner_scan.socket.sendall(F.encode_resp(["KEYS", "slow:*"]))
             assert owner_scan.reader.readline() == f"*{count}\r\n".encode()
             _writer.call("SELECT", 1)
-            rejects(_writer, ("COPY", "missing", "gate-target", "DB", 15), "TRYAGAIN")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(
+                    _writer.call, "COPY", "missing", "gate-target", "DB", 15
+                )
+                time.sleep(0.3)
+                assert not pending.done(), "COPY bypassed closed destination DB gate"
+                owner_scan.socket.shutdown(socket.SHUT_RDWR)
+                owner_scan.close()
+                owner_scan = None
+                assert pending.result(timeout=10) == 0
         finally:
-            owner_scan.socket.shutdown(socket.SHUT_RDWR)
-            owner_scan.close()
-        H.wait_until(
-            "COPY destination gate released after KEYS disconnect",
-            10,
-            lambda: _writer.call("COPY", "missing", "gate-target", "DB", 15) == 0,
-        )
+            if owner_scan is not None:
+                owner_scan.socket.shutdown(socket.SHUT_RDWR)
+                owner_scan.close()
         slow = Client(target)
         inspector = Client(target)
         try:
