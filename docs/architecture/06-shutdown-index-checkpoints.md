@@ -87,7 +87,11 @@ partition and logical-database index, including empty indexes. The complete
 directory fits in one block even with one worker. Startup uses these counts to
 allocate final index bucket tables before it installs keys; the directory is
 also a completeness check independent of how index entries happen to be split
-across blocks.
+across blocks. The chunk also carries each partition's mutation sequence and the
+last allocated transaction id. Neither can be derived from the indexed winners:
+a reclaimed tombstone or a deleted grouped object leaves the index while its
+records remain on disk, and a later record scan would prefer those records to
+new ones that reuse a sequence or an incarnation.
 Inline-key index chunks contain the complete key, record location, database,
 logical type and size, expiry and shielding state, and any extent manifest.
 Their 48-byte fixed entry header packs the 43-bit block id with the low 21 bits

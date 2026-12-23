@@ -26,9 +26,10 @@ constexpr std::uint64_t kCheckpointChunkMagic =
     0x3150434b4843564cULL;  // LVCHKCP1
 constexpr std::uint32_t kCheckpointWireVersion = 1;
 // Version 1 is intentionally replaced in place during development. Requiring
-// this layout tag rejects snapshots without ordered object fragments and
-// indirect-key dependencies; ordinary record formats remain unchanged.
-constexpr std::uint32_t kCheckpointLayoutTag = 0x47525032;  // GRP2
+// this layout tag rejects snapshots without ordered object fragments,
+// indirect-key dependencies, or the counters below; ordinary record formats
+// remain unchanged.
+constexpr std::uint32_t kCheckpointLayoutTag = 0x47525033;  // GRP3
 
 enum class CheckpointChunkKind : std::uint32_t {
   kIndexEntries = 1,
@@ -95,6 +96,7 @@ struct CheckpointChunkHeader {
   // recovery remains free to start with a newly randomized process seed.
   DigestSeed digest_seed_{};
   // Orders fragmented metadata independently of reusable physical block IDs.
+  // The capacity chunk stores the last allocated transaction id here instead.
   std::uint64_t sequence_ = 0;
 };
 
@@ -134,6 +136,10 @@ struct CheckpointAccountingEntry {
 
 struct CheckpointCapacityEntry {
   std::uint64_t entry_count_ = 0;
+  // The partition counter can exceed every indexed sequence: a reclaimed
+  // tombstone leaves the index while its record stays on disk. A cold scan
+  // sees that record again, so new writes must still sort after it.
+  std::uint64_t mutation_sequence_ = 0;
   std::uint16_t partition_id_ = 0;
   std::uint8_t db_id_ = 0;
   std::array<std::uint8_t, 5> reserved_{};
@@ -146,7 +152,11 @@ static_assert(std::is_trivially_copyable_v<CheckpointCapacityEntry>);
 static_assert(sizeof(CheckpointChunkHeader) == 64);
 static_assert(sizeof(CheckpointEntryHeader) == 48);
 static_assert(sizeof(CheckpointAccountingEntry) == 40);
-static_assert(sizeof(CheckpointCapacityEntry) == 16);
+static_assert(sizeof(CheckpointCapacityEntry) == 24);
+static_assert(sizeof(CheckpointChunkHeader) +
+                  std::size_t{kLogicalStorageShards} * kLogicalDatabaseCount *
+                      sizeof(CheckpointCapacityEntry) <=
+              kExtentPayloadBytes);
 static_assert(kMaxMemoryWorkers <= kCheckpointOwnerMask + 1);
 static_assert(kLogicalDatabaseCount <= kCheckpointDbMask + 1);
 static_assert(static_cast<std::uint8_t>(ValueType::kStream) <
@@ -1225,6 +1235,10 @@ Task<absl::Status> StorageEngine::Impl::BuildShutdownCheckpointShard(
       .shard_id_ = static_cast<std::uint32_t>(store.worker_->id()),
       .kind_ = CheckpointChunkKind::kIndexCapacity,
       .digest_seed_ = CurrentDigestSeed(),
+      // Transaction ids also name object incarnations and revisions. Records
+      // of deleted objects keep them on disk, so they must not be reused.
+      .sequence_ =
+          tx::TxRuntime::Get()->next_txid_.load(std::memory_order_relaxed) - 1,
   };
   payload->AppendPod(capacity_chunk);
   std::uint32_t capacity_entries = 0;
@@ -1237,6 +1251,7 @@ Task<absl::Status> StorageEngine::Impl::BuildShutdownCheckpointShard(
               db_id < options_.database_count_ && partition.indexes_.Get(db_id)
                   ? partition.indexes_[db_id].size()
                   : 0,
+          .mutation_sequence_ = partition.mutation_sequence_,
           .partition_id_ = partition.id_,
           .db_id_ = db_id,
       });
@@ -2066,6 +2081,7 @@ Task<absl::Status> StorageEngine::Impl::DiscoverCheckpoint(
                              sizeof(CheckpointCapacityEntry)) {
       co_return absl::InternalError("invalid checkpoint capacity chunk size");
     }
+    AtomicMax(&recovery_max_txid_, chunk->sequence_);
     const std::byte* cursor =
         current.data() + kBlockHeaderBytes + sizeof(CheckpointChunkHeader);
     for (std::uint32_t entry_index = 0; entry_index < chunk->entry_count_;
@@ -2082,6 +2098,7 @@ Task<absl::Status> StorageEngine::Impl::DiscoverCheckpoint(
       }
       result->index_capacities_.push_back(
           {.entry_count_ = entry.entry_count_,
+           .mutation_sequence_ = entry.mutation_sequence_,
            .partition_id_ = entry.partition_id_,
            .shard_id_ = static_cast<std::uint16_t>(block.extent_index_),
            .db_id_ = entry.db_id_});
@@ -2097,6 +2114,7 @@ Task<absl::Status> StorageEngine::Impl::PrepareCheckpointIndexes() {
   std::vector<std::uint64_t> expected(
       static_cast<std::size_t>(kLogicalStorageShards) * kLogicalDatabaseCount,
       kMissing);
+  std::vector<std::uint64_t> sequences(kLogicalStorageShards, 0);
   std::vector<std::uint32_t> capacity_chunks(worker_count_, 0);
   std::vector<std::vector<CheckpointBodyBlock>> body_blocks_by_owner(
       worker_count_);
@@ -2148,6 +2166,8 @@ Task<absl::Status> StorageEngine::Impl::PrepareCheckpointIndexes() {
             "checkpoint repeats an index capacity entry");
       }
       expected[slot] = capacity.entry_count_;
+      sequences[capacity.partition_id_] = std::max(
+          sequences[capacity.partition_id_], capacity.mutation_sequence_);
       if (std::numeric_limits<std::uint64_t>::max() - declared_entries <
           capacity.entry_count_) {
         co_return absl::InternalError("checkpoint capacity sum overflows");
@@ -2184,6 +2204,9 @@ Task<absl::Status> StorageEngine::Impl::PrepareCheckpointIndexes() {
          ++partition_index) {
       const std::uint16_t partition_id =
           static_cast<std::uint16_t>(owner + partition_index * worker_count_);
+      auto& partition = stores_[owner]->partitions_[partition_index];
+      partition.mutation_sequence_ =
+          std::max(partition.mutation_sequence_, sequences[partition_id]);
       for (std::uint8_t db_id = 0; db_id < kLogicalDatabaseCount; ++db_id) {
         capacities[partition_index][db_id] =
             expected[static_cast<std::size_t>(partition_id) *
