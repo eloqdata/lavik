@@ -373,6 +373,12 @@ bool MetaRaft::RefreshStatus() {
     rpc_failures_.store(reader.Integer());
     vote_rejections_.store(reader.Integer());
     vote_grants_.store(reader.Integer());
+    const auto beyond_log = reader.Integer();
+    if (beyond_log_.exchange(beyond_log) == 0 && beyond_log != 0) {
+      spdlog::error(
+          "ignoring Raft messages that claim entries missing from the local "
+          "log; if this member lost its data directory, it must be replaced");
+    }
     machine_.SetSnapshotFailures(reader.Integer());
     const auto config_index = reader.Integer();
     const auto genesis_count = reader.Integer();
