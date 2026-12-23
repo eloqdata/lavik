@@ -777,6 +777,26 @@ TEST(RdbTest, AcceptsHistoricalCollectionEncodings) {
   }
 }
 
+TEST(RdbTest, ReadsZipmapLengthsAroundTheLongLengthMarker) {
+  for (const std::uint32_t size : {252, 253, 254, 300}) {
+    std::string length;
+    if (size < 254) {
+      length.push_back(static_cast<char>(size));
+    } else {
+      length = Hex("fe");
+      PutLe32(&length, size);
+    }
+    // Both the field and the value have the tested length.
+    const std::string field(size, 'f'), value(size, 'v');
+    const std::string zipmap =
+        Hex("01") + length + field + length + Hex("00") + value + Hex("ff");
+    auto decoded = DecodeDump(Dump(Hex("09") + RdbString(zipmap), 4));
+    ASSERT_TRUE(decoded.ok()) << size << ": " << decoded.status();
+    EXPECT_EQ(decoded->logical_size_, 1);
+    EXPECT_NE(decoded->encoded_.find(field + value), std::string::npos) << size;
+  }
+}
+
 TEST(RdbTest, AcceptsAllRedisStreamEncodings) {
   const std::string node =
       Hex("0110000000000000000100000000000000001d1d0000000a000101000101018166"

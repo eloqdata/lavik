@@ -821,11 +821,12 @@ absl::StatusOr<std::vector<std::string>> DecodeZipmap(
   auto length = [&](std::uint32_t* value) -> bool {
     if (at >= input.size()) return false;
     std::uint8_t first = static_cast<std::uint8_t>(input[at++]);
-    if (first < 253) {
+    // One byte holds a length up to 253. 254 announces 32 bits, 255 is the end.
+    if (first < 254) {
       *value = first;
       return true;
     }
-    if (first != 253 || input.size() - at < 4) return false;
+    if (first != 254 || input.size() - at < 4) return false;
     *value =
         static_cast<unsigned char>(input[at]) |
         (static_cast<std::uint32_t>(static_cast<unsigned char>(input[at + 1]))
