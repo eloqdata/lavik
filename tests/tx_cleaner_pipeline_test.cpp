@@ -295,6 +295,49 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     promotion_continue_.NotifyAll(workers_[0]);
   }
 
+  // Two sealed blocks whose records can only move into maintenance space. The
+  // first promoted block fits; the space is gone for every later one.
+  void PreparePromotionWithSpaceForOne() {
+    PreparePromotion();
+    auto& engine = *storage_.impl_;
+    auto allocator = std::make_unique<DeviceAllocator>();
+    allocator->owner_ = 0;
+    // The bits are already clear, so retirement needs no metadata write.
+    allocator->scan_bitmap_.resize(1);
+    engine.device_allocators_.push_back(std::move(allocator));
+    promotion_blocks_[1].Reset(0, 7);
+    promotion_blocks_[1].allocated_ = true;
+    promotion_blocks_[1].kind_ = BlockKind::kTransaction;
+    promotion_blocks_[1].committed_bytes_ = kBlockHeaderBytes + 1024;
+    promotion_blocks_[1].live_bytes_ = 1024;
+    auto second = Store(0).tx_blocks_[1];
+    Store(0).tx_blocks_[2] = std::move(second);
+    Store(0).tx_backlog_bytes_.store(2048);
+    engine.tx_promotion_scan_for_test_ = [this]() -> Task<absl::Status> {
+      if (++promotion_scans_ != 1)
+        co_return absl::ResourceExhaustedError("promotion fixture is full");
+      const std::uint64_t id = promotion_blocks_[0].defragging_ ? 1 : 2;
+      storage_.impl_->DropTaggedRecordLocal(Store(0), id, 7, 1024);
+      co_return absl::OkStatus();
+    };
+  }
+
+  std::size_t ReclaimedBlocks() const {
+    return storage_.impl_->device_allocators_[0]->cold_free_.size();
+  }
+
+  bool AnotherRoundRequested() const {
+    return storage_.impl_->tx_cleaner_dirty_.load();
+  }
+
+  absl::Status CleanerRound() {
+    auto task = storage_.impl_->RunTxCleaner();
+    StartTask(task, 0);
+    if (!PumpUntil([&] { return task.done(); }))
+      return absl::DeadlineExceededError("cleaner round did not finish");
+    return std::move(task).TakeResult();
+  }
+
   Task<absl::Status> Promotion(std::uint64_t epoch = 7,
                                bool shutdown_drain = false) {
     // Keep the inspected snapshot alive across the real promotion's waits.
@@ -1510,6 +1553,22 @@ TEST_F(TxCleanerPipelineTestPeer, ExhaustedOrCancelledScanIsRetried) {
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(promotion_scans_, 3);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, FullDeviceStillRetiresPromotedBlocks) {
+  ASSERT_TRUE(storage_.ConfigureTxCleanerCooldown(0).ok());
+  PreparePromotionWithSpaceForOne();
+
+  // Retiring the emptied block is what makes room for the other one.
+  EXPECT_EQ(CleanerRound(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+  EXPECT_EQ(Store(0).tx_blocks_.size(), 1);
+  EXPECT_EQ(ReclaimedBlocks(), 1);
+  EXPECT_TRUE(AnotherRoundRequested());
+
+  // A round without any progress reports the reason.
+  EXPECT_TRUE(absl::IsResourceExhausted(CleanerRound()));
+  EXPECT_EQ(Store(0).tx_blocks_.size(), 1);
 }
 
 TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockWaitsForCooldown) {
