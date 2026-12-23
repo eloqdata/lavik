@@ -3463,12 +3463,13 @@ class StorageEngine::Impl {
     struct ExternalCandidate {
       std::uintptr_t entry_address_ = 0;
       RecordLocation location_{};
-      std::uint32_t hash_ = 0;
+      Digest digest_{};
       std::uint32_t key_bytes_ = 0;
+      std::uint8_t retries_ = 0;
       std::size_t value_bytes_ = 0;
     };
 
-    const RecordIndex* index_ = nullptr;
+    RecordIndex* index_ = nullptr;
     std::uint64_t now_ms_ = 0;
     std::size_t count_ = 0;
     std::size_t max_bytes_ = 0;
@@ -3484,6 +3485,8 @@ class StorageEngine::Impl {
                                        std::size_t count, std::uint64_t now_ms,
                                        std::size_t max_bytes = SIZE_MAX);
 
+  ScanPartitionState::ExternalCandidate ExternalScanCandidate(
+      const RecordIndex::Entry& entry);
   bool ScanPartitionInline(ScanPartitionState* state);
   Task<absl::StatusOr<ScanBatch>> ResumeScanPartition(ScanPartitionState state);
 
@@ -4542,7 +4545,7 @@ class StorageEngine::Impl {
 
   Task<absl::StatusOr<RecordIndex::Entry*>> FindVerifiedEntry(
       WorkerStore& store, RecordIndex& index, const Digest& digest,
-      std::string_view key);
+      std::string_view key, std::size_t max_attempts = 0);
 
   // Reuse a completed full-key check only for the same immutable physical
   // record. The caller must have verified this key at that location,

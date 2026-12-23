@@ -2064,13 +2064,14 @@ StorageEngine::Impl::FindVerifiedEntry(
 Task<absl::StatusOr<RecordIndex::Entry*>>
 StorageEngine::Impl::FindVerifiedEntry(WorkerStore& store, RecordIndex& index,
                                        const Digest& digest,
-                                       std::string_view key) {
+                                       std::string_view key,
+                                       std::size_t max_attempts) {
   struct Candidate {
     std::uintptr_t entry_address_ = 0;
     RecordLocation location_{};
     std::uint32_t hash_ = 0;
   };
-  for (;;) {
+  for (std::size_t attempt = 0;; ++attempt) {
     RecordIndex::Entry* first = index.Find(digest, key);
     // A hit already checked the exact logical length, even for indirect
     // candidates. Reuse it without chasing the entry's page header again.
@@ -2120,6 +2121,10 @@ StorageEngine::Impl::FindVerifiedEntry(WorkerStore& store, RecordIndex& index,
     }
     if (!changed) {
       co_return static_cast<RecordIndex::Entry*>(nullptr);
+    }
+    if (max_attempts != 0 && attempt + 1 >= max_attempts) {
+      co_return absl::AbortedError(
+          "indirect key record changed repeatedly during verification");
     }
   }
 }
