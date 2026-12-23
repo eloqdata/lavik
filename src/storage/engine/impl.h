@@ -2059,6 +2059,9 @@ class StorageEngine::Impl {
         if (++promotion_generation_ == 0) ++promotion_generation_;
         scanned_promotion_generation_ = 0;
       }
+      // Time of the last scan that could not read or decode this block; 0 if
+      // none. Cleaning leaves the block alone for one cooldown after it.
+      std::int64_t scan_failed_ms_ = 0;
       std::int64_t last_append_ms_ = 0;
       bool counted_backlog_ = false;
       std::uint32_t backlog_bytes_ = 0;
@@ -5396,6 +5399,8 @@ class StorageEngine::Impl {
 #endif
   std::atomic<std::int64_t> tx_cleaner_next_run_ms_{0};
   std::atomic<bool> tx_cleaner_dirty_{true};
+  // The current round left a block in place because its records are unreadable.
+  std::atomic<bool> tx_cleaner_unreadable_{false};
   std::atomic<bool> tx_cleaner_running_{false};
   // Completion changes even if another physical round starts immediately;
   // allocator waiters must not mistake running false->true for the same round.

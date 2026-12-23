@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -266,16 +267,16 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     engine.tx_promotion_scan_for_test_ = [this] { return ScanPromotion(); };
   }
 
-  void ResetPromotionSource(std::uint64_t epoch) {
+  void ResetPromotionSource(std::uint64_t epoch, std::uint64_t block_id = 1) {
     On(0);
-    auto& source = promotion_blocks_[0];
+    auto& source = promotion_blocks_[block_id - 1];
     source.Reset(0, epoch);
     source.allocated_ = true;
     source.kind_ = BlockKind::kTransaction;
     source.committed_bytes_ = kBlockHeaderBytes + 1024;
     source.live_bytes_ = 1024;
-    Store(0).tx_blocks_.erase(1);
-    auto& runtime = Store(0).tx_blocks_[1];
+    Store(0).tx_blocks_.erase(block_id);
+    auto& runtime = Store(0).tx_blocks_[block_id];
     runtime.allocation_epoch_ = epoch;
     runtime.live_tagged_bytes_ = 1024;
     runtime.counted_backlog_ = true;
@@ -294,7 +295,8 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     promotion_continue_.NotifyAll(workers_[0]);
   }
 
-  Task<absl::Status> Promotion(std::uint64_t epoch = 7) {
+  Task<absl::Status> Promotion(std::uint64_t epoch = 7,
+                               bool shutdown_drain = false) {
     // Keep the inspected snapshot alive across the real promotion's waits.
     const TxCleanerBlock inspected{
         .block_id_ = 1,
@@ -304,7 +306,22 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     };
     co_return co_await storage_.impl_->PromoteTxBlockLocal(
         Store(0), inspected,
-        std::make_shared<const absl::flat_hash_set<std::uint64_t>>(), false);
+        std::make_shared<const absl::flat_hash_set<std::uint64_t>>(),
+        shutdown_drain);
+  }
+
+  absl::Status PromoteAtShutdown() {
+    auto task = Promotion(7, true);
+    StartPromotion(task);
+    return FinishPromotion(task);
+  }
+
+  absl::Status DrainAtShutdown() {
+    auto drain = storage_.impl_->DrainTxCleanerForShutdown();
+    StartTask(drain, 0);
+    if (!PumpUntil([&] { return drain.done(); }))
+      return absl::DeadlineExceededError("shutdown drain did not finish");
+    return std::move(drain).TakeResult();
   }
 
   void StartPromotion(Task<absl::Status>& task) {
@@ -326,6 +343,24 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     StartPromotion(task);
     return FinishPromotion(task);
   }
+
+  // Runs the production round; only the scan of each source is substituted.
+  absl::Status CleanWithRealRound() {
+    storage_.impl_->tx_cleaner_round_for_test_ = {};
+    auto round = storage_.impl_->MaybeRunTxCleaner(true);
+    StartTask(round, 0);
+    if (!PumpUntil([&] { return round.done(); }))
+      return absl::DeadlineExceededError("cleaner round did not finish");
+    return std::move(round).TakeResult();
+  }
+
+  void StartRealRunner() {
+    storage_.impl_->tx_cleaner_round_for_test_ = {};
+    Store(0).tx_backlog_bytes_.store(1024);
+    RequestCleaning();
+  }
+
+  std::size_t TxBlocks() { return Store(0).tx_blocks_.size(); }
 
   bool PinPromotionDependency() {
     On(0);
@@ -1464,10 +1499,10 @@ TEST_F(TxCleanerPipelineTestPeer, RollbackDuringScanRequiresRescan) {
   EXPECT_EQ(promotion_scans_, 2);
 }
 
-TEST_F(TxCleanerPipelineTestPeer, FailedOrCancelledScanIsRetried) {
+TEST_F(TxCleanerPipelineTestPeer, ExhaustedOrCancelledScanIsRetried) {
   PreparePromotion();
-  promotion_scan_result_ = absl::DataLossError("promotion fixture failure");
-  EXPECT_TRUE(absl::IsDataLoss(Promote()));
+  promotion_scan_result_ = absl::ResourceExhaustedError("fixture is full");
+  EXPECT_TRUE(absl::IsResourceExhausted(Promote()));
   promotion_scan_result_ = absl::CancelledError("promotion fixture shutdown");
   EXPECT_TRUE(absl::IsCancelled(Promote()));
   promotion_scan_result_ = absl::OkStatus();
@@ -1475,6 +1510,57 @@ TEST_F(TxCleanerPipelineTestPeer, FailedOrCancelledScanIsRetried) {
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(promotion_scans_, 3);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockWaitsForCooldown) {
+  PreparePromotion();
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+  EXPECT_TRUE(absl::IsFailedPrecondition(Promote()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(Promote()));
+  EXPECT_EQ(promotion_scans_, 1);
+
+  // The next attempt after the cooldown can succeed and ends the wait.
+  promotion_scan_result_ = absl::OkStatus();
+  ASSERT_TRUE(storage_.ConfigureTxCleanerCooldown(1).ok());
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  EXPECT_EQ(Promote(), absl::OkStatus());
+  EXPECT_EQ(Promote(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, ShutdownReadsUnreadableBlockOnceMore) {
+  PreparePromotion();
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+  EXPECT_TRUE(absl::IsFailedPrecondition(Promote()));
+  // The cooldown does not hold up the drain, and one more failure ends it.
+  EXPECT_TRUE(absl::IsFailedPrecondition(DrainAtShutdown()));
+  EXPECT_EQ(promotion_scans_, 2);
+
+  // The block is readable again before the cooldown ends.
+  promotion_scan_result_ = absl::OkStatus();
+  EXPECT_EQ(PromoteAtShutdown(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 3);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockDoesNotStopOthersOrWrites) {
+  PreparePromotion();
+  ResetPromotionSource(7, 2);
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+
+  EXPECT_EQ(CleanWithRealRound(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+  EXPECT_EQ(TxBlocks(), 2);
+  EXPECT_EQ(PrepareWrite(), absl::OkStatus());
+}
+
+TEST_F(TxCleanerPipelineTestPeer, UnreadableBacklogIsPolledSlowly) {
+  PreparePromotion();
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+  StartRealRunner();
+
+  ASSERT_TRUE(PumpUntil([&] { return !retry_delays_.empty(); }));
+  EXPECT_EQ(retry_delays_.front(), 1000);
+  EXPECT_EQ(promotion_scans_, 1);
 }
 
 TEST_F(TxCleanerPipelineTestPeer, RollbackInvalidatesCompletedPromotion) {
