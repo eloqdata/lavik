@@ -890,8 +890,8 @@ changes only the connection's database. The sole Group covers the entire
 dataset, so cross-slot is not a rejection reason in Single; Cluster retains
 CROSSSLOT and DB0. DBSIZE, SCAN, RANDOMKEY and KEYS are data reads under the
 same Group admission and complete-population fence as keyed reads, including
-the ordinary Single replica-read policy. KEYS retains its exclusive database
-gate throughout its streamed reply. MULTI/EXEC/WATCH, SCRIPT, Lua and Function
+the ordinary Single replica-read policy. KEYS holds its exclusive database
+gate while it copies the names, not while it sends them. MULTI/EXEC/WATCH, SCRIPT, Lua and Function
 invocation reuse standalone execution under Group authority. XREAD and
 XREADGROUP support blocking and immediate reads on their existing wait lanes;
 XREADGROUP includes consumer metadata writes even for empty replies and NOACK.

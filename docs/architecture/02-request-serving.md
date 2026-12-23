@@ -333,14 +333,13 @@ cross-worker registrations and liveness reads, so reset either waits and then
 dirties those registrations or wins first and makes WATCH reject its stale
 generation before registering. Each registration also retains that generation;
 EXEC treats a later generation mismatch as a watched-key modification even if
-the replacement has identical key liveness. Once KEYS has validated and
-committed its streamed reply, a later replacement waits for its exclusive
-database gate rather than disconnecting it mid-reply. A slowly draining KEYS
-client can therefore delay population replacement; the stream watchdog bounds
-lack of network progress, not total response duration. Opening a completed
-population publishes the role before the open bit. Trusted replication-origin
-commands bypass this client fence because they are the work that constructs
-the closed population.
+the replacement has identical key liveness. KEYS copies the matching names
+into a charged buffer under its exclusive database gate and reopens the gate
+before the first reply byte, so a replacement waits for that walk but never
+for the client; it does not disconnect a reply that is already being sent.
+Opening a completed population publishes the role before the open bit. Trusted
+replication-origin commands bypass this client fence because they are the work
+that constructs the closed population.
 
 Worker zero owns RDB backup scheduling. `SAVE`, `BGSAVE`, and `LASTSAVE`
 requests arriving on other workers submit their control step there, while an
@@ -394,7 +393,9 @@ before storage flush.
   socket write. Direct disk replies keep their read lease; composite replies
   own their fragments until all writes finish, and unbounded replies use a
   chunk source. A 30-second no-progress watchdog closes a connection that
-  stalls while a streamed reply holds a database gate.
+  stalls while a streamed reply retains its snapshot. `KEYS` fails with an OOM
+  error when its names do not fit in the memory left below `maxmemory`; `SCAN`
+  has no such limit.
   Negative-count random replies retain a charged, immutable command-time
   snapshot (including inside `EXEC`), without retaining DB/key locks during
   socket backpressure. Their encoder limits each output chunk to 1 MiB and

@@ -735,7 +735,7 @@ def failed_copy_restores_target(root):
             reader.close()
 
 
-def keys_holds_population_until_disconnect(root):
+def slow_keys_reader_holds_nothing(root):
     count = 768
 
     def seed(client):
@@ -751,8 +751,8 @@ def keys_holds_population_until_disconnect(root):
         require_seed_before_full=True,
     ) as (meta, source, target, _writer):
         ready(meta)
-        # COPY needs both DB gates even when its source is missing. Hold the
-        # destination with KEYS and prove rejection cannot leave a partial key.
+        # COPY needs both DB gates even when its source is missing, so it shows
+        # that a KEYS reply still being sent holds neither of them.
         owner_scan = Client(source)
         try:
             owner_scan.call("SELECT", 15)
@@ -760,15 +760,10 @@ def keys_holds_population_until_disconnect(root):
             owner_scan.socket.sendall(F.encode_resp(["KEYS", "slow:*"]))
             assert owner_scan.reader.readline() == f"*{count}\r\n".encode()
             _writer.call("SELECT", 1)
-            rejects(_writer, ("COPY", "missing", "gate-target", "DB", 15), "TRYAGAIN")
+            assert _writer.call("COPY", "missing", "gate-target", "DB", 15) == 0
         finally:
             owner_scan.socket.shutdown(socket.SHUT_RDWR)
             owner_scan.close()
-        H.wait_until(
-            "COPY destination gate released after KEYS disconnect",
-            10,
-            lambda: _writer.call("COPY", "missing", "gate-target", "DB", 15) == 0,
-        )
         slow = Client(target)
         inspector = Client(target)
         try:
@@ -782,8 +777,8 @@ def keys_holds_population_until_disconnect(root):
                 30,
                 lambda: "event=candidate-selected" in meta.log_tail(lines=2000),
             )
-            # No more reads from slow: promotion must retire the sender and
-            # release its database gate without waiting for network flush.
+            # No more reads from slow: promotion must retire the sender without
+            # waiting for network flush.
             H.wait_until(
                 "promotion retires the slow KEYS connection before drain",
                 20,
@@ -817,7 +812,7 @@ def main():
             copy_hop_fencing(Path(directory), "write")
             copy_hop_fencing(Path(directory), "write", fail_ingestion=True)
             failed_copy_restores_target(Path(directory))
-        keys_holds_population_until_disconnect(Path(directory))
+        slow_keys_reader_holds_nothing(Path(directory))
         N.CLIENT_MODE = "single"
         if C.has_fault(C.DATA, b"LAVIK_REPLICATION_FAIL_POPULATION_FINALIZE"):
             N.population_finalization_failure(Path(directory))

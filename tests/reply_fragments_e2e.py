@@ -172,6 +172,24 @@ def check(port, tls):
         expect(reader, b"+PONG\r\n")
 
 
+def stalled_keys(port, tls):
+    """KEYS answers from one cut, but other clients do not wait for its reader."""
+    # More than the socket buffers of an unread connection can take.
+    names = [b"stalled:%d:" % i + b"k" * 8192 for i in range(1024)]
+    with connection(port, tls) as (sock, reader):
+        sock.sendall(b"".join(wire("SET", name, "v") for name in names))
+        expect(reader, b"+OK\r\n" * len(names))
+        with connection(port, tls) as (slow, slow_reader):
+            slow.sendall(wire("KEYS", "stalled:*"))
+            assert slow_reader.readline() == b"*%d\r\n" % len(names)
+            # Longer than any command here needs, shorter than the 30 seconds
+            # after which the server disconnects a stalled streamed reply.
+            sock.settimeout(20)
+            sock.sendall(wire("DEL", *names) + wire("SET", "stalled:new", "v"))
+            expect(reader, b":%d\r\n+OK\r\n" % len(names))
+            assert sorted(response(slow_reader) for _ in names) == sorted(names)
+
+
 def run(root, binary):
     tls_port = S.H.free_port()
     openssl = shutil.which("openssl")
@@ -215,6 +233,7 @@ def run(root, binary):
         _,
     ):
         check(port, False)
+        stalled_keys(port, False)
         if openssl:
             # Use fresh data for the same exact expected replies on TLS.
             client = S.Client(port)
@@ -223,6 +242,7 @@ def run(root, binary):
             finally:
                 client.close()
             check(tls_port, True)
+            stalled_keys(tls_port, True)
         else:
             print("SKIP TLS: openssl executable unavailable")
 
