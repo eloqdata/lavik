@@ -873,12 +873,14 @@ Task<absl::Status> StorageEngine::Impl::RunTxCleaner(bool shutdown_drain) {
 
   // Promote owners concurrently, but keep decision and source blocks until
   // every owner has finished its destination durability waits.
+  // Each owner writes only its own element.
+  std::vector<absl::Status> out_of_space(worker_count_);
   const absl::Status promoted = co_await ForEachCleanerOwner(
       worker_count_, !shutdown_drain, [&](unsigned owner) {
         return std::pair{
             owner,
             [this, owner, committed, shutdown_drain, &owner_states,
-             &commit_fences, &eligible]() -> Task<absl::Status> {
+             &commit_fences, &eligible, &out_of_space]() -> Task<absl::Status> {
               for (const TxCleanerBlock& block : owner_states[owner]) {
                 if (!eligible(block)) continue;
                 for (std::uint64_t txid : block.txids_) {
@@ -899,6 +901,14 @@ Task<absl::Status> StorageEngine::Impl::RunTxCleaner(bool shutdown_drain) {
                 if (absl::IsFailedPrecondition(result)) {
                   tx_cleaner_dirty_.store(true, std::memory_order_release);
                   continue;
+                }
+                if (absl::IsResourceExhausted(result)) {
+                  // This backlog has more live data than the reserve can hold.
+                  // Only retiring the blocks promoted so far refills it, so
+                  // do not give up the round before that.
+                  tx_cleaner_dirty_.store(true, std::memory_order_release);
+                  out_of_space[owner] = result;
+                  co_return absl::OkStatus();
                 }
                 if (!result.ok()) co_return result;
               }
@@ -923,6 +933,7 @@ Task<absl::Status> StorageEngine::Impl::RunTxCleaner(bool shutdown_drain) {
           block.pending_relocation_)
         decisions_needed.insert(block.txids_.begin(), block.txids_.end());
   }
+  bool retired_any = false;
   for (unsigned owner = 0; owner < worker_count_; ++owner) {
     for (const TxCleanerBlock& block : owner_states[owner]) {
       if (!eligible(block)) continue;
@@ -945,8 +956,13 @@ Task<absl::Status> StorageEngine::Impl::RunTxCleaner(bool shutdown_drain) {
         continue;
       }
       if (!retired.ok()) co_return retired;
+      retired_any = true;
       tx_cleaner_dirty_.store(true, std::memory_order_release);
     }
+  }
+  if (!retired_any) {
+    for (const absl::Status& status : out_of_space)
+      if (!status.ok()) co_return status;
   }
   co_return absl::OkStatus();
 }
