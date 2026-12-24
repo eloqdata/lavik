@@ -2,9 +2,11 @@
 # Copyright (C) 2026 EloqData Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Transactions acknowledged before the device filled up stay durable."""
+"""Multi-key writes on a full device: acknowledged transactions stay durable, and
+a refused one is rolled back while the server keeps serving."""
 
 import argparse
+import concurrent.futures
 import contextlib
 from pathlib import Path
 import signal
@@ -29,6 +31,9 @@ class ReplyClient(Client):
         head = self.stream.peek(1)[:1]
         return self.stream.readline()[:-2] if head == b"-" else super().response()
 
+    def command(self, *args):
+        return self.batch([args])[0]
+
 
 def request(*args):
     parts = [b"*%d\r\n" % len(args)]
@@ -37,7 +42,7 @@ def request(*args):
 
 
 @contextlib.contextmanager
-def server(binary, path):
+def server(binary, path, threads=1):
     port, metrics = free_ports()
     with (path / "server.log").open("a") as log:
         process = subprocess.Popen(
@@ -46,7 +51,7 @@ def server(binary, path):
                 "--bind=127.0.0.1",
                 f"--port={port}",
                 f"--metrics-port={metrics}",
-                "--threads=1",
+                f"--threads={threads}",
                 "--no-pin-workers",
                 "--max-memory=1G",
                 f"--data-file={path / 'data'}",
@@ -113,6 +118,48 @@ def fill(port):
     return committed
 
 
+def refuse_multi_key_writes(port):
+    """Every MSET writes small new keys before a large one that does not fit."""
+    client = ReplyClient(port)
+    # Opens a transaction block on each worker, for the small keys below.
+    for number in range(4):
+        pairs = [
+            part for i in range(64) for part in (b"first:%d:%d" % (number, i), b"1")
+        ]
+        assert client.command(b"MSET", *pairs) == b"OK"
+    # A fast client is refused for a moment before the device is really full.
+    number = refused = 0
+    while refused < 40:
+        reply = client.command(b"SET", b"fill:%d" % number, b"f" * 200_000)
+        refused = 0 if reply == b"OK" else refused + 1
+        number += 1
+    client.close()
+
+    def write(writer):
+        client = ReplyClient(port)
+        refused = 0
+        for number in range(25):
+            # Keys that never existed: their rollback has to write tombstones.
+            keys = [b"part:%d:%d:%d" % (writer, number, i) for i in range(8)]
+            pairs = [part for key in keys for part in (key, b"1")]
+            large = b"large:%d:%d" % (writer, number)
+            reply = client.command(b"MSET", *pairs, large, b"l" * 1_500_000)
+            values = client.batch([(b"GET", key) for key in keys])
+            if reply == b"OK":
+                assert values == [b"1"] * 8, values
+            else:
+                assert reply == b"-ERR out of disk space", reply
+                assert values == [None] * 8, values
+                refused += 1
+        client.close()
+        return refused
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        refused = sum(pool.map(write, range(8)))
+    assert refused, "no multi-key write was refused"
+    return refused
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
@@ -134,6 +181,13 @@ def main():
                 assert values == [VALUE] * len(keys), keys
             client.close()
         print(f"{len(committed)} transactions survived the restart")
+    with tempfile.TemporaryDirectory(prefix="lavik-full-rollback-") as directory:
+        path = Path(directory)
+        with (path / "data").open("wb") as data:
+            data.truncate(64 * BLOCK)
+        with server(binary, path, threads=4) as (port, _):
+            refused = refuse_multi_key_writes(port)
+        print(f"{refused} refused multi-key writes were rolled back")
 
 
 if __name__ == "__main__":
