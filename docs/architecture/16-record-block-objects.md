@@ -51,9 +51,16 @@ offsets and header sequences advance contiguously. The archive of a running
 server repeats a request after a transient failure, with growing pauses for up
 to two minutes. Flushes wait during that time. A fragment or marker PUT is
 repeated with the same key and bytes even if an earlier attempt got no answer.
-A DELETE and the PUT of a device page are repeated only if the earlier attempt
-was refused or never sent, because one still in flight could arrive after the
-key's next version. A fragment key gets a next version only after its block has
+A DELETE is repeated only if the earlier attempt was refused or never sent,
+because one still in flight could arrive after the key's next version. The PUT
+of a device page carries `If-Match` with the ETag of the version it replaces, so
+one that arrives late fails. After an attempt without an answer or a 412, the
+archive reads the page: if it holds the new bytes, the attempt had arrived,
+otherwise the PUT is repeated with the ETag just read. This relies on one writer
+for each archive. At startup, two PUTs of an unchanged page, one with its ETag
+and one with an ETag that no version has, show whether the service honors the
+condition. If it does not, page PUTs are unconditional and follow the rule for a
+DELETE. A fragment key gets a next version only after its block has
 been retired and the slot reused, and the archive relies on no PUT staying in
 flight that long. Any other request error stops the writer.
 
