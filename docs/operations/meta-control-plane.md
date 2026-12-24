@@ -476,11 +476,10 @@ loss of recent writes. The suspicion begins with the reason `storage_unready`;
 once the last lease is over, `heartbeat_expired` replaces it, which also stands
 for a lease that was not renewed. Reads on the node stop too. The option has no
 effect in a Group without another member. If the Group has replicas but none is
-eligible, it stays without an Owner even after the device answers, until a
-Candidate becomes eligible; a clean restart of the former Owner makes it one.
-Choose N well above the longest pause of a healthy device, for example 10000.
-The node reports ready again as soon as the device answers. A read that hangs
-while no write is pending is not detected.
+eligible, it stays without an Owner until the device answers and the former
+Owner takes its role again. Choose N well above the longest pause of a healthy
+device, for example 10000. The node reports ready again as soon as the device
+answers. A read that hangs while no write is pending is not detected.
 Supplying `--tls-ca`, `--tls-cert`, and `--tls-key` together enables mTLS for
 every TCP connection, with the address verified against the server
 certificate's IP SAN. These credentials can accompany a Unix seed and secure
@@ -862,7 +861,8 @@ Proof after its data and transaction decisions are durable. On restart it
 consumes that proof and can report its recovered frontier for ordinary automatic
 selection without rebuilding. It remains fenced until Meta commits promotion
 and grants a fresh lease. This applies to the first Owner and ordinary replicas
-as well as later Owners; `shutdown-checkpoint` is not required.
+as well as later Owners; `shutdown-checkpoint` is not required. A member that
+stops during its own promotion leaves no proof and needs `promote` afterwards.
 
 A proof does not show what the Owner acknowledged after the member left. While
 an Owner serves, Meta records which members did not follow it for at least one
@@ -1206,6 +1206,17 @@ suspicion threshold; neither the Policy JSON nor the bootstrap manifest accepts
 an enable/disable field. Without an eligible candidate the Group remains fenced
 until a candidate becomes eligible or an operator explicitly accepts data loss
 and selects a recovered population with `promote`.
+
+An Owner that lost its role because it was paused or cut off from Meta, and
+whose process still runs, is such a candidate. It still holds every write that
+it acknowledged, but it lets the other members go first: it offers itself after
+the Group had no selected candidate for two seconds. A Group without another
+eligible member therefore serves again a few seconds after its Owner is back,
+under a new term and without a restart. While a device write hangs, the former
+Owner does not offer itself. If its process is stopped or interrupted again
+while it is being promoted, it may not return by itself, even after a clean
+restart. Select it with `promote` then. No acknowledged write is lost, because
+it accepts none before the promotion is complete.
 
 The same 1,000–86,400,000 ms automatic threshold and 100–86,400,000 ms lease
 range, plus the 0–86,400,000 ms recovery budget, apply to runtime updates. Field reordering is accepted, but whitespace,

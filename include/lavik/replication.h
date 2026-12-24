@@ -245,6 +245,7 @@ struct ClusterPopulationStatus {
   // A best-effort coherent snapshot of the live next-unapplied LSN frontier.
   // It is present only when the Ready population and frontier still agree;
   // heartbeat construction omits candidate evidence when sampling is busy.
+  // An Owner applies nothing: see SampleFencedOwnerFrontier().
   std::optional<std::vector<std::uint64_t>> applied_next_lsns_;
   // A terminal failover action suppresses the same boot-local population and
   // compatibility domain from candidate selection. A changed population or
@@ -624,6 +625,16 @@ class ReplicationManager {
   // Candidate progress uses a bounded coherent sample of the retained frontier.
   ReplicationHeartbeatObservation ObserveHeartbeat() const;
   bool HeartbeatObservationIsCurrent(std::uint64_t version) const;
+
+  // The next LSN of each source flow of an Owner that lost its authority but
+  // still holds the complete population that it served. Absent for any other
+  // role or population, and when a broken history had to be replaced first.
+  // Reads every data worker, so ordinary renewal must not call it. The sample
+  // is not a promotion cut: candidate recovery drains accepted writes and
+  // freezes the exact one. Callers check HeartbeatObservationIsCurrent()
+  // afterwards.
+  bycorf::Task<std::optional<std::vector<std::uint64_t>>>
+  SampleFencedOwnerFrontier();
 
   // Copies the immutable desired-upstream snapshot. Runtime workers cache it
   // locally; unchanged reads require no cross-worker hop or shared refcount

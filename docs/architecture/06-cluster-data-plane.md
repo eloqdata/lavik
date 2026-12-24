@@ -436,6 +436,11 @@ information. The narrow exception is the historical owner retained by an
 active uncontrolled target-term fence: with no grant and a coherent live Ready
 frontier, it may report candidate progress using its authenticated current
 boot/history and its own assignment at the preceding term as source lineage.
+An Owner applies no replicated records, so it samples the tails of its own
+source logs for this report, and only after the transition had no selected
+candidate for two seconds, so that a member that can take over goes first. The
+sample ranks it; candidate recovery drains accepted writes and freezes the exact
+cut before promotion.
 Recovered candidates instead retain the exact historical source boot/history
 from a consumed clean shutdown proof, while their current boot remains fenced.
 Operator-recovery availability contains only the completed local population's
