@@ -19,14 +19,16 @@ The replica is stopped while the primary writes close to the deadlines, and it
 applies the commands after the deadlines have passed.
 """
 
+import contextlib
 import os
 from pathlib import Path
 import signal
 import sys
 import tempfile
+import threading
 import time
 
-from redis_follower_smoke import H, process
+from redis_follower_smoke import Client, H, process
 from replication_observability_e2e import wait
 
 SEEDS = {
@@ -147,6 +149,130 @@ def compare(primary, replica, keys, step):
     assert not different, f"{step}: {len(different)} keys: {different[:5]}"
 
 
+def removed(primary, replica):
+    for client in (primary, replica):
+        wait("expired keys are removed", lambda: client.call("DBSIZE") == 32)
+
+
+def exercise_removal(primary, replica):
+    """The replica removes expired keys that nobody touches again."""
+    for i in range(500):
+        primary.call("SET", f"expired:{i}", "v", "PX", 300)
+    synchronized(primary, replica, "expiring")
+    removed(primary, replica)
+
+
+def exercise_export(primary, port, replica):
+    """A Redis replica attaches again and again while keys expire."""
+    stopped = threading.Event()
+    errors = []
+
+    def write():
+        try:
+            with contextlib.closing(Client(port)) as client:
+                n = 0
+                while not stopped.is_set():
+                    n += 1
+                    client.call("SET", f"export:{n % 5000}", "v", "PX", n % 50 + 1)
+        except Exception as error:
+            errors.append(error)
+
+    writers = [threading.Thread(target=write) for _ in range(4)]
+    for writer in writers:
+        writer.start()
+    try:
+        for _ in range(30):
+            replica.call("REPLICAOF", "NO", "ONE")
+            replica.call("REPLICAOF", "127.0.0.1", port)
+            wait(
+                "the export ends its snapshot",
+                lambda: info(replica, "replication", "master_link_status") == "up",
+            )
+    finally:
+        stopped.set()
+        for writer in writers:
+            writer.join()
+    assert not errors, errors
+    synchronized(primary, replica, "exported")
+    removed(primary, replica)
+
+
+def binary_call(client, *args):
+    """Client.call() accepts and returns only text."""
+    args = [arg if isinstance(arg, bytes) else str(arg).encode() for arg in args]
+    client.socket.sendall(
+        b"*%d\r\n" % len(args)
+        + b"".join(b"$%d\r\n%b\r\n" % (len(arg), arg) for arg in args)
+    )
+    line = client.reader.readline()
+    assert line[:1] in (b"+", b":", b"$"), line
+    if line[:1] != b"$":
+        return line
+    return client.reader.read(int(line[1:]) + 2)[:-2]
+
+
+def exercise_unchanged(primary, port, replica):
+    """Commands that find a key which has expired and is not removed yet."""
+    # None of them creates the key, and most do not fit the type of its value.
+    commands = [
+        ("DEL", "{}"),
+        ("UNLINK", "{}", "{}2"),
+        ("SORT", "{}2", "ALPHA", "STORE", "{}"),
+        ("SINTERSTORE", "{}", "{}2", "{}3"),
+        ("ZUNIONSTORE", "{}", "1", "{}2"),
+        ("LPOP", "{}"),
+        ("RPUSHX", "{}", "x"),
+        ("HDEL", "{}", "f"),
+        ("SREM", "{}", "a"),
+        ("ZREM", "{}", "a"),
+        ("XADD", "{}", "NOMKSTREAM", "2-0", "f", "v"),
+    ]
+    cases = [
+        (f"k:unchanged:{mode}:{kind}:{i}", mode, kind, command)
+        for mode in ("single", "multi", "script")
+        for kind in SEEDS
+        for i, command in enumerate(commands)
+    ]
+    for key, _, kind, _ in cases:
+        primary.call(*fill(SEEDS[kind], key))
+    deadline = int(time.time() * 1000) + 500
+    for key, *_ in cases:
+        primary.call("PEXPIREAT", key, deadline)
+    synchronized(primary, replica, "unchanged")
+    time.sleep(max(0, deadline / 1000 + 0.05 - time.time()))
+    for key, mode, _, command in cases:
+        run(primary, mode, fill(command, key))
+
+    # A script holds the key until the deadline of a waiting command has passed.
+    hold = "for i = 1, 20000 do redis.call('GET', KEYS[1]) end"
+    primary.call("SET", "dump:string", "v")
+    primary.call("RPUSH", "dump:list", "a", "b")
+    dumps = {
+        kind: binary_call(primary, "DUMP", f"dump:{kind}")
+        for kind in ("string", "list")
+    }
+    primary.call("DEL", "dump:string", "dump:list")
+
+    def expire(kind, key):
+        if kind == "pexpire":
+            return ("PEXPIRE", key, 5)
+        deadline = int(time.time() * 1000) + 5
+        return ("RESTORE", key, deadline, dumps[kind], "REPLACE", "ABSTTL")
+
+    with contextlib.closing(Client(port)) as other:
+        for i in range(5):
+            for kind in ("pexpire", *dumps):
+                key = f"held:{kind}:{i}"
+                primary.call("SET", key, "v")
+                script = threading.Thread(
+                    target=other.call, args=("EVAL", hold, 1, key)
+                )
+                script.start()
+                time.sleep(0.005)
+                binary_call(primary, *expire(kind, key))
+                script.join()
+
+
 def exercise_elapsed(primary, replica):
     """A deadline in the past removes a key in the middle of a transaction."""
     keys = []
@@ -248,7 +374,7 @@ def exercise(primary, replica, replica_log):
     compare(primary, replica, keys, "write after the deadline")
 
     log = replica_log.read_text()
-    for failure in ("ended: -", "failed to apply"):
+    for failure in ("ended: -", "failed to apply", "sending an error"):
         assert failure not in log, log[-4000:]
 
 
@@ -284,6 +410,23 @@ def main():
                     "replica is online",
                     lambda: info(replica, "replication", "master_link_status") == "up",
                 )
+                exercise_removal(primary, replica)
+
+                def expire_every(ms):
+                    if redis != "primary":
+                        primary.call(
+                            "CONFIG", "SET", "active-expiration-interval-ms", ms
+                        )
+
+                # The writes below shall meet expired keys.
+                if redis == "replica":
+                    exercise_export(primary, port, replica)
+                # A cycle that has started to wait keeps its interval.
+                expire_every(8000)
+                exercise_unchanged(primary, port, replica)
+                expire_every(10)
+                removed(primary, replica)
+                expire_every(600000)
                 exercise_elapsed(primary, replica)
                 exercise_live(primary, replica)
                 exercise(primary, replica, log)

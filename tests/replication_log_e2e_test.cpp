@@ -2480,6 +2480,10 @@ class ReplicationLogService final : public bycorf::Service {
     queue_capacity =
         co_await storage_->SetReplicationPublishQueueCapacity(kMiB);
     if (!queue_capacity.ok()) co_return queue_capacity;
+    // The later tests count log entries. A DEL for an expired key of an earlier
+    // test must not appear among them.
+    quiesced = co_await storage_->QuiesceExpiration();
+    if (!quiesced.ok()) co_return quiesced;
 
     storage_->EndPartitionReplication(kSession, partition_id);
     storage_->EndFullSyncSession(kSession);
@@ -4462,6 +4466,7 @@ class ReplicationLogService final : public bycorf::Service {
     constexpr std::uint64_t kSession = 0x534852494e4b;
     constexpr std::size_t kKeys = 256;
     constexpr std::size_t kPermanent = 16;
+    storage_->ResumeExpiration();
     std::vector<std::string> keys;
     const auto expire_at =
         std::chrono::duration_cast<std::chrono::milliseconds>(
