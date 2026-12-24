@@ -43,7 +43,9 @@ tail capacity is ignored until online expansion has an explicit design.
 
 Every device must have room for fixed metadata, an eight-block defrag reserve,
 and at least one foreground data block. With the current metadata layout this
-makes 80 MiB the minimum size of every device. A fresh set represents an absent
+makes 80 MiB the minimum size of every device. With more than four workers per
+device, a small device keeps a larger reserve: two blocks for each worker, but at
+most a quarter of its data blocks. A fresh set represents an absent
 durable Function catalog as the canonical empty catalog, so it does not spend
 that last block during startup. Catalog commits use ordinary foreground
 capacity; when it is exhausted, the Function mutation fails without changing
