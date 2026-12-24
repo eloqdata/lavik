@@ -170,21 +170,17 @@ def revoked_at_commit(
                                 f"revoked catalog reported success: {result!r}"
                             )
                     if ambiguous:
-                        # The original connection must close and every other
-                        # client must be fenced, even if the root reached disk.
-                        # Lease expiry can mask the latched storage error with
-                        # an authority error until the Owner is restored.
+                        # The original connection must close even if the root
+                        # reached disk. The Owner fences itself and ends with
+                        # status 1 without a clean flush; recovery starts from
+                        # this crash cut.
                         assert writer.reader.read(1) == b""
-                        for command in (
-                            ["FUNCTION", "LIST"],
-                            ["SET", "unsafe", "write"],
-                        ):
-                            error = F.redis_error(source, command)
-                            assert "LOADING" in error or authority_error in error, error
+                        assert source.proc.wait(timeout=30) == 1
+                        assert (
+                            "stopping the process, start it again"
+                            in Path(source.log_path).read_text()
+                        )
                         assert snapshot(reader) == original
-                        # A latched storage failure deliberately cannot cleanly
-                        # flush/shut down; recovery starts from this crash cut.
-                        source.force_kill()
                 finally:
                     hold.unlink(missing_ok=True)
                     failure.unlink(missing_ok=True)
