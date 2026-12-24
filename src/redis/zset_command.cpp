@@ -2743,6 +2743,9 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
   if ((request.kind_ == CommandKind::kGeoRadius ||
        request.kind_ == CommandKind::kGeoRadiusByMember) &&
       !parsed_store->has_value()) {
+    // Nothing is stored. A replica could fail on this command, because it still
+    // holds a source that has expired here.
+    MarkReplicationCommandHandled(request);
     const ZSetExecKey* source = find_key(1);
     if (!source)
       co_return EncodedCommandReply{

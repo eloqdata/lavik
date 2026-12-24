@@ -149,6 +149,10 @@ def compare(primary, replica, keys, step):
     assert not different, f"{step}: {len(different)} keys: {different[:5]}"
 
 
+def full_synchronizations(replica_log):
+    return replica_log.read_text().count("native FULL started side=target")
+
+
 def removed(primary, replica):
     for client in (primary, replica):
         wait("expired keys are removed", lambda: client.call("DBSIZE") == 32)
@@ -226,12 +230,16 @@ def exercise_unchanged(primary, port, replica):
         ("SREM", "{}", "a"),
         ("ZREM", "{}", "a"),
         ("XADD", "{}", "NOMKSTREAM", "2-0", "f", "v"),
+        ("GEORADIUS", "{}", "0", "0", "1", "km"),
+        ("GEORADIUSBYMEMBER", "{}", "missing", "1", "km"),
     ]
     cases = [
         (f"k:unchanged:{mode}:{kind}:{i}", mode, kind, command)
         for mode in ("single", "multi", "script")
         for kind in SEEDS
         for i, command in enumerate(commands)
+        # Scripts do not support GEORADIUS.
+        if mode != "script" or not command[0].startswith("GEORADIUS")
     ]
     for key, _, kind, _ in cases:
         primary.call(*fill(SEEDS[kind], key))
@@ -241,7 +249,9 @@ def exercise_unchanged(primary, port, replica):
     synchronized(primary, replica, "unchanged")
     time.sleep(max(0, deadline / 1000 + 0.05 - time.time()))
     for key, mode, _, command in cases:
-        run(primary, mode, fill(command, key))
+        reply = run(primary, mode, fill(command, key))
+        if command[0].startswith("GEORADIUS"):
+            assert reply == ([[]] if mode == "multi" else []), (mode, command, reply)
 
     # A script holds the key until the deadline of a waiting command has passed.
     hold = "for i = 1, 20000 do redis.call('GET', KEYS[1]) end"
@@ -425,9 +435,12 @@ def main():
                     exercise_export(primary, port, replica)
                 # A cycle that has started to wait keeps its interval.
                 expire_every(8000)
+                synchronizations = full_synchronizations(log)
                 exercise_unchanged(primary, port, replica)
                 expire_every(10)
                 removed(primary, replica)
+                # A command that failed on the replica would have started one.
+                assert full_synchronizations(log) == synchronizations
                 expire_every(600000)
                 exercise_elapsed(primary, replica)
                 exercise_live(primary, replica)
