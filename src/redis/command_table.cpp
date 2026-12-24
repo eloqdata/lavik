@@ -926,4 +926,30 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
   };
 }
 
+std::optional<std::uint32_t> SeparateDestinationArg(const CommandSpec& spec,
+                                                    CommandArgsView args) {
+  std::size_t options = 0;
+  switch (spec.kind_) {
+    case CommandKind::kZDiffStore:
+    case CommandKind::kZInterStore:
+    case CommandKind::kZUnionStore:
+      return 1;
+    case CommandKind::kGeoRadius:
+      options = 6;
+      break;
+    case CommandKind::kGeoRadiusByMember:
+      options = 5;
+      break;
+    default:
+      return std::nullopt;
+  }
+  for (std::size_t i = options; i + 1 < args.size(); ++i) {
+    if (EqualsIgnoreCase(args[i], "store") ||
+        EqualsIgnoreCase(args[i], "storedist")) {
+      return static_cast<std::uint32_t>(i + 1);
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace lavik

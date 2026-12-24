@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -146,5 +147,12 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
 // the static Redis key spec above.
 absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
                                            CommandArgsView args);
+
+// Position of a destination key that the view above does not cover: the one of
+// ZDIFFSTORE, ZINTERSTORE and ZUNIONSTORE, and the STORE option of GEORADIUS
+// and GEORADIUSBYMEMBER. Their handlers need the view to be the sources only.
+// Use it with a view that DetermineKeys accepted.
+std::optional<std::uint32_t> SeparateDestinationArg(const CommandSpec& spec,
+                                                    CommandArgsView args);
 
 }  // namespace lavik
