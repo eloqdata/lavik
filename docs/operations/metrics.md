@@ -681,7 +681,7 @@ is emitted. After a latched runtime storage failure withdraws readiness,
 | `tx_cleaner_running` | gauge, 0/1 | `tx_cleaner_running` |
 | `tx_cleaner_cooldown_seconds` | gauge, seconds | `tx_cleaner_cooldown_ms` divided by 1000; zero disables online cleaning |
 | `tx_commit_batches_total` | counter | `tx_commit_batches`: batches dequeued for processing |
-| `tx_commit_batch_transactions_total` | counter | `tx_commit_batch_transactions`: transactions in those batches |
+| `tx_commit_batch_transactions_total` | counter | `tx_commit_batch_transactions`: transactions in those batches. The collection changes that a transaction commits one by one are not counted |
 | `tx_commit_input_fences_total` | counter | `tx_commit_input_fences`: fences before merging |
 | `tx_commit_merged_fences_total` | counter | `tx_commit_merged_fences`: fences after merging |
 | `tx_commit_backpressure_waits_total` | counter | `tx_commit_backpressure_waits`: enqueues encountering their worker's watermark, not wait duration |
