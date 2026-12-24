@@ -978,6 +978,10 @@ Each `(partition, database)` moves through `unstarted`, `scanning`, and
 - a covered key, or any key in a tailing database, enters the ordered session
   command FIFO.
 
+A covered key whose first copy is not acknowledged yet enters the FIFO as an
+after-image instead of a command. The FIFO is served during the scan and can
+overtake the batch that holds the first copy, and a command needs the old value.
+
 Storage-origin mutations without a replayable command, including active
 expiration, enter that FIFO as after-images whenever the key is covered or
 its database is tailing. A covered key stays ordered even while other keys in

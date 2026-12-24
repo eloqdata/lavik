@@ -3009,7 +3009,15 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
       db_phase == WorkerStore::FullSyncCapture::DbPhase::kTailing ||
       phase != nullptr;
   if (has_ordered_base) {
-    if (command != nullptr) {
+    // The first copy of this key was read, but it may still wait behind this
+    // FIFO. The target would run a command without it, keep the result under
+    // the newer sequence, and then skip the first copy as older. An after-image
+    // does not need the first copy.
+    const bool first_copy_pending =
+        phase != nullptr &&
+        phase->value_ ==
+            WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight;
+    if (command != nullptr && !first_copy_pending) {
       (void)TryEnqueueFullSyncCommand(store, session_id, std::move(command));
     } else {
       // Once this key has a baseline, every later effect shares its FIFO,
