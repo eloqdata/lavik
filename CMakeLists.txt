@@ -1682,6 +1682,7 @@ if (BUILD_TESTING)
         multi-group
         owner-kill
         owner-pause
+        owner-pause-alone
         owner-stall
         owner-stall-alone
         candidate-retry

@@ -1319,28 +1319,56 @@ std::vector<MetaControlEndpoint> MetaEndpointDirectory::Candidates() const {
   return result;
 }
 
+namespace {
+
+// An uncontrolled Begin revokes the grant but keeps the Owner in the topology
+// until a cutover, which may name the same node again.
+bool IsFencedHistoricalOwner(const control::WireDesiredGroup& group,
+                             std::string_view node_id) noexcept {
+  return group.owner_node_id.has_value() && *group.owner_node_id == node_id &&
+         !group.grant_active && group.owner_assignment_id.has_value() &&
+         std::ranges::any_of(group.members,
+                             [&](const auto& member) {
+                               return member.node_id == node_id &&
+                                      member.assignment_id ==
+                                          *group.owner_assignment_id;
+                             }) &&
+         group.failover_transition.has_value() &&
+         group.failover_transition->mode ==
+             control::WireFailoverMode::kUncontrolled &&
+         group.failover_transition->target_term == group.group_term;
+}
+
+}  // namespace
+
 bool MetaLeaseChallengeRotation::IsCommittedOwner(
     std::span<const control::WireDesiredGroup> groups,
     std::string_view local_node_id) noexcept {
   return std::ranges::any_of(groups, [&](const auto& group) {
-    if (!group.owner_node_id.has_value() ||
-        *group.owner_node_id != local_node_id) {
-      return false;
-    }
-    const bool fenced_historical_owner =
-        !group.grant_active && group.owner_assignment_id.has_value() &&
-        std::ranges::any_of(group.members,
-                            [&](const auto& member) {
-                              return member.node_id == local_node_id &&
-                                     member.assignment_id ==
-                                         *group.owner_assignment_id;
-                            }) &&
-        group.failover_transition.has_value() &&
-        group.failover_transition->mode ==
-            control::WireFailoverMode::kUncontrolled &&
-        group.failover_transition->target_term == group.group_term;
-    return !fenced_historical_owner;
+    return group.owner_node_id.has_value() &&
+           *group.owner_node_id == local_node_id &&
+           !IsFencedHistoricalOwner(group, local_node_id);
   });
+}
+
+bool detail::FencedOwnerCandidacy::MayOffer(
+    std::span<const control::WireDesiredGroup> groups,
+    std::string_view local_node_id,
+    std::chrono::steady_clock::time_point now) noexcept {
+  const auto group = std::ranges::find_if(groups, [&](const auto& candidate) {
+    return IsFencedHistoricalOwner(candidate, local_node_id);
+  });
+  if (group == groups.end()) {
+    waiting_since_.reset();
+    return false;
+  }
+  const auto& action = group->failover_transition->candidate_action;
+  if (action.has_value()) {
+    waiting_since_.reset();
+    return action->candidate.node_id == local_node_id;
+  }
+  if (!waiting_since_.has_value()) waiting_since_ = now;
+  return now - *waiting_since_ >= kDelay;
 }
 
 absl::StatusOr<std::optional<control::CandidateProgress>>
@@ -1381,11 +1409,7 @@ detail::ProjectReplicaCandidateProgress(
       group->owner_assignment_id.has_value() &&
       *group->owner_assignment_id == local_member->assignment_id;
   const bool fenced_historical_owner =
-      topology_owner && !group->grant_active &&
-      group->failover_transition.has_value() &&
-      group->failover_transition->mode ==
-          control::WireFailoverMode::kUncontrolled &&
-      group->failover_transition->target_term == group->group_term;
+      IsFencedHistoricalOwner(*group, local_node_id);
   if (topology_owner && !fenced_historical_owner) {
     return std::optional<control::CandidateProgress>{};
   }
@@ -1558,6 +1582,7 @@ struct MetaControlClientService::Impl {
 
     control::LeaseChallengeTracker challenge_tracker_;
     MetaLeaseChallengeRotation challenge_rotation_;
+    detail::FencedOwnerCandidacy fenced_owner_candidacy_;
     std::optional<PendingHeartbeat> pending_heartbeat_;
     // Set by the sole reader before it performs any awaited lease transition.
     // This closes the Ack-before-Arm race: the producer skips arming a new
@@ -2500,11 +2525,24 @@ struct MetaControlClientService::Impl {
         if (state->heartbeat_projection_gate_.pause_requested()) continue;
       }
 
+      // Preparation needs the device. One that starts while a write hangs
+      // would end as a terminal failure of this population.
+      if (proof.has_value() && installer_.storage_ready() &&
+          !population.applied_next_lsns_.has_value() &&
+          state->fenced_owner_candidacy_.MayOffer(
+              state->desired_->local.groups, options_.node_id_,
+              std::chrono::steady_clock::now()) &&
+          storage::OldestDeviceWriteMs() < storage::kDeviceStallMs) {
+        population.applied_next_lsns_ =
+            co_await replication_.SampleFencedOwnerFrontier();
+      }
+
       ClusterSourcePauseStatus source_pause_status =
           std::move(observation.source_pause_);
       if (state->heartbeat_projection_gate_.pause_requested()) continue;
-      // Readiness transitions can suspend. Never combine their result with a
-      // snapshot retired by a concurrent population/identity/action change.
+      // Readiness transitions and sampling can suspend. Never combine their
+      // result with a snapshot retired by a concurrent
+      // population/identity/action change.
       if (!replication_.HeartbeatObservationIsCurrent(observation.version_))
         continue;
       ClusterFailoverActionStatus failover_status =
@@ -2578,8 +2616,8 @@ struct MetaControlClientService::Impl {
       }
       // Unlike a failed request, a slow one can still complete. The next
       // heartbeat then reports ready again. A Group without another member
-      // keeps its Owner: nobody could take over, and Meta does not select a
-      // fenced Owner again before it restarts.
+      // keeps its Owner: nobody could take over, and a fence would only stop
+      // its reads too.
       if (options_.storage_stall_unready_ms_ != 0 &&
           oldest_write_ms >= options_.storage_stall_unready_ms_ &&
           std::none_of(state->desired_->local.groups.begin(),
