@@ -6,6 +6,7 @@
 
 Long keys have records and an append stream of their own. A write that waits for
 a block can wait for defrag to free one, so defrag must not wait for that write.
+Defrag must also end on a device that is full of live long keys.
 """
 
 import argparse
@@ -57,10 +58,48 @@ def verify(client, live):
         assert client.batch([[b"GET", key(number)]]) == [expected], number
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("server")
-    binary = parser.parse_args().server
+def fill(client, first):
+    """Writes new keys that need one and a half pages until one is refused."""
+    stored = []
+    while True:
+        numbers = range(first, first + 50)
+        first += 50
+        keys = [b"%020d" % number + b"k" * 5980 for number in numbers]
+        replies = client.batch([[b"SET", name, b"v"] for name in keys])
+        stored += [name for name, reply in zip(keys, replies) if reply == b"OK"]
+        errors = [reply for reply in replies if reply != b"OK"]
+        assert all(b"disk space" in reply for reply in errors), errors[0]
+        if errors:
+            return stored
+
+
+def verify_refusal(binary):
+    """A write gets a reply when the device holds nothing but live long keys."""
+    with tempfile.TemporaryDirectory(prefix="lavik-long-keys-") as directory:
+        path = Path(directory)
+        with (path / "data").open("wb") as disk:
+            disk.truncate(20 * BLOCK)
+        with server(binary, path, workers=4) as client:
+            port = client.socket.getpeername()[1]
+            with contextlib.ExitStack() as stack:
+                clients = [
+                    stack.enter_context(contextlib.closing(CountingClient(port)))
+                    for _ in range(8)
+                ]
+                for writer in clients:
+                    writer.socket.settimeout(120)
+                with ThreadPoolExecutor(8) as pool:
+                    jobs = [
+                        pool.submit(fill, writer, i * 10**9)
+                        for i, writer in enumerate(clients)
+                    ]
+                    stored = [name for job in jobs for name in job.result()]
+            assert client.batch([[b"DBSIZE"]]) == [b"%d" % len(stored)]
+            for name in stored[::50]:
+                assert client.batch([[b"GET", name]]) == [b"v"], name[:20]
+
+
+def verify_relocation(binary):
     live = set(range(KEYS))
     with tempfile.TemporaryDirectory(prefix="lavik-long-keys-") as directory:
         path = Path(directory)
@@ -112,6 +151,14 @@ def main():
         del os.environ["LAVIK_TX_ACTIVE_BLOCK_PAUSE_MS"]
         with server(binary, path, workers=1) as client:
             verify(client, live)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("server")
+    binary = parser.parse_args().server
+    verify_refusal(binary)
+    verify_relocation(binary)
 
 
 if __name__ == "__main__":

@@ -200,8 +200,14 @@ void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
   // is exactly 1000 * live < (limit + 1) * used for positive used. Both
   // products fit in uint64_t, so candidate checks need no division or rounding
   // change.
-  const std::uint64_t limit = std::max<std::uint64_t>(
+  std::uint64_t limit = std::max<std::uint64_t>(
       max_live_permille, defrag_live_limit_.load(std::memory_order_relaxed));
+  // Every moved long key waits for its own flush, so its new record starts on
+  // a new page. Such a record is larger than half a page. A move out of a
+  // fuller block could therefore need as much space as it frees, and the new
+  // block would qualify again without end.
+  if (state->kind_ == BlockKind::kIndirectKeys)
+    limit = std::min(limit, kDefragMaxLivePermille);
   if (static_cast<std::uint64_t>(state->live_bytes_) * 1000 >=
       used * (limit + 1)) {
     state->OpenRemotePins();
