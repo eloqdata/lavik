@@ -1386,26 +1386,28 @@ Function opcode is rejected because it is not safely skippable.
 The online stream handles `SELECT`, `PING`, `REPLCONF GETACK`, `PUBLISH`,
 Function mutations, keyed writes, and strict `MULTI`/`EXEC`. `PUBLISH` is
 delivered locally without being forwarded again, and `SPUBLISH` is skipped
-because Lavik has no sharded subscribers. Any other command, for example `PFADD`
-or `SWAPDB`, ends the connection before its offset, and reconnects meet it
-again: later writes do not arrive until a new full synchronization starts after
-that command. `INFO replication` then names the command in
-`lavik_redis_source<N>_last_error`. The offset advances only
-after successful apply. Ordinary commands transfer the parser's argument
-owner into one request retained through source-slot validation and awaited
-execution. Transaction buffering owns its commands independently until `EXEC`.
-In standalone Redis PSYNC compatibility mode, one Lavik process can follow
-multiple masters of one Redis Cluster; these are sources for one imported
-dataset, not multiple cluster-managed replication groups. Each source must be
-a slot-owning master, and `ADDREPLICAOF` accepts only a source with disjoint
-slots and the same master count and slot grouping. The caller is responsible
-for selecting sources from the same Redis Cluster: node identities and replica
-membership are not compared. The topology monitor follows a replacement master
-for the same slot group without requiring the user to add it again. The node becomes online only when
-registered sources cover all 16,384 slots, the source count matches the
-topology's master count, every source dataset is valid, and the topology is not
-faulted. Two consecutive incompatible topology observations fault the topology
-and return the node to loading.
+because Lavik has no sharded subscribers. Any other command, for example
+`PFADD` or `SWAPDB`, ends the connection before its offset, and reconnects meet
+it again: later writes do not arrive until a new full synchronization starts
+after that command. `INFO replication` then names the command in
+`lavik_redis_source<N>_last_error`. The offset advances only after successful
+apply. While commands arrive, the follower acknowledges the offset every
+second, so a backlog does not cost the connection either. Ordinary commands
+transfer the parser's argument owner into one request retained through
+source-slot validation and awaited execution. Transaction buffering owns its
+commands independently until `EXEC`. In standalone Redis PSYNC compatibility
+mode, one Lavik process can follow multiple masters of one Redis Cluster; these
+are sources for one imported dataset, not multiple cluster-managed replication
+groups. Each source must be a slot-owning master, and `ADDREPLICAOF` accepts
+only a source with disjoint slots and the same master count and slot grouping.
+The caller is responsible for selecting sources from the same Redis Cluster:
+node identities and replica membership are not compared. The topology monitor
+follows a replacement master for the same slot group without requiring the user
+to add it again. The node becomes online only when registered sources cover all
+16,384 slots, the source count matches the topology's master count, every
+source dataset is valid, and the topology is not faulted. Two consecutive
+incompatible topology observations fault the topology and return the node to
+loading.
 
 ### Redis PSYNC export
 
