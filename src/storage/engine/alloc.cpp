@@ -360,21 +360,30 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
                                              AllocationPurpose purpose) {
   DeviceAllocator& allocator = *device_allocators_[device_index];
   assert(bycorf::ThisWorker().id_ == allocator.owner_);
-  co_await allocator.mutex_.Lock();
-  UnlockGuard unlock(&allocator.mutex_, stores_[allocator.owner_]->worker_);
+  const auto ready = [&] {
+    return allocator.ready_blocks_.size() >
+           ReservedBlocks(device_index, purpose);
+  };
+  // A ready block needs no lock: taking it does not suspend, and the pool only
+  // holds blocks whose metadata is durable. The background refill keeps the
+  // lock during its writes, which can take seconds on a busy device.
+  std::optional<UnlockGuard> unlock;
+  if (!allocator.failed_.has_value() && !ready()) {
+    co_await allocator.mutex_.Lock();
+    unlock.emplace(&allocator.mutex_, stores_[allocator.owner_]->worker_);
+    if (!allocator.failed_.has_value() && !ready()) {
+      absl::Status refill =
+          co_await RefillReadyBlocksLocal(device_index, allocator);
+      if (!refill.ok()) {
+        co_return refill;
+      }
+    }
+  }
   if (allocator.failed_.has_value()) {
     co_return *allocator.failed_;
   }
   const std::size_t protected_blocks = DefragReserveForDevice(device_index);
-  const std::size_t reserve = ReservedBlocks(device_index, purpose);
-  if (allocator.ready_blocks_.size() <= reserve) {
-    absl::Status refill =
-        co_await RefillReadyBlocksLocal(device_index, allocator);
-    if (!refill.ok()) {
-      co_return refill;
-    }
-  }
-  if (allocator.ready_blocks_.size() <= reserve) {
+  if (!ready()) {
     co_return absl::Status(absl::StatusCode::kResourceExhausted,
                            "device has no allocatable blocks");
   }
