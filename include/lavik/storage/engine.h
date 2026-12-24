@@ -1456,6 +1456,9 @@ struct TxShardWrites {
   // predecessors use admitted, shared links across command-batch receipts.
   std::shared_ptr<GroupedCommitDecision> grouped_predecessor_;
   std::shared_ptr<GroupedCommitDependency> grouped_dependencies_;
+  // The newest command batch of this transaction in the owner's commit queue.
+  // Each batch depends on the one before it, so this decision covers them all.
+  std::shared_ptr<GroupedCommitDecision> grouped_batch_;
   // A pull-based collection restore shares one uncommitted command decision
   // across all its page writes. Only its owner may commit this borrowed batch
   // at complete EOF; ordinary grouped commands leave the pointer null.

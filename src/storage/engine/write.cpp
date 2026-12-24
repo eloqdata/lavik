@@ -706,8 +706,10 @@ Task<absl::Status> StorageEngine::Impl::CommitTxWrites(
     // earlier queue receipts; command-local batches can wait on the owner's
     // separate drain. Already-appended local predecessors can share a block's
     // recoverable prefix; defer their wait to the actual append boundary.
-    auto predecessor = shard->grouped_predecessor_;
+    auto predecessor = shard->grouped_batch_;
+    auto first_predecessor = shard->grouped_predecessor_;
     auto next_predecessor = shard->grouped_dependencies_;
+    if (!predecessor) predecessor = std::move(first_predecessor);
     while (predecessor) {
       for (;;) {
         const auto state = predecessor->state_.load(std::memory_order_acquire);
@@ -741,11 +743,10 @@ Task<absl::Status> StorageEngine::Impl::CommitTxWrites(
           if (!waited.ok()) co_return waited;
         }
       }
-      if (next_predecessor) {
+      predecessor = std::move(first_predecessor);
+      if (!predecessor && next_predecessor) {
         predecessor = next_predecessor->decision_;
         next_predecessor = next_predecessor->next_;
-      } else {
-        predecessor.reset();
       }
     }
     if (commit_receipt == nullptr) commit_receipt = shard;
@@ -975,7 +976,8 @@ void MergeTxCommitFence(std::vector<RelocationDurabilityFence>* merged,
 }  // namespace
 
 bool StorageEngine::Impl::EnqueueTxCommit(std::uint64_t txid,
-                                          std::vector<TxShardWrites> writes) {
+                                          std::vector<TxShardWrites> writes,
+                                          bool command_batch) {
   assert(txid != 0);
   for (auto& shard : writes) shard.diagnostics_ = nullptr;
 #ifndef NDEBUG
@@ -990,6 +992,7 @@ bool StorageEngine::Impl::EnqueueTxCommit(std::uint64_t txid,
       .txid_ = txid,
       .writes_ = std::move(writes),
       .origin_ = store.worker_->id(),
+      .command_batch_ = command_batch,
   };
   // Pending counts track queue-owned receipts so shutdown drains exactly the
   // work whose ownership has transferred to the background coordinator. The
@@ -1060,13 +1063,17 @@ std::uint64_t StorageEngine::Impl::UnmetTxPredecessor(
     for (const TransactionPredecessor& predecessor : shard.predecessors_)
       if (!predecessor.Settled() && !selected.contains(predecessor.txid_))
         return predecessor.txid_;
+    const auto unmet = [&](const GroupedCommitDecision* decision) {
+      return decision != nullptr &&
+             decision->state_.load(std::memory_order_acquire) ==
+                 GroupedCommitDecision::State::kPending &&
+             !selected.contains(decision->txid_);
+    };
+    if (unmet(shard.grouped_batch_.get())) return shard.grouped_batch_->txid_;
     const auto* decision = shard.grouped_predecessor_.get();
     const auto* next = shard.grouped_dependencies_.get();
     while (decision != nullptr) {
-      if (decision->state_.load(std::memory_order_acquire) ==
-              GroupedCommitDecision::State::kPending &&
-          !selected.contains(decision->txid_))
-        return decision->txid_;
+      if (unmet(decision)) return decision->txid_;
       decision = next != nullptr ? next->decision_.get() : nullptr;
       if (next != nullptr) next = next->next_.get();
     }
@@ -1209,7 +1216,11 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
     }
     predecessor_poll = kTxPredecessorPoll;
     tx_commit_batches_.fetch_add(1, std::memory_order_relaxed);
-    tx_commit_batch_transactions_.fetch_add(count, std::memory_order_relaxed);
+    tx_commit_batch_transactions_.fetch_add(
+        std::count_if(
+            batch.begin(), batch.end(),
+            [](const auto& pending) { return !pending.command_batch_; }),
+        std::memory_order_relaxed);
 
     // Transactions sharing a participant's active transaction block also
     // share a durability frontier. Trigger every unique frontier before
@@ -1289,6 +1300,7 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
           return std::any_of(pending.writes_.begin(), pending.writes_.end(),
                              [](const auto& shard) {
                                return shard.grouped_predecessor_ != nullptr ||
+                                      shard.grouped_batch_ != nullptr ||
                                       !shard.predecessors_.empty();
                              });
         });

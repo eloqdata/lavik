@@ -2392,6 +2392,7 @@ TEST(GroupedRecoveryE2e, CommandBatchCrashNeverPublishesWithoutOuterDecision) {
 #else
   for (const auto point :
        {"group-batch-before-root", "group-root-staged-before-batch-decision",
+        "group-batch-queued-before-outer-decision",
         "group-batch-durable-before-outer-decision"}) {
     SCOPED_TRACE(point);
     RecordImage image;

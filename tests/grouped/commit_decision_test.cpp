@@ -41,6 +41,16 @@ TEST(GroupedCommitDecisionTest, OneFailedParticipantRejectsTheWholeCommit) {
       absl::IsFailedPrecondition(StorageEngine::ValidateTxCommit(writes)));
 }
 
+TEST(GroupedCommitDecisionTest, FailedCommandBatchRejectsTheWholeCommit) {
+  std::array<TxShardWrites, 2> writes;
+  writes[0].grouped_decision_ = std::make_shared<GroupedCommitDecision>(17);
+  writes[1].grouped_batch_ = std::make_shared<GroupedCommitDecision>(18);
+  EXPECT_TRUE(StorageEngine::ValidateTxCommit(writes).ok());
+  writes[1].grouped_batch_->FailPending();
+  EXPECT_TRUE(
+      absl::IsFailedPrecondition(StorageEngine::ValidateTxCommit(writes)));
+}
+
 TEST(GroupedCommitDecisionTest, DurableDecisionCannotBeReversedByLateFailure) {
   std::array<TxShardWrites, 1> writes;
   writes[0].grouped_decision_ = std::make_shared<GroupedCommitDecision>(17);
