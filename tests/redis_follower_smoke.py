@@ -344,6 +344,31 @@ def slow_import(lavik, redis, root):
         assert "sync_partial_ok:0\r" in stats, stats
 
 
+def acknowledge_while_busy(lavik, redis, root):
+    """The follower reports its offset without a PING from the source."""
+    with (
+        process(
+            redis,
+            root / "busy-redis",
+            "source",
+            redis=True,
+            extra=("--repl-ping-replica-period", "3600"),
+        ) as (source, port, _),
+        process(lavik, root / "busy-target", "target") as (target, _, _),
+    ):
+        target.call("REPLICAOF", "127.0.0.1", port)
+
+        def acknowledged():
+            source.call("INCR", "counter")
+            lines = source.call("INFO", "replication").splitlines()
+            slave = next((x for x in lines if x.startswith("slave0:")), "offset=0")
+            return int(slave.split("offset=")[1].split(",")[0])
+
+        H.wait_until("follower is online", 20, lambda: acknowledged() > 0)
+        first = acknowledged()
+        H.wait_until("follower acknowledges", 20, lambda: acknowledged() > first)
+
+
 @contextmanager
 def slow_redis_import():
     os.environ["LAVIK_SLOW_REDIS_IMPORT"] = "1"
@@ -769,6 +794,7 @@ if __name__ == "__main__":
         authenticated_startup(sys.argv[1], sys.argv[2], Path(directory))
         replication_keepalives(sys.argv[1], sys.argv[2], Path(directory))
         slow_import(sys.argv[1], sys.argv[2], Path(directory))
+        acknowledge_while_busy(sys.argv[1], sys.argv[2], Path(directory))
         unsupported_commands(sys.argv[1], sys.argv[2], Path(directory))
         changing_endpoint(sys.argv[1], sys.argv[2], Path(directory))
         if len(sys.argv) >= 5:

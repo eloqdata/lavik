@@ -1589,7 +1589,17 @@ auto ReplicationManager::ReplicationGroup::ConsumeRedisCommandStream(
   bool in_multi = false;
   std::uint64_t transaction_bytes = 0;
   std::vector<ReplicatedCommand> transaction;
+  // Redis drops a replica that sends no ACK for repl-timeout. The PING that
+  // asks for one comes after all commands that are still to be applied.
+  constexpr auto kAckInterval = std::chrono::seconds(1);
+  auto last_ack = std::chrono::steady_clock::now();
   while (true) {
+    if (const auto now = std::chrono::steady_clock::now();
+        now - last_ack >= kAckInterval) {
+      last_ack = now;
+      absl::Status acked = co_await SendRedisAck(stream, source);
+      if (!acked.ok()) co_return acked;
+    }
     auto wire = co_await commands.Next();
     if (!wire.ok()) co_return wire.status();
     if (source->role_epoch_ != role_epoch_.load(std::memory_order_acquire)) {
