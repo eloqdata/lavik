@@ -1227,10 +1227,14 @@ the reclaimed block.
 A foreground writer that has released worker store state also waits for an
 already running transaction-cleaner round before treating exhaustion as final.
 Returning a block wakes capacity waiters immediately; round completion wakes
-them even if leases or pins prevented reclamation. Each allocation joins at
-most one round, so the cleaner's persistent retry loop cannot make a writer
-wait for its own live transaction. Relocation uses the protected reserve and
-does not join this foreground wait.
+them even if leases or pins prevented reclamation. Other writers can take every
+block that a round returns, so an allocation also waits for the next round if
+the last one retired a block, for up to one second in total. An unreadable block
+makes the cleaner pause longer between rounds; a writer that needs space ends
+this pause and waits for the round. A round without progress ends the wait, so
+the cleaner's persistent retry loop cannot make a writer wait for its own live
+transaction. Relocation uses the protected reserve and does not join this
+foreground wait.
 
 Current reclaimed-block lifecycle is:
 

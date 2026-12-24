@@ -5227,11 +5227,16 @@ class StorageEngine::Impl {
   // suspending or imposing a second disk-capacity admission policy.
   absl::Status BeforeGroupedTransaction(WorkerStore& store);
   Task<absl::Status> MaybeRunTxCleaner(bool force = false);
-  // Called without store_state_mutex_ after a real foreground FULL. Join only
-  // an already running physical round, never the persistent retry driver.
-  Task<bool> AwaitRunningTxCleanerForCapacity(WorkerStore& store,
-                                              std::uint64_t completed_before,
-                                              std::uint64_t space_before);
+  // Called without store_state_mutex_ after a real foreground FULL. Joins a
+  // running physical round. Between two rounds, waits for the next one to start
+  // until `next_round_deadline` while there is a sealed backlog.
+  Task<bool> AwaitRunningTxCleanerForCapacity(
+      WorkerStore& store, std::uint64_t completed_before,
+      std::uint64_t space_before,
+      std::chrono::steady_clock::time_point next_round_deadline = {});
+  // Longer than the pause of the driver after a round without progress.
+  static constexpr std::chrono::milliseconds kCleanerRoundGap{100};
+  static constexpr std::chrono::milliseconds kMaxCleanerWait{1000};
   void NotifyTxCleanerCapacityWaiters() noexcept;
   // The coroutine parameter owns the scheduled flag even if Spawn discards
   // a task before its first resume. Shutdown joins both queued and running
@@ -5632,6 +5637,10 @@ class StorageEngine::Impl {
   // Completion changes even if another physical round starts immediately;
   // allocator waiters must not mistake running false->true for the same round.
   std::atomic<std::uint64_t> tx_cleaner_completed_rounds_{0};
+  // Whether the last completed round retired a block.
+  std::atomic<bool> tx_cleaner_progressed_{false};
+  // A writer waits for space while the driver pauses for an unreadable block.
+  std::atomic<bool> tx_cleaner_wanted_{false};
   std::atomic<std::uint64_t> tx_cleaner_capacity_generation_{0};
   std::atomic<bool> tx_cleaner_scheduled_{false};
   std::atomic<std::uint64_t> tx_cleaner_rounds_{0};
