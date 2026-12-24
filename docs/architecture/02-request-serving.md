@@ -499,6 +499,9 @@ metamethods, and all coroutines of an invocation share its instruction hook. An
 invocation that is destroyed while suspended drops its stack without unwinding
 it, so nothing on that stack may own memory.
 
+The global `pcall` follows Redis 7: a caught error table with an `err` field,
+such as an error of `redis.call`, is returned as that text.
+
 An invocation that has written or came from replication cannot be killed in a
 way that would expose partial effects. Process shutdown follows the same rule
 and waits for such an invocation.

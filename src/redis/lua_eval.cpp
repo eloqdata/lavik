@@ -494,6 +494,29 @@ void OpenLibrary(lua_State* state, const char* name, lua_CFunction open) {
   lua_call(state, 1, 0);
 }
 
+// pcall() as Redis 7 defines it: a caught error table with an `err` field,
+// which is what redis.call raises, becomes that text. Scripts written for Redis
+// pass the second result to string functions and to redis.error_reply().
+int RedisPcall(lua_State* state) {
+  luaL_checkany(state, 1);
+  // Place the first result before the call, which may fill the stack.
+  lua_pushboolean(state, 1);
+  lua_insert(state, 1);
+  if (lua_pcall(state, lua_gettop(state) - 2, LUA_MULTRET, 0) == 0) {
+    return lua_gettop(state);
+  }
+  if (lua_istable(state, -1)) {
+    RawGetField(state, -1, "err");
+    if (lua_isstring(state, -1))
+      lua_replace(state, -2);
+    else
+      lua_pop(state, 1);
+  }
+  lua_pushboolean(state, 0);
+  lua_replace(state, 1);
+  return 2;
+}
+
 int Sha1Hex(lua_State* state) {
   if (lua_gettop(state) != 1) {
     return luaL_error(state, "wrong number of arguments");
@@ -767,6 +790,8 @@ class LuaWorkerRuntime {
       lua_pushnil(state);
       lua_setglobal(state, unsafe);
     }
+    lua_pushcfunction(state, RedisPcall);
+    lua_setglobal(state, "pcall");
     lua_pushcfunction(state, RedisCall);
     lua_setglobal(state, "__lavik_call");
     lua_pushcfunction(state, Sha1Hex);
