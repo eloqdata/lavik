@@ -25,6 +25,7 @@ struct SlotTransferProgress {
   std::uint64_t number_ = 0;
   std::uint64_t next_ = 0;
   SlotDigest chain_{};
+  std::uint16_t snapshot_limit_ = 0;
   bool snapshot_done_ = false;
   bool ended_ = false;
 };

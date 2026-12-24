@@ -197,6 +197,8 @@ enum class Action {
   kCrashData,
   kCrashSeal,
   kBadPacket,
+  kLateSnapshot,
+  kPrematureDelta,
   kGap,
   kRestartA,
   kCrashSourceStop,
@@ -662,6 +664,8 @@ class TransferService final : public bycorf::Service {
     if (dense) {
       s.plan_.staging_bytes_ = kDenseBudget;
       status = co_await FillSlot(7998);
+      if (!status.ok()) co_return status;
+      status = co_await Put(e, "{" + Key(8000) + "}x", "old");
     } else {
       status = co_await Values('a');
     }
@@ -679,6 +683,13 @@ class TransferService final : public bycorf::Service {
     if (!cut.ok()) co_return cut.status();
     s.cut_ = *cut;
     SaveOffer(s);
+    // Queue a later partition first. The whole two-key transaction on
+    // 8000 should cross as soon as that partition's baseline is complete.
+    status = co_await Put(e, recreated, "intermediate");
+    if (!status.ok()) co_return status;
+    status = co_await Transaction();
+    if (!status.ok()) co_return status;
+    bool early = false;
     Writer w;
     bool lost = false;
     Transfer::Exchange exchange =
@@ -692,6 +703,27 @@ class TransferService final : public bycorf::Service {
     };
     auto pump = [&](unsigned flow) -> Task<absl::Status> {
       for (;;) {
+        if (flow == 0 && !early) {
+          auto frame = co_await Source::Peek(e, s.cut_.token_, flow);
+          if (!frame.ok()) co_return frame.status();
+          if (*frame && (*frame)->kind_ == SlotCaptureKind::kDelta) {
+            EXPECT_NE((*frame)->txid_, 0u);
+            EXPECT_EQ((*frame)->records_.size(), 2u);
+            EXPECT_EQ((*frame)->snapshot_limit_, 8002u);
+            Transfer::Exchange lose = [&](std::string_view packet)
+                -> Task<absl::StatusOr<std::string>> {
+              w.Blob(packet);
+              co_return absl::UnavailableError("lost interleaved ACK");
+            };
+            auto missed = co_await Transfer::SendNext(e, s, flow, lose);
+            EXPECT_TRUE(absl::IsUnavailable(missed.status()));
+            auto progress = Source::Progress(e, s.cut_.token_, flow);
+            if (!progress.ok()) co_return progress.status();
+            EXPECT_FALSE(progress->snapshot_complete_);
+            EXPECT_EQ(progress->acknowledged_position_, 0u);
+            early = true;
+          }
+        }
         auto next = co_await Transfer::SendNext(e, s, flow, exchange);
         if (!next.ok()) {
           if (lost && !retried_ && absl::IsDataLoss(next.status())) {
@@ -705,6 +737,7 @@ class TransferService final : public bycorf::Service {
     };
     status = co_await pump(0);
     if (!status.ok()) co_return status;
+    EXPECT_TRUE(early);
     if (dense) {
       // Grow the moving slot through deltas after its baseline. This
       // isolates seal accounting from the snapshot's dirty-key map.
@@ -720,8 +753,6 @@ class TransferService final : public bycorf::Service {
       if (!removed.ok()) co_return removed.status();
     }
     status = co_await Put(e, recreated, "new");
-    if (!status.ok()) co_return status;
-    status = co_await Transaction();
     if (!status.ok()) co_return status;
     status = co_await Put(e, Key(7998), "outside");
     if (!status.ok()) co_return status;
@@ -980,6 +1011,58 @@ class TransferService final : public bycorf::Service {
     }
     auto data = Load(path_ + ".packets");
     Reader r{data};
+    if (action_ == Action::kLateSnapshot ||
+        action_ == Action::kPrematureDelta) {
+      // Dense source starts with a one-packet baseline for x, then a
+      // transaction replacing x and adding y. Forge a frame with the
+      // expected number, position and checksums, isolating the handoff.
+      const bool late = action_ == Action::kLateSnapshot;
+      std::string snapshot, delta;
+      if (!r.Blob(snapshot) || !r.Blob(delta))
+        co_return absl::DataLossError("missing handoff packets");
+      auto ack = co_await Transfer::Receive(e, snapshot);
+      if (!ack.ok()) co_return ack.status();
+      if (late) {
+        ack = co_await Transfer::Receive(e, delta);
+        if (!ack.ok()) co_return ack.status();
+      }
+      const auto& packet = late ? snapshot : delta;
+      constexpr std::size_t header = 5 * 8 + 64;
+      auto body = packet.substr(header, packet.size() - header - 32);
+      Writer fields;
+      if (late) {
+        // Replay the old snapshot at the current delivery position.
+        fields.U(1);
+        fields.U(1);
+        body.replace(8, fields.bytes.size(), fields.bytes);
+      } else {
+        // Leave the boundary on 8000 while sending its transaction.
+        fields.U(8000);
+        body.replace(5 * 8, fields.bytes.size(), fields.bytes);
+      }
+      Writer forged;
+      forged.bytes = packet.substr(0, 8 + 32 + 8);  // magic, identity, flow
+      forged.U(late ? 3 : 2);
+      forged.U(body.size());
+      forged.U(0);
+      forged.Fixed(SlotHash(body));
+      forged.bytes.append(body);
+      forged.Fixed(SlotHash(forged.bytes));
+      auto rejected = co_await Transfer::Receive(e, forged.bytes);
+      EXPECT_TRUE(absl::IsDataLoss(rejected.status()));
+      auto tag = "{" + Key(8000) + "}";
+      auto x = co_await SlotImportTestPeer::ReadHidden(e, tag + "x");
+      if (!x.ok()) co_return x.status();
+      EXPECT_EQ(x->encoded_, late ? "x" : "old");
+      auto y = co_await SlotImportTestPeer::ReadHidden(e, tag + "y");
+      if (late) {
+        if (!y.ok()) co_return y.status();
+        EXPECT_EQ(y->encoded_, "y");
+      } else {
+        EXPECT_TRUE(absl::IsNotFound(y.status()));
+      }
+      co_return co_await Transfer::Abort(e, s.plan_.claim_, {}, 50);
+    }
     int count = 0;
     while (!r.bytes.empty()) {
       std::string bytes;
@@ -1190,6 +1273,16 @@ TEST_F(SlotTransferTest, LostAcksChargeEveryRetransmittedFragment) {
 TEST_F(SlotTransferTest, CancellationDrainsAPacedRetry) {
   Boot(Action::kInit);
   Boot(Action::kPacedCancel);
+}
+TEST_F(SlotTransferTest, LateSnapshotCannotOverwriteAnInterleavedTransaction) {
+  Boot(Action::kInit);
+  Boot(Action::kSendDense);
+  Boot(Action::kLateSnapshot);
+}
+TEST_F(SlotTransferTest, TransactionCannotPrecedeItsPartitionHandoff) {
+  Boot(Action::kInit);
+  Boot(Action::kSendDense);
+  Boot(Action::kPrematureDelta);
 }
 TEST_F(SlotTransferTest, CorruptPayloadRequiresAbort) {
   Boot(Action::kInit);

@@ -154,6 +154,7 @@ enum class Action {
   kPressureCancel,
   kTransaction,
   kTransactionDuringScan,
+  kInterleave,
   kLargeBaseline,
   kOversized,
   kOwners,
@@ -307,6 +308,75 @@ class CaptureService final : public bycorf::Service {
     co_return absl::OkStatus();
   }
 
+  Task<absl::Status> Interleave(const SlotCaptureToken& token) {
+    auto& s = storage_;
+    const auto hot = Key(8000), cold = Key(8002);
+    // A later partition commits first. It cannot block the hot slot,
+    // advance via Skip, or overwrite its own baseline before handoff.
+    auto status = co_await Put(s, cold, "cold-after");
+    if (!status.ok()) co_return status;
+    status = co_await Put(s, Key(7998), "unrelated");
+    if (!status.ok()) co_return status;
+    auto pending = Source::Progress(s, token, 0);
+    if (!pending.ok()) co_return pending.status();
+    EXPECT_GT(pending->retained_bytes_, 0u);
+    auto first = co_await Take(s, token, Kind::kSnapshot);
+    if (!first.ok()) co_return first.status();
+    EXPECT_EQ((*first)->records_.front().key_, hot);
+
+    // More than the entire log budget crosses the wire before SnapshotEnd.
+    // Keep a hot event ready, so the cold key can surface only if the
+    // scheduler also bounds the consecutive delta burst.
+    bool scanned = false;
+    for (unsigned i = 0; i < 12; ++i) {
+      auto value = std::string(1024, 'a' + i);
+      status = co_await Put(s, hot, value);
+      if (!status.ok()) co_return status;
+      // The first hot event uses the first selected position. The
+      // intervening unrelated write is the only legal Skip.
+      if (i == 1) {
+        auto skip = co_await Take(s, token, Kind::kSkip);
+        if (!skip.ok()) co_return skip.status();
+        EXPECT_EQ((*skip)->first_, 1u);
+        EXPECT_EQ((*skip)->next_, 2u);
+      }
+      auto next = co_await Source::Peek(s, token, 0);
+      if (!next.ok()) co_return next.status();
+      if (*next && (*next)->kind_ == Kind::kSnapshot) {
+        auto baseline = co_await Take(s, token, Kind::kSnapshot);
+        if (!baseline.ok()) co_return baseline.status();
+        EXPECT_GT(i, 0u);
+        EXPECT_FALSE(scanned);
+        EXPECT_EQ((*baseline)->records_.front().key_, cold);
+        EXPECT_EQ((*baseline)->records_.front().value_, "cold-before");
+        EXPECT_EQ((*baseline)->first_, i + 1);
+        EXPECT_EQ((*baseline)->next_, i + 1);
+        scanned = true;
+      }
+      auto delta = co_await Take(s, token, Kind::kDelta);
+      if (!delta.ok()) co_return delta.status();
+      EXPECT_EQ((*delta)->records_.front().key_, hot);
+      EXPECT_TRUE((*delta)->records_.front().value_ == value);
+      EXPECT_GT((*delta)->snapshot_limit_, 8000);
+      EXPECT_LE((*delta)->snapshot_limit_, 8002);
+      auto p = Source::Progress(s, token, 0);
+      if (!p.ok()) co_return p.status();
+      EXPECT_FALSE(p->snapshot_complete_);
+      EXPECT_EQ(p->acknowledged_position_, i == 0 ? 1u : i + 2);
+      EXPECT_EQ(p->produced_position_, i + 3);
+      EXPECT_EQ(p->retained_bytes_, pending->retained_bytes_);
+    }
+    EXPECT_TRUE(scanned);
+    auto delta = co_await Take(s, token, Kind::kDelta);
+    if (!delta.ok()) co_return delta.status();
+    EXPECT_EQ((*delta)->records_.front().key_, cold);
+    EXPECT_EQ((*delta)->records_.front().value_, "cold-after");
+    auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+    if (!end.ok()) co_return end.status();
+    EXPECT_EQ((*end)->next_, 14u);
+    co_return absl::OkStatus();
+  }
+
   Task<absl::Status> ConcurrentWrites(const SlotCaptureCut& cut) {
     auto& s = storage_;
     const auto& token = cut.token_;
@@ -331,8 +401,6 @@ class CaptureService final : public bycorf::Service {
     EXPECT_EQ(old.db_epoch_, cut.db_epoch_);
     status = co_await Put(s, key, "recreated");
     if (!status.ok()) co_return status;
-    auto end = co_await Take(s, token, Kind::kSnapshotEnd);
-    if (!end.ok()) co_return end.status();
     auto delta = co_await Take(s, token, Kind::kDelta);
     if (!delta.ok()) co_return delta.status();
     const auto& value = (*delta)->records_.at(0);
@@ -354,6 +422,8 @@ class CaptureService final : public bycorf::Service {
     if (!last.ok()) co_return last.status();
     EXPECT_EQ((*last)->records_.at(0).value_, "recreated");
     EXPECT_EQ((*last)->next_, 8u);
+    auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+    if (!end.ok()) co_return end.status();
     auto empty = co_await Source::Peek(s, token, 0);
     if (!empty.ok()) co_return empty.status();
     EXPECT_FALSE(*empty);
@@ -767,6 +837,13 @@ class CaptureService final : public bycorf::Service {
       status = co_await Put(s, key, "live-at-cut", expires);
       if (!status.ok()) co_return status;
     }
+    if (action_ == Action::kInterleave) {
+      plan.log_bytes_ = 4096;
+      status = co_await Put(s, key, "hot-before");
+      if (!status.ok()) co_return status;
+      status = co_await Put(s, Key(8002), "cold-before");
+      if (!status.ok()) co_return status;
+    }
     if (action_ == Action::kCut) {
       status = co_await Put(s, key, "100");
       if (!status.ok()) co_return status;
@@ -850,6 +927,9 @@ class CaptureService final : public bycorf::Service {
         status = co_await ExecRollback(token);
       }
       if (!status.ok()) co_return status;
+    } else if (action_ == Action::kInterleave) {
+      status = co_await Interleave(token);
+      if (!status.ok()) co_return status;
     } else if (action_ == Action::kCut) {
       status = co_await ConcurrentWrites(*started);
       if (!status.ok()) co_return status;
@@ -875,11 +955,11 @@ class CaptureService final : public bycorf::Service {
       if (!actual.ok()) co_return actual.status();
       EXPECT_EQ(actual->value_bytes().size(), value.size());
       if (action_ == Action::kGrouped) {
-        auto end = co_await Take(s, token, Kind::kSnapshotEnd);
-        if (!end.ok()) co_return end.status();
         auto frame = co_await Take(s, token, Kind::kDelta);
         if (!frame.ok()) co_return frame.status();
         EXPECT_TRUE((*frame)->records_.at(0).value_ == value);
+        auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+        if (!end.ok()) co_return end.status();
         co_return co_await Source::Cancel(s, token);
       }
       auto p = Source::Progress(s, token, 0);
@@ -908,11 +988,11 @@ class CaptureService final : public bycorf::Service {
         const auto key = Key(8001);
         auto written = co_await Put(s, key, "worker-one");
         if (!written.ok()) co_return written;
-        auto end = co_await Take(s, token, Kind::kSnapshotEnd, 1);
-        if (!end.ok()) co_return end.status();
         auto frame = co_await Take(s, token, Kind::kDelta, 1);
         if (!frame.ok()) co_return frame.status();
         EXPECT_EQ((*frame)->records_.at(0).value_, "worker-one");
+        auto end = co_await Take(s, token, Kind::kSnapshotEnd, 1);
+        if (!end.ok()) co_return end.status();
         co_return absl::OkStatus();
       };
       status = co_await bycorf::SubmitTaskTo(1, peer);
@@ -929,12 +1009,12 @@ class CaptureService final : public bycorf::Service {
       EXPECT_EQ(v.key_, binary);
       EXPECT_EQ(v.value_.size(), large.size());
       EXPECT_TRUE(v.value_ == large);
-      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
-      if (!end.ok()) co_return end.status();
       auto delta = co_await Take(s, token, Kind::kDelta);
       if (!delta.ok()) co_return delta.status();
       EXPECT_EQ((*delta)->records_.at(0).key_, binary);
       EXPECT_EQ((*delta)->records_.at(0).value_, after);
+      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+      if (!end.ok()) co_return end.status();
     } else if (action_ == Action::kOversized) {
       auto image = co_await Source::Peek(s, token, 0);
       EXPECT_TRUE(absl::IsResourceExhausted(image.status())) << image.status();
@@ -971,12 +1051,12 @@ class CaptureService final : public bycorf::Service {
       if (!old.ok()) co_return old.status();
       EXPECT_EQ((*old)->records_.at(0).value_, "live-at-cut");
       EXPECT_EQ((*old)->records_.at(0).expire_at_ms_, expires);
-      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
-      if (!end.ok()) co_return end.status();
       auto tomb = co_await Take(s, token, Kind::kDelta);
       if (!tomb.ok()) co_return tomb.status();
       EXPECT_EQ((*tomb)->records_.at(0).kind_, SnapshotRecord::Kind::kDelete);
       EXPECT_EQ((*tomb)->records_.at(0).key_, key);
+      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+      if (!end.ok()) co_return end.status();
     } else if (action_ == Action::kCancel) {
       auto held = co_await Source::Peek(s, token, 0);
       if (!held.ok()) co_return held.status();
@@ -1136,6 +1216,9 @@ TEST_F(SlotCaptureTest, OverwriteDeleteRecreateAndUnrelatedGap) {
 }
 TEST_F(SlotCaptureTest, CommitIsOneFrameRollbackIsInvisible) {
   Boot(Action::kTransaction);
+}
+TEST_F(SlotCaptureTest, HotSlotReleasesCreditBeforeColdSnapshotCompletes) {
+  Boot(Action::kInterleave);
 }
 TEST_F(SlotCaptureTest, TransactionSpansTheSnapshotCursor) {
   Boot(Action::kTransactionDuringScan);

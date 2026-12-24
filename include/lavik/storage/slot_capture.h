@@ -58,14 +58,18 @@ struct SlotCaptureCut {
 
 enum class SlotCaptureKind { kSnapshot, kSnapshotEnd, kDelta, kSkip, kEndCut };
 
-// One source worker owns each flow. Frame numbers start at one. The
-// half-open interval [first, next) counts logical events after this cut,
-// independently of normal replication. A transaction is one indivisible
-// event. A Skip proves a run of filtered events, carrying no business data.
+// One source worker owns each flow. Frame numbers start at one.
+// The half-open interval [first, next) counts post-cut events in delivery
+// order, independently of normal replication. Each slot preserves commit
+// order. Transactions on different slots can become eligible in a different
+// order. A Skip covers only filtered events and carries no business data.
 struct SlotCaptureFrame {
   SlotCaptureKind kind_ = SlotCaptureKind::kSnapshot;
   unsigned flow_ = 0;
   std::uint64_t number_ = 0;
+  // This flow has finished all selected partitions below this slot.
+  // Snapshot records are at the boundary and deltas strictly below it.
+  std::uint16_t snapshot_limit_ = 0;
   std::uint64_t first_ = 0;
   std::uint64_t next_ = 0;
   std::uint64_t txid_ = 0;
@@ -73,6 +77,8 @@ struct SlotCaptureFrame {
 };
 
 struct SlotCaptureProgress {
+  // Acknowledged deltas may precede SnapshotEnd. The source cannot stop
+  // until every flow has also acknowledged that marker.
   bool snapshot_complete_ = false;
   std::uint64_t acknowledged_frame_ = 0;
   std::uint64_t acknowledged_position_ = 0;

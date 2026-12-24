@@ -19,6 +19,8 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <list>
+#include <map>
 #include <unordered_map>
 
 #include "bycorf/runtime/sync.h"
@@ -90,7 +92,16 @@ struct SlotCaptureFlow {
   SlotDigest session_{};
   SlotTransferProgress sent_;
   std::shared_ptr<Buffered> outstanding_;
-  std::deque<std::shared_ptr<Buffered>> ready_;
+  // Each published selected event reserves one position, including while
+  // its partition is still scanning. Assign the payload at delivery so an
+  // unfinished slot cannot block a handed-off slot or turn into a Skip.
+  std::deque<std::uint64_t> positions_;
+  using Events = std::list<std::shared_ptr<Buffered>>;
+  Events ready_;
+  std::map<std::uint16_t, Events> deferred_;
+  std::uint16_t snapshot_limit_ = 0;
+  unsigned delta_burst_ = 0;
+
   std::unordered_map<std::uint64_t, std::shared_ptr<Buffered>> pending_;
   std::chrono::steady_clock::time_point next_send_{};
 
@@ -98,7 +109,10 @@ struct SlotCaptureFlow {
   // finishes. Reclaim this quota even while the next slot is still copying.
   std::unordered_map<std::uint16_t, std::size_t> shadow_bytes_;
   bool ReserveShadow(std::uint16_t slot, std::size_t bytes);
-  void FinishShadow(std::uint16_t slot);
+  // Signal the reader to yield before entering the next partition if
+  // completing this one makes queued changes eligible.
+  bool FinishShadow(std::uint16_t slot);
+  void AdvanceSnapshot(RdbSnapshotCursor cursor);
 
   bool Includes(std::uint16_t slot) const { return state_->slots_.test(slot); }
 

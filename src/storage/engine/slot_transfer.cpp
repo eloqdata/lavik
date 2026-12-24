@@ -35,7 +35,9 @@ namespace {
 using Kind = SlotCaptureKind;
 using slot_wire::Reader;
 using slot_wire::Writer;
-constexpr std::uint64_t kMagic = 0x31544f4c534cULL;
+// Bind the interleaved frame layout to the offer as well as each packet.
+// A peer expecting a snapshot-only prefix cannot join this session.
+constexpr std::uint64_t kMagic = 0x32544f4c534cULL;
 constexpr std::size_t kHeaderBytes = 5 * 8 + 64;
 constexpr std::size_t kFragment = SlotTransfer::kFragmentBytes;
 constexpr std::size_t kLengthBytes = sizeof(std::uint64_t);
@@ -105,6 +107,7 @@ std::string Encode(const SlotCaptureFrame& item) {
   w.U(item.next_);
   w.U(item.txid_);
   w.U(item.records_.size());
+  w.U(item.snapshot_limit_);
   for (const auto& r : item.records_) {
     w.U(static_cast<unsigned>(r.kind_));
     w.U(r.db_epoch_);
@@ -128,13 +131,19 @@ absl::StatusOr<SlotCaptureFrame> Decode(const SlotTransferSession& s,
   std::uint64_t count;
   if (!reader.U(item.kind_) || !reader.U(item.first_) ||
       !reader.U(item.next_) || !reader.U(item.txid_) || !reader.U(count) ||
+      !reader.U(item.snapshot_limit_) ||
+      item.snapshot_limit_ < f.snapshot_limit_ ||
+      item.snapshot_limit_ > kLogicalStorageShards ||
+      (item.snapshot_limit_ != kLogicalStorageShards &&
+       item.snapshot_limit_ % s.cut_.flows_ != flow) ||
       count > reader.bytes.size() / 64 || item.kind_ > Kind::kEndCut ||
       f.ended_ || item.first_ != f.next_)
     return BadPacket();
   const bool snapshot = item.kind_ == Kind::kSnapshot;
-  if (!f.snapshot_done_) {
-    if ((!snapshot && item.kind_ != Kind::kSnapshotEnd) ||
-        count != (snapshot ? 1u : 0u) || item.next_ || item.txid_)
+  if (snapshot || item.kind_ == Kind::kSnapshotEnd) {
+    if (f.snapshot_done_ || count != (snapshot ? 1u : 0u) ||
+        item.next_ != f.next_ || item.txid_ ||
+        (!snapshot && item.snapshot_limit_ != kLogicalStorageShards))
       return BadPacket();
   } else if (item.kind_ == Kind::kDelta) {
     if (!count || (!item.txid_ && count != 1) || f.next_ == UINT64_MAX ||
@@ -142,7 +151,8 @@ absl::StatusOr<SlotCaptureFrame> Decode(const SlotTransferSession& s,
       return BadPacket();
   } else if (count || item.txid_ ||
              !((item.kind_ == Kind::kSkip && item.next_ > f.next_) ||
-               (item.kind_ == Kind::kEndCut && item.next_ == f.next_))) {
+               (item.kind_ == Kind::kEndCut && f.snapshot_done_ &&
+                item.next_ == f.next_))) {
     return BadPacket();
   }
   std::optional<std::uint16_t> participant;
@@ -159,7 +169,11 @@ absl::StatusOr<SlotCaptureFrame> Decode(const SlotTransferSession& s,
       return BadPacket();
     const auto slot = RedisSlot(r.key_);
     auto it = std::lower_bound(slots.begin(), slots.end(), slot);
+    // The exclusive handoff boundary only advances. Once any delta for
+    // a slot is accepted a late baseline can never overwrite that slot.
     if (it == slots.end() || *it != slot || slot % s.cut_.flows_ != flow ||
+        (snapshot ? slot != item.snapshot_limit_
+                  : slot >= item.snapshot_limit_) ||
         (participant && *participant != slot) ||
         snapshot !=
             (r.mutation_sequence_ <= s.cut_.baseline_[it - slots.begin()]))
@@ -175,6 +189,7 @@ void Advance(SlotTransferProgress& p, const SlotCaptureFrame& item,
              const SlotDigest& digest) {
   p.number_ = item.number_;
   p.next_ = item.next_;
+  p.snapshot_limit_ = item.snapshot_limit_;
   p.snapshot_done_ |= item.kind_ == Kind::kSnapshotEnd;
   p.ended_ = item.kind_ == Kind::kEndCut;
   p.chain_ = slot_wire::Extend(p.chain_, digest);
@@ -329,7 +344,7 @@ Task<absl::StatusOr<bool>> SlotTransfer::SendNext(StorageEngine& engine,
   if (item.number_ != local->sent_.number_ + 1 ||
       item.first_ != local->sent_.next_)
     co_return BadPacket();
-  std::uint64_t size = 40;
+  std::uint64_t size = 6 * sizeof(std::uint64_t);
   for (const auto& r : item.records_)
     size += 64 + r.key_.size() + r.value_.size();
   if (size > s.plan_.staging_bytes_)

@@ -967,13 +967,17 @@ StorageEngine::Impl::ReadRdbSnapshotBatch(std::uint64_t session_id,
       });
       if (old_remains) continue;
       capture->dirty_keys_.Clear();
-      if (store.slot_capture_) store.slot_capture_->FinishShadow(partition.id_);
+      const bool handoff = store.slot_capture_ &&
+                           store.slot_capture_->FinishShadow(partition.id_);
       partition.rdb_snapshot_.reset();
       ++result.cursor_.partition_index_;
       result.cursor_.db_id_ = 0;
       result.cursor_.index_cursor_ = 0;
       result.cursor_.dirty_cursor_ = 0;
       result.cursor_.finalizing_ = false;
+      // Return at a migration handoff with pending changes. Reading a
+      // later partition can wait on its key lock or on cold storage.
+      if (handoff) break;
       if (++partitions_visited == kMaxEmptyPartitionsPerBatch) break;
     }
   }

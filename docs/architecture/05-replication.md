@@ -972,17 +972,32 @@ any partially installed snapshot. Each selected partition's mutation
 sequence is the inclusive snapshot boundary. Its before-image and queue
 are installed together before writes resume.
 
-Each worker streams its snapshot and an explicit end marker, including on
-an empty worker. Subsequent positions count committed events on that worker
-since the cut. A selected event carries complete after-images with absolute
-expiry times or deletes. A same-slot transaction publishes one event at the
-local decision. Rolling back a command discards only the effects and byte
-charges since its undo checkpoint. Aborting the transaction discards the
-whole event. Until the cut freezes, unrelated events advance the position
-and produce a contiguous Skip without key data. Transfer positions and
-acknowledgements are independent of native replication and
-`WAIT`. Only the outstanding frame can advance a flow. Until acknowledged,
-retries return that same frame.
+Each worker scans its selected DB0 partitions in slot order. A partition
+hands off when the reader has drained its before-images and the receiver
+has acknowledged every baseline record for that slot. Its queued deltas
+can then pass writes waiting on later partitions. A bounded burst of
+deltas between baseline reads keeps the rest of the scan moving. Each
+flow sends `SnapshotEnd` after its last partition, including an empty flow.
+
+Each frame carries a monotonic, exclusive handoff boundary for its flow.
+The receiver accepts a baseline record only at that boundary and a delta
+only below it. The boundary reaches 16384 at the end of the scan. A late
+baseline therefore cannot overwrite a slot with applied deltas. The offer
+and packets identify the same frame format.
+
+Flow positions count post-cut events in delivery order. Every selected
+event reserves one position, and eligible events fill those positions in
+commit order within each slot. Only unrelated events can form a `Skip`
+without key data. Snapshot frames keep the current position. Positions
+and acknowledgements are independent of native replication and `WAIT`.
+Only the outstanding frame can advance a flow. Retries return the same
+frame until acknowledgement.
+
+A selected event carries complete after-images with absolute expiry times
+or deletes. A same-slot transaction publishes one indivisible event at
+the local decision. Rolling back a command discards only the effects and
+byte charges since its undo checkpoint. Aborting the transaction discards
+the whole event.
 
 Grouped roots are local references. Snapshot reads materialize portable
 logical values. At a transaction decision the source resolves only the

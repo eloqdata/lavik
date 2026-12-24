@@ -63,8 +63,9 @@ struct SlotSeal {
   CatalogDurabilityToken catalog_;
   DurabilityFrontier source_;
   DurabilityFrontier target_frontier_;
-  // Positions count events after SnapshotEnd. The transcript also covers
-  // the snapshot and EndCut, including on flows with zero tail events.
+  // Positions count post-cut events, including deltas and skips sent
+  // before SnapshotEnd. The transcript also covers baseline records and
+  // both end markers, even on a flow with no post-cut events.
   std::vector<std::uint64_t> positions_;
   SlotDigest transcript_{};
   SlotDigest epochs_{};

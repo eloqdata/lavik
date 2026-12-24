@@ -558,7 +558,8 @@ Task<absl::StatusOr<SlotSeal>> SlotTransfer::Finish(
             f->progress_.produced_position_ != position ||
             f->progress_.acknowledged_position_ != position ||
             f->progress_.acknowledged_frame_ != f->sent_.number_ ||
-            !f->pending_.empty() || f->outstanding_ || !f->ready_.empty())
+            !f->pending_.empty() || f->outstanding_ || !f->ready_.empty() ||
+            !f->deferred_.empty() || !f->positions_.empty())
           return Conflict();
         chain = slot_wire::Extend(chain, f->sent_.chain_);
         return absl::OkStatus();

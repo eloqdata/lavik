@@ -65,9 +65,9 @@ bool ValidPlan(const SlotCapturePlan& plan, const SlotCaptureView& view) {
   return true;
 }
 
-// Include room for the container node, shared ownership and unused vector
-// capacity. Queue accounting includes uncommitted transactions and the
-// outstanding tail event until the consumer acknowledges it.
+// Include room for the per-slot queue, event position, shared ownership
+// and unused vector capacity. A deferred event keeps its charge through
+// handoff and retries until the consumer acknowledges it.
 constexpr std::size_t kRecordOverhead =
     sizeof(SlotCaptureFlow::Buffered) + 2 * sizeof(SnapshotRecord) + 128;
 
@@ -181,11 +181,13 @@ bool SlotCaptureFlow::ReserveShadow(std::uint16_t slot, std::size_t bytes) {
   return true;
 }
 
-void SlotCaptureFlow::FinishShadow(std::uint16_t slot) {
+bool SlotCaptureFlow::FinishShadow(std::uint16_t slot) {
   auto it = shadow_bytes_.find(slot);
-  if (it == shadow_bytes_.end()) return;
-  state_->staging_bytes_.fetch_sub(it->second, std::memory_order_relaxed);
-  shadow_bytes_.erase(it);
+  if (it != shadow_bytes_.end()) {
+    state_->staging_bytes_.fetch_sub(it->second, std::memory_order_relaxed);
+    shadow_bytes_.erase(it);
+  }
+  return deferred_.contains(slot);
 }
 
 absl::Status SlotCaptureState::Status() const {
@@ -238,11 +240,29 @@ void SlotCaptureFlow::Publish(std::shared_ptr<Buffered> frame) {
   // The reader synthesizes an explicit Skip up to the next queued event.
   if (frame) {
     frame->kind_ = Kind::kDelta;
-    frame->first_ = position;
-    frame->next_ = position + 1;
-    ready_.push_back(std::move(frame));
+    positions_.push_back(position);
+    const auto slot = RedisSlot(frame->records_.front().key_);
+    auto& events = slot < snapshot_limit_ ? ready_ : deferred_[slot];
+    events.push_back(std::move(frame));
   }
   ++position;
+}
+
+void SlotCaptureFlow::AdvanceSnapshot(RdbSnapshotCursor cursor) {
+  // ReadRdbSnapshotBatch advances a partition only after its dirty keys
+  // drain. The single outstanding frame rule means every earlier snapshot
+  // record has already been acknowledged. Include empty and sparse slots.
+  // Crossing an empty partition also constitutes scan progress.
+  if (cursor.partition_index_ != cursor_.partition_index_) delta_burst_ = 0;
+  cursor_ = cursor;
+  snapshot_limit_ = std::min<std::size_t>(
+      kLogicalStorageShards,
+      worker_ + cursor.partition_index_ * state_->cut_.flows_);
+  while (!deferred_.empty() && deferred_.begin()->first < snapshot_limit_) {
+    auto it = deferred_.begin();
+    ready_.splice(ready_.end(), it->second);
+    deferred_.erase(it);
+  }
 }
 
 void SlotCaptureFlow::Record(std::uint16_t slot, std::string_view key,
@@ -707,69 +727,69 @@ Task<absl::StatusOr<SlotCaptureSource::Frame>> SlotCaptureSource::Peek(
   absl::Cleanup reading = [&local] { local->reading_ = false; };
 
   std::shared_ptr<SlotCaptureFlow::Buffered> item;
-  if (!progress.snapshot_complete_) {
-    // The RDB machinery already captures pre-overwrite values, pins the
-    // selected version and deduplicates keys across a resizing index. Hold
-    // one result across retransmissions rather than resuming a public SCAN.
-    for (;;) {
-      if (auto status = state.Status(); !status.ok()) co_return status;
-      auto batch = co_await e.ReadRdbSnapshotBatch(
-          token.generation_, local->cursor_, 1, state.plan_.staging_bytes_);
-      if (!batch.ok()) {
-        state.Fail(Failure::kGap);
-        co_return batch.status();
-      }
-      if (auto status = state.Status(); !status.ok()) co_return status;
-      local->cursor_ = batch->cursor_;
-      if (batch->values_.empty() && !batch->done_) {
-        co_await bycorf::Yield(*store.worker_);
-        continue;
-      }
-      item = std::make_shared<SlotCaptureFlow::Buffered>();
-      if (batch->values_.empty()) {
-        item->kind_ = Kind::kSnapshotEnd;
-        break;
-      }
-      if (batch->values_.size() != 1) {
-        state.Fail(Failure::kGap);
-        co_return state.Status();
-      }
-      auto& v = batch->values_.front();
-      if (v.collection_token_) {
-        state.Fail(Failure::kUnsupported);
-        co_return state.Status();
-      }
-      const auto slot = RedisSlot(v.key_);
-      if (v.db_id_ || !local->Includes(slot) ||
-          slot % state.cut_.flows_ != flow || !v.mutation_sequence_ ||
-          v.mutation_sequence_ > state.Baseline(slot)) {
-        state.Fail(Failure::kGap);
-        co_return state.Status();
-      }
-      const auto bytes =
-          kRecordOverhead + v.key_.size() + v.value_.encoded_.size();
-      auto memory = TryReserveMemory(bytes);
-      if (!memory || !state.Reserve(state.staging_bytes_,
-                                    state.plan_.staging_bytes_, bytes)) {
-        state.Fail(Failure::kOverflow);
-        co_return state.Status();
-      }
-      item->charge_.Adopt(&*memory, bytes);
-      item->records_.push_back(SnapshotRecord{
-          .db_epoch_ = state.cut_.db_epoch_,
-          .mutation_sequence_ = v.mutation_sequence_,
-          .expire_at_ms_ = v.value_.expire_at_ms_,
-          .value_type_ = v.value_.value_type_,
-          .logical_size_ = v.value_.logical_size_,
-          .key_ = std::move(v.key_),
-          .value_ = std::move(v.value_.encoded_),
-      });
+  // Drain a bounded burst from completed partitions between baseline
+  // records. A continuous writer must not starve the remaining scan.
+  constexpr unsigned kMaxDeltaBurst = 8;
+  while (!progress.snapshot_complete_ &&
+         (local->ready_.empty() || local->delta_burst_ >= kMaxDeltaBurst)) {
+    if (auto status = state.Status(); !status.ok()) co_return status;
+    auto batch = co_await e.ReadRdbSnapshotBatch(
+        token.generation_, local->cursor_, 1, state.plan_.staging_bytes_);
+    if (!batch.ok()) {
+      state.Fail(Failure::kGap);
+      co_return batch.status();
+    }
+    if (auto status = state.Status(); !status.ok()) co_return status;
+    local->AdvanceSnapshot(batch->cursor_);
+    if (batch->values_.empty() && !batch->done_) {
+      co_await bycorf::Yield(*store.worker_);
+      continue;
+    }
+    item = std::make_shared<SlotCaptureFlow::Buffered>();
+    item->first_ = item->next_ = progress.acknowledged_position_;
+    if (batch->values_.empty()) {
+      item->kind_ = Kind::kSnapshotEnd;
       break;
     }
-  } else {
+    if (batch->values_.size() != 1) {
+      state.Fail(Failure::kGap);
+      co_return state.Status();
+    }
+    auto& v = batch->values_.front();
+    if (v.collection_token_) {
+      state.Fail(Failure::kUnsupported);
+      co_return state.Status();
+    }
+    const auto slot = RedisSlot(v.key_);
+    if (v.db_id_ || !local->Includes(slot) || slot != local->snapshot_limit_ ||
+        !v.mutation_sequence_ || v.mutation_sequence_ > state.Baseline(slot)) {
+      state.Fail(Failure::kGap);
+      co_return state.Status();
+    }
+    const auto bytes =
+        kRecordOverhead + v.key_.size() + v.value_.encoded_.size();
+    auto memory = TryReserveMemory(bytes);
+    if (!memory || !state.Reserve(state.staging_bytes_,
+                                  state.plan_.staging_bytes_, bytes)) {
+      state.Fail(Failure::kOverflow);
+      co_return state.Status();
+    }
+    item->charge_.Adopt(&*memory, bytes);
+    item->records_.push_back(SnapshotRecord{
+        .db_epoch_ = state.cut_.db_epoch_,
+        .mutation_sequence_ = v.mutation_sequence_,
+        .expire_at_ms_ = v.value_.expire_at_ms_,
+        .value_type_ = v.value_.value_type_,
+        .logical_size_ = v.value_.logical_size_,
+        .key_ = std::move(v.key_),
+        .value_ = std::move(v.value_.encoded_),
+    });
+    break;
+  }
+  if (!item) {
     const auto current = progress.acknowledged_position_;
-    const auto next = local->ready_.empty() ? progress.produced_position_
-                                            : local->ready_.front()->first_;
+    const auto next = local->positions_.empty() ? progress.produced_position_
+                                                : local->positions_.front();
     if (current < next) {
       item = std::make_shared<SlotCaptureFlow::Buffered>();
       item->kind_ = Kind::kSkip;
@@ -777,6 +797,8 @@ Task<absl::StatusOr<SlotCaptureSource::Frame>> SlotCaptureSource::Peek(
       item->next_ = next;
     } else if (!local->ready_.empty() && current == next) {
       item = local->ready_.front();
+      item->first_ = current;
+      item->next_ = current + 1;
     } else if (current == progress.produced_position_) {
       if (!local->final_position_ || local->sent_.ended_) co_return Frame{};
       if (current != *local->final_position_ || !local->pending_.empty()) {
@@ -793,6 +815,7 @@ Task<absl::StatusOr<SlotCaptureSource::Frame>> SlotCaptureSource::Peek(
   }
   if (auto status = Progress(engine, token, flow); !status.ok())
     co_return status.status();
+  item->snapshot_limit_ = local->snapshot_limit_;
   item->flow_ = flow;
   item->number_ = progress.acknowledged_frame_ + 1;
   local->outstanding_ = item;
@@ -812,13 +835,19 @@ absl::Status SlotCaptureSource::Ack(StorageEngine& engine,
     return absl::InvalidArgumentError(
         "noncontiguous slot capture acknowledgement");
   if (item->kind_ == Kind::kSnapshotEnd) progress.snapshot_complete_ = true;
-  if (item->kind_ == Kind::kSnapshot)
+  if (item->kind_ == Kind::kSnapshot) {
+    local.delta_burst_ = 0;
     local.state_->staging_bytes_.fetch_sub(item->charge_.bytes(),
                                            std::memory_order_relaxed);
+  }
   if (item->kind_ == Kind::kDelta) {
     assert(!local.ready_.empty() && local.ready_.front() == item);
+    assert(!local.positions_.empty() &&
+           local.positions_.front() == item->first_);
     local.Release(item->charge_.bytes());
     local.ready_.pop_front();
+    local.positions_.pop_front();
+    if (!progress.snapshot_complete_) ++local.delta_burst_;
   }
   progress.acknowledged_frame_ = number;
   progress.acknowledged_position_ = item->next_;
