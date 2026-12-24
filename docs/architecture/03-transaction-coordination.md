@@ -187,11 +187,11 @@ Transaction scheduling ends when the command has completed its logical hops
 and released its locks; crash-atomic storage completion has a separate
 worker-local coordinator. Successful common multi-key, keyed write-capable Lua,
 and EXEC paths settle their undo state, then transfer their `TxShardWrites`
-receipts to the current worker's commit queue. Participant settlement uses the
-storage engine's common owner-local finish boundary while key locks are still
-held: success publishes FULL after-images and discards undo, while failure
-rolls back without publishing the attempted effects. This logical boundary is
-separate from the later durability decision.
+receipts to a worker-local commit queue, normally the one of the current worker.
+Participant settlement uses the storage engine's common owner-local finish
+boundary while key locks are still held: success publishes FULL after-images and
+discards undo, while failure rolls back without publishing the attempted
+effects. This logical boundary is separate from the later durability decision.
 At most one drain coroutine runs
 per worker, replacing a detached coroutine per accepted transaction.
 New transactions can append while older transaction blocks await cleanup.
@@ -215,18 +215,50 @@ vectors until encoding hands ownership to the replication envelope. Allocation
 failure during this preparation leaves earlier effects intact; settlement
 cannot publish an incomplete replacement or expiry payload.
 
-The drain coroutine removes at most 256 receipts per batch. When it finds a
-backlog, it merges durability fences that name the same block owner, block ID,
+The drain coroutine removes at most 256 ready receipts per batch. When it finds
+a backlog, it merges durability fences that name the same block owner, block ID,
 and allocation epoch, retaining the largest required committed boundary. It
 requests all unique flush frontiers before awaiting them so different storage
-owners can progress in parallel. Each transaction still waits only for its own
-tagged-record fences before appending its own `kTxCommit` decision. A batch
-appends all ready decisions before requesting their shared flush; grouped
-decision publication waits for that flush. One receipt on an otherwise idle
-queue stays on the direct low-latency path.
+owners can progress in parallel. A transaction's `kTxCommit` decision is
+appended after its tagged records are durable. The batch awaits each block once,
+because its decisions share a flush at the end anyway; grouped decision
+publication waits for that flush. One receipt on an otherwise idle queue stays
+on the direct low-latency path.
 The coordinator releases each receipt's writer lease once that receipt can no
-longer append, after grouped decision durability or terminal failure. Keeping
-the remaining batch metadata alive does not keep completed writers active.
+longer append, after grouped decision durability. Keeping the remaining batch
+metadata alive does not keep completed writers active. The flush batch of the
+commit record holds the lease too, and marks it durable when the flush
+completes. After a terminal failure the worker keeps the lease, so that nobody
+takes its release for a durable commit.
+
+A transaction is pending until its commit record is durable, although its
+values are visible and its locks are released earlier. A crash can still drop
+it, so nothing that replaces one of its records may survive alone:
+
+- An ordinary write that replaces such a record becomes part of the pending
+  transaction. It is appended to the transaction stream with that transaction's
+  ID, and recovery keeps or drops it with the rest. The write waits for nothing.
+  Pages of the replaced value can belong to the version before the transaction
+  too, so their space is released only after the transaction is durable.
+- A transaction that replaces such a record notes the pending one as its
+  predecessor. Its commit record is appended only when the predecessor is
+  durable or when it follows the predecessor's commit record in the same block.
+  A receipt whose predecessors are not ready lets later ones pass. A
+  chain of transactions over contended keys commits in one queue, so it shares
+  flushes instead of alternating between queues. The first successor picks the
+  worker after the owner of the key, because the owner already runs every
+  command on it, and later ones follow. Where chains meet, the higher worker
+  wins. A queue with receipts of other workers has one flush at a time where
+  separate queues would have one each, so its batches hold up to 256 receipts
+  for every worker.
+- Defrag copies and undo records are excluded. Defrag promotes only winners of
+  durable transactions, and an undo record belongs to its own transaction.
+
+This covers replaced records only. A client that reads a value of a pending
+transaction and writes another key based on it can keep that key and lose the
+transaction, as with any two acknowledged writes to different keys. The same
+holds for a later transaction that only reads the value, or whose write to it
+changes nothing, such as `SADD` of an existing member.
 
 Owner-local grouped successors retain predecessor decisions in their receipts
 and may publish staged versions before those predecessors become durable. The
@@ -244,11 +276,13 @@ grouped predecessors retain their existing foreground ordering boundary.
 
 The queue high watermark is 4096 receipts per worker. Enqueueing always
 transfers an accepted receipt, but returns a backpressure indication at or above
-that depth; the command waits until the owner-local queue falls below the
-watermark before replying. This bounds reply-side backlog without turning a
-successful reply into a synchronous durability promise. INFO STATS exposes
-batch and transaction counts, input and merged fence counts, current and peak
-queue depth, backpressure waits, and the configured watermark.
+that depth; the command waits until no queue is at the watermark before
+replying. A full queue does not send receipts of its chains elsewhere, because a
+chain that alternates between queues needs a flush for each step. This bounds
+reply-side backlog without turning a successful reply into a synchronous
+durability promise. INFO STATS exposes batch and transaction counts, input and
+merged fence counts, current and peak queue depth, backpressure waits, and the
+configured watermark.
 
 All asynchronous transaction writers, including Set and Sorted Set multi-key
 commands, transfer their settled receipts through this queue. If foreground
