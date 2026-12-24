@@ -1997,6 +1997,85 @@ TEST(GroupedRecoveryE2e, CheckpointRestoresGroupedGraphAndExternalPayload) {
             std::string(9 * 1024 * 1024, 'v'));
 }
 
+// Reclaiming a tombstone removes it from the index, not from the disk. New
+// writes after a checkpoint restart must still get sequences above it, or the
+// next record scan prefers the tombstone and drops them.
+TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
+  RecordImage image(64);
+  image.Finish();
+  const auto info = [](ChildServer& server, std::string_view field) {
+    const std::string text = server.Command({"INFO"});
+    const std::string name = std::string(field) + ":";
+    const auto at = text.find(name);
+    Check(at != std::string::npos, "missing INFO field");
+    return std::stoull(text.substr(at + name.size()));
+  };
+  {
+    ChildServer server(image, true);
+    // A live record of the same slot keeps the tombstone's block in use.
+    ASSERT_EQ(server.Command({"SET", "{k}neighbor", "kept"}), "+OK");
+    // The deadline leaves time for the DEL on a slow machine.
+    ASSERT_EQ(server.Command({"SET", "{k}", "old", "PX", "2000"}), "+OK");
+    ASSERT_EQ(server.Command({"DEL", "{k}"}), ":1");
+    ASSERT_EQ(
+        server.Command({"CONFIG", "SET", "tomb-raider-interval-ms", "100"}),
+        "+OK");
+    // The old value stops needing its tombstone when it expires.
+    const auto until = std::chrono::steady_clock::now() + 20s;
+    while (info(server, "tomb_raider_reaped") == 0 &&
+           std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(20ms);
+    }
+    ASSERT_EQ(info(server, "tomb_raider_reaped"), 1u);
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  {
+    ChildServer server(image, true);
+    ASSERT_EQ(server.Command({"SET", "{k}", "new"}), "+OK");
+    ASSERT_NE(server.Log().find("loaded shutdown checkpoint generation="),
+              std::string::npos)
+        << server.Log();
+    ASSERT_EQ(server.Command({"CONFIG", "SET", "shutdown-checkpoint", "no"}),
+              "+OK");
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  ChildServer scanned(image);
+  EXPECT_EQ(scanned.Command({"GET", "{k}"}), "new");
+  EXPECT_EQ(scanned.Command({"GET", "{k}neighbor"}), "kept");
+}
+
+// Transaction ids also name object incarnations and revisions. The records of
+// a deleted object keep its ids on disk, so a restart must not hand them out
+// again even though no live object mentions them.
+TEST(GroupedRecoveryE2e, CheckpointKeepsTransactionIdsOfDeletedObjects) {
+  RecordImage image(64);
+  image.Finish();
+  const std::string value(12000, 'v');
+  const auto allocated = [](ChildServer& server) {
+    const std::string text = server.Command({"INFO", "everything"});
+    constexpr std::string_view kField = "tx_ids_allocated:";
+    const auto at = text.find(kField);
+    Check(at != std::string::npos, "missing INFO field");
+    return std::stoull(text.substr(at + kField.size()));
+  };
+  std::uint64_t before = 0;
+  {
+    ChildServer server(image, true);
+    for (int i = 0; i < 8; ++i) {
+      ASSERT_EQ(server.Command({"SET", "object", value}), "+OK");
+    }
+    ASSERT_EQ(server.Command({"DEL", "object"}), ":1");
+    before = allocated(server);
+    ASSERT_GE(before, 8u);
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  ChildServer restored(image, true);
+  EXPECT_GE(allocated(restored), before);
+  EXPECT_NE(restored.Log().find("loaded shutdown checkpoint generation="),
+            std::string::npos)
+      << restored.Log();
+}
+
 TEST(GroupedRecoveryE2e, CheckpointAccountsForReassignedPhysicalOwners) {
   RecordImage image(128);
   image.Finish();
