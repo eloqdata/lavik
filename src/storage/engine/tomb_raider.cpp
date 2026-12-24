@@ -321,9 +321,11 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
       const auto result = co_await RunTombRaider();
       if (!result.ok()) {
         spdlog::error("tomb raider round failed: {}", result.message());
-        // Memory pressure is retryable. Data/IO faults must not silently turn
-        // a failed sweep into permission to reap or repeatedly scan bad media.
-        if (!absl::IsResourceExhausted(result) && !absl::IsCancelled(result))
+        // Memory pressure is retryable, and so is a read that a busy device
+        // refused (EAGAIN). Data/IO faults must not silently turn a failed
+        // sweep into permission to reap or repeatedly scan bad media.
+        if (!absl::IsResourceExhausted(result) &&
+            !absl::IsUnavailable(result) && !absl::IsCancelled(result))
           LatchRuntimeFailure(*store);
       }
       interval_due =
