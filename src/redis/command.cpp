@@ -903,12 +903,19 @@ void PopulateClusterSlots(CommandRequest& request) {
           storage::RedisSlot(request.args_[keys->first_]), keys->first_);
     }
     request.AddClusterSlot(request.RoutedPartitionId());
-    return;
+  } else {
+    for (std::size_t index = keys->first_; index <= keys->last_;
+         index += keys->step_) {
+      const std::uint16_t slot = storage::RedisSlot(request.args_[index]);
+      request.AddClusterSlot(slot);
+    }
   }
-  for (std::size_t index = keys->first_; index <= keys->last_;
-       index += keys->step_) {
-    const std::uint16_t slot = storage::RedisSlot(request.args_[index]);
-    request.AddClusterSlot(slot);
+  // The destination must be in the slot of the sources too. Otherwise the
+  // result would go to a key that another node owns, where no client finds it.
+  // It comes last, because the first slot is also the route of a single source.
+  if (const auto destination =
+          SeparateDestinationArg(*request.spec_, request.args_)) {
+    request.AddClusterSlot(storage::RedisSlot(request.args_[*destination]));
   }
 }
 

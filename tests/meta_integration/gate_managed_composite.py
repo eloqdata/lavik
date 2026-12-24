@@ -93,6 +93,26 @@ def transactions(root, mode):
             if mode == "cluster":
                 rejects(writer, ("SELECT", 1), "SELECT")
                 rejects(writer, ("WATCH", first, "{other}k"), "CROSSSLOT")
+                # A destination outside the slot of its sources.
+                assert writer.call("GEOADD", "{tx}geo", 1, 1, "m") == 1
+                radius = ("GEORADIUS", "{tx}geo", 1, 1, 10, "km")
+                member = ("GEORADIUSBYMEMBER", "{tx}geo", "m", 10, "km")
+                stores = [
+                    lambda out: ("ZUNIONSTORE", out, 1, "{tx}geo"),
+                    lambda out: ("ZINTERSTORE", out, 1, "{tx}geo"),
+                    lambda out: ("ZDIFFSTORE", out, 2, "{tx}geo", "{tx}none"),
+                    lambda out: (*radius, "STORE", out),
+                    lambda out: (*member, "STOREDIST", out),
+                ]
+                for store in stores:
+                    rejects(writer, store("{other}out"), "CROSSSLOT")
+                    assert writer.call(*store("{tx}out")) == 1
+                    assert writer.call("DEL", "{tx}out") == 1
+                    assert writer.call("MULTI") == "OK"
+                    assert writer.call(*store("{tx}out")) == "QUEUED"
+                    assert writer.call("DEL", "{tx}out") == "QUEUED"
+                    assert writer.call("EXEC") == [1, 1]
+                assert writer.call("DEL", "{tx}geo") == 1
                 assert writer.call("MULTI") == "OK"
                 assert writer.call("SET", first, "must-not-commit") == "QUEUED"
                 assert writer.call("SET", "{other}k", "bad") == "QUEUED"
