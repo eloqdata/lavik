@@ -257,7 +257,11 @@ range in the current v2 encoding. [BlockHeader definition](../../include/lavik/s
 
 Record flushes write odd header sequences to A and even sequences to B.
 Recovery validates both slots and chooses the highest allocation epoch, then
-the highest sequence within that epoch. A single valid slot suffices. Extents
+the highest sequence within that epoch. A single valid slot suffices. If the
+other slot is not zero and fails its checks, the valid one can be the older one.
+The scan then reads the page behind its committed end and logs a warning if a
+record of the same allocation starts there. If no slot is valid but one is not
+zero, the scan logs that it ignores the block. Extents
 and checkpoint chunks carry their payload length and checksum in the header.
 Redis export backlog blocks hold frames for an active full-sync session;
 startup reclaims them. [Block header codec](../../src/storage/format.cpp)
