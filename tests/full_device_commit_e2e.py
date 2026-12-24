@@ -170,9 +170,30 @@ def refuse_stores(port):
     # More than the room that an open block can still have.
     members = [b"%04d" % i + b"m" * 10_000 for i in range(1000)]
     client.command(b"RPUSH", b"{s}list", *members)
+    client.command(b"SADD", b"{s}set", *members)
+    places = [part for member in members for part in (b"1", b"1", member)]
+    client.command(b"GEOADD", b"{s}geo", *places)
     destination = b"{s}destination"
-    stores = [(b"SORT", b"{s}list", b"BY", b"nosort", b"STORE", destination)]
-    cases = [(mode, s) for s in stores for mode in ("plain", "exec", "script")]
+    near = (b"BYRADIUS", b"9", b"km")
+    stores = [
+        (b"SORT", b"{s}list", b"BY", b"nosort", b"STORE", destination),
+        (b"SUNIONSTORE", destination, b"{s}set"),
+        (b"SINTERSTORE", destination, b"{s}set", b"{s}set"),
+        (b"SDIFFSTORE", destination, b"{s}set", b"{s}none"),
+        (b"ZUNIONSTORE", destination, b"1", b"{s}set"),
+        (b"ZINTERSTORE", destination, b"1", b"{s}geo"),
+        (b"ZDIFFSTORE", destination, b"2", b"{s}geo", b"{s}none"),
+        (b"ZRANGESTORE", destination, b"{s}geo", b"0", b"-1"),
+        (b"GEOSEARCHSTORE", destination, b"{s}geo", b"FROMLONLAT", b"1", b"1", *near),
+        (b"GEORADIUS", b"{s}geo", b"1", b"1", b"9", b"km", b"STORE", destination),
+    ]
+    cases = [
+        (mode, store)
+        for store in stores
+        for mode in ("plain", "exec", "script")
+        # Scripts support none of the GEO commands.
+        if mode != "script" or not store[0].startswith(b"GEO")
+    ]
 
     def run(mode, command):
         if mode == "plain":
@@ -218,6 +239,8 @@ def refuse_stores(port):
         kind = client.command(b"TYPE", destination)
         read = {
             b"list": (b"LRANGE", destination, b"0", b"-1"),
+            b"set": (b"SMEMBERS", destination),
+            b"zset": (b"ZRANGE", destination, b"0", b"-1"),
         }[kind]
         stored = client.command(*read)
         assert sorted(stored) == members, (case, len(stored), stored[:100])

@@ -7782,9 +7782,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialSetMulti(
       if (destination == nullptr) {
         co_return EncodeCommandError("ERR Set destination key is missing");
       }
-      const std::vector<unsigned> owners = UniqueOwners({destination->owner_});
       // All STORE vectors and canonical copies are prepared while the original
-      // destination is intact, not after DEL has entered the undo journal.
+      // destination is intact.
       storage::HashOperation add;
       add.kind_ = storage::HashOperationKind::kSet;
       add.fields_.reserve(output.size());
@@ -7814,44 +7813,22 @@ Task<EncodedCommandReply> ExecuteExecSequentialSetMulti(
       }
       auto capture_ready = prepare_capture(!output.empty());
       if (!capture_ready.ok()) co_return EncodeStorageError(capture_ready);
-      absl::Status undo =
-          co_await BeginExecCommandUndo(owners, tx_writes, &checkpoints);
-      if (!undo.ok()) co_return EncodeStorageError(undo);
-      undo_active = true;
-      auto remove_destination = [&]() {
-        return g_storage->DeleteLocked(
-            command.db_id_, args[1], destination->digest_,
-            &tx_writes[destination->owner_], nullptr, nullptr,
-            command.latency_trace_, command.now_ms_);
-      };
-      absl::StatusOr<bool> deleted;
-      if (destination->owner_ == ThisWorker().id_) {
-        deleted = co_await remove_destination();
+      // One write replaces the destination, so an error needs no rollback.
+      absl::Status written;
+      if (output.empty()) {
+        auto deleted = co_await SubmitTaskTo(destination->owner_, [&]() {
+          return g_storage->DeleteLocked(
+              command.db_id_, args[1], destination->digest_,
+              &tx_writes[destination->owner_], nullptr, nullptr,
+              command.latency_trace_, command.now_ms_);
+        });
+        written = deleted.status();
       } else {
-        deleted =
-            co_await SubmitTaskTo(destination->owner_, remove_destination);
-      }
-      if (!deleted.ok()) {
-        absl::Status rolled_back =
-            co_await FinishExecCommandUndo(checkpoints, tx_writes, true);
-        undo_active = false;
-        co_return EncodeStorageError(rolled_back.ok() ? deleted.status()
-                                                      : rolled_back);
-      }
-      if (!output.empty()) {
+        add.replace_existing_ = true;
         auto added = co_await run_set(*destination, std::move(add), true);
-        if (!added.ok()) {
-          absl::Status rolled_back =
-              co_await FinishExecCommandUndo(checkpoints, tx_writes, true);
-          undo_active = false;
-          co_return EncodeStorageError(rolled_back.ok() ? added.status()
-                                                        : rolled_back);
-        }
+        written = added.status();
       }
-      absl::Status completed =
-          co_await FinishExecCommandUndo(checkpoints, tx_writes, false);
-      undo_active = false;
-      if (!completed.ok()) co_return EncodeStorageError(completed);
+      if (!written.ok()) co_return EncodeStorageError(written);
       CaptureReplicationCommand(command, std::move(remove_effect));
       if (!output.empty()) {
         CaptureReplicationCommand(command, std::move(canonical));

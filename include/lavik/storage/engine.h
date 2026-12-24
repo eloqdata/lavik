@@ -1005,6 +1005,8 @@ struct HashOperation {
   std::string_view match_ = "*";
   bool count_provided_ = false;
   bool with_values_ = false;
+  // Like ListOperation::replace_existing_, for kSet.
+  bool replace_existing_ = false;
   // Full kKeys/kValues/kGetAll projections may own packed bytes instead of
   // one string per component. Consumers must use HashResult's view accessors.
   // Other operations keep their existing representation, including kReadPage.
@@ -1231,6 +1233,8 @@ struct CompactAccessOptions {
   // Optional request observer; must outlive this awaited operation.
   OnlineLatencyTrace* diagnostics_ = nullptr;
   std::optional<std::uint32_t> stream_append_node_max_entries_ = std::nullopt;
+  // Like ListOperation::replace_existing_: the callback sees a missing key.
+  bool replace_existing_ = false;
   bool metadata_only_ = false;
   bool stream_trim_ = false;
   bool stream_header_ = false;

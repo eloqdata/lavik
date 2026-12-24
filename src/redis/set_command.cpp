@@ -462,14 +462,15 @@ Task<absl::Status> ReplaceDestination(SetMultiContext* context,
     const auto& request = *context->request_;
     const std::string_view destination = request.args_[1];
     const storage::Digest digest = storage::ComputeDigest(destination);
-    auto deleted = co_await g_storage->DeleteLocked(
-        request.db_id_, destination, digest, LocalWrites(*context), nullptr,
-        nullptr, request.latency_trace_, now_ms);
-    if (!deleted.ok()) co_return deleted.status();
     if (context->output_.empty()) {
+      auto deleted = co_await g_storage->DeleteLocked(
+          request.db_id_, destination, digest, LocalWrites(*context), nullptr,
+          nullptr, request.latency_trace_, now_ms);
+      if (!deleted.ok()) co_return deleted.status();
       context->changed_ = *deleted;
       co_return absl::OkStatus();
     }
+    context->add_.replace_existing_ = true;
     auto added = co_await g_storage->ExecuteSetLocked(
         request.db_id_, destination, digest, context->add_,
         LocalWrites(*context));

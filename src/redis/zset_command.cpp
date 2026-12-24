@@ -2208,21 +2208,16 @@ Task<absl::Status> ReplaceMultiDestination(
   if (!bytes.ok()) co_return bytes.status();
   auto admission = ReserveZSetScratch(*bytes, context->output_.size(), 6);
   if (!admission.ok()) co_return admission.status();
-  // Encode and admit destination-local decode/planner headroom before DEL.
-  // Errors after DEL are returned to the existing transaction undo owner.
   auto encoded = Encode(context->output_);
   if (!encoded.ok()) co_return encoded.status();
-  auto deleted = co_await g_storage->DeleteLocked(
-      request.db_id_, destination, digest, writes, nullptr, nullptr,
-      request.latency_trace_, now_ms);
-  if (!deleted.ok()) co_return deleted.status();
-  if (context->output_.empty()) co_return absl::OkStatus();
-  auto callback = [&](std::optional<storage::CompactValueView> value)
+  if (context->output_.empty()) {
+    auto deleted = co_await g_storage->DeleteLocked(
+        request.db_id_, destination, digest, writes, nullptr, nullptr,
+        request.latency_trace_, now_ms);
+    co_return deleted.status();
+  }
+  auto callback = [&](std::optional<storage::CompactValueView>)
       -> absl::StatusOr<storage::CompactValueUpdate> {
-    if (value) {
-      return absl::InternalError(
-          "sorted-set STORE destination was not replaced");
-    }
     return storage::CompactValueUpdate{
         .changed_ = true,
         .encoded_ = std::move(*encoded),
@@ -2236,7 +2231,7 @@ Task<absl::Status> ReplaceMultiDestination(
   co_return co_await g_storage->ExecuteCompactLocked(
       request.db_id_, destination, digest, storage::ValueType::kSortedSet,
       false, callback, writes, now_ms, nullptr, nullptr,
-      {.diagnostics_ = request.latency_trace_});
+      {.diagnostics_ = request.latency_trace_, .replace_existing_ = true});
 }
 
 absl::Status DecodeRetainedInput(std::optional<storage::CompactValueView> value,
@@ -2947,15 +2942,7 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
               builder.AppendError("ERR Sorted Set destination key is missing")),
           builder.outcome()};
     }
-    storage::TxShardWrites& destination_writes = tx_writes[destination->owner_];
-    absl::Status undo_ready = co_await bycorf::SubmitTaskTo(
-        destination->owner_, [txid = destination_writes.txid_] {
-          return g_storage->DiscardTxUndoLocal(txid);
-        });
-    if (!undo_ready.ok())
-      co_return EncodedCommandReply{
-          std::string(StorageError(builder, undo_ready)), builder.outcome()};
-    destination_writes.collect_undo_ = true;
+    // One write replaces the destination, so an error needs no rollback.
     auto write = [&]() -> Task<absl::Status> {
       co_return co_await ReplaceMultiDestination(
           &context, destination->digest_, request.now_ms_,
@@ -2967,24 +2954,11 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
     } else {
       status = co_await bycorf::SubmitTaskTo(destination->owner_, write);
     }
-    destination_writes.collect_undo_ = false;
-    if (!status.ok()) ClearMultiPayloads(&context);
-    absl::Status undo_finished = co_await bycorf::SubmitTaskTo(
-        destination->owner_,
-        [txid = destination_writes.txid_, rollback = !status.ok(),
-         writes = &destination_writes] {
-          return rollback ? g_storage->RollbackTxLocal(txid, writes)
-                          : g_storage->DiscardTxUndoLocal(txid);
-        });
     if (!status.ok()) {
-      co_return EncodedCommandReply{
-          std::string(StorageError(
-              builder, undo_finished.ok() ? status : undo_finished)),
-          builder.outcome()};
+      ClearMultiPayloads(&context);
+      co_return EncodedCommandReply{std::string(StorageError(builder, status)),
+                                    builder.outcome()};
     }
-    if (!undo_finished.ok())
-      co_return EncodedCommandReply{
-          std::string(StorageError(builder, undo_finished)), builder.outcome()};
     for (auto& effect : context.replacement_effects_) {
       CaptureReplicationCommand(request, effect.db_id_,
                                 std::move(effect.args_));
