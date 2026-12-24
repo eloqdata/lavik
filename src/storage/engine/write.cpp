@@ -3383,6 +3383,11 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
       !ValidGroupedWrite(request, logical_size, txid)) {
     co_return absl::InvalidArgumentError("invalid grouped record write");
   }
+  // A deletion on a full worker needs room for its bookkeeping before it can
+  // give any memory back.
+  const auto admission = request.kind_ == RecordKind::kTombstone
+                             ? MemoryAdmission::kReclaim
+                             : MemoryAdmission::kGrowth;
   const bool auxiliary =
       request.group_ != nullptr && request.group_->auxiliary_;
   const bool grouped_root =
@@ -3969,7 +3974,7 @@ acquire_active_stream:
                 request.group_->root_incarnation_ == (*old_view)->incarnation()
             ? std::optional(request.group_->changed_groups_)
             : std::nullopt,
-        request.tx_ != nullptr, &grouped_dependency_pins);
+        request.tx_ != nullptr, admission, &grouped_dependency_pins);
     if (!pinned.ok()) {
       if (absl::IsAborted(pinned)) goto acquire_active_stream;
       co_return pinned;
@@ -4104,7 +4109,9 @@ acquire_active_stream:
       const std::size_t allocation_bytes = index_ptr->RequiredAllocationBytes(
           request.digest_, *index_plan, previous_entry == nullptr);
       if (allocation_bytes != 0) {
-        index_memory_reservation = TryReserveMemory(allocation_bytes);
+        index_memory_reservation = TryReserveMemory(
+            allocation_bytes,
+            previous_entry == nullptr ? MemoryAdmission::kGrowth : admission);
         if (!index_memory_reservation.has_value()) {
           RecordMemoryRejection();
           return MemoryLimitError(
@@ -4248,14 +4255,15 @@ acquire_active_stream:
       if (request.tx_ != nullptr) {
         // Replacing a grouped graph also needs a shared failure decision: the
         // top-level root may be compact, but its old graph is still atomic.
-        auto decision = PrepareGroupedDecision(*request.tx_);
+        auto decision = PrepareGroupedDecision(
+            *request.tx_, /*local_completion=*/false, admission);
         if (!decision.ok()) return decision.status();
       }
       if (replacement_grouped != nullptr &&
           previous_grouped->incarnation() != replacement_grouped->incarnation())
         touched_groups.reset();
       auto retired = CollectGroupedRetirements(
-          previous_grouped, replacement_grouped, touched_groups);
+          previous_grouped, replacement_grouped, touched_groups, admission);
       if (!retired.ok()) return retired.status();
       for (const auto& child : *retired) {
         if (child.tx_tagged_ && (grouped_dependency_pins == nullptr ||
@@ -4275,7 +4283,7 @@ acquire_active_stream:
     if (!request.for_defrag_ && request.tx_ != nullptr &&
         request.tx_->collect_undo_ && replacement_grouped != nullptr) {
       auto discarded = CollectGroupedRetirements(
-          replacement_grouped, previous_grouped, touched_groups);
+          replacement_grouped, previous_grouped, touched_groups, admission);
       if (!discarded.ok()) return discarded.status();
       if (!discarded->empty())
         grouped_abort_retirements =

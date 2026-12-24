@@ -24,14 +24,16 @@ namespace lavik::storage {
 
 absl::StatusOr<std::shared_ptr<GroupedCommitDecision>>
 StorageEngine::Impl::PrepareGroupedDecision(TxShardWrites& tx,
-                                            bool local_completion) {
+                                            bool local_completion,
+                                            MemoryAdmission admission) {
   if (tx.txid_ == 0 || tx.transaction_lease_ == nullptr) {
     return absl::InvalidArgumentError(
         "grouped mutation has no transaction lease");
   }
   if (tx.grouped_decision_ != nullptr) return tx.grouped_decision_;
   auto reservation = TryReserveMemory(
-      AllocatorUsableSizeForRequest(sizeof(GroupedCommitDecision) + 1024));
+      AllocatorUsableSizeForRequest(sizeof(GroupedCommitDecision) + 1024),
+      admission);
   if (!reservation.has_value()) {
     RecordMemoryRejection();
     return MemoryLimitError("OOM grouped commit dependency exceeds maxmemory");
