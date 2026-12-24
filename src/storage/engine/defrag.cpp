@@ -422,8 +422,9 @@ void StorageEngine::Impl::RequestDefrag(WorkerStore& store) {
   store.worker_->SpawnBackground(WakeQueuedDefrags(device_index));
 }
 
-// Only a returned block can help a pass that found none. Writers must not wait
-// for such passes: without a free block, the device would never refuse a write.
+// Only a returned block can help a pass that found none, or whose reads the
+// device refuses. Writers must not wait for such passes: without a free block,
+// the device would never refuse a write.
 bool StorageEngine::Impl::DefragStarved() const noexcept {
   constexpr auto kPatience = std::chrono::milliseconds(100);
   const std::chrono::steady_clock::duration since{
@@ -472,7 +473,11 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
     spdlog::error("worker[{}] defrag block {} failed: {}", store->worker_->id(),
                   candidate, status.message());
   }
-  const bool starved = status.code() == absl::StatusCode::kResourceExhausted;
+  // A busy device can refuse a read (EAGAIN). Neither this pass nor one without
+  // a free block has made room, and nothing else might queue the block again,
+  // because its remaining records may never change.
+  const bool starved = status.code() == absl::StatusCode::kResourceExhausted ||
+                       absl::IsUnavailable(status);
   std::uint32_t block_sleep_ms =
       defrag_config_.block_sleep_ms_.load(std::memory_order_acquire);
   if (starved) {
@@ -934,7 +939,12 @@ Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
   // blocks at once, which is where this dominates.
   if (source.live_bytes_ != 0) {
     absl::Status salvaged;
-    if (source.kind_ == BlockKind::kIndirectKeys)
+#if LAVIK_FAULTS_ENABLED
+    if (defrag_scan_for_test_)
+      salvaged = co_await defrag_scan_for_test_();
+    else
+#endif
+        if (source.kind_ == BlockKind::kIndirectKeys)
       salvaged = co_await SalvageIndirectKeys(store, block_id);
     else
       salvaged = co_await SalvageBlockRecords(
