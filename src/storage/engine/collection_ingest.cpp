@@ -688,8 +688,7 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     // guarantees that helper's first metadata admission can consume it.
     rollback_allowance.reset();
     const auto rolled_back = co_await RollbackTxLocal(
-        writes.txid_, outer != nullptr ? &writes : nullptr,
-        /*discard_uncommitted_absent=*/outer == nullptr, &prefix,
+        writes.txid_, outer != nullptr ? &writes : nullptr, &prefix,
         /*grouped_root_only=*/outer != nullptr);
     if (!rolled_back.ok()) {
       store.write_failed_ = true;
@@ -733,24 +732,10 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       writes.retirements_.resize(kept);
       writes.dataset_changes_ = previous_dataset_changes;
     } else {
-      for (const auto& receipt : writes.retirements_) {
-        if (!receipt.aborted_auxiliary_) continue;
-        const auto dead = co_await MarkRecordDead(
-            RetiredRecord{.block_id_ = receipt.block_id_,
-                          .allocation_epoch_ = receipt.allocation_epoch_,
-                          .total_disk_bytes_ = receipt.total_disk_bytes_,
-                          .block_owner_ = receipt.block_owner_,
-                          .record_offset_ = receipt.record_offset_,
-                          .tx_tagged_ = receipt.tx_tagged_,
-                          .dependent_extents_ = receipt.dependent_extents_,
-                          .immediate_extents_ = receipt.immediate_extents_,
-                          .extra_dependent_extents_ = {},
-                          .retained_owner_ = receipt.retained_owner_});
-        if (!dead.ok()) {
-          status = dead;
-          store.write_failed_ = true;
-          break;
-        }
+      const auto discarded = co_await DiscardAbortedAuxiliaries(writes);
+      if (!discarded.ok()) {
+        status = discarded;
+        store.write_failed_ = true;
       }
     }
     // Rollback put the prefix into its existing map slot. Its cached Entry

@@ -2371,7 +2371,7 @@ endforeach()
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_commit_e2e.py
               $<TARGET_FILE:lavik>
     )
-    set_tests_properties(lavik_full_device_commit_e2e PROPERTIES TIMEOUT 120)
+    set_tests_properties(lavik_full_device_commit_e2e PROPERTIES TIMEOUT 600)
 
     add_executable(lavik_tomb_raider_e2e_test
       tests/tomb_raider_e2e_test.cpp

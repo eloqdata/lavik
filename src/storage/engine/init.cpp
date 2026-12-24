@@ -648,7 +648,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
               return left.id_ < right.id_;
             });
 
-  ConfigureDefragReserves();
+  ConfigureDefragReserves(worker_count);
   active_defrags_by_device_ =
       std::make_unique<std::atomic<unsigned>[]>(devices_.size());
   defrag_ready_by_device_ =

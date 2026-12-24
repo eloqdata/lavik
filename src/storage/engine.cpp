@@ -955,7 +955,7 @@ Task<absl::Status> StorageEngine::WaitForTxCommitCapacity(
 
 Task<absl::Status> StorageEngine::FinishTxLocal(TxShardWrites& shard,
                                                 bool rollback) {
-  if (rollback) return impl_->RollbackTxLocal(shard.txid_);
+  if (rollback) return impl_->AbortTxLocal(shard);
   // FULL consumes participant after-images before its final cut. Publishing
   // in CommitTxWrites would be too late for async commits and could run on
   // the coordinator instead of this participant's owner.

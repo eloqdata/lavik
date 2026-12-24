@@ -84,6 +84,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
       EXPECT_TRUE(
           PumpUntil([&] { return DriverIdle() && CapacityTasksDone(); }));
       for (auto& task : capacity_tasks_) task.reset();
+      queued_capacity_.reset();
       capacity_probe_.reset();
       storage_.impl_->tx_cleaner_round_for_test_ = {};
       storage_.impl_->tx_cleaner_retry_delay_for_test_ = {};
@@ -151,7 +152,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     auto& engine = *storage_.impl_;
     engine.devices_.push_back(
         StorageDevice{.capacity_blocks_ = 16, .data_block_count_ = 15});
-    engine.ConfigureDefragReserves();
+    engine.ConfigureDefragReserves(kWorkers);
     auto allocator = std::make_unique<DeviceAllocator>();
     allocator->owner_ = 0;
     allocator->next_pristine_ = 16;
@@ -184,17 +185,24 @@ class TxCleanerPipelineTestPeer : public testing::Test {
         .resume();
   }
 
-  Task<absl::StatusOr<ReservedBlock>> AllocateForeground(unsigned owner,
-                                                         bool unlock_writer) {
+  // Deletions may use most of the reserve. Leave only what they may not use.
+  void DrainReserve() {
+    storage_.impl_->device_allocators_[0]->ready_blocks_.resize(2);
+  }
+
+  Task<absl::StatusOr<ReservedBlock>> Allocate(
+      unsigned owner, bool unlock_writer,
+      AllocationPurpose purpose = AllocationPurpose::kForeground) {
     auto& store = Store(owner);
     // Match a real rollover: retain the stream gate, but allow maintenance
     // to take store state while AcquireWriteBlock waits for capacity.
-    co_await store.active_block_allocation_mutex_.Lock();
+    const bool may_wait = co_await storage_.impl_->LockAllocationGate(
+        store, store.active_block_allocation_mutex_, purpose);
     UnlockGuard gate(&store.active_block_allocation_mutex_, store.worker_);
     co_await store.store_state_mutex_.Lock();
     UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
     auto result = co_await storage_.impl_->AcquireWriteBlock(
-        store, AllocationPurpose::kForeground, unlock_writer);
+        store, purpose, unlock_writer, may_wait);
     // Probe without enqueuing a second lock waiter. If restoration regresses,
     // take the missing lock so the guard can still clean up safely.
     auto probe = store.store_state_mutex_.Lock();
@@ -202,9 +210,26 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     co_return result;
   }
 
-  void StartCapacity(unsigned owner, bool unlock_writer = true) {
-    capacity_tasks_[owner].emplace(AllocateForeground(owner, unlock_writer));
+  void StartCapacity(
+      unsigned owner, bool unlock_writer = true,
+      AllocationPurpose purpose = AllocationPurpose::kForeground) {
+    capacity_tasks_[owner].emplace(Allocate(owner, unlock_writer, purpose));
     StartTask(*capacity_tasks_[owner], owner);
+  }
+
+  // A second writer of the worker. It waits for the gate of the first one.
+  void StartQueuedCapacity(unsigned owner, AllocationPurpose purpose =
+                                               AllocationPurpose::kForeground) {
+    queued_capacity_.emplace(Allocate(owner, true, purpose));
+    StartTask(*queued_capacity_, owner);
+  }
+
+  bool QueuedCapacityDone() const {
+    return queued_capacity_ && queued_capacity_->done();
+  }
+
+  absl::StatusOr<ReservedBlock> QueuedCapacityResult() {
+    return std::move(*queued_capacity_).TakeResult();
   }
 
   bool CapacityDone(unsigned owner) const {
@@ -214,6 +239,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
   bool CapacityTasksDone() const {
     for (const auto& task : capacity_tasks_)
       if (task && !task->done()) return false;
+    if (queued_capacity_ && !queued_capacity_->done()) return false;
     return !capacity_probe_ || capacity_probe_->done();
   }
 
@@ -250,6 +276,13 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     capacity_probe_.emplace(storage_.impl_->AwaitRunningTxCleanerForCapacity(
         Store(owner), completed, space));
     StartTask(*capacity_probe_, owner);
+  }
+
+  // A block came back, but another writer has taken it.
+  void ReportReclaimedSpace() {
+    On(0);
+    storage_.impl_->space_reclaim_generation_.fetch_add(1);
+    storage_.impl_->NotifyTxCleanerCapacityWaiters();
   }
 
   void ReleaseCapacityBlock() {
@@ -592,6 +625,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
   AsyncNotification round_continue_;
   std::array<std::optional<Task<absl::StatusOr<ReservedBlock>>>, kWorkers>
       capacity_tasks_;
+  std::optional<Task<absl::StatusOr<ReservedBlock>>> queued_capacity_;
   std::optional<Task<bool>> capacity_probe_;
   std::array<bool, kWorkers> capacity_lock_restored_{};
   unsigned promotion_scans_ = 0;
@@ -1420,6 +1454,61 @@ TEST_F(TxCleanerPipelineTestPeer,
   ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
   EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(1).status()));
   EXPECT_EQ(CapacityWaiters(1), 0);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, WriterGivesUpAndTheQueueDoesNotWaitAgain) {
+  PrepareFullDevice();
+  AddLiveBacklog();
+  pause_round_ = true;
+  RequestCleaning(0);
+  ASSERT_TRUE(PumpUntil([&] { return rounds_ == 1; }));
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+  StartQueuedCapacity(1);
+
+  // The round does not end, and others take every block that it frees.
+  ASSERT_TRUE(PumpUntil([&] {
+    if (CapacityWaiters(1) == 1) ReportReclaimedSpace();
+    return CapacityDone(1);
+  }));
+  EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(1).status()));
+
+  // Nothing would end a second wait.
+  ASSERT_TRUE(PumpUntil([&] { return QueuedCapacityDone(); }));
+  EXPECT_TRUE(absl::IsResourceExhausted(QueuedCapacityResult().status()));
+  EXPECT_TRUE(CleanerRoundRunning());
+
+  // A writer that comes later waits.
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+  ReleaseCapacityBlock();
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+  EXPECT_TRUE(CapacityResult(1).ok());
+  EXPECT_TRUE(capacity_lock_restored_[1]);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, QueuedDeletionStillWaitsAfterARefusal) {
+  PrepareFullDevice();
+  DrainReserve();
+  AddLiveBacklog();
+  pause_round_ = true;
+  RequestCleaning(0);
+  ASSERT_TRUE(PumpUntil([&] { return rounds_ == 1; }));
+  StartCapacity(1, true, AllocationPurpose::kDelete);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+  StartQueuedCapacity(1, AllocationPurpose::kDelete);
+
+  ASSERT_TRUE(PumpUntil([&] {
+    if (CapacityWaiters(1) == 1) ReportReclaimedSpace();
+    return CapacityDone(1);
+  }));
+  EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(1).status()));
+
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+  EXPECT_FALSE(QueuedCapacityDone());
+  ReleaseCapacityBlock();
+  ASSERT_TRUE(PumpUntil([&] { return QueuedCapacityDone(); }));
+  EXPECT_TRUE(QueuedCapacityResult().ok());
 }
 
 TEST_F(TxCleanerPipelineTestPeer,

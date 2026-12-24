@@ -139,16 +139,22 @@ def spent_reserve(binary, workers):
             disk.truncate(BLOCKS * BLOCK)
         # Long keys make large tombstones. Every block stays half live and
         # defrag is paused, so the deletions free no block.
-        keys = [b"key:%05d:" % i + b"k" * 1990 for i in range(60_000)]
-        value = b"v" * 2000
+        keys = [b"key:%05d:" % i + b"k" * 1990 for i in range(90_000)]
+        value = b"v" * 500
         expire_at_ms = int(time.time() * 1000) + 30_000
         with server(binary, path, workers, "--defrag-paused") as client:
             hiding = [b"hiding:%d" % i for i in range(BATCH)]
             assert store(client, hiding)
             assert store(client, hiding, expire_at_ms)
-            count = 0
-            while store(client, keys[count : count + BATCH], value=value):
-                count += BATCH
+            # A write can be refused for a moment before the device is full.
+            count = attempts = 0
+            while attempts < 20:
+                if store(client, keys[count : count + BATCH], value=value):
+                    count += BATCH
+                    attempts = 0
+                else:
+                    attempts += 1
+                    time.sleep(0.05)
             assert count < len(keys) - BATCH, "the device is not full"
             deleted = 0
             refused = []

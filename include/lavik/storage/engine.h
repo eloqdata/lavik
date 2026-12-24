@@ -2308,8 +2308,9 @@ class StorageEngine {
   // Undo every journaled write of the transaction on the calling shard:
   // overwritten keys get their previous location back (and their partitions
   // force a replica re-copy, since aborted values may already have shipped),
-  // freshly created keys get a normal tombstone appended. Must run on the
-  // owning shard with the transaction's key locks still held.
+  // freshly created keys leave the index. This writes nothing, so it also works
+  // on a full device, but the transaction must not commit afterwards. Must run
+  // on the owning shard with the transaction's key locks still held.
   // With `compensation`, restore every undo entry by appending a later record
   // carrying the same transaction id. This is required for command-local
   // rollback inside EXEC: its outer commit must make the restored state, not

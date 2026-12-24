@@ -1220,11 +1220,14 @@ buffers so already staged reads do not follow recycled memory.
 The persistent allocation bitmap is the recovery authority, not merely an
 allocation hint. Device allocators activate ready IDs in batches and keep a protected
 reserve per device: eight blocks, or 1/128 of the data blocks if that is more.
-Relocation may use all of it. Transaction commit records may use all but the
-last block: they are small, and the cleaner cannot free the blocks of a
-transaction before its commit is durable. The records of a rollback may do the
-same, because a failed rollback stops the server. Deletions may use the reserve
-down to the last four blocks, because they free more space than their records
+On a small device with many workers it is two blocks for each worker of the
+device, but at most a quarter of the data blocks: on a full device, each worker
+may have to open one block for transactions and one for relocated records.
+Defrag and the records of a rollback may use all of the reserve; a failed
+rollback stops the server. Transaction commit records leave one block for each
+relocation in progress and one more: they are small, and the cleaner cannot free
+the blocks of a transaction before its commit is durable. Deletions leave one
+block more than that, because they free more space than their records
 need; a full device therefore still accepts them. Every other write is limited
 to the blocks above the reserve. It can fill a block that was opened from the
 reserve only when the reserve is whole again, if necessary after it has put a
@@ -1237,6 +1240,13 @@ Emptying a block needs up to one new block before the old one becomes free. If
 many workers did this at the same time with little space left, all of them could
 stop half-way. A relocation pass therefore starts only if the device has a free
 block for every pass in progress and one more, or if no other pass is running.
+The transaction cleaner frees its sources only at the end of a round, so its
+promotions leave one more block when they run at the same time as others.
+
+A refused multi-key write restores its index entries and writes nothing: without
+a commit record, recovery discards the records that it has already stored. A
+rollback queues the blocks of the restored versions for defrag again, because a
+pass may have skipped these versions while they were hidden.
 
 Each worker first balances
 foreground allocations across its weighted home devices. io_uring can then
@@ -1259,12 +1269,17 @@ already running transaction-cleaner round before treating exhaustion as final.
 Returning a block wakes capacity waiters immediately; round completion wakes
 them even if leases or pins prevented reclamation. Other writers can take every
 block that a round returns, so an allocation also waits for the next round if
-the last one retired a block, for up to one second in total. A writer that needs
-space ends the pause between two rounds. If that is a long pause and something
-changed since the last round, the writer waits for the round too. A round
-without progress ends the wait, so the cleaner's persistent retry loop cannot
-make a writer wait for its own live transaction. Relocation uses the protected
-reserve and does not join this foreground wait.
+the last one retired a block. After one second, the next refusal is final. A
+writer that needs space ends the pause between two rounds. If that is a long
+pause and something changed since the last round, the writer waits for the round
+too. A round without progress ends the wait, so the cleaner's persistent retry
+loop cannot make a writer wait for its own live transaction. Relocation uses the
+protected reserve and does not join this foreground wait.
+
+One writer for each append stream allocates, and the others queue behind it. If
+it is refused, the writers that are already in the queue try once more, but do
+not wait for space. Otherwise each of them would wait for the full time after
+the one before. Deletions do wait, because they are what frees space.
 
 Current reclaimed-block lifecycle is:
 
@@ -1508,7 +1523,9 @@ substitute for the storage epoch used by recovery.
 
 Transaction cleaning seals a Tx block when its append stream rolls over, has
 received no append for one minute, or has a nearly full tail with no active
-writer at a cleaner round. Once the block is durable and every transaction
+writer at a cleaner round. A deletion that finds no space also seals the
+emptiest open Tx block of all workers, if that is almost empty and has no active
+writer. Once the block is durable and every transaction
 represented in it has settled, the cleaner can relocate its
 current committed winners into ordinary untagged blocks and discard aborted
 or obsolete versions. It awaits each relevant commit decision's durability
@@ -1516,7 +1533,11 @@ before promotion. A block carrying a commit decision remains allocated until
 every Tx block naming that transaction or grouped batch has no live tagged
 winner, dependency pin, or unpaid relocation fence. Durable ordinary copies
 can survive a crash without the old decision even while their Tx source blocks
-remain allocated. Destination durability, source pins, and the allocation
+remain allocated. If the device is short of space and a round could free
+nothing, the cleaner copies the commit decisions that other blocks still need
+out of the empty ones, waits until the copies are durable, and frees the empty
+blocks. Recovery accepts a commit record from the Tx block of any worker.
+Destination durability, source pins, and the allocation
 bitmap retirement still order its cold-free return;
 UUID and extent dependencies follow the same source-block lifetime.
 
@@ -1536,7 +1557,10 @@ reads the block once more without waiting for the cooldown. If that fails too,
 no shutdown checkpoint is published, and the next start scans every allocated
 block and refuses to serve until the block is readable again.
 
-Each worker keeps one transaction append stream. The active append block does
+Each worker keeps one transaction append stream. Its last 512 KiB are for commit
+records; deletions and moved commit records may use a quarter of that. If a
+worker has no room for a commit record and cannot get a block, another worker
+with room writes the record. The active append block does
 not count toward the reported sealed Tx-record backlog. That backlog describes
 cleanup work rather than a write-admission limit. A sealed block can return its
 staging buffer after flushing and releasing read pins while its physical

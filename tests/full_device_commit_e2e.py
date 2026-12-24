@@ -9,6 +9,7 @@ import argparse
 import concurrent.futures
 import contextlib
 from pathlib import Path
+import random
 import signal
 import subprocess
 import tempfile
@@ -20,6 +21,8 @@ from defrag_payload_e2e import Client, free_ports
 BLOCK = 8 * 1024 * 1024
 BLOCKS = 12
 VALUE = b"v" * 1000
+# Odd lengths use MSET, even ones MULTI and EXEC.
+REUSE_VALUE_BYTES = (4001, 16000)
 CLIENTS = 64
 KEYS_PER_TRANSACTION = 3
 
@@ -53,7 +56,7 @@ def server(binary, path, threads=1):
                 f"--metrics-port={metrics}",
                 f"--threads={threads}",
                 "--no-pin-workers",
-                "--max-memory=1G",
+                "--max-memory=2G",
                 f"--data-file={path / 'data'}",
                 "--logtostderr",
             ],
@@ -79,14 +82,14 @@ def server(binary, path, threads=1):
             process.wait()
 
 
-def pending_commits(metrics):
+def metric(metrics, name):
     with urllib.request.urlopen(f"http://127.0.0.1:{metrics}/metrics") as reply:
         lines = reply.read().decode().splitlines()
-    return sum(
-        float(line.split()[-1])
-        for line in lines
-        if line.startswith("lavik_storage_tx_commits_pending")
-    )
+    return sum(float(line.split()[-1]) for line in lines if line.startswith(name))
+
+
+def pending_commits(metrics):
+    return metric(metrics, "lavik_storage_tx_commits_pending")
 
 
 def fill(port):
@@ -139,7 +142,7 @@ def refuse_multi_key_writes(port):
         client = ReplyClient(port)
         refused = 0
         for number in range(25):
-            # Keys that never existed: their rollback has to write tombstones.
+            # Keys that never existed: their rollback must not need any space.
             keys = [b"part:%d:%d:%d" % (writer, number, i) for i in range(8)]
             pairs = [part for key in keys for part in (key, b"1")]
             large = b"large:%d:%d" % (writer, number)
@@ -158,6 +161,90 @@ def refuse_multi_key_writes(port):
         refused = sum(pool.map(write, range(8)))
     assert refused, "no multi-key write was refused"
     return refused
+
+
+def refuse_segmented_writes(port, metrics):
+    """A refused write gives back the segments that it has already stored."""
+    client = ReplyClient(port)
+    value = b"v" * 100_001
+    available = []
+    for _ in range(6):
+        number = refused = 0
+        while refused < 60:
+            keys = [b"%d:%d" % (number, i) for i in range(3)]
+            number += 1
+            reply = client.command(b"MSET", *(p for key in keys for p in (key, value)))
+            assert reply in (b"OK", b"-ERR out of disk space"), reply
+            refused += reply != b"OK"
+        deadline = time.monotonic() + 60
+        for first in range(number):
+            keys = [b"%d:%d" % (first, i) for i in range(3)]
+            while client.command(b"DEL", *keys)[:1] == b"-":
+                assert time.monotonic() < deadline, "deletion refused"
+                time.sleep(0.02)
+        # The first round shows how much space the empty server gets back. The
+        # open blocks can make a difference of one block.
+        while True:
+            free = metric(metrics, "lavik_storage_available_bytes")
+            if available and free >= available[0] - BLOCK:
+                break
+            if not available and time.monotonic() > deadline - 55:
+                break
+            assert time.monotonic() < deadline, (available, free)
+            time.sleep(0.1)
+        available.append(free)
+    client.close()
+    return available[0]
+
+
+def reuse_full_device(port):
+    """Fills the device with multi-key writes, deletes everything, writes again.
+
+    Each worker opens blocks of its own, and here there are as many workers as
+    blocks in the reserve. The transactions span workers, so that the blocks of
+    one worker need commit records in the blocks of the others.
+    """
+
+    def until_accepted(client, commands):
+        deadline = time.monotonic() + 60
+        while True:
+            replies = client.batch(commands)
+            if not any(isinstance(r, bytes) and r[:1] == b"-" for r in replies):
+                return
+            assert set(replies) & {b"-ERR out of disk space"}, replies
+            assert time.monotonic() < deadline, "deletions made no room"
+            time.sleep(0.05)
+
+    def write(client, keys, value):
+        if len(value) % 2:
+            return client.command(b"MSET", *(p for key in keys for p in (key, value)))
+        commands = [(b"SET", key, value) for key in keys]
+        return client.batch([(b"MULTI",), *commands, (b"EXEC",)])[-1]
+
+    def run(writer):
+        client = ReplyClient(port)
+        chance = random.Random(writer)
+        stored, refused = [], 0
+        while refused < 20:
+            keys = [b"%d:%d:%d" % (writer, len(stored), i) for i in range(3)]
+            stored.append(keys)
+            reply = write(client, keys, b"v" * chance.choice(REUSE_VALUE_BYTES))
+            if isinstance(reply, list):
+                reply = next((r for r in reply if r != b"OK"), b"OK")
+            assert reply in (b"OK", b"-ERR out of disk space"), reply
+            refused += reply != b"OK"
+        for keys in stored:
+            until_accepted(client, [(b"DEL", *keys)])
+        for number in range(200):
+            pairs = [
+                p for i in range(3) for p in (b"%d:%d" % (writer, i), b"%d" % number)
+            ]
+            until_accepted(client, [(b"MSET", *pairs)])
+        client.close()
+        return len(stored)
+
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        return sum(pool.map(run, range(16)))
 
 
 def main():
@@ -188,6 +275,32 @@ def main():
         with server(binary, path, threads=4) as (port, _):
             refused = refuse_multi_key_writes(port)
         print(f"{refused} refused multi-key writes were rolled back")
+    with tempfile.TemporaryDirectory(prefix="lavik-full-segments-") as directory:
+        path = Path(directory)
+        with (path / "data").open("wb") as data:
+            data.truncate(32 * BLOCK)
+        with server(binary, path) as (port, metrics):
+            free = refuse_segmented_writes(port, metrics)
+        print(f"{free / BLOCK:.0f} blocks were free again after each round")
+    with tempfile.TemporaryDirectory(prefix="lavik-full-reuse-") as directory:
+        path = Path(directory)
+        with (path / "data").open("wb") as data:
+            data.truncate(40 * BLOCK)
+        with server(binary, path, threads=8) as (port, metrics):
+            reserve = metric(metrics, "lavik_storage_capacity_bytes") - metric(
+                metrics, "lavik_storage_available_bytes"
+            )
+            # A quarter of the data blocks, because two for each worker are more.
+            assert reserve == 9 * BLOCK, reserve
+            written = reuse_full_device(port)
+        with server(binary, path, threads=8) as (port, _):
+            client = ReplyClient(port)
+            assert client.command(b"DBSIZE") == b"48"
+            for writer in range(16):
+                keys = [b"%d:%d" % (writer, i) for i in range(3)]
+                assert client.command(b"MGET", *keys) == [b"199"] * 3, writer
+            client.close()
+        print(f"the space of {written} multi-key writes was used again")
 
 
 if __name__ == "__main__":
