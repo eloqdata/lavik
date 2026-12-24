@@ -853,13 +853,19 @@ def storage_path_coverage(client):
     records = [json.loads(v) for v in client.command("LATENCY", "TRACE", "GET", 32)]
     transaction = next(t for t in records if t["command"] == "EXEC")
     assert "key_lock" in {s["name"] for s in transaction["stages"]}, transaction
-    # Grouped mutations inside an outer transaction await auxiliary durability.
+    # Grouped mutations inside an outer transaction leave their durability to the
+    # commit queue. A move within one worker awaits its own commit.
     client.command("MULTI")
     client.command("HSET", "coverage:hash", "0", b"z" * 128)
     client.command("EXEC")
     records = [json.loads(v) for v in client.command("LATENCY", "TRACE", "GET", 32)]
     transaction = next(t for t in records if t["command"] == "EXEC")
-    assert "durability_wait" in {s["name"] for s in transaction["stages"]}, transaction
+    names = {s["name"] for s in transaction["stages"]}
+    assert "value_process" in names, transaction
+    assert "durability_wait" not in names, transaction
+    client.command("RPUSH", "coverage:list", "a", "b")
+    move = ("LMOVE", "coverage:list", "coverage:list", "LEFT", "RIGHT")
+    assert "durability_wait" in trace(*move)
     for command in [
         ("COPY", "coverage:string", "coverage:exec-copy"),
         ("RENAME", "coverage:exec-copy", "coverage:exec-renamed"),
