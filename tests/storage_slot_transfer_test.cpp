@@ -214,7 +214,7 @@ enum class Action {
   kGap,
   kRestartA,
   kCrashSourceStop,
-  kRestartSourceStop,
+  kRestartSourceWithoutAbort,
   kRestartB,
   kRestartLostSeal,
   kRestartPartial,
@@ -1226,19 +1226,21 @@ class TransferService final : public bycorf::Service {
       DurabilityFrontier init{"target", {1, 1}};
       co_return co_await e.MakeDurable(init, {});
     }
-    if (action_ == Action::kRestartSourceStop) {
-      // A restart loses the offer, ACK window and selected-slot stop.
-      // The fixture supplies the committed Abort before readmission.
-      const auto claim = Offer().plan_.claim_;
+    if (action_ == Action::kRestartSourceWithoutAbort) {
+      // Target retirement may already have removed the Abort projection.
+      // Exercise the local gate after readmission without replaying Abort
+      // or loading the old offer, even when the source had sealed its cut.
       EXPECT_FALSE(Transfer::Inspect(e));
       EXPECT_FALSE(e.SlotTransferPaused());
-      SlotBarrier b{.source_storage_ = e.StorageSetId(),
-                    .source_stop_index_ = 30,
-                    .session_ = {1}};
-      auto status = co_await Transfer::Abort(e, claim, b, 50);
-      if (!status.ok()) co_return status;
-      EXPECT_TRUE((co_await Transfer::Abort(e, claim, b, 50)).ok());
-      co_return co_await Put(e, Key(8000), "resumed");
+      EXPECT_FALSE(e.SlotTransferPaused(8000));
+      ConnectionContext client;
+      client.conn_id_ = 91;
+      const auto key = Key(8000);
+      EXPECT_EQ((co_await Dispatch(client, "SET", key, "resumed")).value_or(""),
+                "+OK\r\n");
+      EXPECT_EQ((co_await Dispatch(client, "GET", key)).value_or(""),
+                "$7\r\nresumed\r\n");
+      co_return absl::OkStatus();
     }
     SlotSeal sealed;
     const auto s = ReadOffer(sealed);
@@ -1631,7 +1633,7 @@ class SlotTransferTest : public testing::Test {
           auto off =
               (action == Action::kCrashSourceStop ||
                action == Action::kAbortSource ||
-               action == Action::kRestartSourceStop ||
+               action == Action::kRestartSourceWithoutAbort ||
                action == Action::kSend || action == Action::kSendRolling ||
                action == Action::kSendDense || action == Action::kPacedCancel ||
                action == Action::kPacedRetry || action == Action::kAckCancel ||
@@ -1712,10 +1714,11 @@ TEST_F(SlotTransferTest, AbortReleasesLiveSourceWithoutRootWrite) {
   Boot(Action::kInit);
   Boot(Action::kAbortSource);
 }
-TEST_F(SlotTransferTest, AbortRetiresSealedTarget) {
+TEST_F(SlotTransferTest, SourceRestartsAfterMissingAbortAndTargetRetires) {
   Boot(Action::kInit);
   Boot(Action::kSend);
   Boot(Action::kAbortTarget);
+  Boot(Action::kRestartSourceWithoutAbort);
 }
 TEST_F(SlotTransferTest, CannotResumeAfterLosingReceiverWindow) {
   Boot(Action::kInit);
@@ -1728,7 +1731,7 @@ TEST_F(SlotTransferTest, SourceCrashBeforeEndCutDiscardsStop) {
   Boot(Action::kInit);
   Boot(Action::kCrashSourceStop);
   ASSERT_NE(access((files_[0] + ".offer").c_str(), F_OK), 0);
-  Boot(Action::kRestartSourceStop);
+  Boot(Action::kRestartSourceWithoutAbort);
 }
 TEST_F(SlotTransferTest, TargetCrashAfterFlushRequiresFreshClaim) {
   Boot(Action::kInit);

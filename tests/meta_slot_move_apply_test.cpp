@@ -684,6 +684,10 @@ TEST_F(SlotMoveTest, StopRequiresExactPredecessorReceiptsAcrossSnapshots) {
   Accept(cmd);
   Restore();
   EXPECT_FALSE(stores_.operation_.ActiveMove());
+  // Target retirement can precede delivery to the source. A rebooted
+  // source has no cancellation to replay and retains its original slots.
+  EXPECT_FALSE(ProjectSlotImport(stores_, a).ok());
+  EXPECT_FALSE(bootstrap().SlotAbortForBootstrap(kOwnerA));
   EXPECT_EQ(stores_.topology_.Serialize(), before);
 }
 

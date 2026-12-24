@@ -369,8 +369,12 @@ remain reserved and all original grants must still match to advance.
 `Prepared` it commits the Abort index and enters `Aborting`. The source is
 free to fail over even if the target never replied. The target stays
 reserved until a retirement receipt matches the assignment, storage set,
-Claim, Abort indexes and committed barrier. Each side can project the
-cancellation from that journal even if the volatile transfer offer was lost.
+Claim, Abort indexes and committed barrier. Both sides can project the
+cancellation while the move is active. Target retirement removes that
+projection without waiting for a source acknowledgement. A live source
+needs the matching Abort to reopen its gate. A restarted source has no
+local stop to clear and can serve its unchanged slots once readmitted,
+even if it missed the Abort.
 Each Group's released resize sequence advances once. The journal retains
 it across archival and pruning.
 
