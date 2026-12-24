@@ -88,6 +88,7 @@ class WriteBufferTestPeer {
     kCheckpointMissingSlot,
     kRecoveryRead,
     kRecoveryIdentities,
+    kRecoveryUuidRehash,
     kRecoveryRehash,
     kDeviceMetadata,
     kStartupCatalog,
@@ -296,6 +297,38 @@ class WriteBufferTestPeer {
       const auto expected = id[1] == 2 ? 5u : 4u;
       if (entry->value_.mutation_sequence_ != expected)
         co_return absl::InternalError("aliased winner crossed identities");
+    }
+    co_return absl::OkStatus();
+  }
+
+  static Task<absl::Status> RunRecoveryUuidRehash(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    auto& index = store.indirect_keys_;
+    // Model the KeyRecord scan, ending just as the registry doubles. Later
+    // identity lookups are read-only and cannot migrate the remaining buckets.
+    constexpr std::size_t kBuckets = 16;
+    constexpr std::size_t kKeys = kBuckets * 9 + 1;
+    for (std::size_t i = 0; i < kKeys; ++i) {
+      auto handle = std::make_shared<IndirectKey>();
+      handle->id_ = {0, i + 1};
+      const auto key = IndirectKeyIdBytes(handle->id_);
+      if (index.Find(ComputeDigest(key), key))
+        co_return absl::InternalError("duplicate recovery UUID");
+      auto status = impl.InsertIndirectKey(store, handle);
+      if (!status.ok()) co_return status;
+    }
+    if (!index.rehashing())
+      co_return absl::InternalError("expected an unfinished UUID expansion");
+    auto status = co_await impl.ResolveRecoveryKeyIdentities(store);
+    if (!status.ok()) co_return status;
+    if (index.rehashing() || index.allocated_bucket_count() != 2 * kBuckets)
+      co_return absl::InternalError("recovery retained the old UUID table");
+    for (std::size_t i = 0; i < kKeys; ++i) {
+      const IndirectKeyId id{0, i + 1};
+      auto found = co_await impl.FindIndirectKey(id);
+      if (!found.ok() || (*found)->id_ != id)
+        co_return absl::InternalError("recovery lost a UUID during rehash");
     }
     co_return absl::OkStatus();
   }
@@ -1465,6 +1498,8 @@ class WriteBufferTestPeer {
       co_return co_await RunDeviceMetadata(storage);
     if (scenario == Scenario::kRecoveryIdentities)
       co_return co_await RunRecoveryIdentities(storage);
+    if (scenario == Scenario::kRecoveryUuidRehash)
+      co_return co_await RunRecoveryUuidRehash(storage);
     if (scenario == Scenario::kRecoveryRehash)
       co_return co_await RunRecoveryRehash(storage);
     if (scenario == Scenario::kRecoveryRead)
@@ -1884,6 +1919,10 @@ class StorageCheckpointBufferTest
 
 TEST(StorageRecoveryBufferTest, OnlyCollidingLongKeysNeedWinnerIdentities) {
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecoveryIdentities);
+}
+
+TEST(StorageRecoveryBufferTest, ReleasesOldUuidBucketsBeforeRootScan) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecoveryUuidRehash);
 }
 
 TEST(StorageRecoveryBufferTest, LastInsertFinishesPrimaryIndexExpansion) {

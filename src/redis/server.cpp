@@ -2467,11 +2467,14 @@ int RunServer(ServerOptions options) {
   runtime_options.thread_count_ = options.shard_count_ + options.meta_managed_;
   runtime_options.pin_workers_ = options.pin_workers_;
   runtime_options.cpu_ids_ = std::move(*cpu_ids);
+  runtime_options.coroutine_frame_pool_mib_ = options.coroutine_frame_pool_mib_;
   spdlog::info(
-      "runtime workers={} data_shards={} control_worker={} cpus={}",
+      "runtime workers={} data_shards={} control_worker={} cpus={} "
+      "coroutine_frame_pool_mib={}",
       runtime_options.thread_count_, options.shard_count_,
       options.meta_managed_ ? std::to_string(options.shard_count_) : "none",
-      absl::StrJoin(runtime_options.cpu_ids_, ","));
+      absl::StrJoin(runtime_options.cpu_ids_, ","),
+      runtime_options.coroutine_frame_pool_mib_);
   runtime_options.idle_timeout_ms_ = options.idle_timeout_ms_;
   runtime_options.recv_buffer_count_ = options.recv_buffer_count_;
   runtime_options.busy_poll_us_ = options.busy_poll_us_;

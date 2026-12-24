@@ -294,6 +294,7 @@ class ServerProcess {
         (void)::dup2(log_fd, STDERR_FILENO);
         ::close(log_fd);
       }
+      (void)::setenv("LAVIK_LOG_UNROUTED_INTENTS", "1", 1);
       std::vector<std::string> arguments{
           binary,
           "--logtostderr",
@@ -1662,6 +1663,26 @@ int main(int argc, char** argv) {
     // Let the worker-local peer watcher observe the closed monitor socket so
     // graceful shutdown also exercises unregister cleanup.
     std::this_thread::sleep_for(300ms);
+
+    // Same-shard list commands and a watched EXEC take their locks without a
+    // tx::Transaction. Each must name the key's slot; a lock without one makes
+    // the owner visit all of its partitions.
+    Expect(client.Command({"RPUSH", "{slot}a", "1", "2", "3"}), ":3",
+           "slot-routed list fixture");
+    Expect(client.Command({"LMOVE", "{slot}a", "{slot}b", "LEFT", "RIGHT"}),
+           Bulk("1"), "same-shard LMOVE");
+    ExpectContains(
+        client.Command({"LMPOP", "2", "{slot}none", "{slot}a", "LEFT"}),
+        Bulk("2"), "same-shard LMPOP");
+    Expect(client.Command({"WATCH", "slot-watched"}), "+OK", "slot WATCH");
+    Expect(client.Command({"MULTI"}), "+OK", "slot MULTI");
+    Expect(client.Command({"SET", "slot-written", "1"}), "+QUEUED",
+           "slot queued SET");
+    Expect(client.Command({"EXEC"}), "*1\r\n+OK", "slot EXEC");
+    if (ReadFile(log_path).find("read intent closes every partition") !=
+        std::string::npos) {
+      Fail("a command took a key lock without its slot");
+    }
 
     server.Stop();
 

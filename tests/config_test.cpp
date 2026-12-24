@@ -66,6 +66,24 @@ class TempConfigFile {
   std::filesystem::path path_;
 };
 
+TEST(RedisConfigTest, CoroutineFramePoolCapacity) {
+  ServerOptions options;
+  EXPECT_EQ(options.coroutine_frame_pool_mib_,
+            bycorf::kDefaultCoroutineFramePoolMiB);
+  ASSERT_TRUE(
+      ApplyRedisConfigDirective({"coroutine-frame-pool-mib", "16"}, &options)
+          .ok());
+  EXPECT_EQ(options.coroutine_frame_pool_mib_, 16u);
+  for (const char* invalid : {"0", "-1", "1.5", "4mb"}) {
+    EXPECT_FALSE(ApplyRedisConfigDirective(
+                     {"coroutine-frame-pool-mib", invalid}, &options)
+                     .ok());
+    EXPECT_EQ(options.coroutine_frame_pool_mib_, 16u);
+  }
+  options.coroutine_frame_pool_mib_ = std::numeric_limits<unsigned>::max();
+  EXPECT_FALSE(ValidateServerOptions(options).ok());
+}
+
 TEST(RedisConfigTest, TokenizesQuotesEscapesAndComments) {
   auto parsed = ParseRedisConfigLine(
       R"(replicaof "redis upstream" 6380 # trailing comment)");

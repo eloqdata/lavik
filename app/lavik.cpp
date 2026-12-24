@@ -216,6 +216,11 @@ int main(int argc, char** argv) {
                  "Milliseconds before a Lua script enters BUSY mode")
       ->capture_default_str()
       ->check(CLI::NonNegativeNumber);
+  app.add_option("--coroutine-frame-pool-mib",
+                 options.coroutine_frame_pool_mib_,
+                 "Coroutine frame arena capacity in MiB per worker")
+      ->capture_default_str()
+      ->check(CLI::PositiveNumber);
   app.add_option("--foreground-budget-us", options.foreground_budget_us_,
                  "Maximum worker foreground slice in microseconds")
       ->capture_default_str()
