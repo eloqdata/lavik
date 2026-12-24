@@ -3578,16 +3578,19 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
     return active_stream() &&
            active_stream()->committed_bytes_ + append_bytes <= append_limit();
   };
-  const bool commits = request.kind_ == RecordKind::kTxCommit;
+  // A refused rollback would stop the whole server. Its records are few, so it
+  // may go as deep into the reserve as a commit record.
+  const bool must_finish = request.kind_ == RecordKind::kTxCommit ||
+                           request.replacement_undo_ != nullptr;
   const bool deletes =
       request.kind_ == RecordKind::kTombstone && !request.expiration_;
   const auto purpose = request.for_defrag_ ? AllocationPurpose::kDefrag
-                       : commits           ? AllocationPurpose::kCommit
+                       : must_finish       ? AllocationPurpose::kCommit
                        : deletes           ? AllocationPurpose::kDelete
                                            : AllocationPurpose::kForeground;
-  const auto tier = request.for_defrag_ || commits ? ReserveTier::kDefrag
-                    : deletes                      ? ReserveTier::kDelete
-                                                   : ReserveTier::kForeground;
+  const auto tier = request.for_defrag_ || must_finish ? ReserveTier::kDefrag
+                    : deletes ? ReserveTier::kDelete
+                              : ReserveTier::kForeground;
   const auto append_ready = [&] {
     return fits() && active_stream()->write_buffer_id_ != 0 &&
            active_stream()->tier_ <= tier;

@@ -1223,13 +1223,14 @@ allocation hint. Device allocators activate ready IDs in batches and keep a prot
 reserve per device: eight blocks, or 1/128 of the data blocks if that is more.
 Relocation may use all of it. Transaction commit records may use all but the
 last block: they are small, and the cleaner cannot free the blocks of a
-transaction before its commit is durable. Deletions may use the reserve down to
-the last four blocks, because they free more space than their records need; a
-full device therefore still accepts them. Every other write is limited to the
-blocks above the reserve. It can fill a block that was opened from the reserve
-only when the reserve is whole again, if necessary after it has put a normal
-block in its place. Growing writes therefore cannot use up the reserve through
-the append streams that they share with relocation and deletion. Active
+transaction before its commit is durable. The records of a rollback may do the
+same, because a failed rollback stops the server. Deletions may use the reserve
+down to the last four blocks, because they free more space than their records
+need; a full device therefore still accepts them. Every other write is limited
+to the blocks above the reserve. It can fill a block that was opened from the
+reserve only when the reserve is whole again, if necessary after it has put a
+normal block in its place. Growing writes therefore cannot use up the reserve
+through the append streams that they share with relocation and deletion. Active
 expiration of a key that shields no older value does not use the reserve; it has
 its own fallback for a [full device](#expiry-and-tombstones).
 

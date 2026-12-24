@@ -1128,6 +1128,7 @@ enum class AllocationPurpose : std::uint8_t {
   // A commit record is small and completes data that is already stored. Until
   // it is written, the cleaner cannot free the blocks of its transaction, so it
   // may use all of the reserve but the last block, which keeps defrag going.
+  // The records of a rollback may do the same.
   kCommit,
   kDefrag,
   // Export-only history may fail without stalling foreground writes or taking
