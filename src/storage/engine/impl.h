@@ -640,6 +640,14 @@ struct RelocationSource {
   }
 };
 
+// Pages of a version that an ordinary write replaced after it had joined a
+// pending transaction. They are free once the replacement is durable and the
+// transaction has committed.
+struct JoinedRetirements {
+  TransactionPredecessor transaction_;
+  std::vector<RetiredRecord> records_;
+};
+
 // Move the retirements into the immutable flush snapshot before writers
 // can append another tail. Fresh inserts have no retirement bookkeeping.
 struct StagedRecordBatch {
@@ -652,6 +660,9 @@ struct StagedRecordBatch {
   // publishing their replacement. These retain the richer ownership forms
   // that ordinary single-record replacements do not need.
   std::vector<RetiredRecord> publication_retirements_;
+  std::vector<JoinedRetirements> joined_retirements_;
+  // Transactions whose commit record is in this batch.
+  std::vector<std::shared_ptr<TransactionLease>> commit_leases_;
 };
 
 // One journaled write of an in-flight multi-key transaction, enough to put
@@ -1578,6 +1589,8 @@ class StorageEngine::Impl {
     struct PendingTxCommit {
       std::uint64_t txid_ = 0;
       std::vector<TxShardWrites> writes_;
+      // Worker that counts this receipt as active until it is finished.
+      unsigned origin_ = 0;
     };
 
     struct ReplicationLogBlock : ::lavik::detail::ReplicationLogBlock {
@@ -1966,6 +1979,12 @@ class StorageEngine::Impl {
     ReplicationPublisherWaiter* replication_publisher_waiters_tail_ = nullptr;
     AsyncNotification replication_publisher_admission_ready_;
     absl::flat_hash_map<std::uint64_t, StagedRecordBatch> staged_records_;
+    // Transactions whose commit record failed. They stay pending, so that no
+    // successor can take the end of their lease for durability.
+    std::vector<std::shared_ptr<TransactionLease>> failed_tx_leases_;
+    // Their replacements are durable, their transactions are still pending.
+    std::vector<JoinedRetirements> joined_retirements_;
+    bool joined_retirement_runner_ = false;
     RetiredRecordSpare retired_record_spare_;
     // External manifests are exceptional and relatively large. Keeping them
     // here, keyed by the index entry (and migrated on a TTL type change),
@@ -2960,10 +2979,12 @@ class StorageEngine::Impl {
   // Owned by one commit drain. Only decisions already appended by that drain
   // may bypass a predecessor wait, and only within the same physical prefix.
   struct DeferredCommitBatch {
-    absl::flat_hash_map<const GroupedCommitDecision*, RelocationDurabilityFence>
-        decisions_;
+    absl::flat_hash_map<std::uint64_t, RelocationDurabilityFence> decisions_;
     std::optional<RelocationDurabilityFence> append_prefix_;
     bool flush_required_ = false;
+    // Data of the whole batch, one entry for each block that nobody has awaited
+    // yet.
+    std::vector<RelocationDurabilityFence> data_fences_;
   };
 
   // A non-null retryable_capacity opts the queue into retaining grouped
@@ -2986,6 +3007,19 @@ class StorageEngine::Impl {
   Task<absl::Status> WaitForTxCommitCapacity(
       OnlineLatencyTrace* diagnostics = nullptr);
   Task<absl::Status> DrainTxCommitQueue(WorkerStore* store);
+  // Commit queue of transactions with a pending predecessor, else this
+  // worker's.
+  unsigned TxCommitQueueFor(std::span<const TxShardWrites> writes) const;
+  void PushTxCommit(WorkerStore& store, WorkerStore::PendingTxCommit pending);
+  Task<absl::Status> ForwardTxCommit(unsigned target,
+                                     WorkerStore::PendingTxCommit pending);
+  // A predecessor that is neither durable nor selected, or zero.
+  static std::uint64_t UnmetTxPredecessor(
+      const WorkerStore::PendingTxCommit& pending,
+      const absl::flat_hash_set<std::uint64_t>& selected);
+  // Removes a batch in commit order. Receipts that must wait stay queued.
+  std::vector<WorkerStore::PendingTxCommit> TakeReadyTxCommits(
+      WorkerStore& store) const;
 
   void PublishCommittedFullSyncEffects(TxShardWrites* shard);
 
@@ -4415,6 +4449,9 @@ class StorageEngine::Impl {
   Task<absl::Status> MarkRetiredRecordsDead(
       WorkerStore* store, std::vector<StagedRetiredRecord> staged_records,
       std::vector<RetiredRecord> publication_records);
+  // Retires the records in `joined_retirements_` as their transactions commit.
+  // One runs per worker while there are any.
+  Task<absl::Status> SettleJoinedRetirements(WorkerStore* store);
 
   // Captures child physical epochs synchronously while old/replacement views
   // are current or protected by pending transaction retirement. The root's
@@ -4482,9 +4519,15 @@ class StorageEngine::Impl {
   void NoteTxRecordLocal(WorkerStore& store, std::uint64_t block_id,
                          std::uint64_t allocation_epoch, std::uint64_t txid,
                          std::uint32_t bytes, bool commit,
-                         const TxShardWrites* receipt = nullptr,
+                         const std::shared_ptr<TransactionLease>& lease = {},
                          std::uint32_t record_end = 0,
-                         std::uint64_t dependency_txid = 0);
+                         std::uint64_t dependency_txid = 0,
+                         std::uint32_t record_offset = 0);
+
+  // The transaction that wrote this record, while a crash can still drop it.
+  static std::pair<std::uint64_t, std::shared_ptr<TransactionLease>>
+  PendingTxWriterLocal(const WorkerStore& store,
+                       const RecordLocation& location);
 
   void DropTaggedRecordLocal(WorkerStore& store, std::uint64_t block_id,
                              std::uint64_t allocation_epoch,

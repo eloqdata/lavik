@@ -467,6 +467,8 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
         state->flush_queued_ = false;
       }
       LatchRuntimeFailure(*store);
+      for (auto& lease : pending->staged_records_.commit_leases_)
+        store->failed_tx_leases_.push_back(std::move(lease));
       co_return finish(status);
     };
 
@@ -576,6 +578,18 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
                                  std::move(staged.publication_retirements_)));
     }
 
+    if (!staged.joined_retirements_.empty()) {
+      store->joined_retirements_.insert(
+          store->joined_retirements_.end(),
+          std::make_move_iterator(staged.joined_retirements_.begin()),
+          std::make_move_iterator(staged.joined_retirements_.end()));
+      if (!store->joined_retirement_runner_) {
+        store->joined_retirement_runner_ = true;
+        active_settlements_.fetch_add(1, std::memory_order_acq_rel);
+        store->worker_->Spawn(SettleJoinedRetirements(store));
+      }
+    }
+
     if (StagingSlot* slot = StagingFor(*store, *state); slot != nullptr) {
       slot->durable_bytes_ = pending->committed_bytes_;
       if (pending->open_archive_marker_) slot->archive_marked_ = true;
@@ -583,6 +597,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     // Later appends may already be visible through the index. Publish only
     // the fdatasynced prefix, before waking waiters or releasing the buffer.
     state->PublishDurableBytes(pending->committed_bytes_);
+    for (const auto& lease : staged.commit_leases_)
+      lease->durable_.store(true, std::memory_order_release);
+    staged.commit_leases_.clear();
     state->flush_in_progress_ = false;
     state->flush_queued_ = false;
 
