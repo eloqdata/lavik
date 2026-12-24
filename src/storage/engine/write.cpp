@@ -293,7 +293,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpiration(
     std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
     ExpirationCondition condition, ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   const Digest digest = ComputeDigest(key);
   TraceSpanScope key_wait(diagnostics, TraceStage::kKeyLock);
@@ -301,9 +301,9 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpiration(
       db_id, tx::FingerprintOf(digest), tx::LockMode::kExclusive,
       lavik::storage::RedisSlot(key));
   key_wait.End();
-  co_return co_await UpdateExpirationLocked(db_id, key, digest, expire_at_ms,
-                                            condition, nullptr, replication,
-                                            mutation_precondition, diagnostics);
+  co_return co_await UpdateExpirationLocked(
+      db_id, key, digest, expire_at_ms, condition, nullptr, replication,
+      mutation_precondition, diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
@@ -363,6 +363,8 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
 
   lookup.End();
   if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
+    // The deadline can pass after the command was prepared.
+    if (replication) replication->args_ = {"DEL", std::string(key)};
     absl::Status status = co_await AppendLocked(
         store, partition, db_id, key, digest, {}, RecordKind::kTombstone,
         ValueType::kNone, 0, tx, 0, nullptr, nullptr, replication, true,
@@ -496,7 +498,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRawValueLocked(
 Task<absl::StatusOr<RestoreRawResult>> StorageEngine::Impl::RestoreRawValue(
     std::uint8_t db_id, std::string_view key, const RawValue& value,
     bool replace, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   const Digest digest = ComputeDigest(key);
   auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
@@ -504,7 +506,7 @@ Task<absl::StatusOr<RestoreRawResult>> StorageEngine::Impl::RestoreRawValue(
       lavik::storage::RedisSlot(key));
   co_return co_await RestoreRawValueLocked(db_id, key, digest, value, replace,
                                            nullptr, replication,
-                                           mutation_precondition);
+                                           mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -518,6 +520,7 @@ StorageEngine::Impl::RestoreRawValueLocked(
   if (exists && !replace) co_return RestoreRawResult{.busy_ = true};
   if (value.expire_at_ms_ != 0 && value.expire_at_ms_ <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
+    if (replication) replication->args_ = {"DEL", std::string(key)};
     auto deleted =
         co_await DeleteLocked(db_id, key, digest, tx, replication,
                               mutation_precondition, nullptr, now_ms);
@@ -2320,9 +2323,15 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
   std::shared_ptr<ReplicationCommandAppend> fullsync_command;
   if (replication != nullptr) {
     // FULL replay cannot inherit persistence from the source predecessor.
-    // Its canonical mutation or a companion must establish the final TTL.
-    if (!replication->persistent_predecessor_ || expire_at_ms != 0 ||
-        !partition.fullsync_subscribers_.empty()) {
+    // Its canonical mutation or a companion must establish the final TTL. A
+    // delete does so for a key that has none afterwards.
+    const bool deletes_first =
+        replication->absent_predecessor_ && kind == RecordKind::kValue &&
+        PrependReplicationDelete(&replication->args_, db_id, key);
+    if (deletes_first
+            ? expire_at_ms != 0
+            : !replication->persistent_predecessor_ || expire_at_ms != 0 ||
+                  !partition.fullsync_subscribers_.empty()) {
       AppendReplicationExpirationEffect(
           &replication->args_, db_id, db_id, key, kind == RecordKind::kValue,
           kind == RecordKind::kValue ? expire_at_ms : 0);

@@ -4031,7 +4031,7 @@ PrepareTransactionalNegativeRandomStreamLocked(
   operation.diagnostics_ = request.latency_trace_;
   operation.kind_ = storage::HashOperationKind::kReadSnapshot;
   operation.with_values_ = options.with_values_;
-  operation.now_ms_ = request.TimeMs();
+  operation.now_ms_ = request.ExpiryTimeMs();
 
   absl::StatusOr<storage::HashResult> snapshot;
   if (options.zset_) {
@@ -4222,9 +4222,20 @@ absl::StatusOr<std::uint64_t> ParseExpirationDeadline(
                                    : kind == CommandKind::kExpireAt
                                        ? "expireat"
                                        : "pexpireat";
-  return ParseRedisExpirationDeadline(
-      request.args_[2], seconds, absolute, command,
-      PastExpirationPolicy::kExpireImmediately, request.TimeMs());
+  return ParseRedisExpirationDeadline(request.args_[2], seconds, absolute,
+                                      command,
+                                      PastExpirationPolicy::kExpireImmediately,
+                                      request.TimeMs(), request.ExpiryTimeMs());
+}
+
+// An elapsed deadline removes the key at once. A Redis replica would keep it,
+// and later commands of the same transaction would continue the old value.
+std::vector<std::string> CanonicalExpirationCommand(
+    const CommandRequest& request, std::uint64_t expire_at_ms) {
+  if (expire_at_ms <= request.ExpiryTimeMs())
+    return {"DEL", std::string(request.args_[1])};
+  return {"PEXPIREAT", std::string(request.args_[1]),
+          std::to_string(expire_at_ms)};
 }
 
 long long ExpirationReplySeconds(std::uint64_t milliseconds) {
@@ -4337,7 +4348,8 @@ Task<absl::StatusOr<storage::RestoreRawResult>> ApplyPreparedRestore(
           mutation_precondition, now_ms);
     }
     co_return co_await g_storage->RestoreRawValue(
-        db, key, value.raw_, replace, replication, mutation_precondition);
+        db, key, value.raw_, replace, replication, mutation_precondition,
+        now_ms);
   }
   storage::CollectionPageReader next =
       [&value]() -> Task<absl::StatusOr<storage::CollectionPage>> {
@@ -4354,7 +4366,7 @@ Task<absl::StatusOr<storage::RestoreRawResult>> ApplyPreparedRestore(
   co_return co_await g_storage->RestoreCollectionValue(
       db, key, value.value_type_, value.expire_at_ms_, replace,
       value.collection_->expected_items(), std::move(next), replication,
-      mutation_precondition);
+      mutation_precondition, now_ms);
 }
 
 std::vector<std::string> CanonicalRestoreCommand(std::string_view key,
@@ -4726,7 +4738,8 @@ Task<CommandReply> ExecuteStorageCommand(
           ClusterMutationPrecondition(request);
       auto restored = co_await ApplyPreparedRestore(
           *value, request.db_id_, args[1], options->replace_, nullptr, nullptr,
-          replication ? &*replication : nullptr, &mutation_precondition);
+          replication ? &*replication : nullptr, &mutation_precondition,
+          request.now_ms_);
       if (!restored.ok()) {
         reply.encoded_ = AppendStorageError(reply_builder, restored.status());
       } else if (restored->busy_) {
@@ -5019,13 +5032,13 @@ Task<CommandReply> ExecuteStorageCommand(
         co_return reply;
       }
       auto replication = PrepareReplicationCommand(
-          request, {"PEXPIREAT", args[1], std::to_string(*expire_at_ms)});
+          request, CanonicalExpirationCommand(request, *expire_at_ms));
       const storage::MutationPrecondition mutation_precondition =
           ClusterMutationPrecondition(request);
       auto updated = co_await g_storage->UpdateExpiration(
           request.db_id_, args[1], *expire_at_ms, *condition,
           replication ? &*replication : nullptr, &mutation_precondition,
-          request.latency_trace_);
+          request.latency_trace_, request.now_ms_);
       reply.encoded_ =
           updated.ok() ? IntegerReply(reply_builder, *updated ? 1 : 0)
                        : AppendStorageError(reply_builder, updated.status());
@@ -5046,7 +5059,7 @@ Task<CommandReply> ExecuteStorageCommand(
           request.db_id_, args[1], 0,
           storage::ExpirationCondition::kIfHasExpiration,
           replication ? &*replication : nullptr, &mutation_precondition,
-          request.latency_trace_);
+          request.latency_trace_, request.now_ms_);
       reply.encoded_ =
           updated.ok() ? IntegerReply(reply_builder, *updated ? 1 : 0)
                        : AppendStorageError(reply_builder, updated.status());
@@ -5638,6 +5651,19 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
   co_return BuiltReply(reply_builder.AppendBulkString(info));
 }
 
+// Call after a command of a transaction or script. A command that wrote nothing
+// is not published: the replica can still hold the value that has expired here,
+// and the command could fail on it. AppendTransactionExpirationEffects relies
+// on this as well: it takes the first published in-place command for the one
+// that created the key, and puts a DEL before it.
+void SkipReplicationWithoutChange(const CommandRequest& request,
+                                  const storage::TxShardWrites* tx,
+                                  std::uint64_t changes_before) {
+  if (tx != nullptr && tx->dataset_changes_ == changes_before) {
+    MarkReplicationCommandHandled(request);
+  }
+}
+
 // Runs one single-key command body against pre-acquired locks, returning the
 // encoded reply. Mirrors ExecuteStorageCommand's semantics; arity was already
 // validated when the command was queued.
@@ -5762,7 +5788,11 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
       }
       if (result->applied_ && request.replication_capture_ != nullptr) {
         auto canonical = CopyCommandArgs({"SET", args[1], args[2]});
-        if (options->expire_at_ms_ != 0) {
+        if (options->expire_at_ms_ != 0 &&
+            options->expire_at_ms_ <= request.ExpiryTimeMs()) {
+          // Later commands of this transaction do not find the key.
+          canonical = CopyCommandArgs({"DEL", args[1]});
+        } else if (options->expire_at_ms_ != 0) {
           canonical.emplace_back("PXAT");
           canonical.push_back(std::to_string(options->expire_at_ms_));
         } else if (options->keep_ttl_) {
@@ -6000,7 +6030,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
           nullptr, request.latency_trace_, request.now_ms_);
       if (updated.ok() && *updated && request.replication_capture_ != nullptr) {
         CaptureReplicationCommand(
-            request, {"PEXPIREAT", args[1], std::to_string(*expire_at_ms)});
+            request, CanonicalExpirationCommand(request, *expire_at_ms));
       }
       co_return updated.ok() ? EncodeInteger(*updated ? 1 : 0)
                              : EncodeStorageError(updated.status());
@@ -6317,7 +6347,7 @@ Task<CommandReply> ExecuteRename(const CommandRequest& request,
                             : SimpleStringReply(reply_builder, "OK"));
   }
 
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   for (std::size_t argument = 1; argument <= 2; ++argument) {
     transaction.AddKey(ShardForKey(args[argument]), request.db_id_,
                        storage::ComputeDigest(args[argument]),
@@ -6356,6 +6386,10 @@ Task<CommandReply> ExecuteRename(const CommandRequest& request,
     co_return BuiltReply(IntegerReply(reply_builder, 0));
   }
 
+  // Only a successful NX decision is published. The replica can still hold an
+  // expired destination, so it must not decide again.
+  if (nx)
+    replication.SetCommandArgs(CopyCommandArgs({"RENAME", args[1], args[2]}));
   replication.SetFinalExpirations(context.writes_);
   replication.Commit();
   if (!g_storage->EnqueueTxCommit(execution.txid_,
@@ -6520,7 +6554,7 @@ Task<CommandReply> ExecuteCopy(const CommandRequest& request,
         CommandErrorReason::kAuthority, error));
   }
 
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   transaction.AddKey(ShardForKey(args[1]), request.db_id_,
                      storage::ComputeDigest(args[1]), 1, tx::LockMode::kShared,
                      storage::RedisSlot(args[1]));
@@ -6557,6 +6591,12 @@ Task<CommandReply> ExecuteCopy(const CommandRequest& request,
     co_return BuiltReply(IntegerReply(reply_builder, 0));
   }
 
+  if (!options->replace_) {
+    // As for RENAMENX, the replica must not test the destination again.
+    std::vector<std::string> canonical = CopyCommandArgs(args);
+    canonical.emplace_back("REPLACE");
+    replication.SetCommandArgs(std::move(canonical));
+  }
   replication.SetFinalExpirations(context.writes_);
   replication.Commit();
   if (!g_storage->EnqueueTxCommit(execution.txid_,
@@ -6634,7 +6674,7 @@ Task<CommandReply> ExecuteMSetNx(const CommandRequest& request,
         CommandErrorReason::kArity,
         "ERR wrong number of arguments for 'msetnx' command"));
   }
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   for (std::size_t argument = 1; argument < args.size(); argument += 2) {
     transaction.AddKey(ShardForKey(args[argument]), request.db_id_,
                        storage::ComputeDigest(args[argument]),
@@ -6816,7 +6856,7 @@ Task<CommandReply> ExecuteMultiKey(
   }
 
   const bool write = (request.spec_->flags_ & kCmdWrite) != 0;
-  tx::Transaction txn(request.latency_trace_);
+  tx::Transaction txn(request.latency_trace_, request.now_ms_);
   for (std::size_t i = keys->first_; i <= keys->last_; i += keys->step_) {
     txn.AddKey(ShardForKey(args[i]), request.db_id_,
                storage::ComputeDigest(args[i]), static_cast<std::uint32_t>(i),
@@ -7636,7 +7676,7 @@ Task<EncodedCommandReply> ExecuteExecSequentialSetMulti(
         : difference ? SetAggregate::kDifference
                      : SetAggregate::kUnion,
         command.kind_ == CommandKind::kSInterCard, cardinality_limit, read,
-        command.TimeMs(), command.latency_trace_);
+        command.ExpiryTimeMs(), command.latency_trace_);
     if (!aggregated.ok()) co_return EncodeStorageError(aggregated.status());
     auto& output = aggregated->members_;
     if (command.kind_ == CommandKind::kSInterCard) {
@@ -8570,8 +8610,10 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
                                 : EncodeStorageError(metadata.status());
           co_return absl::OkStatus();
         }
+        const auto changes = writes == nullptr ? 0 : writes->dataset_changes_;
         reply = co_await RunSingleKeyLocked(command.db_id_, command, digest,
                                             writes, &chunks);
+        SkipReplicationWithoutChange(command, writes, changes);
         co_return absl::OkStatus();
       });
   if (!dispatched.ok()) {
@@ -8915,7 +8957,7 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
   script_prepare.End();
   // The caller holds the locks of all declared keys. As in Redis, no key
   // expires while the script runs.
-  const std::uint64_t now_ms = request.TimeMs();
+  const std::uint64_t now_ms = request.ExpiryTimeMs();
   LuaExecutionStep step =
       (*execution)
           ->Start(request.replication_origin_,
@@ -9745,12 +9787,15 @@ Task<absl::Status> ExecRunShardCallback(void* context, const tx::ShardSlice&) {
           }
           break;
         }
-        default:
+        default: {
           // Single-key command: the sole owner runs the full body and writes
           // the reply slot directly (errors self-encode).
+          const auto changes = tx == nullptr ? 0 : tx->dataset_changes_;
           (*ctx->replies_)[i] = co_await RunSingleKeyLocked(
               cmd.db_id_, cmd, key.digest_, tx, &(*ctx->reply_chunks_)[i]);
+          SkipReplicationWithoutChange(cmd, tx, changes);
           break;
+        }
       }
       if (command_failed) {
         break;  // abandon this command's remaining keys; run the next one
@@ -10970,7 +11015,10 @@ Task<CommandReply> ExecuteExecBody(
     // the WATCH check and the last command.
     auto fix_command_time = [&queued] {
       const std::uint64_t now_ms = RedisUnixTimeMillis();
-      for (CommandRequest& command : queued) command.now_ms_ = now_ms;
+      for (CommandRequest& command : queued) {
+        // Replayed commands carry their time already.
+        if (command.now_ms_ == 0) command.now_ms_ = now_ms;
+      }
       return now_ms;
     };
     const bool contains_eval =
@@ -14373,7 +14421,7 @@ Task<CommandReply> ExecuteCommand(CommandRequest& request,
 namespace {
 
 absl::StatusOr<std::vector<CommandRequest>> ParseReplicatedExec(
-    const std::vector<std::string>& args) {
+    const std::vector<std::string>& args, std::uint64_t now_ms) {
   if (args.size() < 2 || args[0] != kReplicatedExecCommand) {
     return absl::InvalidArgumentError("malformed replicated EXEC");
   }
@@ -14421,6 +14469,7 @@ absl::StatusOr<std::vector<CommandRequest>> ParseReplicatedExec(
           "unsupported command in replicated EXEC");
     }
     request->replication_origin_ = true;
+    request->now_ms_ = now_ms;
     commands.push_back(std::move(*request));
   }
   if (offset != args.size()) {
@@ -14431,8 +14480,9 @@ absl::StatusOr<std::vector<CommandRequest>> ParseReplicatedExec(
 
 }  // namespace
 
-Task<absl::Status> ApplyReplicatedExec(const std::vector<std::string>& args) {
-  auto commands = ParseReplicatedExec(args);
+Task<absl::Status> ApplyReplicatedExec(const std::vector<std::string>& args,
+                                       std::uint64_t now_ms) {
+  auto commands = ParseReplicatedExec(args, now_ms);
   if (!commands.ok()) co_return commands.status();
   ConnectionContext context;
   context.strict_replication_apply_ = true;
@@ -14448,13 +14498,14 @@ Task<absl::Status> ApplyReplicatedExec(const std::vector<std::string>& args) {
 Task<absl::Status> ApplyFullSyncCommand(const ReplicatedCommand& command,
                                         std::uint64_t session_id,
                                         std::uint16_t partition_id,
-                                        std::uint64_t partition_sequence) {
+                                        std::uint64_t partition_sequence,
+                                        std::uint64_t now_ms) {
   if (g_storage == nullptr || command.args_.empty()) {
     co_return absl::InvalidArgumentError("empty FULL command or no storage");
   }
   std::vector<CommandRequest> commands;
   if (command.args_[0] == kReplicatedExecCommand) {
-    auto parsed = ParseReplicatedExec(command.args_);
+    auto parsed = ParseReplicatedExec(command.args_, now_ms);
     if (!parsed.ok()) co_return parsed.status();
     commands = std::move(*parsed);
   } else {
@@ -14464,6 +14515,7 @@ Task<absl::Status> ApplyFullSyncCommand(const ReplicatedCommand& command,
         command.db_id_);
     if (!request.ok()) co_return request.status();
     request->replication_origin_ = true;
+    request->now_ms_ = now_ms;
     commands.push_back(std::move(*request));
   }
 
@@ -14544,12 +14596,13 @@ Task<absl::Status> ApplyFullSyncCommand(const ReplicatedCommand& command,
   co_return absl::OkStatus();
 }
 
-Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command) {
+Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command,
+                                          std::uint64_t now_ms) {
   if (g_storage != nullptr && command.db_id_ >= g_storage->database_count()) {
     co_return absl::InvalidArgumentError("replicated database is not enabled");
   }
   if (!command.args_.empty() && command.args_[0] == kReplicatedExecCommand) {
-    co_return co_await ApplyReplicatedExec(command.args_);
+    co_return co_await ApplyReplicatedExec(command.args_, now_ms);
   }
   if (command.args_.empty()) {
     co_return absl::InvalidArgumentError("empty replicated command");
@@ -14617,6 +14670,7 @@ Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command) {
   auto request = BuildCommandRequest(std::move(wire), command.db_id_);
   if (!request.ok()) co_return request.status();
   request->replication_origin_ = true;
+  request->now_ms_ = now_ms;
   if (request->kind_ == CommandKind::kPublish) {
     (void)co_await PublishChannel(request->args_[1], request->args_[2]);
     co_return absl::OkStatus();
@@ -14660,6 +14714,8 @@ Task<absl::Status> ApplyRedisReplicatedCommand(CommandRequest& request) {
     co_return absl::InvalidArgumentError("empty Redis replication command");
   }
   request.replication_origin_ = true;
+  // Redis deletes an expired key explicitly before it writes to it.
+  request.now_ms_ = kReplayTimeMs;
 
   // Redis includes PUBLISH in its replication stream even though it does not
   // mutate the keyspace. Deliver it locally without forwarding it again.
@@ -14735,6 +14791,7 @@ Task<absl::Status> ApplyRedisReplicatedTransaction(
       }
     }
     request->replication_origin_ = true;
+    request->now_ms_ = kReplayTimeMs;
     context.queued_.push_back(std::move(*request));
   }
 
