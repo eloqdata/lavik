@@ -30,6 +30,8 @@ struct SlotCapturePlan {
   std::uint64_t staging_bytes_ = 0;
   std::uint64_t bytes_per_second_ = 0;
   std::uint64_t max_write_pause_ms_ = 0;
+  std::uint64_t max_batch_bytes_ = 0;
+  std::uint64_t max_clock_skew_ms_ = 0;
   bool operator==(const SlotCapturePlan&) const = default;
 };
 

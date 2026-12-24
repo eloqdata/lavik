@@ -17,11 +17,14 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "../src/redis/blocking_wait.h"
 #include "../src/storage/engine/impl.h"
+#include "../src/storage/engine/slot_capture.h"
 #include "bycorf/net/server.h"
 #include "gtest/gtest.h"
 #include "lavik/command.h"
 #include "lavik/metrics.h"
+#include "lavik/session.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/slot_capture.h"
 #include "support/test_data_path.h"
@@ -32,6 +35,16 @@ namespace lavik::storage {
 // background sampler happens to visit the selected partition.
 class ExpirationAuthorityTestPeer {
  public:
+  static auto& SystemLock(StorageEngine& engine) {
+    return engine.impl_->system_state_mutex_;
+  }
+  static auto PauseCount(StorageEngine& engine) {
+    return engine.impl_->ExpirationPauseCount();
+  }
+  static auto& Local(StorageEngine& engine) {
+    return engine.impl_->CurrentStore();
+  }
+
   static Task<absl::Status> Expire(StorageEngine& engine,
                                    const std::string& key,
                                    std::uint64_t sequence,
@@ -120,6 +133,16 @@ SlotCaptureView View() {
 
 enum class Action {
   kCut,
+  kExecRollback,
+  kCommandUndo,
+  kGroupedUndo,
+  kCancelLockOrder,
+  kPauseDeadline,
+  kPressureAck,
+  kPressureNativeExec,
+  kDormantCredit,
+  kPressureTimeout,
+  kPressureCancel,
   kTransaction,
   kTransactionDuringScan,
   kLargeBaseline,
@@ -166,6 +189,55 @@ Task<absl::StatusOr<Source::Frame>> Take(StorageEngine& s,
   if (!ack.ok()) co_return ack;
   EXPECT_TRUE(Source::Ack(s, token, flow, number).ok());
   co_return *frame;
+}
+
+// Use client dispatch so EXEC rollback and write admission cross the same
+// command boundaries as requests on the wire.
+Task<absl::StatusOr<std::string>> DispatchArgs(ConnectionContext& connection,
+                                               std::vector<std::string> args) {
+  auto request = lavik::BuildCommandRequest(
+      lavik::RespCommand{.args_ = lavik::CommandArgsHandle(
+                             std::make_move_iterator(args.begin()),
+                             std::make_move_iterator(args.end()))},
+      connection.selected_db_);
+  if (!request.ok()) co_return request.status();
+  connection.reply_builder_.Reset();
+  auto reply = co_await lavik::DispatchCommand(connection, *request);
+  std::string actual(reply.encoded_);
+  if (reply.disk_value_.valid()) {
+    actual.clear();
+    reply.disk_value_.AppendNetworkBytes(actual);
+  }
+  if (reply.continuation_) {
+    for (const auto& fragment : reply.continuation_->fragments_)
+      actual.append(fragment);
+    if (reply.continuation_->source_) {
+      for (;;) {
+        auto next = co_await reply.continuation_->source_();
+        if (!next.ok()) co_return next.status();
+        if (next->empty()) break;
+        actual.append(*next);
+      }
+    }
+  }
+  co_return actual;
+}
+
+template <class... Args>
+auto Dispatch(ConnectionContext& connection, Args... args) {
+  return DispatchArgs(connection, std::vector<std::string>{std::move(args)...});
+}
+
+template <class Ready>
+Task<absl::Status> WaitUntil(Ready ready) {
+  auto& worker = *bycorf::ThisWorker().self_;
+  const auto end = std::chrono::steady_clock::now() + 5s;
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= end) std::_Exit(59);
+    auto st = co_await bycorf::SleepFor(worker, 1ms);
+    if (!st.ok()) co_return st;
+  }
+  co_return absl::OkStatus();
 }
 
 class CaptureService final : public bycorf::Service {
@@ -317,6 +389,312 @@ class CaptureService final : public bycorf::Service {
     co_return absl::OkStatus();
   }
 
+  Task<absl::Status> ExecRollback(const SlotCaptureToken& token) {
+    auto& s = storage_;
+    const auto tag = "{" + Key(8000) + "}";
+    ConnectionContext client;
+    EXPECT_EQ((co_await Dispatch(client, "MULTI")).value_or("dispatch error"),
+              "+OK\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "SET", tag + "a", "committed"))
+                  .value_or("dispatch error"),
+              "+QUEUED\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "LMOVE", tag + "a", tag + "b", "LEFT",
+                                 "RIGHT"))
+                  .value_or("dispatch error"),
+              "+QUEUED\r\n");
+    auto reply = co_await Dispatch(client, "EXEC");
+    if (!reply.ok()) co_return reply.status();
+    EXPECT_TRUE(reply->starts_with("*2\r\n+OK\r\n-WRONGTYPE")) << *reply;
+    auto delta = co_await Take(s, token, Kind::kDelta);
+    if (!delta.ok()) co_return delta.status();
+    EXPECT_EQ((*delta)->records_.size(), 1u);
+    EXPECT_EQ((*delta)->records_.at(0).key_, tag + "a");
+    EXPECT_EQ((*delta)->records_.at(0).value_, "committed");
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> CommandUndo(const SlotCaptureToken& token) {
+    auto& s = storage_;
+    const auto tag = "{" + Key(8000) + "}";
+    const std::string a = tag + "a", b = tag + "b";
+    const auto id = StorageEngine::AllocateWriteTxid();
+    TxShardWrites tx;
+    s.InitializeTxWrites(id, std::span(&tx, 1));
+    tx.collect_undo_ = true;
+    const std::string prefix =
+        action_ == Action::kGroupedUndo ? std::string(kMiB, 'g') : "prefix";
+    auto first = co_await s.SetLocked(0, a, ComputeDigest(a), prefix, {}, &tx);
+    if (!first.ok()) co_return first.status();
+    auto st = co_await s.DiscardTxUndoLocal(id);
+    if (!st.ok()) co_return st;
+    auto before = Source::Progress(s, token, 0);
+    if (!before.ok()) co_return before.status();
+    EXPECT_GT(before->retained_bytes_, 0u);
+    // A failed child can already have modified a key from a previous
+    // successful child. Its compensating append must not become a delta.
+    auto overwritten =
+        co_await s.SetLocked(0, a, ComputeDigest(a), "undo me", {}, &tx);
+    if (!overwritten.ok()) co_return overwritten.status();
+    tx.collect_undo_ = false;
+    st = co_await s.RollbackTxLocal(id, &tx);
+    if (!st.ok()) co_return st;
+    auto after = Source::Progress(s, token, 0);
+    if (!after.ok()) co_return after.status();
+    EXPECT_EQ(after->retained_bytes_, before->retained_bytes_);
+    tx.collect_undo_ = true;
+    auto last = co_await s.SetLocked(0, b, ComputeDigest(b), "suffix", {}, &tx);
+    if (!last.ok()) co_return last.status();
+    st = co_await s.FinishTxLocal(tx);
+    if (!st.ok()) co_return st;
+    std::vector<TxShardWrites*> shards{&tx};
+    st = co_await s.CommitTxWrites(id, std::move(shards));
+    if (!st.ok()) co_return st;
+    auto delta = co_await Take(s, token, Kind::kDelta);
+    if (!delta.ok()) co_return delta.status();
+    EXPECT_EQ((*delta)->records_.size(), 2u);
+    EXPECT_EQ((*delta)->records_.at(0).value_.size(), prefix.size());
+    EXPECT_TRUE((*delta)->records_.at(0).value_ == prefix);
+    EXPECT_EQ((*delta)->records_.at(1).value_, "suffix");
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> PauseDeadline() {
+    auto& s = storage_;
+    auto& system = ExpirationAuthorityTestPeer::SystemLock(s);
+    auto& store = ExpirationAuthorityTestPeer::Local(s);
+    auto& worker = *bycorf::ThisWorker().self_;
+    auto plan = Plan();
+    plan.max_write_pause_ms_ = 5;
+    auto check = [&] {
+      EXPECT_FALSE(Source::Active(s));
+      EXPECT_EQ(ExpirationAuthorityTestPeer::PauseCount(s), 0u);
+      if (TryBeginCommandDbOperation(0))
+        EndCommandDbOperation(0);
+      else
+        ADD_FAILURE() << "DB gate left closed after a failed cut";
+    };
+    // Deliberately do not release any blocker until Begin has returned.
+    // A queued lock acquisition or unbounded expiration wait would hang.
+    co_await system.Lock();
+    auto locked = co_await Source::Begin(s, plan, View());
+    EXPECT_TRUE(absl::IsUnavailable(locked.status())) << locked.status();
+    check();
+    system.Unlock(worker);
+    store.expiry_cycle_running_ = true;
+    auto draining = co_await Source::Begin(s, plan, View());
+    EXPECT_TRUE(absl::IsDeadlineExceeded(draining.status()))
+        << draining.status();
+    check();
+    store.expiry_cycle_running_ = false;
+    co_await store.store_state_mutex_.Lock();
+    auto writing = co_await Source::Begin(s, plan, View());
+    EXPECT_TRUE(absl::IsUnavailable(writing.status())) << writing.status();
+    check();
+    store.store_state_mutex_.Unlock(worker);
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> DormantCredit(const SlotCaptureToken& token) {
+    auto& s = storage_;
+    for (const auto* name : {"BLPOP", "BZPOPMAX"}) {
+      ConnectionContext client;
+      client.conn_id_ = 42;
+      bool done = false;
+      auto block = [&]() -> Task<absl::Status> {
+        auto reply = co_await Dispatch(client, name, Key(8000), "0");
+        EXPECT_TRUE(reply.ok()) << reply.status();
+        if (reply.ok()) EXPECT_TRUE(reply->starts_with("-UNBLOCKED")) << *reply;
+        done = true;
+        co_return absl::OkStatus();
+      };
+      bycorf::ThisWorker().self_->Spawn(block());
+      EXPECT_TRUE((co_await WaitUntil([&] {
+                    return done ||
+                           (!CommandDbOperationsActive() &&
+                            UnblockClientOnCurrentWorker(
+                                client.conn_id_, ClientUnblockMode::kError));
+                  })).ok());
+      // Unblock enqueues the waiter on this same worker. Until we yield,
+      // it has not resumed and cannot yet release a command-scoped credit.
+      EXPECT_FALSE(done);
+      auto p = Source::Progress(s, token, 0);
+      EXPECT_TRUE(p.ok()) << p.status();
+      if (p.ok()) EXPECT_EQ(p->admitted_bytes_, 0u);
+      EXPECT_TRUE((co_await WaitUntil([&] { return done; })).ok());
+    }
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> Pressure(const SlotCaptureToken& token) {
+    auto& s = storage_;
+    auto key = Key(8000);
+    auto other = Key(7998);
+    const bool native = action_ == Action::kPressureNativeExec;
+    const bool ack = native || action_ == Action::kPressureAck;
+    if (native) {
+      auto st = co_await s.EnableReplicationLog(17, 8 * kMiB);
+      if (!st.ok()) co_return st;
+    }
+    ConnectionContext first, second;
+    EXPECT_EQ((co_await Dispatch(first, "SET", key, std::string(2600, 'a')))
+                  .value_or("dispatch error"),
+              "+OK\r\n");
+    // Native publication runs asynchronously after the command reply.
+    const auto published = [&](std::uint64_t lsn) {
+      return WaitUntil(
+          [&, lsn] { return s.LocalReplicationLogInfo().tail_lsn_ >= lsn; });
+    };
+    if (native) {
+      EXPECT_TRUE((co_await published(1)).ok());
+      EXPECT_EQ((co_await Dispatch(second, "MULTI")).value_or(""), "+OK\r\n");
+      EXPECT_EQ((co_await Dispatch(second, "SET", key, std::string(2600, 'b')))
+                    .value_or(""),
+                "+QUEUED\r\n");
+    }
+    bool done = false;
+    auto send = [&]() -> Task<absl::Status> {
+      if (native) {
+        EXPECT_EQ((co_await Dispatch(second, "EXEC")).value_or(""),
+                  "*1\r\n+OK\r\n");
+      } else {
+        EXPECT_EQ(
+            (co_await Dispatch(second, "SET", key, std::string(2600, 'b')))
+                .value_or(""),
+            "+OK\r\n");
+      }
+      done = true;
+      co_return absl::OkStatus();
+    };
+    bycorf::ThisWorker().self_->Spawn(send());
+    EXPECT_TRUE((co_await WaitUntil([&] {
+                  auto p = Source::Progress(s, token, 0);
+                  return done || (p.ok() && p->backpressure_waits_ != 0);
+                })).ok());
+    EXPECT_FALSE(done);
+    EXPECT_FALSE(CommandDbOperationsActive());
+    // Same worker, separate slot. Neither key locks nor the native
+    // publisher FIFO should sit behind a slow migration receiver.
+    EXPECT_EQ((co_await Dispatch(first, "SET", other, "free"))
+                  .value_or("dispatch error"),
+              "+OK\r\n");
+    EXPECT_FALSE(done);
+    if (native) {
+      EXPECT_TRUE((co_await published(2)).ok());
+      EXPECT_FALSE(done);
+    }
+    if (ack) {
+      auto delta = co_await Take(s, token, Kind::kDelta);
+      EXPECT_TRUE(delta.ok()) << delta.status();
+      if (delta.ok())
+        EXPECT_EQ((*delta)->records_.at(0).value_, std::string(2600, 'a'));
+    } else if (action_ == Action::kPressureCancel) {
+      EXPECT_TRUE((co_await Source::Cancel(s, token)).ok());
+    }
+    EXPECT_TRUE((co_await WaitUntil([&] { return done; })).ok());
+    auto actual = co_await s.Get(0, key);
+    if (!actual.ok()) co_return actual.status();
+    EXPECT_EQ(actual->value_bytes().size(), 2600u);
+    EXPECT_TRUE(std::ranges::all_of(actual->value_bytes(), [](std::byte x) {
+      return x == std::byte{'b'};
+    }));
+    if (action_ == Action::kPressureCancel) co_return absl::OkStatus();
+    auto p = Source::Progress(s, token, 0);
+    if (action_ == Action::kPressureTimeout) {
+      EXPECT_TRUE(absl::IsResourceExhausted(p.status())) << p.status();
+      co_return co_await Source::Cancel(s, token);
+    }
+    if (!p.ok()) co_return p.status();
+    EXPECT_EQ(p->backpressure_waits_, 1u);
+    EXPECT_EQ(p->admitted_bytes_, 0u);
+    if (native) EXPECT_TRUE((co_await published(3)).ok());
+    auto skip = co_await Take(s, token, Kind::kSkip);
+    if (!skip.ok()) co_return skip.status();
+    auto delta = co_await Take(s, token, Kind::kDelta);
+    if (!delta.ok()) co_return delta.status();
+    EXPECT_EQ((*delta)->records_.at(0).value_, std::string(2600, 'b'));
+    if (native) {
+      auto info = s.LocalReplicationLogInfo();
+      EXPECT_EQ(info.tail_lsn_, 3u);
+      EXPECT_EQ(info.backpressure_waits_, 0u);
+      EXPECT_EQ(info.fullsync_backpressure_waits_, 0u);
+      EXPECT_EQ(info.fullsync_publisher_admitted_bytes_, 0u);
+      co_return co_await s.DisableReplicationLog();
+    }
+    co_return absl::OkStatus();
+  }
+
+#if LAVIK_FAULTS_ENABLED
+  Task<absl::Status> CancelLockOrder(const SlotCaptureToken& token) {
+    auto& s = storage_;
+    auto& worker = *bycorf::ThisWorker().self_;
+    auto& system = ExpirationAuthorityTestPeer::SystemLock(s);
+    auto& store = ExpirationAuthorityTestPeer::Local(s);
+    ConnectionContext client;
+    EXPECT_EQ((co_await Dispatch(client, "MULTI")).value_or("dispatch error"),
+              "+OK\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "SET", "{" + Key(8000) + "}a", "new"))
+                  .value_or("dispatch error"),
+              "+QUEUED\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "FUNCTION", "FLUSH"))
+                  .value_or("dispatch error"),
+              "+QUEUED\r\n");
+    bool exec_done = false, read_done = false, cancel_done = false;
+    auto execute = [&]() -> Task<absl::Status> {
+      auto result = co_await Dispatch(client, "EXEC");
+      EXPECT_TRUE(result.ok()) << result.status();
+      if (result.ok())
+        EXPECT_TRUE(result->starts_with("*2\r\n+OK\r\n")) << *result;
+      exec_done = true;
+      co_return absl::OkStatus();
+    };
+    auto read = [&]() -> Task<absl::Status> {
+      auto result = co_await Source::Peek(s, token, 0);
+      EXPECT_FALSE(result.ok());
+      read_done = true;
+      co_return absl::OkStatus();
+    };
+    auto cancel = [&]() -> Task<absl::Status> {
+      auto result = co_await Source::Cancel(s, token);
+      EXPECT_TRUE(result.ok()) << result;
+      cancel_done = true;
+      co_return absl::OkStatus();
+    };
+    // Pause EXEC after SET owns the key and before FUNCTION FLUSH stages
+    // its catalog. The reader must already be waiting for that exact key.
+    worker.Spawn(execute());
+    EXPECT_TRUE((co_await WaitUntil([&] {
+                  auto p = Source::Progress(s, token, 0);
+                  return exec_done || (p.ok() && p->pending_transactions_ == 1);
+                })).ok());
+    EXPECT_FALSE(exec_done);
+    worker.Spawn(read());
+    EXPECT_TRUE((co_await WaitUntil([&] {
+                  return read_done || store.rdb_snapshot_->readers_ != 0;
+                })).ok());
+    EXPECT_FALSE(read_done);
+    worker.Spawn(cancel());
+    EXPECT_TRUE((co_await WaitUntil([&] {
+                  return !Source::Progress(s, token, 0).ok();
+                })).ok());
+    EXPECT_FALSE(cancel_done);
+    EXPECT_TRUE(Source::Active(s));
+    if (TrySlotCutLock(system))
+      system.Unlock(worker);
+    else
+      ADD_FAILURE() << "Cancel holds the lock needed by EXEC";
+    auto duplicate = co_await Source::Begin(s, Plan(), View());
+    EXPECT_FALSE(duplicate.ok());
+    EXPECT_EQ(
+        unlink(std::getenv("LAVIK_FUNCTION_CATALOG_BEFORE_STAGE_HOLD_FILE")),
+        0);
+    EXPECT_TRUE((co_await WaitUntil([&] {
+                  return exec_done && read_done && cancel_done;
+                })).ok());
+    EXPECT_FALSE(Source::Active(s));
+    co_return absl::OkStatus();
+  }
+#endif
+
   Task<absl::Status> Exercise() {
     auto& s = storage_;
     auto plan = Plan();
@@ -325,6 +703,20 @@ class CaptureService final : public bycorf::Service {
     absl::Status status;
     std::uint64_t expires = 0;
     const auto tag = "{" + key + "}";
+    if (action_ == Action::kPauseDeadline) {
+      status = co_await PauseDeadline();
+      if (!status.ok()) co_return status;
+    }
+    if (action_ == Action::kCancelLockOrder) {
+      status = co_await Put(s, tag + "a", "old");
+      if (!status.ok()) co_return status;
+    }
+    const bool pressure = action_ == Action::kPressureAck ||
+                          action_ == Action::kPressureNativeExec ||
+                          action_ == Action::kPressureCancel ||
+                          action_ == Action::kPressureTimeout;
+    if (pressure) plan.log_bytes_ = 4096;
+    if (action_ == Action::kPressureTimeout) plan.max_write_pause_ms_ = 100;
     std::string binary, large;
     if (action_ == Action::kLargeBaseline || action_ == Action::kOversized) {
       binary = tag + std::string(kInlineKeyMaxBytes + 100, '\0');
@@ -405,7 +797,30 @@ class CaptureService final : public bycorf::Service {
     stale.history_[0]++;
     EXPECT_FALSE(Source::Progress(s, stale, 0).ok());
     EXPECT_FALSE(Source::Progress(s, token, 1).ok());
-    if (action_ == Action::kCut) {
+#if LAVIK_FAULTS_ENABLED
+    if (action_ == Action::kCancelLockOrder)
+      co_return co_await CancelLockOrder(token);
+#endif
+    const bool undo =
+        action_ == Action::kCommandUndo || action_ == Action::kGroupedUndo;
+    if (action_ == Action::kDormantCredit) {
+      status = co_await DormantCredit(token);
+      if (!status.ok()) co_return status;
+    } else if (pressure || undo || action_ == Action::kExecRollback) {
+      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+      if (!end.ok()) co_return end.status();
+      if (pressure) {
+        status = co_await Pressure(token);
+        if (action_ == Action::kPressureTimeout ||
+            action_ == Action::kPressureCancel)
+          co_return status;
+      } else if (undo) {
+        status = co_await CommandUndo(token);
+      } else {
+        status = co_await ExecRollback(token);
+      }
+      if (!status.ok()) co_return status;
+    } else if (action_ == Action::kCut) {
       status = co_await ConcurrentWrites(*started);
       if (!status.ok()) co_return status;
     } else if (action_ == Action::kConflict) {
@@ -429,12 +844,17 @@ class CaptureService final : public bycorf::Service {
       auto actual = co_await s.Get(0, key);
       if (!actual.ok()) co_return actual.status();
       EXPECT_EQ(actual->value_bytes().size(), value.size());
+      if (action_ == Action::kGrouped) {
+        auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+        if (!end.ok()) co_return end.status();
+        auto frame = co_await Take(s, token, Kind::kDelta);
+        if (!frame.ok()) co_return frame.status();
+        EXPECT_TRUE((*frame)->records_.at(0).value_ == value);
+        co_return co_await Source::Cancel(s, token);
+      }
       auto p = Source::Progress(s, token, 0);
       EXPECT_FALSE(p.ok());
-      if (action_ == Action::kGrouped)
-        EXPECT_TRUE(absl::IsUnimplemented(p.status()));
-      else
-        EXPECT_TRUE(absl::IsResourceExhausted(p.status()));
+      EXPECT_TRUE(absl::IsResourceExhausted(p.status()));
       auto peer = co_await bycorf::SubmitTo(
           1, [&s, &token] { return Source::Progress(s, token, 1).status(); });
       EXPECT_EQ(peer, p.status());
@@ -604,6 +1024,7 @@ void RunChild(const std::vector<std::string>& files, Action action) {
   options.defrag_paused_ = true;
   options.flush_max_ms_ = 60 * 60 * 1000;
   StorageEngine storage(std::move(options));
+  InitStorage(&storage, nullptr);
   auto prepared = storage.Prepare(2);
   if (!prepared.ok()) std::cerr << prepared << std::endl;
   ASSERT_TRUE(prepared.ok()) << prepared;
@@ -637,7 +1058,10 @@ class SlotCaptureTest : public testing::Test {
     }
   }
   void TearDown() override {
-    for (const auto& path : files_) unlink(path.c_str());
+    for (const auto& path : files_) {
+      unlink(path.c_str());
+      unlink((path + ".hold").c_str());
+    }
   }
 
   void Boot(Action action) {
@@ -645,7 +1069,17 @@ class SlotCaptureTest : public testing::Test {
     // Each cold start needs its own Bycorf workers and TxRuntime.
     ASSERT_EXIT(
         {
+          alarm(25);
+          if (action == Action::kCancelLockOrder)
+            setenv("LAVIK_FUNCTION_CATALOG_BEFORE_STAGE_HOLD_FILE",
+                   (files_.front() + ".hold").c_str(), 1);
           RunChild(files_, action);
+          if (testing::Test::HasFailure()) {
+            const auto* result =
+                testing::UnitTest::GetInstance()->current_test_info()->result();
+            for (int i = 0; i < result->total_part_count(); ++i)
+              std::cerr << result->GetTestPartResult(i) << std::endl;
+          }
           std::_Exit(testing::Test::HasFailure() ? 1 : 0);
         },
         testing::ExitedWithCode(action == Action::kCrash ? 86 : 0), "");
@@ -653,6 +1087,42 @@ class SlotCaptureTest : public testing::Test {
   std::vector<std::string> files_;
 };
 
+#if LAVIK_FAULTS_ENABLED
+TEST_F(SlotCaptureTest, CancelLetsExecReleaseSnapshotKey) {
+  auto fd =
+      open((files_.front() + ".hold").c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  ASSERT_GE(fd, 0);
+  close(fd);
+  Boot(Action::kCancelLockOrder);
+}
+#endif
+TEST_F(SlotCaptureTest, FailedExecChildRetainsEarlierSet) {
+  Boot(Action::kExecRollback);
+}
+TEST_F(SlotCaptureTest, PartialCommandRollbackReleasesOnlyItsBytes) {
+  Boot(Action::kCommandUndo);
+}
+TEST_F(SlotCaptureTest, PartialCommandRollbackRestoresGroupedPrefix) {
+  Boot(Action::kGroupedUndo);
+}
+TEST_F(SlotCaptureTest, PauseDeadlineReopensGatesBeforeBlockerReleases) {
+  Boot(Action::kPauseDeadline);
+}
+TEST_F(SlotCaptureTest, PressureWaitsForAckWithoutBlockingOtherSlots) {
+  Boot(Action::kPressureAck);
+}
+TEST_F(SlotCaptureTest, BlockingPopReleasesCreditBeforeSleep) {
+  Boot(Action::kDormantCredit);
+}
+TEST_F(SlotCaptureTest, PressureBeforeExecLeavesNativePublisherAvailable) {
+  Boot(Action::kPressureNativeExec);
+}
+TEST_F(SlotCaptureTest, PressureTimeoutPreservesClientWrite) {
+  Boot(Action::kPressureTimeout);
+}
+TEST_F(SlotCaptureTest, PressureCancellationPreservesClientWrite) {
+  Boot(Action::kPressureCancel);
+}
 TEST_F(SlotCaptureTest, OverwriteDeleteRecreateAndUnrelatedGap) {
   Boot(Action::kCut);
 }

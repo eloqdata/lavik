@@ -65,6 +65,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "lavik/meta/encoding.h"
+#include "lavik/storage/slot_barrier.h"
 
 namespace lavik::meta {
 
@@ -454,7 +455,16 @@ struct BeginMove {
 // batch. Later steps bind an acknowledgement to that exact storage set.
 // Claiming has no predecessor claim index. Claimed echoes the Claiming index.
 // Retired additionally echoes the committed Abort index.
-enum class MoveClaimStep : std::uint8_t { kClaiming = 1, kClaimed, kRetired };
+// StoppingA binds a capture. StoppingB additionally requires A's sealed
+// receipt. Prepared adds B's matching receipt. No step changes authority.
+enum class MoveClaimStep : std::uint8_t {
+  kClaiming = 1,
+  kClaimed,
+  kRetired,
+  kStoppingA,
+  kStoppingB,
+  kPrepared
+};
 struct AdvanceMoveClaim {
   MetaRequestId request_id_{};
   ActorContext actor_;
@@ -467,6 +477,7 @@ struct AdvanceMoveClaim {
   std::uint64_t storage_set_id_ = 0;
   std::uint64_t claim_index_ = 0;
   std::uint64_t abort_index_ = 0;
+  storage::SlotBarrier barrier_{};
   bool operator==(const AdvanceMoveClaim&) const = default;
 };
 

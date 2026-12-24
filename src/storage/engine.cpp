@@ -943,6 +943,8 @@ Task<absl::Status> StorageEngine::FinishTxLocal(TxShardWrites& shard,
   // FULL consumes participant after-images before its final cut. Publishing
   // in CommitTxWrites would be too late for async commits and could run on
   // the coordinator instead of this participant's owner.
+  if (impl_->CurrentStore().slot_capture_) [[unlikely]]
+    return impl_->FinishCapturedTx(shard);
   impl_->PublishCommittedFullSyncEffects(&shard);
   return impl_->DiscardTxUndoLocal(shard.txid_);
 }

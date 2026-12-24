@@ -1420,6 +1420,10 @@ that retires a key without appending a tombstone still preserves the pre-cut
 value and publishes the logical delete. While capture is active the storage
 engine excludes target imports, public RDB snapshots, FULL, DB and partition
 resets and catalog replacement. Capture leaves the system root unchanged.
+Cancellation revokes the token under the system state lock, releases the
+lock and then drains readers and pins on each owner. An EXEC that owns a
+key needed by a reader can therefore finish a catalog request. The capture
+remains exclusive until every owner has detached.
 
 ### Target slot imports
 
@@ -1435,9 +1439,14 @@ Worker zero commits the storage set, assignment, plan, claim index, DB epoch
 and the absolute reserved epoch for each slot to the common system root.
 It then synchronizes those epochs on every device before enabling import
 writes. Only owner-local writes for that identity and generation can publish
-candidate records. The initial receiver accepts complete ungrouped Strings
-and tombstones. It leaves DB0 and unrelated partitions at their current
-epochs. The same physical index remains reachable by storage maintenance
+candidate records. The receiver applies a complete same-slot event in one
+local transaction, with a direct append for a single inline String or
+tombstone. It rebuilds grouped Strings, Hashes, Sets, Lists, Sorted Sets
+and Streams from logical values using destination allocations. It retains
+absolute deadlines, Stream groups, consumers and pending entries. Neither
+a physical source address nor the source DB epoch becomes part of a target
+root. DB0 and unrelated partitions keep their current epochs.
+The same physical index remains reachable by storage maintenance
 while business lookup, remote reads, enumeration, expiration and visible key
 counts exclude it.
 
@@ -1457,6 +1466,27 @@ uses cold recovery because the checkpoint does not describe hidden indexes.
 Recovery accounts physical references and withdraws candidate counts before
 opening reads. A retirement in progress excludes the old generation during
 the scan and finishes the retirement root once allocators are available.
+
+### Slot transfer barriers
+
+The common system manifest can contain a length-delimited slot barrier
+before its optional import suffix. The flag is absent on older roots. A
+receiving marker binds one target Claim to a transfer session. Losing the
+volatile duplicate window requires retiring that Claim. A stopping marker
+survives restart and prevents both command admission and expiration. It
+binds the storage set, DB and partition epochs, catalog, stop decision,
+native history and final positions. A target also pins the source receipt.
+
+The stop marker follows a durability barrier for data and transaction
+decisions. The last incumbent write survives a crash before sealing.
+Each side reads back its logical content, including the target's hidden
+roots. Per-slot hashes are independent of index order and physical page
+layout. The target checks the moving data and transfer transcript against
+the source and separately commits to its incumbent data. A retry rechecks
+the recovered roots before returning the same proof. A stopped process
+without the complete proof stays closed after restart. A matching Abort
+clears the target barrier and records retirement in one common-root
+decision. Sealing alone leaves the target indexes hidden.
 
 Epoch invalidation is durable, but cluster readiness is not a storage property.
 After restart, storage may recover records from the latest local epochs while

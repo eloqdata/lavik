@@ -88,6 +88,7 @@
 #include "lavik/storage/detail/pinned_string.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/format.h"
+#include "lavik/storage/slot_capture.h"
 #include "lavik/tx/transaction.h"
 #include "lavik/tx/tx_shard.h"
 #include "lavik/version.h"
@@ -11593,6 +11594,31 @@ Task<CommandReply> ExecuteExecBody(
   co_return finalize_exec_reply(std::move(reply));
 }
 
+// Reuse native publisher ordering: wait before the first DB or key hold.
+// Never make an EXEC/Lua child wait for bytes held by its own transaction.
+// Keyless commands and writes outside the approved slots take no credit.
+Task<absl::Status> AcquireSlotWriteAdmission(
+    storage::SlotCaptureSource::WriteAdmission& admission,
+    std::span<const CommandRequest> commands) {
+  std::size_t bytes = 0, count = 0;
+  for (const auto& command : commands) {
+    if (command.replication_origin_ || !ExecCommandMayWrite(command)) continue;
+    auto keys = DetermineKeys(*command.spec_, command.args_);
+    if (!keys.ok() || keys->empty()) continue;
+    const auto before = count;
+    for (std::size_t n = keys->first_; n <= keys->last_; n += keys->step_) {
+      auto slot = command.HasRoutedPartitionFor(n)
+                      ? command.RoutedPartitionId()
+                      : storage::RedisSlot(command.args_[n]);
+      if (admission.Select(*g_storage, slot)) ++count;
+      if (keys->last_ - n < keys->step_) break;
+    }
+    if (before != count)
+      bytes = SaturatingAdd(bytes, RequestArgumentBytes(command));
+  }
+  co_return co_await admission.Acquire(bytes, count);
+}
+
 Task<CommandReply> ExecuteExec(ConnectionContext& ctx,
                                ReplyBuilder& reply_builder,
                                OnlineLatencyTrace* diagnostics = nullptr) {
@@ -11683,6 +11709,17 @@ Task<CommandReply> ExecuteExec(ConnectionContext& ctx,
   }
   std::size_t logical_bytes = 0;
   std::size_t event_bytes = 64;
+  storage::SlotCaptureSource::WriteAdmission slot_credit;
+  if (g_storage && storage::SlotCaptureSource::Active(*g_storage))
+      [[unlikely]] {
+    auto admitted =
+        co_await AcquireSlotWriteAdmission(slot_credit, ctx.queued_);
+    if (!admitted.ok()) {
+      ctx.ResetMulti();
+      co_await DropWatches(ctx);
+      co_return BuiltReply(AppendStorageRejection(reply_builder, admitted));
+    }
+  }
   bool source_replicable = false;
   for (const CommandRequest& command : ctx.queued_) {
     if (!command.replication_origin_ && command.spec_ != nullptr &&
@@ -13107,6 +13144,8 @@ CommandReply ClusterValidatorFailureReply(
 
 const char* CommandServingGenerationError(
     const CommandRequest& request) noexcept {
+  if (g_storage && g_storage->SlotTransferPaused())
+    return "TRYAGAIN slot migration has stopped this population";
   if (request.replication_origin_ || !request.serving_generation_valid_ ||
       g_replication == nullptr) {
     return nullptr;
@@ -13143,6 +13182,12 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
                                        Builder& reply_builder,
                                        CommandIdentity identity) {
   const CommandKind kind = request.kind_;
+  if (g_storage && g_storage->SlotTransferPaused()) [[unlikely]] {
+    if (ctx.in_multi_) ctx.multi_dirty_ = true;
+    co_return BuiltReply(reply_builder.AppendRejectedError(
+        CommandErrorReason::kAuthority,
+        "TRYAGAIN slot migration has stopped this population"));
+  }
   if (request.spec_ != nullptr) {
     const CommandSpec& spec = *request.spec_;
     const std::size_t argc = request.args_.size();
@@ -14138,6 +14183,21 @@ Task<CommandReply> ExecuteAdmittedWriteCommand(CommandRequest& request,
                                                Builder& reply_builder,
                                                std::uint64_t client_id,
                                                ConnectionContext* connection) {
+  storage::SlotCaptureSource::WriteAdmission slot_credit;
+  if (storage::SlotCaptureSource::Active(*g_storage)) [[unlikely]] {
+    auto admitted =
+        co_await AcquireSlotWriteAdmission(slot_credit, std::span(&request, 1));
+    if (!admitted.ok())
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReasonForStatus(admitted),
+          absl::StrCat("ERR ", admitted.message())));
+  }
+  if (!g_storage->ReplicationLogActive()) {
+    auto reply = co_await ExecuteCommandBody(request, reply_builder, client_id,
+                                             connection);
+    co_return FinalizeClusterMutationReply(request, reply_builder,
+                                           std::move(reply));
+  }
   const std::size_t event_bytes = ReplicationEventAdmissionBytes(request);
   if (ReplicationEventExceedsBacklog(event_bytes)) {
     co_return BuiltReply(reply_builder.AppendRejectedError(
@@ -14216,13 +14276,14 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
   const bool source_write =
       !request.replication_origin_ && request.spec_ != nullptr &&
       (request.spec_->flags_ & (kCmdWrite | kCmdDynamicWrite)) != 0 &&
-      g_storage != nullptr && g_storage->ReplicationLogActive();
-  // Keep this wrapper non-coroutine. Reads, standalone requests, and
-  // replica-applied writes need neither publisher admission nor final storage
-  // outcome reconciliation, so they avoid a second coroutine frame.
-  // Stream group reads reserve per concrete attempt, before acquiring their
-  // DB/key holds. Dormant waiters must not retain FULL UNSTARTED guards.
-  if (!source_write || request.kind_ == CommandKind::kXReadGroup) [[likely]] {
+      g_storage != nullptr &&
+      (g_storage->ReplicationLogActive() ||
+       storage::SlotCaptureSource::Active(*g_storage));
+  // Keep this wrapper non-coroutine. Reads, writes without an active
+  // publisher and replica-applied writes avoid a second coroutine frame.
+  // Blocking writes reserve per concrete attempt, before acquiring their
+  // DB/key holds. Dormant waiters must not retain publisher capacity.
+  if (!source_write || (request.spec_->flags_ & kCmdMayBlock)) [[likely]] {
     if (request.cluster_authority_admission_ != nullptr &&
         ClusterRequestIsWrite(request) && !request.replication_origin_) {
       return ExecuteClusterFinalizedCommand(request, reply_builder, client_id,
@@ -14239,10 +14300,14 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
 Task<absl::Status> RunReplicationAdmittedAttempt(
     const CommandRequest& request,
     std::function<Task<absl::Status>()> attempt) {
-  if (request.replication_origin_ || g_storage == nullptr ||
-      !g_storage->ReplicationLogActive()) {
-    co_return co_await attempt();
+  if (request.replication_origin_ || !g_storage) co_return co_await attempt();
+  storage::SlotCaptureSource::WriteAdmission slot_credit;
+  if (storage::SlotCaptureSource::Active(*g_storage)) [[unlikely]] {
+    auto admitted =
+        co_await AcquireSlotWriteAdmission(slot_credit, std::span(&request, 1));
+    if (!admitted.ok()) co_return admitted;
   }
+  if (!g_storage->ReplicationLogActive()) co_return co_await attempt();
   const std::size_t event_bytes = ReplicationEventAdmissionBytes(request);
   if (ReplicationEventExceedsBacklog(event_bytes)) {
     co_return absl::ResourceExhaustedError(

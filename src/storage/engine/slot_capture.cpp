@@ -18,10 +18,12 @@
 
 #include <algorithm>
 #include <limits>
+#include <unordered_set>
 
 #include "absl/cleanup/cleanup.h"
 #include "impl.h"
 #include "lavik/command.h"
+#include "publisher_capacity.h"
 #include "slot_import.h"
 
 namespace lavik::storage {
@@ -70,6 +72,85 @@ constexpr std::size_t kRecordOverhead =
     sizeof(SlotCaptureFlow::Buffered) + 2 * sizeof(SnapshotRecord) + 128;
 
 }  // namespace
+
+std::chrono::steady_clock::time_point SlotCaptureState::Deadline(
+    std::uint64_t ms) {
+  using Clock = std::chrono::steady_clock;
+  const auto now = Clock::now();
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::time_point::max() - now)
+                             .count();
+  if (ms >= static_cast<std::uint64_t>(remaining))
+    return Clock::time_point::max();
+  return now + std::chrono::milliseconds(ms);
+}
+
+bool SlotCaptureSource::Active(StorageEngine& engine) noexcept {
+  return engine.impl_->slot_capture_active_.load(std::memory_order_acquire);
+}
+
+SlotCaptureSource::WriteAdmission::~WriteAdmission() {
+  if (bytes_)
+    state_->admitted_bytes_.fetch_sub(bytes_, std::memory_order_release);
+}
+
+bool SlotCaptureSource::WriteAdmission::Select(StorageEngine& engine,
+                                               std::uint16_t slot) {
+  const auto& flow = engine.impl_->CurrentStore().slot_capture_;
+  if (!flow || !flow->Includes(slot) ||
+      flow->state_->failure_.load() != Failure::kNone)
+    return false;
+  state_ = flow->state_;
+  return true;
+}
+
+Task<absl::Status> SlotCaptureSource::WriteAdmission::Acquire(
+    std::size_t bytes, std::size_t keys) {
+  if (!state_ || !keys) co_return absl::OkStatus();
+  assert(!bytes_);
+  const auto estimate = keys > (SIZE_MAX - bytes) / kRecordOverhead
+                            ? SIZE_MAX
+                            : bytes + keys * kRecordOverhead;
+  auto& state = *state_;
+  const auto deadline =
+      SlotCaptureState::Deadline(state.plan_.max_write_pause_ms_);
+  bool waited = false;
+  for (;;) {
+    if (!state.admission_open_.load() ||
+        state.failure_.load() != Failure::kNone)
+      co_return absl::OkStatus();
+    auto admitted = state.admitted_bytes_.load(std::memory_order_acquire);
+    // This is the native publisher's capacity rule applied to a distinct
+    // session. An estimate can differ from a logical after-image, especially
+    // for grouped updates. Record still enforces the exact retained limit.
+    if (PublisherHasCapacity(estimate, state.plan_.log_bytes_,
+                             state.log_bytes_.load(std::memory_order_relaxed),
+                             admitted)) {
+      if (!state.admitted_bytes_.compare_exchange_weak(
+              admitted, admitted + estimate, std::memory_order_relaxed))
+        continue;
+      bytes_ = estimate;
+      co_return absl::OkStatus();
+    }
+    if (!waited) {
+      state.backpressure_waits_.fetch_add(1, std::memory_order_relaxed);
+      waited = true;
+    }
+    // ACKs can come from any source flow. Never enqueue this wait in the
+    // native worker FIFO: an unrelated slot on that worker must progress.
+    // No worker object is borrowed across the sleep, even after Cancel.
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      if (state.admission_open_.exchange(false)) state.Fail(Failure::kOverflow);
+      co_return absl::OkStatus();
+    }
+    auto st = co_await bycorf::SleepFor(
+        *bycorf::ThisWorker().self_,
+        std::min<std::chrono::steady_clock::duration>(
+            deadline - now, std::chrono::milliseconds(1)));
+    if (!st.ok()) co_return st;
+  }
+}
 
 bool SlotCaptureState::Reserve(std::atomic<std::uint64_t>& used,
                                std::uint64_t limit, std::uint64_t bytes) {
@@ -174,8 +255,10 @@ void SlotCaptureFlow::Record(std::uint16_t slot, std::string_view key,
   }
   // Group root bytes contain local physical references. They must never be
   // treated as a logical value by a receiving storage engine.
-  if (grouped || (!deleted && type == ValueType::kString &&
-                  logical_size != value.size())) {
+  if (grouped) value = {};
+  if ((grouped && !txid) ||
+      (!grouped && !deleted && type == ValueType::kString &&
+       logical_size != value.size())) {
     state_->Fail(Failure::kUnsupported);
     return;
   }
@@ -204,9 +287,12 @@ void SlotCaptureFlow::Record(std::uint16_t slot, std::string_view key,
     item->charge_.Adopt(&*memory, bytes);
   }
   item->txid_ = txid;
+  item->needs_images_ |= grouped;
+  ++item->effects_;
   item->records_.push_back(SnapshotRecord{
-      .kind_ = deleted ? SnapshotRecord::Kind::kDelete
-                       : SnapshotRecord::Kind::kValue,
+      .kind_ = deleted   ? SnapshotRecord::Kind::kDelete
+               : grouped ? SnapshotRecord::Kind::kValueBegin
+                         : SnapshotRecord::Kind::kValue,
       .db_epoch_ = state_->cut_.db_epoch_,
       .mutation_sequence_ = sequence,
       .expire_at_ms_ = deleted ? 0 : expire_at,
@@ -218,10 +304,90 @@ void SlotCaptureFlow::Record(std::uint16_t slot, std::string_view key,
   if (!txid) Publish(std::move(item));
 }
 
+Task<absl::Status> StorageEngine::Impl::FinishCapturedTx(TxShardWrites& shard) {
+  co_await ResolveCapturedGroups(shard, false);
+  PublishCommittedFullSyncEffects(&shard);
+  co_return co_await DiscardTxUndoLocal(shard.txid_);
+}
+
+// The caller still holds the participant's key locks. A grouped mutation
+// may have published several transient roots (including incomplete Stream
+// pages). Only the final root for a key is a portable transaction effect.
+// Failure belongs to the migration, never to the committed client write.
+Task<bool> StorageEngine::Impl::ResolveCapturedGroups(TxShardWrites& shard,
+                                                      bool locked) {
+  auto& store = CurrentStore();
+  auto flow = store.slot_capture_;
+  if (!flow) co_return true;
+  auto found = flow->pending_.find(shard.txid_);
+  if (found == flow->pending_.end() || !found->second->needs_images_)
+    co_return true;
+  auto event = found->second;
+  auto& state = *flow->state_;
+  if (state.failure_.load() != Failure::kNone) co_return false;
+  std::optional<UnlockGuard> guard;
+  if (!locked) {
+    co_await store.store_state_mutex_.Lock();
+    guard.emplace(&store.store_state_mutex_, store.worker_);
+  }
+
+  using Record = SnapshotRecord::Kind;
+  auto& records = event->records_;
+  std::unordered_set<std::string_view> seen;
+  for (auto i = records.rbegin(); i != records.rend(); ++i) {
+    if (!seen.emplace(i->key_).second) {
+      i->mutation_sequence_ = 0;
+      continue;
+    }
+    if (i->kind_ != Record::kValueBegin) continue;
+    auto& p = PartitionForKey(store, i->key_);
+    // Compensation may have restored a grouped predecessor as a compact
+    // value. Resolve the exact restored version under the same key hold.
+    const auto digest = ComputeDigest(i->key_);
+    auto current =
+        co_await FindVerifiedEntry(store, p.indexes_[0], digest, i->key_);
+    if (!current.ok() || !*current ||
+        (*current)->value_.mutation_sequence_ != i->mutation_sequence_) {
+      state.Fail(Failure::kGap);
+      co_return false;
+    }
+    const auto location = MaterializeIndexLocation(**current);
+    auto loaded = co_await LoadValue(store, p, 0, i->key_, digest, location,
+                                     ExtentsFor(store, *current));
+    if (!loaded.ok() || state.failure_.load() != Failure::kNone) {
+      state.Fail(Failure::kGap);
+      co_return false;
+    }
+    auto bytes = loaded->value();
+    auto memory = TryReserveMemory(bytes.size());
+    if (!memory || !state.Reserve(state.log_bytes_, state.plan_.log_bytes_,
+                                  bytes.size())) {
+      state.Fail(Failure::kOverflow);
+      co_return false;
+    }
+    flow->progress_.retained_bytes_ += bytes.size();
+    event->charge_.Resize(event->charge_.bytes() + bytes.size());
+    i->kind_ = Record::kValue;
+    i->value_.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    i->logical_size_ = location.logical_size_;
+    i->expire_at_ms_ = location.expire_at_ms_;
+  }
+  seen.clear();
+  std::erase_if(records, [](const auto& r) { return !r.mutation_sequence_; });
+  event->needs_images_ = false;
+  co_return true;
+}
+
 void SlotCaptureFlow::Commit(const TxShardWrites& tx) {
   if (state_->failure_.load() != Failure::kNone) return;
+  if (tx.slot_rollback_changes_ > tx.dataset_changes_) {
+    state_->Fail(Failure::kGap);
+    return;
+  }
+  const auto changes = tx.dataset_changes_ - tx.slot_rollback_changes_;
   auto entry = pending_.find(tx.txid_);
   if (entry == pending_.end()) {
+    if (!changes) return;
     // A transaction that reached the cut without an image is safe to
     // filter only if every published key belongs to another slot.
     if (tx.dataset_changes_ != tx.expiration_effects_.size() ||
@@ -238,7 +404,7 @@ void SlotCaptureFlow::Commit(const TxShardWrites& tx) {
   // the storage boundary too. Never send a participant's partial effects.
   const auto& records = entry->second->records_;
   auto slot = RedisSlot(records.front().key_);
-  if (records.size() != tx.dataset_changes_ ||
+  if (entry->second->needs_images_ || entry->second->effects_ != changes ||
       !std::all_of(records.begin(), records.end(), [slot](const auto& r) {
         return RedisSlot(r.key_) == slot;
       })) {
@@ -249,11 +415,52 @@ void SlotCaptureFlow::Commit(const TxShardWrites& tx) {
   pending_.erase(entry);
 }
 
-void SlotCaptureFlow::Rollback(std::uint64_t txid) {
+std::size_t SlotCaptureFlow::PendingCount(std::uint64_t txid) const {
+  const auto it = pending_.find(txid);
+  return it == pending_.end() ? 0 : it->second->records_.size();
+}
+
+void SlotCaptureFlow::Rebase(std::uint64_t txid, std::string_view key,
+                             std::uint64_t sequence) {
+  auto entry = pending_.find(txid);
+  if (entry == pending_.end() || !entry->second->needs_images_) return;
+  auto& records = entry->second->records_;
+  for (auto i = records.rbegin(); i != records.rend(); ++i) {
+    if (i->key_ != key) continue;
+    if (i->kind_ == SnapshotRecord::Kind::kValueBegin)
+      i->mutation_sequence_ = sequence;
+    return;
+  }
+}
+
+void SlotCaptureFlow::Rollback(std::uint64_t txid, std::size_t keep) {
   auto entry = pending_.find(txid);
   if (entry == pending_.end()) return;
-  Release(entry->second->charge_.bytes());
-  pending_.erase(entry);
+  auto& item = *entry->second;
+  if (!keep) {
+    Release(item.charge_.bytes());
+    pending_.erase(entry);
+    return;
+  }
+  if (keep > item.records_.size()) {
+    state_->Fail(Failure::kGap);
+    return;
+  }
+  // No grouped payload has been materialized yet. Return the same byte
+  // charge that Record reserved, without touching earlier commands.
+  std::size_t bytes = 0;
+  while (item.records_.size() > keep) {
+    const auto& r = item.records_.back();
+    bytes += kRecordOverhead + r.key_.size() + r.value_.size();
+    item.records_.pop_back();
+  }
+  Release(bytes);
+  item.charge_.Resize(item.charge_.bytes() - bytes);
+  item.effects_ = keep;
+  item.needs_images_ = std::any_of(
+      item.records_.begin(), item.records_.end(), [](const auto& r) {
+        return r.kind_ == SnapshotRecord::Kind::kValueBegin;
+      });
 }
 
 Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
@@ -268,13 +475,8 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
   // and bound the wait so a long command cannot stall new traffic. Active
   // retries only read the existing cut and need no admission barrier.
   using Clock = std::chrono::steady_clock;
-  const auto started = Clock::now();
-  const auto over_budget = [&] {
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        Clock::now() - started)
-                        .count();
-    return static_cast<std::uint64_t>(ms) >= plan.max_write_pause_ms_;
-  };
+  const auto deadline = SlotCaptureState::Deadline(plan.max_write_pause_ms_);
+  const auto over_budget = [&] { return Clock::now() >= deadline; };
   bool gated = false;
   absl::Cleanup gates = [&gated] {
     if (gated) OpenAllCommandDbGates();
@@ -284,19 +486,25 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
     if (!gated)
       co_return absl::UnavailableError("another database cut is in progress");
     while (CommandDbOperationsActive()) {
-      if (over_budget())
+      const auto now = Clock::now();
+      if (now >= deadline)
         co_return absl::UnavailableError(
             "retry slot cut after active commands");
-      auto wait = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
-                                            std::chrono::milliseconds(1));
+      auto wait = co_await bycorf::SleepFor(
+          *bycorf::ThisWorker().self_,
+          std::min<Clock::duration>(deadline - now,
+                                    std::chrono::milliseconds(1)));
       if (!wait.ok()) co_return wait;
     }
   }
-  co_await e.system_state_mutex_.Lock();
+  if (over_budget() || !TrySlotCutLock(e.system_state_mutex_))
+    co_return absl::UnavailableError(
+        "retry slot cut after system state update");
   UnlockGuard guard(&e.system_state_mutex_, bycorf::ThisWorker().self_);
   if (e.RuntimeFailureLatched() || e.import_active_.load() ||
-      e.system_state_.full_sync_session_id_ || e.db_changes_ ||
-      e.replica_loading_.load() || e.replica_recovery_fenced_.load())
+      e.slot_paused_.load() || e.system_state_.full_sync_session_id_ ||
+      e.db_changes_ || e.replica_loading_.load() ||
+      e.replica_recovery_fenced_.load())
     co_return Stale();
 
   if (const auto& previous = e.slot_capture_state_) {
@@ -337,7 +545,7 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
 
   // Expiration is an independent writer. Drain it before sampling versions.
   e.slot_capture_active_.store(true);
-  auto paused = co_await e.QuiesceExpiration();
+  auto paused = co_await e.QuiesceExpiration(deadline);
   if (!paused.ok()) {
     e.slot_capture_active_.store(false);
     co_return paused;
@@ -348,11 +556,14 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
   const auto prior = std::exchange(e.slot_capture_state_, state);
 
   for (unsigned w = 0; w < e.worker_count_; ++w) {
-    auto install = [&e, &state, w]() -> Task<absl::Status> {
+    auto install = [&e, &state, w, deadline]() -> Task<absl::Status> {
       auto& store = e.CurrentStore();
-      co_await store.replica_apply_mutex_.Lock();
+      if (Clock::now() >= deadline ||
+          !TrySlotCutLock(store.replica_apply_mutex_))
+        co_return absl::UnavailableError("retry slot cut after replica apply");
       UnlockGuard replica(&store.replica_apply_mutex_, store.worker_);
-      co_await store.store_state_mutex_.Lock();
+      if (!TrySlotCutLock(store.store_state_mutex_))
+        co_return absl::UnavailableError("retry slot cut after storage update");
       UnlockGuard writer(&store.store_state_mutex_, store.worker_);
       if (store.rdb_snapshot_ || store.slot_capture_ ||
           !store.fullsync_sessions_.empty() || !store.tx_undo_.empty() ||
@@ -389,10 +600,20 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
     if (status.ok() && over_budget())
       status = absl::DeadlineExceededError("slot capture pause limit reached");
     if (!status.ok()) {
+      // A partial installation is never published. Do not extend the DB
+      // pause to cover cleanup on a busy worker. Keep competing cuts out
+      // with the active token until every installed reader is gone.
       state->Fail(Failure::kCancelled);
+      state->draining_ = true;
+      guard.Unlock();
+      std::move(resume).Invoke();
+      std::move(transactions).Invoke();
+      std::move(gates).Invoke();
       auto cleanup = co_await Drain(engine);
+      state->draining_ = false;
       if (!cleanup.ok()) co_return cleanup;
       e.slot_capture_state_ = prior;
+      e.slot_capture_active_.store(false);
       co_return status;
     }
   }
@@ -427,7 +648,6 @@ Task<absl::Status> SlotCaptureSource::Drain(StorageEngine& engine) {
       status = co_await bycorf::SubmitTaskTo(w, end);
     if (!status.ok()) co_return status;
   }
-  e.slot_capture_active_.store(false);
   co_return absl::OkStatus();
 }
 
@@ -437,11 +657,22 @@ Task<absl::Status> SlotCaptureSource::Cancel(StorageEngine& engine,
   auto& e = *engine.impl_;
   co_await e.system_state_mutex_.Lock();
   UnlockGuard guard(&e.system_state_mutex_, bycorf::ThisWorker().self_);
-  const auto& state = e.slot_capture_state_;
+  auto state = e.slot_capture_state_;
+  if (e.slot_paused_.load()) co_return Stale();
   if (!state || state->cut_.token_ != token) co_return Stale();
   if (!e.slot_capture_active_.load()) co_return absl::OkStatus();
+  if (state->draining_)
+    co_return absl::UnavailableError("slot capture is draining");
+  state->draining_ = true;
   state->Fail(Failure::kCancelled);
-  co_return co_await Drain(engine);
+  // A snapshot reader may be queued behind an EXEC holding its key while
+  // FUNCTION FLUSH needs this lock. Revoke before unlock, then let EXEC
+  // finish. Keep the cut active through Drain so no other cut can reuse it.
+  guard.Unlock();
+  absl::Cleanup done = [&] { state->draining_ = false; };
+  auto status = co_await Drain(engine);
+  if (status.ok()) e.slot_capture_active_.store(false);
+  co_return status;
 }
 
 absl::StatusOr<SlotCaptureProgress> SlotCaptureSource::Progress(
@@ -459,6 +690,8 @@ absl::StatusOr<SlotCaptureProgress> SlotCaptureSource::Progress(
   }
   auto progress = local->progress_;
   progress.pending_transactions_ = local->pending_.size();
+  progress.admitted_bytes_ = local->state_->admitted_bytes_.load();
+  progress.backpressure_waits_ = local->state_->backpressure_waits_.load();
   return progress;
 }
 
@@ -481,7 +714,7 @@ Task<absl::StatusOr<SlotCaptureSource::Frame>> SlotCaptureSource::Peek(
   local->reading_ = true;
   absl::Cleanup reading = [&local] { local->reading_ = false; };
 
-  // Pace the consumer, never the command that filled the queue. A bounded
+  // Transport pacing is independent of publisher admission. A bounded
   // sleep lets cancellation drain even a flow configured for one byte/sec.
   using Clock = std::chrono::steady_clock;
   for (;;) {
@@ -566,7 +799,14 @@ Task<absl::StatusOr<SlotCaptureSource::Frame>> SlotCaptureSource::Peek(
     } else if (!local->ready_.empty() && current == next) {
       item = local->ready_.front();
     } else if (current == progress.produced_position_) {
-      co_return Frame{};
+      if (!local->final_position_ || local->sent_.ended_) co_return Frame{};
+      if (current != *local->final_position_ || !local->pending_.empty()) {
+        state.Fail(Failure::kGap);
+        co_return state.Status();
+      }
+      item = std::make_shared<SlotCaptureFlow::Buffered>();
+      item->kind_ = Kind::kEndCut;
+      item->first_ = item->next_ = current;
     } else {
       state.Fail(Failure::kGap);
       co_return state.Status();

@@ -500,6 +500,8 @@ add_library(lavik_module
   src/storage/engine/redis_export_backlog.cpp
   src/storage/engine/slot_capture.cpp
   src/storage/engine/slot_import.cpp
+  src/storage/engine/slot_transfer.cpp
+  src/storage/engine/slot_seal.cpp
   src/storage/engine/system_state.cpp
   src/storage/engine/tomb_raider.cpp
   src/storage/engine/tx_cleaner.cpp
@@ -1952,6 +1954,11 @@ if (BUILD_TESTING)
   target_link_libraries(lavik_slot_import_tests PRIVATE lavik::module GTest::gtest_main)
   add_test(NAME lavik_slot_import COMMAND lavik_slot_import_tests)
   set_tests_properties(lavik_slot_import PROPERTIES TIMEOUT 180)
+
+  add_executable(lavik_slot_transfer_tests tests/storage_slot_transfer_test.cpp)
+  target_link_libraries(lavik_slot_transfer_tests PRIVATE lavik::module GTest::gtest_main)
+  add_test(NAME lavik_slot_transfer COMMAND lavik_slot_transfer_tests)
+  set_tests_properties(lavik_slot_transfer PROPERTIES TIMEOUT 180)
 
   add_executable(lavik_slot_capture_tests tests/storage_slot_capture_test.cpp)
   target_link_libraries(lavik_slot_capture_tests PRIVATE lavik::module GTest::gtest_main)

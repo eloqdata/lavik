@@ -85,12 +85,21 @@ absl::Status ValidateMoveApproval(const MetaStores& stores,
                                   const SlotMoveTask& task);
 absl::Status ValidateRestoredMove(const MetaStores& stores);
 
-// A committed decision projects to exactly one local action. Abort has no
-// serving preconditions and must be able to overtake the original Claim.
+// A stop is legal only on its named side, at its committed index. The
+// controller checks the live session digest (and A receipt on B) before
+// passing this work to Data. An emergency fence revokes the projection.
+absl::StatusOr<storage::SlotBarrier> ProjectSlotBarrier(
+    const MetaStores& stores, const MetaAssignmentId& assignment);
+
+// Abort has no serving preconditions and must be able to overtake the
+// original Claim.
 struct SlotImportWork {
   storage::SlotImportClaim claim_;
   std::optional<storage::SlotImportView> view_;
   std::uint64_t abort_index_ = 0;
+  // On Abort the original source and target both receive the durable
+  // barrier. Neither needs to reconstruct the lost transfer session.
+  storage::SlotBarrier barrier_{};
 };
 
 // Project from a single immutable cut. The caller supplies the assignment

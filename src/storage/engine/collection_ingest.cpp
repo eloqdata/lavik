@@ -641,6 +641,12 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
               absl::ResourceExhaustedError("collection prefix handle limit");
         else {
           original.entry_handle_ = *handle;
+          // If the outer command had no earlier writes, its checkpoint
+          // starts with the isolated journal we are joining back into it.
+          if (prefix.entries_.empty()) {
+            prefix.capture_prefix_ = suffix.capture_prefix_;
+            prefix.changes_before_ = suffix.changes_before_;
+          }
           prefix.entries_.push_back(std::move(original));
           joined = true;
         }
@@ -776,7 +782,11 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     if (store.tx_undo_.at(writes.txid_).entries_.empty())
       store.tx_undo_.erase(writes.txid_);
   }
-  if (status.ok() && outer == nullptr) PublishCommittedFullSyncEffects(&writes);
+  if (status.ok() && outer == nullptr) {
+    if (store.slot_capture_) [[unlikely]]
+      co_await ResolveCapturedGroups(writes, false);
+    PublishCommittedFullSyncEffects(&writes);
+  }
   return_accumulator.completed_ = true;
   if (!status.ok()) co_return status;
   co_return RestoreRawResult{.changed_ = true};

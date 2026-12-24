@@ -310,13 +310,14 @@ and stay within their enclosing authority window. Read-only `XREAD` and keyless
 `WAIT` register no mutation guard. The waiter registry and readiness events are
 implemented in the Redis subsystem, while storage remains the source of truth
 checked after wakeup. This attempt-scoped ownership lets fencing drain
-promptly even when a client waits without a timeout. Top-level XREADGROUP also
-reserves replication publisher capacity per attempt, before taking DB/key
-holds, and releases it before sleeping, including retries at a closed DB gate.
-A dormant consumer cannot retain a FULL snapshot's UNSTARTED partition guard.
-Its refreshed authority proof also
-reaches the outer reply finalizer, so partial cross-worker refusal disconnects
-instead of reporting a retryable error.
+promptly even when a client waits without a timeout. Each attempt reserves
+[slot migration capacity](05-replication.md#slot-migration-source) for
+affected writes and native publisher capacity before taking DB or key
+holds. It releases both before sleeping, including retries at a closed DB
+gate. A dormant consumer therefore retains neither migration bytes nor a
+FULL snapshot's UNSTARTED partition guard. The refreshed authority proof
+reaches the outer reply finalizer so a partial cross-worker refusal closes
+the connection.
 
 External data commands capture the replication manager's packed
 serving-generation/open token at dispatch and revalidate it after obtaining

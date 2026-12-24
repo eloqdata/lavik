@@ -25,6 +25,7 @@
 #include "lavik/fault_pause.h"
 #include "lavik/object_store/database_archive.h"
 #include "slot_import.h"
+#include "slot_transfer.h"
 
 namespace lavik::storage {
 namespace {
@@ -41,6 +42,7 @@ enum SystemStateFlag : std::uint32_t {
   kFullSyncInProgress = 1U << 2,
   kCatalogReady = 1U << 3,
   kSlotImport = 1U << 4,
+  kSlotSeal = 1U << 5,
 };
 
 void PutU32(std::string* output, std::uint32_t value) {
@@ -293,6 +295,7 @@ absl::StatusOr<std::string> StorageEngine::Impl::EncodeSystemStateManifest(
   if (state.full_sync_session_id_ != 0) flags |= kFullSyncInProgress;
   if (state.catalog_ready_) flags |= kCatalogReady;
   if (state.slot_import_) flags |= kSlotImport;
+  if (state.slot_seal_) flags |= kSlotSeal;
 
   std::string output;
   output.reserve(kSystemStateManifestHeaderBytes + ref_count * 24 +
@@ -325,6 +328,12 @@ absl::StatusOr<std::string> StorageEngine::Impl::EncodeSystemStateManifest(
   output.append(promotion);
   output.append(state.population_identity_);
   output.append(state.clean_shutdown_proof_);
+  // The existing import suffix extends to EOF. Prepend a length-bounded
+  // seal only when flagged so roots predating migration stay byte-compatible.
+  if (state.slot_seal_) {
+    auto status = PutString(&output, EncodeSlotSeal(*state.slot_seal_));
+    if (!status.ok()) return status;
+  }
   if (state.slot_import_) {
     auto st = EncodeImport(&output, *state.slot_import_);
     if (!st.ok()) return st;
@@ -354,7 +363,7 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
       !GetU32(encoded, &offset, &version) || version != kCommonFormatVersion ||
       !GetU32(encoded, &offset, &flags) ||
       (flags & ~(kCatalogPresent | kPromotionPresent | kFullSyncInProgress |
-                 kCatalogReady | kSlotImport)) != 0 ||
+                 kCatalogReady | kSlotImport | kSlotSeal)) != 0 ||
       !GetU64(encoded, &offset, &state.generation_) ||
       !GetU64(encoded, &offset, &state.catalog_token_.catalog_generation_) ||
       !GetU64(encoded, &offset, &state.catalog_token_.dump_crc64_) ||
@@ -412,6 +421,14 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
   offset += identity_bytes;
   state.clean_shutdown_proof_ = encoded.substr(offset, proof_bytes);
   offset += proof_bytes;
+  if (flags & kSlotSeal) {
+    std::string bytes;
+    if (state.full_sync_session_id_ || !GetString(encoded, &offset, &bytes))
+      return absl::DataLossError("invalid slot seal suffix");
+    auto seal = DecodeSlotSeal(bytes);
+    if (!seal.ok()) return seal.status();
+    state.slot_seal_ = std::make_shared<const SlotSeal>(std::move(*seal));
+  }
   if (flags & kSlotImport) {
     auto import = std::make_shared<SlotImportManifest>();
     if (!DecodeImport(encoded.substr(offset), *import) ||
@@ -844,7 +861,8 @@ StorageEngine::Impl::CommitFunctionCatalog(
   }
   co_await system_state_mutex_.Lock();
   UnlockGuard unlock(&system_state_mutex_, bycorf::ThisWorker().self_);
-  if (import_active_.load() || slot_capture_active_.load())
+  if (import_active_.load() || slot_capture_active_.load() ||
+      slot_paused_.load())
     co_return absl::FailedPreconditionError(
         "catalog change during slot migration");
   if (system_state_.catalog_token_.catalog_generation_ ==
@@ -1051,7 +1069,8 @@ Task<absl::Status> StorageEngine::Impl::BeginReplicaFullSync(
     co_return co_await bycorf::SubmitTaskTo(
         0, [this, session_id]() { return BeginReplicaFullSync(session_id); });
   }
-  if (import_active_.load() || slot_capture_active_.load())
+  if (import_active_.load() || slot_capture_active_.load() ||
+      slot_paused_.load())
     co_return absl::FailedPreconditionError("FULL during slot migration");
   ++db_changes_;
   absl::Cleanup changing = [this] { --db_changes_; };

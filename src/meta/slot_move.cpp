@@ -382,7 +382,9 @@ absl::StatusOr<SlotImportWork> ProjectSlotImport(
   const auto& task = move->task_;
   auto op = stores.operation_.FindOperation(move->operation_id_);
   if (!op || !op->claim_.claim_index_ ||
-      op->claim_.target_assignment_ != local_assignment)
+      (op->claim_.target_assignment_ != local_assignment &&
+       !(op->claim_.abort_index_ &&
+         task.source_.owner_assignment_ == local_assignment)))
     return MetaDomainRejectError("no committed Claim for this assignment");
 
   SlotImportWork work;
@@ -402,7 +404,10 @@ absl::StatusOr<SlotImportWork> ProjectSlotImport(
     for (auto slot = range.first_slot_; slot <= range.last_slot_; ++slot)
       work.claim_.slots_.push_back(static_cast<std::uint16_t>(slot));
   work.abort_index_ = op->claim_.abort_index_;
-  if (work.abort_index_) return work;
+  if (work.abort_index_) {
+    work.barrier_ = op->claim_.barrier_;
+    return work;
+  }
 
   if (!SlotMoveGrantsActive(stores, task))
     return MetaDomainRejectError("slot claim requires both original grants");
@@ -420,6 +425,22 @@ absl::StatusOr<SlotImportWork> ProjectSlotImport(
   for (const auto& entry : target->entries_)
     view.target_manifest_.set(entry.partition_id_);
   return work;
+}
+
+absl::StatusOr<storage::SlotBarrier> ProjectSlotBarrier(
+    const MetaStores& stores, const MetaAssignmentId& assignment) {
+  const auto& move = stores.operation_.ActiveMove();
+  if (!move || !SlotMoveGrantsActive(stores, move->task_))
+    return MetaDomainRejectError("slot stop requires both original grants");
+  const auto op = stores.operation_.FindOperation(move->operation_id_);
+  if (!op || op->claim_.abort_index_ || !op->claim_.barrier_.source_stop_index_)
+    return MetaDomainRejectError("no committed slot stop");
+  const auto& task = move->task_;
+  const auto& b = op->claim_.barrier_;
+  if (assignment != task.source_.owner_assignment_ &&
+      (assignment != task.target_.owner_assignment_ || !b.target_stop_index_))
+    return MetaDomainRejectError("assignment cannot stop at this phase");
+  return b;
 }
 
 absl::StatusOr<storage::SlotCapturePlan> ProjectSlotCapture(
@@ -443,7 +464,9 @@ absl::StatusOr<storage::SlotCapturePlan> ProjectSlotCapture(
       .log_bytes_ = task.limits_.log_bytes_,
       .staging_bytes_ = task.limits_.staging_bytes_,
       .bytes_per_second_ = task.limits_.bytes_per_second_,
-      .max_write_pause_ms_ = task.limits_.max_write_pause_ms_};
+      .max_write_pause_ms_ = task.limits_.max_write_pause_ms_,
+      .max_batch_bytes_ = task.limits_.max_batch_bytes_,
+      .max_clock_skew_ms_ = task.limits_.max_clock_skew_ms_};
 }
 
 absl::Status ValidateRestoredMove(const MetaStores& stores) {

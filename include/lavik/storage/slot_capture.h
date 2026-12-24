@@ -21,6 +21,8 @@
 
 namespace lavik::storage {
 
+struct SlotCaptureState;
+
 // The caller takes these anchors from one installed source view. It must
 // cancel the capture if the grant, boot or replication history changes.
 struct SlotCaptureView {
@@ -54,7 +56,7 @@ struct SlotCaptureCut {
   bool operator==(const SlotCaptureCut&) const = default;
 };
 
-enum class SlotCaptureKind { kSnapshot, kSnapshotEnd, kDelta, kSkip };
+enum class SlotCaptureKind { kSnapshot, kSnapshotEnd, kDelta, kSkip, kEndCut };
 
 // One source worker owns each flow. Frame numbers start at one. The
 // half-open interval [first, next) counts logical events after this cut,
@@ -77,13 +79,39 @@ struct SlotCaptureProgress {
   std::uint64_t produced_position_ = 0;
   std::uint64_t retained_bytes_ = 0;
   std::size_t pending_transactions_ = 0;
+  // Session-wide publisher credits and cumulative waits. These never
+  // contribute to the native replication backlog or WAIT.
+  std::uint64_t admitted_bytes_ = 0;
+  std::uint64_t backpressure_waits_ = 0;
 };
 
-// Internal pull interface. This version has no network transport, persisted
-// resume point or authority to seal. A failed session requires cancellation
-// and a fresh baseline. Acknowledgements never count toward Redis WAIT.
+// Internal pull interface used by SlotTransfer. A failed session has no
+// persisted resume point and requires cancellation and a fresh baseline.
+// Acknowledgements never count toward Redis WAIT.
 class SlotCaptureSource {
  public:
+  // Reserve once per top-level command, EXEC, or blocking attempt before
+  // any replication credit, database gate or key lock. No credit is needed
+  // for unrelated slots. Destruction releases the estimate on every exit.
+  class WriteAdmission {
+   public:
+    WriteAdmission() = default;
+    WriteAdmission(const WriteAdmission&) = delete;
+    WriteAdmission& operator=(const WriteAdmission&) = delete;
+    ~WriteAdmission();
+    // Register the actual key slots and the command's logical byte estimate.
+    bool Select(StorageEngine& engine, std::uint16_t slot);
+    // Wait only within the approved pause budget. An unsustainable queue
+    // invalidates migration, leaving the original write free to proceed.
+    bycorf::Task<absl::Status> Acquire(std::size_t bytes, std::size_t keys);
+
+   private:
+    std::shared_ptr<SlotCaptureState> state_;
+    std::uint64_t bytes_ = 0;
+  };
+  // Cheap dispatch hint. Selection on the current worker rechecks the cut.
+  static bool Active(StorageEngine& engine) noexcept;
+
   // Worker zero installs all owner-local captures before reopening command
   // admission. A retry of the identical request returns the existing cut.
   static bycorf::Task<absl::StatusOr<SlotCaptureCut>> Begin(

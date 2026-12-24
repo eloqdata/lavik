@@ -21,22 +21,41 @@
 #include <deque>
 #include <unordered_map>
 
+#include "bycorf/runtime/sync.h"
 #include "lavik/memory.h"
 #include "lavik/storage/slot_capture.h"
+#include "slot_transfer.h"
 
 namespace lavik::storage {
+
+// AsyncMutex's ready path acquires without enqueuing a coroutine. An
+// unbounded waiter cannot be withdrawn when the command pause expires.
+inline bool TrySlotCutLock(bycorf::AsyncMutex& mutex) noexcept {
+  return mutex.Lock().await_ready();
+}
 
 // Shared across the owners of this one cut. Publication is all or nothing.
 // A writer on a slow flow can revoke the whole attempt without waiting for
 // a consumer or taking a cross-worker lock.
 struct SlotCaptureState {
+  // Use one saturating, monotonic deadline across every part of a cut.
+  static std::chrono::steady_clock::time_point Deadline(std::uint64_t ms);
   enum class Failure { kNone, kCancelled, kOverflow, kUnsupported, kGap };
   SlotCapturePlan plan_;
   SlotCaptureView view_;
   SlotCaptureCut cut_;
   std::bitset<16384> slots_;
   std::atomic<Failure> failure_{Failure::kNone};
+  // Final stop and a blocked writer timing out must be mutually exclusive.
+  // Once stop wins, a waiter proceeds to the normal DB/authority recheck
+  // and cannot invalidate the already frozen source.
+  std::atomic<bool> admission_open_{true};
   std::atomic<std::uint64_t> log_bytes_{0};
+  std::atomic<std::uint64_t> admitted_bytes_{0};
+  std::atomic<std::uint64_t> backpressure_waits_{0};
+  // Owned by worker zero. The active flag remains set until all owners
+  // have detached, even though the system lock is free during that drain.
+  bool draining_ = false;
 
   std::atomic<std::uint64_t> staging_bytes_{0};
 
@@ -51,6 +70,10 @@ struct SlotCaptureFlow {
   using Failure = SlotCaptureState::Failure;
   struct Buffered : SlotCaptureFrame {
     RetainedMemoryCharge charge_;
+    // A grouped root is process-local. Its logical image is resolved at
+    // the participant decision, once per key after all intermediate writes.
+    bool needs_images_ = false;
+    std::size_t effects_ = 0;
   };
 
   std::shared_ptr<SlotCaptureState> state_;
@@ -58,6 +81,10 @@ struct SlotCaptureFlow {
   RdbSnapshotCursor cursor_;
   SlotCaptureProgress progress_;
   bool reading_ = false;
+  bool sending_ = false;
+  std::optional<std::uint64_t> final_position_;
+  SlotDigest session_{};
+  SlotTransferProgress sent_;
   std::shared_ptr<Buffered> outstanding_;
   std::deque<std::shared_ptr<Buffered>> ready_;
   std::unordered_map<std::uint64_t, std::shared_ptr<Buffered>> pending_;
@@ -79,7 +106,11 @@ struct SlotCaptureFlow {
               std::uint64_t expire_at, std::uint64_t sequence,
               std::uint64_t txid, bool deleted, bool grouped);
   void Commit(const TxShardWrites& tx);
-  void Rollback(std::uint64_t txid);
+  // Compensating appends can move a previously staged grouped image to a
+  // different physical version while preserving the same logical value.
+  void Rebase(std::uint64_t txid, std::string_view key, std::uint64_t sequence);
+  std::size_t PendingCount(std::uint64_t txid) const;
+  void Rollback(std::uint64_t txid, std::size_t keep = 0);
   void Release(std::size_t bytes);
   void Publish(std::shared_ptr<Buffered> frame);
   absl::Status Check(const SlotCaptureToken& token, unsigned owner) const;

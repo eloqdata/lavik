@@ -153,7 +153,8 @@ Task<absl::Status> StorageEngine::Impl::DetachDbEpochs(
   }
   // Worker zero admits the entire persistence + detach interval. Claim
   // observes the counter before it can suspend for its first owner visit.
-  if (import_active_.load() || slot_capture_active_.load())
+  if (import_active_.load() || slot_capture_active_.load() ||
+      slot_paused_.load())
     co_return absl::FailedPreconditionError(
         "database reset during slot migration");
   ++db_changes_;
@@ -212,7 +213,8 @@ Task<absl::Status> StorageEngine::Impl::DetachDbEpoch(
   }
   // Worker zero admits the entire persistence + detach interval. Claim
   // observes the counter before it can suspend for its first owner visit.
-  if (import_active_.load() || slot_capture_active_.load())
+  if (import_active_.load() || slot_capture_active_.load() ||
+      slot_paused_.load())
     co_return absl::FailedPreconditionError(
         "database reset during slot migration");
   ++db_changes_;

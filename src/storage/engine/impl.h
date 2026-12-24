@@ -95,6 +95,8 @@ using bycorf::Worker;
 class GroupReadLimiter;
 struct SlotCaptureFlow;
 struct SlotCaptureState;
+struct SlotTransferState;
+struct SlotSeal;
 struct HashFieldLookup;
 
 // A selected operation owns its mutable physical sidecars. Parallel pages and
@@ -669,6 +671,11 @@ struct TxUndoEntry {
 };
 
 struct TxUndoLog {
+  // Each EXEC command owns a separate journal. Capture, in contrast, has
+  // one pending frame for the outer transaction. Save its prefix on this
+  // journal's first write, including an isolated collection ingest suffix.
+  std::size_t capture_prefix_ = 0;
+  std::uint64_t changes_before_ = 0;
   // Pull-based restore admits and reserves this before replacing any record,
   // so joining its one squashed entry back to a suspended prefix cannot OOM.
   void ReserveOneEntry() {
@@ -1811,6 +1818,10 @@ class StorageEngine::Impl {
 
       // Installed on the owner only after all epoch writes complete.
       std::shared_ptr<const SlotImportId> import_id_;
+      // One replica_apply_mutex_ owner may publish grouped auxiliary
+      // records for this hidden root. Never authorize by slot alone.
+      std::uint64_t import_txid_ = 0;
+      std::uint64_t import_sequence_ = 0;
       std::uint16_t id_ = 0;
       // Prepare binds the views once. Each DB array is created on demand and
       // keeps its address until worker teardown, including across FLUSHDB.
@@ -2784,7 +2795,9 @@ class StorageEngine::Impl {
   // gates are per-db, so KEYS on two databases can overlap — and every
   // successful QuiesceExpiration must be paired with exactly one
   // ResumeExpiration.
-  Task<absl::Status> QuiesceExpiration();
+  Task<absl::Status> QuiesceExpiration(
+      std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::time_point::max());
 
   TombRaiderTotals TombRaiderStats() const noexcept {
     TombRaiderTotals totals;
@@ -2971,6 +2984,11 @@ class StorageEngine::Impl {
   Task<absl::Status> DrainTxCommitQueue(WorkerStore* store);
 
   void PublishCommittedFullSyncEffects(TxShardWrites* shard);
+  Task<bool> ResolveCapturedGroups(TxShardWrites& shard, bool locked);
+  Task<absl::Status> FinishCapturedTx(TxShardWrites& shard);
+  Task<absl::Status> WriteImportValueLocked(
+      WorkerStore& store, WorkerStore::PartitionStore& partition,
+      TxShardWrites& writes, const SnapshotRecord& record);
 
   std::uint64_t ActiveTxCommits() const noexcept;
   TxCommitBatchTotals TxCommitBatchStats() const;
@@ -3546,6 +3564,7 @@ class StorageEngine::Impl {
   friend class WriteBufferTestPeer;
   friend class SlotImportTestPeer;
   friend class SlotCaptureSource;
+  friend class SlotTransfer;
   friend class RedisExportBufferTestPeer;
   friend class StorageEngine::RemoteReadAwaitable;
 
@@ -3560,6 +3579,7 @@ class StorageEngine::Impl {
     std::string population_identity_;
     std::string clean_shutdown_proof_;
     std::shared_ptr<const SlotImportManifest> slot_import_;
+    std::shared_ptr<const SlotSeal> slot_seal_;
     PopulationToken population_token_{};
     std::uint64_t full_sync_session_id_ = 0;
     bool catalog_ready_ = false;
@@ -5197,6 +5217,11 @@ class StorageEngine::Impl {
   // Worker zero serializes source lifetime against population changes.
   std::shared_ptr<SlotCaptureState> slot_capture_state_;
   std::atomic<bool> slot_capture_active_{false};
+  // The receiver is local to worker zero. The pause is also read directly
+  // by the dispatch and storage publication paths on every worker.
+  std::shared_ptr<SlotTransferState> slot_transfer_;
+  std::atomic<bool> slot_paused_{false};
+  std::atomic<bool> slot_receiver_attached_{false};
   std::atomic<bool> import_active_{false};
   std::atomic<bool> import_retiring_{false};
   unsigned db_changes_ = 0;  // worker zero only

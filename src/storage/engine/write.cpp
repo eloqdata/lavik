@@ -1249,13 +1249,10 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     bool discard_uncommitted_absent, TxUndoLog* retained_prefix,
     bool grouped_root_only) {
   WorkerStore& store = CurrentStore();
-  if (store.slot_capture_ && store.slot_capture_->pending_.contains(txid))
-      [[unlikely]] {
-    if (retained_prefix || grouped_root_only)
-      store.slot_capture_->state_->Fail(SlotCaptureState::Failure::kGap);
-    else
-      store.slot_capture_->Rollback(txid);
-  }
+  // Full rollback revokes the complete participant even without an undo
+  // journal. Command-local rollback has no suffix until its first write.
+  if (store.slot_capture_ && !compensation) [[unlikely]]
+    store.slot_capture_->Rollback(txid);
   co_await store.store_state_mutex_.Lock();
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   std::vector<RecordIndex::WriteGuard> index_writes;
@@ -1269,6 +1266,9 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     co_return absl::OkStatus();
   }
   TxUndoLog undo = std::move(found->second);
+  const bool rewind_capture =
+      store.slot_capture_ && compensation && !undo.entries_.empty();
+  if (rewind_capture) store.slot_capture_->Rollback(txid, undo.capture_prefix_);
   // A pull-based restore isolates only its suffix. Return the retained prefix
   // to this already allocated map slot before any awaited rollback work;
   // inserting a new journal on an OOM abort path would itself require memory.
@@ -1444,10 +1444,10 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     if (applied_live != restored_live) {
       if (restored_live) {
         ++partition.live_key_count_[entry.db_id_];
-        ++store.live_key_count_[entry.db_id_];
+        if (!partition.indexes_.hidden_) ++store.live_key_count_[entry.db_id_];
       } else {
         --partition.live_key_count_[entry.db_id_];
-        --store.live_key_count_[entry.db_id_];
+        if (!partition.indexes_.hidden_) --store.live_key_count_[entry.db_id_];
       }
     }
     const bool applied_expiring = applied_live && applied.expire_at_ms_ != 0;
@@ -1568,6 +1568,16 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       }
     }
   }
+  // A collection ingest restores dataset_changes_ to its saved prefix
+  // itself. Other EXEC/Lua commands leave both appends and compensations
+  // in the durable receipt. Exclude only that suffix at capture commit.
+  if (rewind_capture && !retained_prefix && store.slot_capture_) {
+    if (compensation->dataset_changes_ < undo.changes_before_)
+      store.slot_capture_->state_->Fail(SlotCaptureState::Failure::kGap);
+    else
+      compensation->slot_rollback_changes_ +=
+          compensation->dataset_changes_ - undo.changes_before_;
+  }
   auto cleared = co_await ClearGroupedUndoSlots(store, undo);
   if (!cleared.ok()) {
     store.write_failed_ = true;
@@ -1601,7 +1611,7 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     }
     if (applied.kind() == RecordKind::kValue) {
       --partition.live_key_count_[entry->db_id_];
-      --store.live_key_count_[entry->db_id_];
+      if (!partition.indexes_.hidden_) --store.live_key_count_[entry->db_id_];
       if (applied.expire_at_ms_ != 0)
         --partition.expiring_key_count_[entry->db_id_];
     }
@@ -2263,7 +2273,8 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     co_return absl::FailedPreconditionError(
         "storage writer is stopped after an IO failure");
   }
-  if (partition.indexes_.hidden_) [[unlikely]]
+  const bool importing = tx && tx->txid_ && tx->txid_ == partition.import_txid_;
+  if (partition.indexes_.hidden_ != importing) [[unlikely]]
     co_return absl::FailedPreconditionError("business write to imported slot");
   const auto activation = EnsureDatabaseIndexes(store, db_id);
   if (!activation.ok()) co_return activation;
@@ -2297,7 +2308,18 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
   }
   std::optional<ExplicitWriteRoot> replica_write_root;
   std::optional<std::uint64_t> replica_mutation_sequence;
-  if (replica_loading_.load(std::memory_order_acquire)) [[unlikely]] {
+  if (importing) [[unlikely]] {
+    // This receipt is private to the owner currently holding replica_apply.
+    // An import never increments the worker's visible key or expiration stats.
+    replica_mutation_sequence = partition.import_sequence_;
+    replica_write_root.emplace(ExplicitWriteRoot{
+        .index_ = &partition.indexes_[db_id],
+        .live_key_count_ = &partition.live_key_count_[db_id],
+        .expiring_key_count_ = &partition.expiring_key_count_[db_id],
+        .replication_epoch_ = partition.replication_epoch_,
+        .db_epoch_ = DbEpoch(db_id),
+        .importing_ = true});
+  } else if (replica_loading_.load(std::memory_order_acquire)) [[unlikely]] {
     auto* sync = partition.replica_sync_.get();
     if (sync == nullptr || !sync->command_sequence_.has_value()) {
       co_return absl::FailedPreconditionError(
@@ -2475,6 +2497,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     partition.mutation_sequence_ =
         std::max(partition.mutation_sequence_, mutation_sequence);
   }
+  if (importing) co_return status;
   if (status.ok() && tx != nullptr) {
     ++tx->dataset_changes_;
     const auto previous_capacity = tx->expiration_effects_.capacity();
@@ -3128,8 +3151,10 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
       partition_ptr ? partition_ptr->replication_epoch_ : 0;
   auto import_conflict = [&] {
     if (!partition_ptr || request.for_defrag_) return false;
+    if (slot_paused_.load(std::memory_order_acquire)) return true;
     const bool importing =
-        request.explicit_root_ && request.explicit_root_->importing_;
+        (request.explicit_root_ && request.explicit_root_->importing_) ||
+        (auxiliary && txid && txid == partition_ptr->import_txid_);
     return partition_ptr->indexes_.hidden_ != importing ||
            (importing && import_retiring_.load()) ||
            partition_ptr->replication_epoch_ != entry_epoch;
@@ -3929,7 +3954,8 @@ acquire_active_stream:
   // WATCH invalidation belongs to the same linearization cut as publication:
   // rejected authority checks must not invalidate it, while an observer must
   // never see the new index value before the watch fingerprint changes.
-  if (index_ptr != nullptr && request.mark_watched_) {
+  if (index_ptr != nullptr && request.mark_watched_ &&
+      !(request.explicit_root_ && request.explicit_root_->importing_)) {
     tx::CurrentTxShard().MarkWatched(request.db_id_,
                                      tx::FingerprintOf(request.digest_));
   }
@@ -4339,6 +4365,10 @@ acquire_active_stream:
   if (request.tx_ != nullptr && request.tx_->collect_undo_ &&
       inserted_entry != nullptr) {
     TxUndoLog& undo = store.tx_undo_[txid];
+    if (store.slot_capture_ && undo.entries_.empty()) [[unlikely]] {
+      undo.capture_prefix_ = store.slot_capture_->PendingCount(txid);
+      undo.changes_before_ = request.tx_->dataset_changes_;
+    }
     const std::optional<std::uint32_t> entry_handle =
         undo.Track(inserted_entry);
     if (!entry_handle.has_value()) {
@@ -4443,6 +4473,9 @@ acquire_active_stream:
   // Copy the actual encoded result at the no-suspend publication boundary.
   // Looking up a key later would race the next overwrite. Compensations,
   // auxiliary records and physical relocation are not new logical effects.
+  if (store.slot_capture_ && request.replacement_undo_ && txid && !auxiliary)
+      [[unlikely]]
+    store.slot_capture_->Rebase(txid, request.key_, mutation_sequence);
   if (store.slot_capture_ && partition_ptr && !request.for_defrag_ &&
       !request.replacement_undo_ && !auxiliary && !request.explicit_root_)
       [[unlikely]] {

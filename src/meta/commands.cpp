@@ -24,6 +24,7 @@
 #include "absl/strings/str_cat.h"
 #include "lavik/meta/slot_move.h"
 #include "lavik/meta/value_codec.h"
+#include "slot_barrier_codec.h"
 
 namespace lavik::meta {
 namespace {
@@ -1791,7 +1792,7 @@ absl::StatusOr<BeginMove> ReadBeginMoveBody(MetaReader& r) {
 
 absl::Status WriteCommandBody(MetaWriter& w, const AdvanceMoveClaim& cmd) {
   if (cmd.step_ < MoveClaimStep::kClaiming ||
-      cmd.step_ > MoveClaimStep::kRetired)
+      cmd.step_ > MoveClaimStep::kPrepared)
     return MetaDomainRejectError("unknown slot claim step");
   if (auto st = WriteCommandHeader(w, MetaCommandTag::kAdvanceMoveClaim,
                                    cmd.request_id_, cmd.actor_);
@@ -1806,6 +1807,7 @@ absl::Status WriteCommandBody(MetaWriter& w, const AdvanceMoveClaim& cmd) {
   w.WriteU64(cmd.storage_set_id_);
   w.WriteU64(cmd.claim_index_);
   w.WriteU64(cmd.abort_index_);
+  WriteSlotBarrier(w, cmd.barrier_);
   return absl::OkStatus();
 }
 
@@ -1824,7 +1826,7 @@ absl::StatusOr<AdvanceMoveClaim> ReadMoveClaimBody(MetaReader& r) {
   if (!step.ok()) return step.status();
   cmd.step_ = static_cast<MoveClaimStep>(*step);
   if (cmd.step_ < MoveClaimStep::kClaiming ||
-      cmd.step_ > MoveClaimStep::kRetired)
+      cmd.step_ > MoveClaimStep::kPrepared)
     return MetaFailStopError("unknown slot claim step");
   auto assignment = ReadFixedArray<16>(r);
   if (!assignment.ok()) return assignment.status();
@@ -1835,6 +1837,7 @@ absl::StatusOr<AdvanceMoveClaim> ReadMoveClaimBody(MetaReader& r) {
     if (!v.ok()) return v.status();
     *field = *v;
   }
+  if (auto st = ReadSlotBarrier(r, cmd.barrier_); !st.ok()) return st;
   return cmd;
 }
 

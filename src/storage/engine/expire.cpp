@@ -108,6 +108,7 @@ bool StorageEngine::Impl::ExpirationAuthorityIsValid(
 std::shared_ptr<StorageEngine::Impl::ExpirationAuthorityGrant>
 StorageEngine::Impl::CurrentExpirationAuthority(
     WorkerStore& store) const noexcept {
+  if (slot_paused_.load()) return nullptr;
   const auto version =
       expiration_authority_version_.load(std::memory_order_acquire);
   if (store.expiration_authority_version_ != version) [[unlikely]] {
@@ -241,7 +242,8 @@ absl::Status StorageEngine::Impl::SetExpirationAuthorityUntil(
   }
 }
 
-Task<absl::Status> StorageEngine::Impl::QuiesceExpiration() {
+Task<absl::Status> StorageEngine::Impl::QuiesceExpiration(
+    std::chrono::steady_clock::time_point deadline) {
   expiration_pause_count_.fetch_add(1, std::memory_order_acq_rel);
   // Drain the in-flight expiration cycle on every worker. The flag spans a
   // whole cycle, so once it drops every tombstone of that cycle has landed —
@@ -249,12 +251,22 @@ Task<absl::Status> StorageEngine::Impl::QuiesceExpiration() {
   // flag before it checks the pause count, so it either sees the increment
   // above and abstains, or is seen here and waited out.
   for (unsigned target = 0; target < worker_count_; ++target) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      ResumeExpiration();
+      co_return absl::DeadlineExceededError("expiration drain timed out");
+    }
     absl::Status drained = co_await bycorf::SubmitTaskTo(
-        target, [this, target]() -> Task<absl::Status> {
+        target, [this, target, deadline]() -> Task<absl::Status> {
           WorkerStore& store = *stores_[target];
           while (store.expiry_cycle_running_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+              co_return absl::DeadlineExceededError(
+                  "expiration drain timed out");
             absl::Status waited = co_await bycorf::SleepFor(
-                *store.worker_, std::chrono::milliseconds(1));
+                *store.worker_,
+                std::min<std::chrono::steady_clock::duration>(
+                    deadline - now, std::chrono::milliseconds(1)));
             if (!waited.ok()) {
               co_return waited;
             }
@@ -342,7 +354,8 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   // A queued business expiration can outlive its old slot generation.
   // An imported record may reuse both its sequence and its timestamp.
-  if (partition.indexes_.hidden_) co_return absl::OkStatus();
+  if (slot_paused_.load() || partition.indexes_.hidden_)
+    co_return absl::OkStatus();
   auto resolved =
       co_await FindVerifiedEntry(store, partition.indexes_[candidate.db_id_],
                                  candidate.digest_, candidate.key_);

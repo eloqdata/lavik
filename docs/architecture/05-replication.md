@@ -964,28 +964,71 @@ storage capture for a subset of the source's DB0 slots. Worker zero checks
 the local assignment, boot, history, ownership and manifest. It closes
 command admission, drains outstanding operations and expiration, then
 installs a filtered RDB snapshot and a change queue on every source worker.
-A failed installation unwinds the owners already visited. Each selected
-partition's mutation sequence is the inclusive snapshot boundary. The
-before-image and queue are installed together before writes resume.
+The cut uses one monotonic pause deadline. Contended system, replica and
+storage locks cause a retry. A failed cut reopens admission before draining
+any partially installed snapshot. Each selected partition's mutation
+sequence is the inclusive snapshot boundary. Its before-image and queue
+are installed together before writes resume.
 
 Each worker streams its snapshot and an explicit end marker, including on
 an empty worker. Subsequent positions count committed events on that worker
 since the cut. A selected event carries complete after-images with absolute
 expiry times or deletes. A same-slot transaction publishes one event at the
-local decision and rollback discards its pending effects. Unrelated events
-advance the position and produce a contiguous Skip without key data. These
+local decision. Rolling back a command discards only the effects and byte
+charges since its undo checkpoint. Aborting the transaction discards the
+whole event. Unrelated events advance the position and produce a contiguous
+Skip without key data. These
 positions and acknowledgements are independent of native replication and
 `WAIT`. Only the outstanding frame can advance a flow. Until acknowledged,
 retries return that same frame.
 
-The approved limits bound retained snapshot state, queued changes and send
-rate. Slow readers wait on their own flows. Lost coverage, admission failure
-or an unsupported logical image invalidates the capture across all workers.
-Cancellation revokes the session before releasing readers, pins and queues.
-The controller must cancel on loss of the grant or a change of installed
-identity. Restart requires a fresh cut. There is no durable migration cursor,
-network sender, seal or change of serving authority. Grouped collection
-cursors and grouped write roots cannot be exported as complete after-images.
+Grouped roots are local references. Snapshot reads materialize portable
+logical values. At a transaction decision the source resolves only the
+final grouped image for each changed key under participant ownership.
+Failure to preserve a complete image invalidates the migration while the
+original client write keeps its normal commit semantics.
+
+### Slot transfer and final cut
+
+The controller supplies both ends with an identical offer derived from the
+Claim and capture cut, including boot identities, native histories, storage
+sets, slot coverage and resource limits. The internal transfer adapter
+borrows an authenticated Data connection. A length-prefixed fragment binds
+the offer digest, flow, frame number, event length, offset, event digest
+and at most 64 KiB of payload. The ACK echoes the SHA-256 digest of this
+fragment. Exact retries within the current or most recently completed
+frame reuse the ACK. Gaps, conflicting fragments and failed apply invalidate
+the receiving attempt. The receiver applies a whole event on the destination
+partition owner before acknowledging its final fragment. The two sides
+may have different worker counts.
+
+The capture and receiver bound queued changes, reassembly and snapshot
+volume. A complete event must fit the approved staging limit. The sender
+paces each flow independently. Losing an unsealed process requires a fresh
+Claim and baseline. A grant or installed identity change requires the
+controller to cancel the session.
+
+Native replication and migration use the same publisher capacity rule.
+Migration accounts for in-flight write estimates and retained effects
+across the selected slots, separately from the native publisher queue.
+A client write, EXEC or blocking attempt waits for migration capacity
+before taking native publisher credit, DB admission or key locks. An ACK
+releases retained bytes. Other slots can proceed on the same worker.
+If the wait exceeds the plan's pause budget or the actual after-image
+exceeds remaining capacity, the capture fails and client writes continue
+under ordinary admission rules. Final stop closes migration admission
+before persisting its frontier so a waiting writer cannot invalidate a
+frozen cut.
+
+All flows must acknowledge their snapshot end before the source can stop.
+Under a committed source stop, admission and expiration drain before the
+replication coordinator samples the native frontier and each flow publishes
+its final position. Only acknowledged EndCut frames on all flows permit a
+source [storage seal](04-storage-and-recovery.md#slot-transfer-barriers).
+The target continues serving its original slots until its separate stop.
+It verifies the source proof, complete positions and transcript, then
+samples its own native frontier and seals both populations together.
+Neither transfer progress nor a seal grants service or changes routing.
 
 ## Full-sync lifecycle
 
@@ -1671,6 +1714,7 @@ streamed complete events larger than 1 GiB.
 
 | Claim | Repository source |
 |---|---|
+| Slot transfer, final cuts and sealing | `include/lavik/storage/slot_transfer.h`, `src/storage/engine/slot_transfer.cpp`, `src/storage/engine/slot_seal.cpp`, `tests/storage_slot_transfer_test.cpp` |
 | Slot capture, progress, cancellation and failure isolation | `include/lavik/storage/slot_capture.h`, `src/storage/engine/slot_capture.cpp`, `tests/storage_slot_capture_test.cpp` |
 | Public roles, options, status, and manager boundary | `include/lavik/replication.h` |
 | Single-group rebuild identity, safe-source authorization, logical/local epoch mapping, manifest/reset proof, readiness, clean recovery, and fail-stop contract | `include/lavik/replication_group.h`, `src/replication/replication_group.cpp`, `src/replication/population_recovery.h` |

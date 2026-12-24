@@ -2476,7 +2476,7 @@ ApplyOutcome Dispatch(MetaStores& stores, std::uint64_t log_index,
       if (record && !record->claim_.claim_index_ &&
           SnapshotBytesWithPopulationManifest(stores,
                                               stores.population_manifest_) +
-                  4 * kMaximumAuditSnapshotGrowth + kMaxMetaAbortReasonBytes >
+                  7 * kMaximumAuditSnapshotGrowth + kMaxMetaAbortReasonBytes >
               kMaxMetaSnapshotBytes)
         return Rejected(std::string(kBudget), std::move(summary));
     }

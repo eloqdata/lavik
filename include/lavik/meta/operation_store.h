@@ -140,6 +140,8 @@ struct SlotMoveClaimState {
   std::uint64_t claim_index_ = 0;
   std::uint64_t abort_index_ = 0;
   std::uint64_t abort_revision_ = 0;  // CAS consumed by AbortMove
+  storage::SlotBarrier barrier_{};
+  std::uint64_t prepared_index_ = 0;
   bool operator==(const SlotMoveClaimState&) const = default;
 };
 

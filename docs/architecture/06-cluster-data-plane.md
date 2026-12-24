@@ -540,8 +540,11 @@ During provisioning, Meta requires every Group whose slot coverage changes
 to be grantless. Once the cluster is `Created`, a new `SetSlotMap` can only
 replay the installed map at the current topology epoch. Fencing both Groups
 cannot authorize a replacement. A Meta slot move reservation leaves slot
-ownership, population manifests and Data grants unchanged. It sends no
-copy or cutover directive. There is no operator migration command.
+ownership, population manifests and Data grants unchanged. A locally
+installed [slot stop](04-storage-and-recovery.md#slot-transfer-barriers)
+blocks ordinary commands with `TRYAGAIN` even after lease renewal or a
+process restart. A transfer seal leaves the original routes in place. The
+internal transfer has no operator command or automatic cutover directive.
 
 The authority guard publishes session, lease identities, and revocation
 generation as one immutable snapshot, independently of committed topology.

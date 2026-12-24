@@ -347,16 +347,28 @@ identity from that decision. It uses the current slot map and the original
 target manifest for independent ownership checks. Only `Claimed` permits
 the original source Owner to obtain a [capture plan](05-replication.md#slot-migration-source).
 It repeats the grant checks and binds the same batch and slots to the
-approved log, staging and rate limits. After Abort the only possible
-projection is a retirement request for the same batch.
+approved log, staging, rate, clock and pause limits.
+
+The same journal binds `StoppingA` to one transfer session and the source
+storage set. Only A can project that stop. `StoppingB` requires a source
+seal receipt for that session and the committed A stop index. `Prepared`
+requires the target receipt for those exact predecessors and the B stop
+index. The trusted coordinator derives the receipt digests from matched
+[storage seals](04-storage-and-recovery.md#slot-transfer-barriers).
+Raft records the decisions and digests with the Claim. A retry cannot change
+a stop index, substitute another session or skip an intermediate phase.
+The two-owner protocol requires one approved copy per Group. Larger copy
+requirements block the stop until member proofs are supported. Both Groups
+remain reserved and all original grants must still match to advance.
 
 `AbortMove` checks the UUID, resize sequence, attempt and revision. A
-`Reserved` abort releases both Groups immediately. From `Claiming` or
-`Claimed` it commits the Abort index and enters `Aborting`. The source is
+`Reserved` abort releases both Groups immediately. From `Claiming` through
+`Prepared` it commits the Abort index and enters `Aborting`. The source is
 free to fail over even if the target never replied. The target stays
 reserved until a retirement receipt matches the assignment, storage set,
-Claim and Abort indexes. Each Group's released resize sequence advances
-once. The journal retains it across archival and pruning.
+Claim, Abort indexes and committed barrier. Each side can project the
+cancellation from that journal even if the volatile transfer offer was lost.
+Each Group's released resize sequence advances once. The journal retains it across archival and pruning.
 
 Generic operations cannot advance a move. These internal commands leave
 slot ownership, manifests and grants unchanged. The control transport does
@@ -1647,7 +1659,7 @@ audit history rather than replacing it.
 |---|---|
 | Public Meta boundaries, commands, store composition, and correctness contracts | `include/lavik/meta/` |
 | Deterministic apply, stores, coordinator, observations, and administrative protocol implementations | `src/meta/` |
-| Slot move planning, two-Group reservation, target claims, cancellation and recovery | `include/lavik/meta/slot_move.h`, `src/meta/slot_move.cpp`, `src/meta/operation_store.cpp`, `src/meta/state_apply.cpp`, `tests/meta_slot_move_apply_test.cpp` |
+| Slot move planning, two-Group reservation, target claims, stop and seal receipts, cancellation and recovery | `include/lavik/meta/slot_move.h`, `src/meta/slot_move.cpp`, `src/meta/operation_store.cpp`, `src/meta/state_apply.cpp`, `tests/meta_slot_move_apply_test.cpp` |
 | Per-Group durable failover transition, nine typed commands, exact replay/CAS apply, leader-resumable planner, controlled Admin entry, and structured commit logs | `include/lavik/meta/commands.h`, `include/lavik/meta/failover.h`, `include/lavik/meta/failover_reconciler.h`, `include/lavik/meta/failover_admin.h`, `src/meta/failover.cpp`, `src/meta/failover_reconciler.cpp`, `src/meta/failover_admin.cpp`, `src/meta/state_apply.cpp`, `src/meta/state_machine.cpp`, `src/meta/ctl_server.cpp` |
 | Registered typed durable Policy families, strict raw JSON admission/history, and current-value accessors | `include/lavik/meta/policy_store.h`, `src/meta/policy_store.cpp`, `tests/meta_stores_test.cpp` |
 | Pure Owner Serviceability cut, causal lease confirmation, leader-local detector state, automatic Begin adapter, and generation-bracketed diagnostics | `include/lavik/meta/owner_serviceability.h`, `src/meta/owner_serviceability.cpp`, `include/lavik/meta/automatic_failover_detector.h`, `src/meta/automatic_failover_detector.cpp`, `include/lavik/meta/automatic_failover_reconciler.h`, `src/meta/automatic_failover_reconciler.cpp` |

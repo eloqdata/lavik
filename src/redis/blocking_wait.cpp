@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
@@ -875,22 +876,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
     BlockingReplyFactory timeout_reply,
     BlockingReplyFactory unblock_error_reply,
     BlockingStatusReplyFactory status_reply, bool yield_before_retry) {
-  class AttemptDbGuard {
-   public:
-    explicit AttemptDbGuard(std::uint8_t db_id) : db_id_(db_id) {}
-    ~AttemptDbGuard() { Release(); }
-
-    void Release() {
-      if (!active_) return;
-      EndCommandDbOperation(db_id_);
-      active_ = false;
-    }
-
-   private:
-    std::uint8_t db_id_;
-    bool active_ = true;
-  };
-
   std::unique_ptr<BlockingWaitHandle> waiter;
   std::optional<TraceSpanScope> wake_resume;
   // Blocking waits outlive the admission that accepted them. The
@@ -922,37 +907,45 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       }
     } cascade_completion{attempt_cascade};
 
-    while (!TryBeginCommandDbOperation(request.db_id_)) {
-      // A FULL/backup cut can delay the first key lookup without making the
-      // key unavailable. Only a registered waiter has observed an empty key;
-      // its timeout may end this admission wait without another attempt.
-      if (waiter && deadline && std::chrono::steady_clock::now() >= *deadline) {
-        co_return timeout_reply();
-      }
-      const auto admission_start = bycorf::ReadCycleCounter();
-      TraceSpanScope admission(request.latency_trace_,
-                               TraceStage::kAdmissionWait);
-      absl::Status slept = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      reply_builder.ExcludeExecutionTicks(bycorf::ReadCycleCounter() -
-                                          admission_start);
-      if (!slept.ok()) co_return status_reply(slept);
-    }
-    AttemptDbGuard gate(request.db_id_);
-    if (!CommandWriteAdmissionIsCurrent(request)) {
-      co_return status_reply(
-          absl::AbortedError("replication role changed; retry command"));
-    }
-    if (const char* error = CommandServingGenerationError(request);
-        error != nullptr) [[unlikely]] {
-      CommandReply reply;
-      reply.encoded_ = reply_builder.AppendRejectedError(
-          CommandErrorReason::kAuthority, error);
-      co_return reply;
-    }
-
+    // Match Stream group reads. A dormant list or sorted-set consumer
+    // must not own capacity that the writer waking it may need. Release
+    // DB and authority holds before returning either publisher's credit.
     BlockingAttemptResult result;
-    {
+    bool db_gate_closed = false;
+    auto run_attempt = [&]() -> Task<absl::Status> {
+      auto complete = [&](CommandReply reply) {
+        result.state_ = BlockingAttemptState::kComplete;
+        result.reply_ = std::move(reply);
+        return absl::OkStatus();
+      };
+      if (!TryBeginCommandDbOperation(request.db_id_)) {
+        db_gate_closed = true;
+        co_return absl::OkStatus();
+      }
+      absl::Cleanup gate = [&] { EndCommandDbOperation(request.db_id_); };
+      // Admission can suspend while a registered client times out or is
+      // disconnected. Recheck before touching keys on its behalf.
+      if (waiter) {
+        auto state = BlockingWaitState(*waiter);
+        if (state == BlockingWakeReason::kTimeout ||
+            (deadline && std::chrono::steady_clock::now() >= *deadline))
+          co_return complete(timeout_reply());
+        if (state == BlockingWakeReason::kUnblockedError)
+          co_return complete(unblock_error_reply());
+        if (state == BlockingWakeReason::kCancelled)
+          co_return absl::CancelledError(cancellation_message);
+      }
+      if (!CommandWriteAdmissionIsCurrent(request)) {
+        co_return absl::AbortedError("replication role changed; retry command");
+      }
+      if (const char* error = CommandServingGenerationError(request);
+          error != nullptr) [[unlikely]] {
+        CommandReply reply;
+        reply.encoded_ = reply_builder.AppendRejectedError(
+            CommandErrorReason::kAuthority, error);
+        co_return complete(std::move(reply));
+      }
+
       // This guard covers only the storage attempt. In particular it is gone
       // before RegisterBlockingWait or WaitForBlockingReady can suspend for an
       // unbounded client timeout, allowing a Meta fence/FDS transition to
@@ -962,12 +955,31 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
               RegisterClusterBlockingWriteAttempt(request, reply_builder,
                                                   &attempt_guards);
           fenced.has_value()) {
-        co_return std::move(*fenced);
+        co_return complete(std::move(*fenced));
       }
       wake_resume.reset();  // Retry admission ends before active storage work.
       result = co_await attempt(attempt_cascade);
-    }
+      co_return absl::OkStatus();
+    };
+    auto admitted =
+        co_await RunReplicationAdmittedAttempt(request, run_attempt);
+    if (!admitted.ok()) co_return status_reply(admitted);
     cascade_completion.Finish();
+    if (db_gate_closed) {
+      // Waiting with a publisher reservation can pin a FULL partition.
+      // No key was examined, so preserve the original wait registration.
+      if (waiter && deadline && std::chrono::steady_clock::now() >= *deadline)
+        co_return timeout_reply();
+      const auto admission_start = bycorf::ReadCycleCounter();
+      TraceSpanScope admission(request.latency_trace_,
+                               TraceStage::kAdmissionWait);
+      absl::Status slept = co_await bycorf::SleepFor(
+          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
+      reply_builder.ExcludeExecutionTicks(bycorf::ReadCycleCounter() -
+                                          admission_start);
+      if (!slept.ok()) co_return status_reply(slept);
+      continue;
+    }
     if (result.state_ == BlockingAttemptState::kComplete) {
       co_return std::move(result.reply_);
     }
@@ -976,7 +988,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
     }
 
     if (!waiter) {
-      gate.Release();
       auto registered = co_await RegisterBlockingWait(
           request.db_id_, std::move(specs), client_id, deadline);
       if (!registered.ok()) co_return status_reply(registered.status());
@@ -984,7 +995,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       continue;  // closes the unavailable-check/register race
     }
 
-    gate.Release();
     const auto wait_start = bycorf::ReadCycleCounter();
     TraceSpanScope blocking(request.latency_trace_, TraceStage::kBlockingWait);
     const BlockingWakeReason woke = co_await WaitForBlockingReady(*waiter);

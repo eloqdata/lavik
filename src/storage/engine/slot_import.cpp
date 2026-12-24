@@ -16,7 +16,12 @@
 
 #include "slot_import.h"
 
+#include <unordered_set>
+
+#include "absl/cleanup/cleanup.h"
 #include "impl.h"
+#include "lavik/storage/detail/ordered_compact_codec.h"
+#include "slot_transfer.h"
 
 namespace lavik::storage {
 namespace {
@@ -226,7 +231,7 @@ Task<absl::Status> StorageEngine::ClaimImportPartitions(
   // Only an established Group can be an import target. A first-ever
   // system root torn across devices has no common predecessor to recover.
   if (!e.system_state_.generation_ || e.RuntimeFailureLatched() ||
-      e.db_changes_ || e.import_retiring_.load() ||
+      e.slot_paused_.load() || e.db_changes_ || e.import_retiring_.load() ||
       e.slot_capture_active_.load() || e.system_state_.full_sync_session_id_)
     co_return Conflict();
   if (const auto& prev = e.system_state_.slot_import_; prev) {
@@ -331,6 +336,8 @@ Task<absl::Status> StorageEngine::AbortImportPartitions(
   UnlockGuard guard(&e.system_state_mutex_, bycorf::ThisWorker().self_);
   if (!e.system_state_.generation_ || e.RuntimeFailureLatched())
     co_return Conflict();
+  if (e.system_state_.slot_seal_ || e.slot_receiver_attached_.load())
+    co_return Conflict();
   const auto prev = e.system_state_.slot_import_;
   if (!prev || Supersedes(claim.id_, *prev)) {
     // A delayed Claim must lose even after this process is restarted.
@@ -369,6 +376,19 @@ Task<absl::Status> StorageEngine::AbortImportPartitions(
 
 absl::Status StorageEngine::Impl::PrepareImportRecovery() {
   const auto& m = system_state_.slot_import_;
+  if (const auto& seal = system_state_.slot_seal_) {
+    if (seal->storage_set_id_ != storage_set_id_ ||
+        seal->db_epoch_ != epoch_values_[0] ||
+        seal->target_ != (m && m->phase_ == Phase::kImporting) ||
+        (seal->target_ && seal->claim_index_ != m->claim_.id_.claim_index_) ||
+        (seal->phase_ != SlotSealPhase::kReceiving &&
+         (seal->catalog_ != system_state_.catalog_token_ ||
+          seal->epochs_ != SlotEpochDigest(epoch_values_))))
+      return absl::DataLossError(
+          "slot seal conflicts with recovered population");
+    slot_paused_.store(seal->phase_ != SlotSealPhase::kReceiving);
+    slot_receiver_attached_.store(seal->target_);
+  }
   if (!m) return absl::OkStatus();
   if (m->claim_.id_.storage_set_id_ != storage_set_id_)
     return absl::DataLossError("slot import belongs to another storage set");
@@ -427,7 +447,8 @@ absl::Status StorageEngine::ValidateImportTarget(const SlotImportId& id,
   const auto& e = *impl_;
   if (slot >= kLogicalStorageShards ||
       slot % e.worker_count_ != bycorf::ThisWorker().id_ ||
-      e.RuntimeFailureLatched() || e.import_retiring_.load())
+      e.RuntimeFailureLatched() || e.import_retiring_.load() ||
+      e.slot_paused_.load())
     return Conflict();
   const auto& p = e.PartitionFor(e.CurrentStore(), slot);
   if (!p.import_id_ || *p.import_id_ != id || !p.indexes_.hidden_ ||
@@ -439,64 +460,224 @@ absl::Status StorageEngine::ValidateImportTarget(const SlotImportId& id,
 Task<absl::Status> StorageEngine::ApplyImportRecord(
     const SlotImportId& id, std::uint16_t slot, std::uint64_t epoch,
     const SnapshotRecord& record) {
-  using Kind = SnapshotRecord::Kind;
-  if (record.db_id_ || !record.mutation_sequence_ ||
-      RedisSlot(record.key_) != slot ||
-      !ValidRecordKeySize(record.key_.size()) || record.source_id_ ||
-      record.source_value_bytes_ || record.chunk_index_ || record.chunk_count_)
-    co_return absl::InvalidArgumentError("invalid import record or slot");
-  const bool value = record.kind_ == Kind::kValue;
-  if (value && (record.value_type_ != ValueType::kString ||
-                ShouldGroupString(record.value_.size())))
-    co_return absl::UnimplementedError(
-        "import requires a complete ungrouped String");
-  if (value ? record.logical_size_ != record.value_.size()
-            : (record.kind_ != Kind::kDelete || !record.value_.empty() ||
-               record.logical_size_ || record.expire_at_ms_ ||
-               record.value_type_ != ValueType::kNone))
-    co_return absl::InvalidArgumentError("malformed slot import value");
+  return ApplyImportBatch(id, slot, epoch, std::span(&record, 1), false);
+}
 
-  if (auto status = ValidateImportTarget(id, slot, epoch); !status.ok())
-    co_return status;
+// Rebuild each graph with the destination allocator and local transaction
+// receipts. Only the logical item order, Stream metadata, TTL and version
+// cross the wire. No source page id is installed in a destination index.
+Task<absl::Status> StorageEngine::Impl::WriteImportValueLocked(
+    WorkerStore& store, WorkerStore::PartitionStore& p, TxShardWrites& writes,
+    const SnapshotRecord& r) {
+  const auto type = r.value_type_;
+  const auto digest = ComputeDigest(r.key_);
+  const auto compact = [&](std::string_view payload) {
+    return AppendLocked(store, p, 0, r.key_, digest, payload,
+                        r.kind_ == SnapshotRecord::Kind::kDelete
+                            ? RecordKind::kTombstone
+                            : RecordKind::kValue,
+                        type, r.expire_at_ms_, &writes, r.logical_size_,
+                        nullptr, nullptr, nullptr, false);
+  };
+  if (type == ValueType::kNone || type == ValueType::kString)
+    co_return co_await compact(r.value_);
+
+  if (type == ValueType::kHash || type == ValueType::kSet) {
+    auto values = DecodeHashValue(r.value_);
+    if (!values.ok()) co_return values.status();
+    if (values->entries_.size() != r.logical_size_)
+      co_return absl::DataLossError("slot import field count mismatch");
+    std::unordered_set<std::string_view> seen;
+    for (const auto& e : values->entries_) {
+      if ((type == ValueType::kSet && !e.value_.empty()) ||
+          !seen.emplace(e.field_).second)
+        co_return absl::DataLossError("invalid slot import field");
+    }
+    if (r.value_.size() < kCollectionPromotionBytes)
+      co_return co_await compact(r.value_);
+    co_return co_await CommitGroupedHashMutationLocked(
+        store, p, 0, r.key_, digest, nullptr, std::move(*values), {},
+        r.logical_size_, type, r.expire_at_ms_, &writes, nullptr);
+  }
+  const auto kind = type == ValueType::kStream ? OrderedCollectionKind::kStream
+                    : type == ValueType::kList
+                        ? OrderedCollectionKind::kList
+                        : OrderedCollectionKind::kSortedSet;
+  auto entries = DecodeOrderedCompactValue(kind, r.value_, r.logical_size_);
+  if (!entries.ok()) co_return entries.status();
+  if (entries->empty())
+    co_return absl::DataLossError("slot import missing ordered entries");
+  if (type == ValueType::kSortedSet) {
+    std::unordered_set<std::string_view> members;
+    for (const auto& entry : *entries)
+      if (!members.emplace(entry.value_).second)
+        co_return absl::DataLossError("slot import contains repeated member");
+  }
+  if (r.value_.size() < kCollectionPromotionBytes) {
+    if (type == ValueType::kStream) co_return co_await compact(r.value_);
+    auto indexed = EncodeOrderedCompactValue(kind, *entries, 2);
+    if (!indexed.ok()) co_return indexed.status();
+    if (indexed->size() < kCollectionPromotionBytes)
+      co_return co_await compact(*indexed);
+  }
+  const auto count = entries->size();
+  OrderedGroupSnapshot initial{.kind_ = kind,
+                               .incarnation_ = 1,
+                               .id_ = 1,
+                               .entries_ = std::move(*entries)};
+  auto split =
+      SplitOrderedGroup(std::move(initial), 2, kCollectionGroupTargetBytes,
+                        OrderedGroupSplitFillRatio(kind));
+  if (!split.ok()) co_return split.status();
+  OrderedCollectionMutationPlan plan;
+  plan.root_ = {
+      .kind_ = kind,
+      .incarnation_ = 1,
+      .item_count_ = count,
+      .first_group_ = split->groups_.front().id_,
+      .last_group_ = split->groups_.back().id_,
+      .next_group_id_ = split->next_group_id_,
+      .group_count_ = static_cast<std::uint32_t>(split->groups_.size()),
+      .stream_length_ = type == ValueType::kStream
+                            ? std::optional(r.logical_size_)
+                            : std::nullopt};
+  plan.changed_ = true;
+  plan.writes_ = std::move(split->groups_);
+  co_return co_await CommitGroupedOrderedMutationLocked(
+      store, p, 0, r.key_, digest, nullptr, std::move(plan), r.expire_at_ms_,
+      &writes);
+}
+
+Task<absl::Status> StorageEngine::ApplyImportBatch(
+    const SlotImportId& id, std::uint16_t slot, std::uint64_t epoch,
+    std::span<const SnapshotRecord> records, bool from_receiver) {
+  using Kind = SnapshotRecord::Kind;
+  if (records.empty())
+    co_return absl::InvalidArgumentError("empty import event");
+  if (auto valid = ValidateImportTarget(id, slot, epoch); !valid.ok())
+    co_return valid;
+  for (const auto& r : records) {
+    const auto type = r.value_type_;
+    const bool valid =
+        r.kind_ == Kind::kValue
+            ? type >= ValueType::kString && type <= ValueType::kStream &&
+                  r.logical_size_ <= UINT32_MAX &&
+                  (type == ValueType::kString
+                       ? r.logical_size_ == r.value_.size()
+                       : r.logical_size_ || type == ValueType::kStream)
+            : r.kind_ == Kind::kDelete && r.value_.empty() &&
+                  !r.logical_size_ && !r.expire_at_ms_ &&
+                  type == ValueType::kNone;
+    if (!valid || r.db_id_ || !r.mutation_sequence_ ||
+        RedisSlot(r.key_) != slot || !ValidRecordKeySize(r.key_.size()) ||
+        r.source_id_ || r.source_value_bytes_ || r.chunk_index_ ||
+        r.chunk_count_)
+      co_return absl::InvalidArgumentError("malformed slot import event");
+  }
+
   auto& e = *impl_;
   auto& store = e.CurrentStore();
   co_await store.replica_apply_mutex_.Lock();
   UnlockGuard replica(&store.replica_apply_mutex_, store.worker_);
   co_await store.store_state_mutex_.Lock();
   UnlockGuard writer(&store.store_state_mutex_, store.worker_);
-  if (auto status = ValidateImportTarget(id, slot, epoch); !status.ok())
-    co_return status;
+  if (auto valid = ValidateImportTarget(id, slot, epoch); !valid.ok())
+    co_return valid;
+  if (e.slot_receiver_attached_.load() != from_receiver) co_return Conflict();
   auto status = e.EnsureDatabaseIndexes(store, 0);
   if (!status.ok()) co_return status;
   auto& p = e.PartitionFor(store, slot);
-  // Only the partition counter changes. The replica gate keeps the scoped
-  // root alive across index and allocator waits until the append completes.
-  const Impl::ExplicitWriteRoot root{
-      .index_ = &p.indexes_[0],
-      .live_key_count_ = &p.live_key_count_[0],
-      .expiring_key_count_ = &p.expiring_key_count_[0],
-      .replication_epoch_ = epoch,
-      .db_epoch_ = e.DbEpoch(0),
-      .importing_ = true,
-      .reject_older_sequence_ = true,
-  };
-  const Impl::RecordWriteRequest request{
-      .key_ = record.key_,
-      .value_ = record.value_,
-      .digest_ = ComputeDigest(record.key_),
-      .expire_at_ms_ = record.expire_at_ms_,
-      .mutation_sequence_ = record.mutation_sequence_,
-      .logical_size_ = record.logical_size_,
-      .explicit_root_ = &root,
-      .db_id_ = 0,
-      .kind_ = value ? RecordKind::kValue : RecordKind::kTombstone,
-      .value_type_ = value ? ValueType::kString : ValueType::kNone,
-      .key_indirect_ = record.key_.size() > kInlineKeyMaxBytes,
-  };
-  status = co_await e.WriteRecordLocked(store, request);
-  if (status.ok())
-    p.mutation_sequence_ =
-        std::max(p.mutation_sequence_, record.mutation_sequence_);
+  // A single inline append is already atomic. Keep it independent of a
+  // background flush in progress. Seal waits for the entire accepted prefix.
+  const auto& record = records.front();
+  if (records.size() == 1 && (record.kind_ == Kind::kDelete ||
+                              (record.value_type_ == ValueType::kString &&
+                               !ShouldGroupString(record.value_.size())))) {
+    const bool value = record.kind_ == Kind::kValue;
+    // Only the partition counter changes. The replica gate keeps the scoped
+    // root alive across index and allocator waits until the append completes.
+    const Impl::ExplicitWriteRoot root{
+        .index_ = &p.indexes_[0],
+        .live_key_count_ = &p.live_key_count_[0],
+        .expiring_key_count_ = &p.expiring_key_count_[0],
+        .replication_epoch_ = epoch,
+        .db_epoch_ = e.DbEpoch(0),
+        .importing_ = true,
+        .reject_older_sequence_ = true,
+    };
+    const Impl::RecordWriteRequest request{
+        .key_ = record.key_,
+        .value_ = record.value_,
+        .digest_ = ComputeDigest(record.key_),
+        .expire_at_ms_ = record.expire_at_ms_,
+        .mutation_sequence_ = record.mutation_sequence_,
+        .logical_size_ = record.logical_size_,
+        .explicit_root_ = &root,
+        .db_id_ = 0,
+        .kind_ = value ? RecordKind::kValue : RecordKind::kTombstone,
+        .value_type_ = value ? ValueType::kString : ValueType::kNone,
+        .key_indirect_ = record.key_.size() > kInlineKeyMaxBytes,
+    };
+    status = co_await e.WriteRecordLocked(store, request);
+    if (status.ok())
+      p.mutation_sequence_ =
+          std::max(p.mutation_sequence_, record.mutation_sequence_);
+    co_return status;
+  }
+  // A failed event can leave no published prefix. In particular, do not
+  // commit a local decision for each key in the source transaction.
+  TxShardWrites tx;
+  const auto txid = AllocateWriteTxid();
+  InitializeTxWrites(txid, std::span(&tx, 1));
+  tx.collect_undo_ = true;
+  p.import_txid_ = txid;
+  absl::Cleanup clear = [&] { p.import_txid_ = p.import_sequence_ = 0; };
+  bool changed = false;
+  for (const auto& r : records) {
+    const auto digest = ComputeDigest(r.key_);
+    auto prior =
+        co_await e.FindVerifiedEntry(store, p.indexes_[0], digest, r.key_);
+    if (!prior.ok()) {
+      status = prior.status();
+      break;
+    }
+    if (*prior && (*prior)->value_.mutation_sequence_ >= r.mutation_sequence_)
+      continue;
+    p.import_sequence_ = r.mutation_sequence_;
+    status = co_await e.WriteImportValueLocked(store, p, tx, r);
+    if (!status.ok()) break;
+    changed = true;
+  }
+  writer.Unlock();
+  if (!status.ok()) {
+    if (tx.grouped_decision_) tx.grouped_decision_->FailPending();
+    auto rolled = co_await e.RollbackTxLocal(txid, nullptr, true);
+    if (!rolled.ok()) {
+      e.LatchRuntimeFailure(store);
+      co_return rolled;
+    }
+    for (const auto& receipt : tx.retirements_) {
+      if (!receipt.aborted_auxiliary_) continue;
+      auto dead = co_await e.MarkRecordDead(
+          RetiredRecord{.block_id_ = receipt.block_id_,
+                        .allocation_epoch_ = receipt.allocation_epoch_,
+                        .total_disk_bytes_ = receipt.total_disk_bytes_,
+                        .block_owner_ = receipt.block_owner_,
+                        .record_offset_ = receipt.record_offset_,
+                        .tx_tagged_ = receipt.tx_tagged_,
+                        .dependent_extents_ = receipt.dependent_extents_,
+                        .immediate_extents_ = receipt.immediate_extents_,
+                        .extra_dependent_extents_ = {},
+                        .retained_owner_ = receipt.retained_owner_});
+      if (!dead.ok()) co_return dead;
+    }
+    co_return status;
+  }
+  if (!changed) co_return absl::OkStatus();
+  std::vector<TxShardWrites*> shards{&tx};
+  status = co_await CommitTxWrites(txid, std::move(shards));
+  if (status.ok()) status = co_await e.DiscardTxUndoLocal(txid);
+  if (!status.ok()) e.LatchRuntimeFailure(store);
   co_return status;
 }
 

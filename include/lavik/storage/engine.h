@@ -1427,10 +1427,12 @@ struct TxShardWrites {
   // CommitTxWrites publishes the sum to its coordinator worker only after the
   // transaction commit record succeeds.
   std::uint64_t dataset_changes_ = 0;
-  // Journal undo state for runtime rollback (standalone MSET / multi-key
-  // DEL). EXEC leaves this off: its commands report errors individually and
-  // never roll back (Redis semantics), while recovery still treats the
-  // whole EXEC atomically through the commit record.
+  // A failed command and its compensating appends still count in the
+  // physical receipt. They have no effect in the migration transaction.
+  std::uint64_t slot_rollback_changes_ = 0;
+  // Standalone commands can undo the whole transaction. EXEC and Lua arm
+  // a fresh command journal for operations that may partially apply. The
+  // successful prefix remains part of the same durable outer transaction.
   bool collect_undo_ = false;
   // Lazily allocated only when this participant publishes grouped values.
   // Retained views can await the durable decision after command locks are
@@ -1534,13 +1536,16 @@ class StorageEngine {
   // requires the matching committed decision, including for a lost Claim.
   std::uint64_t StorageSetId() const noexcept;
   std::optional<SlotImportManifest> GetImportState() const;
+  // A durable migration pause survives a restart. Only the controller may
+  // release it after a matching committed decision.
+  bool SlotTransferPaused() const noexcept;
   bycorf::Task<absl::Status> ClaimImportPartitions(const SlotImportClaim& claim,
                                                    const SlotImportView& view);
   bycorf::Task<absl::Status> AbortImportPartitions(const SlotImportClaim& claim,
                                                    std::uint64_t abort_index);
 
   // Owner-worker only. The source record is borrowed through completion.
-  // Complete scalar values and tombstones use the target's current DB0
+  // Complete logical values and tombstones use the target's current DB0
   // epoch. No ordinary replication, catalog or serving state is advanced.
   absl::Status ValidateImportTarget(const SlotImportId& id, std::uint16_t slot,
                                     std::uint64_t reserved_epoch) const;
@@ -2348,6 +2353,13 @@ class StorageEngine {
   friend class WriteBufferTestPeer;
   friend class SlotImportTestPeer;
   friend class SlotCaptureSource;
+  friend class SlotTransfer;
+  // Apply one complete, same-slot transaction to a hidden target partition.
+  // The source identifiers and versions are checked before any publication.
+  bycorf::Task<absl::Status> ApplyImportBatch(
+      const SlotImportId& id, std::uint16_t slot, std::uint64_t reserved_epoch,
+      std::span<const SnapshotRecord> records, bool from_receiver);
+
   friend class RedisExportBufferTestPeer;
   class Impl;
   std::unique_ptr<Impl> impl_;

@@ -203,8 +203,9 @@ absl::Status StorageEngine::Impl::PrepareOrderedRangeSnapshotPins(
 
 absl::Status StorageEngine::Impl::BeginRdbSnapshot(
     std::uint64_t session_id, std::uint64_t snapshot_time_ms) {
-  if (import_active_.load())
-    return absl::FailedPreconditionError("RDB snapshot during slot import");
+  if (import_active_.load() || slot_paused_.load())
+    return absl::FailedPreconditionError(
+        "RDB snapshot during slot import or stop");
   if (session_id == 0 || snapshot_time_ms == 0) {
     return absl::InvalidArgumentError("invalid RDB snapshot cut");
   }
@@ -735,7 +736,9 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
     store.slot_capture_->state_->Fail(SlotCaptureState::Failure::kOverflow);
     co_return store.slot_capture_->state_->Status();
   }
-  if (physical.grouped_ != nullptr &&
+  // A slot frame needs the portable, complete logical encoding. The
+  // ordinary RDB writer consumes the same pinned graph one page at a time.
+  if (!store.slot_capture_ && physical.grouped_ != nullptr &&
       physical.location_.value_type() != ValueType::kString) {
     // The dirty-map entry remains Inflight until Finish/End. Its immutable
     // view and exact graph pins, not the current key index, own every page

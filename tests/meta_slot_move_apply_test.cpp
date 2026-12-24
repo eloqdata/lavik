@@ -570,6 +570,109 @@ TEST_F(SlotMoveTest, SourceCaptureRequiresClaimedTargetAndOriginalGrants) {
   EXPECT_FALSE(ProjectSlotCapture(stores_, source).ok());
 }
 
+TEST_F(SlotMoveTest, StopRequiresExactPredecessorReceiptsAcrossSnapshots) {
+  const auto begin = Begin();
+  const auto a = begin.task_.source_.owner_assignment_;
+  const auto b = begin.task_.target_.owner_assignment_;
+  Accept(begin);
+  AdvanceMoveClaim cmd{{}, {}, kMoveId, 1, 1, 1, MoveClaimStep::kClaiming,
+                       b,  701};
+  Accept(cmd);
+  cmd.claim_index_ = index_;
+  cmd.expected_revision_ = 2;
+  cmd.step_ = MoveClaimStep::kClaimed;
+  Accept(cmd);
+  const auto before = stores_.topology_.Serialize();
+  EXPECT_FALSE(ProjectSlotBarrier(stores_, a).ok());
+  cmd.step_ = MoveClaimStep::kStoppingA;
+  cmd.expected_revision_ = 3;
+  Reject(cmd);
+  cmd.barrier_.session_[0] = 17;
+  cmd.barrier_.source_storage_ = 702;
+  auto advance = [&](const AdvanceMoveClaim& c) {
+    auto bytes = EncodeMetaCommand(c);
+    ASSERT_TRUE(bytes.ok());
+    auto decoded = DecodeMetaCommand(*bytes);
+    ASSERT_TRUE(decoded.ok());
+    EXPECT_EQ(std::get<AdvanceMoveClaim>(*decoded), c);
+    auto accepted = Apply(*decoded);
+    ASSERT_EQ(accepted.verdict_, MetaAuditVerdict::kAccepted)
+        << accepted.detail_;
+    const auto state = BusinessState();
+    EXPECT_EQ(ApplyCommitted(stores_, index_, *decoded, "operator", "now"),
+              accepted);
+    Restore();
+    Accept(c);
+    EXPECT_EQ(state, BusinessState());
+  };
+  const auto stop_a = index_ + 1;
+  ASSERT_NO_FATAL_FAILURE(advance(cmd));
+  EXPECT_FALSE(ProjectSlotCapture(stores_, a).ok());
+  EXPECT_FALSE(ProjectSlotBarrier(stores_, b).ok());
+  auto first = ProjectSlotBarrier(stores_, a);
+  ASSERT_TRUE(first.ok()) << first.status();
+  EXPECT_EQ(first->source_stop_index_, stop_a);
+  cmd.barrier_ = *first;
+  cmd.expected_revision_ = 4;
+  cmd.step_ = MoveClaimStep::kStoppingB;
+  Reject(cmd);
+  cmd.barrier_.source_receipt_[0] = 23;
+  auto wrong = cmd;
+  ++wrong.barrier_.source_stop_index_;
+  Reject(wrong);
+  wrong = cmd;
+  ++wrong.barrier_.session_[0];
+  Reject(wrong);
+  const auto stop_b = index_ + 1;
+  ASSERT_NO_FATAL_FAILURE(advance(cmd));
+  auto second = ProjectSlotBarrier(stores_, b);
+  ASSERT_TRUE(second.ok());
+  EXPECT_EQ(second->target_stop_index_, stop_b);
+  cmd.barrier_ = *second;
+  cmd.step_ = MoveClaimStep::kPrepared;
+  cmd.expected_revision_ = 5;
+  Reject(cmd);
+  cmd.barrier_.target_receipt_[0] = 24;
+  wrong = cmd;
+  ++wrong.barrier_.source_receipt_[0];
+  Reject(wrong);
+  auto saved = stores_;
+  Accept(FenceGroup{{}, {}, "a", 1, 2});
+  Reject(cmd);
+  EXPECT_FALSE(ProjectSlotBarrier(stores_, b).ok());
+  stores_ = std::move(saved);
+  ASSERT_NO_FATAL_FAILURE(advance(cmd));
+  const auto op = stores_.operation_.FindOperation(kMoveId);
+  ASSERT_TRUE(op);
+  EXPECT_EQ(op->kind_phase_blob_, "Prepared");
+  EXPECT_EQ(op->claim_.barrier_, cmd.barrier_);
+  EXPECT_EQ(stores_.topology_.Serialize(), before);
+  auto abort = Abort();
+  abort.expected_revision_ = 6;
+  Accept(abort);
+  const auto aborted = index_;
+  Restore();
+  EXPECT_FALSE(ProjectSlotBarrier(stores_, a).ok());
+  Reject(cmd);
+  cmd.abort_index_ = aborted;
+  cmd.expected_revision_ = 7;
+  cmd.step_ = MoveClaimStep::kRetired;
+  wrong = cmd;
+  wrong.barrier_ = {};
+  Reject(wrong);
+  for (auto assignment : {a, b}) {
+    auto work = ProjectSlotImport(stores_, assignment);
+    ASSERT_TRUE(work.ok()) << work.status();
+    EXPECT_FALSE(work->view_);
+    EXPECT_EQ(work->abort_index_, aborted);
+    EXPECT_EQ(work->barrier_, cmd.barrier_);
+  }
+  Accept(cmd);
+  Restore();
+  EXPECT_FALSE(stores_.operation_.ActiveMove());
+  EXPECT_EQ(stores_.topology_.Serialize(), before);
+}
+
 TEST_F(SlotMoveTest, ClaimedBatchRequiresMatchingRetirement) {
   const auto begin = Begin();
   Accept(begin);
@@ -951,16 +1054,17 @@ TEST_F(SlotMoveTest, SnapshotRejectsBrokenReservationAndMissingOldManifest) {
   const auto kind = bytes.find(kSlotMoveOperationKind);
   ASSERT_NE(kind, std::string::npos);
   ASSERT_NE(phase, std::string::npos);
-  // The last live UUID has a resize discriminator followed by its
-  // assignment, storage id, two decision indexes, Abort CAS and then the
-  // empty archive count. A damaged claim must not release either Group.
-  constexpr std::size_t claim_bytes = 16 + 4 * sizeof(std::uint64_t);
+  // The last move includes the Claim, barrier and Prepared index before
+  // the empty archive count. None may be populated while still Reserved.
+  constexpr std::size_t claim_bytes = 16 + 8 * sizeof(std::uint64_t) + 3 * 32;
   const auto claim = bytes.size() - sizeof(std::uint32_t) - claim_bytes;
   const auto marker = claim - sizeof(std::uint64_t);
   ASSERT_EQ(bytes[marker], 1);
-  for (auto pos : {std::size_t{0}, std::size_t{2}, kind, offset,
-                   offset + encoded.size() - 1, phase, marker, claim,
-                   claim + 16, claim + 24, claim + 32, claim + 40}) {
+  for (auto pos :
+       {std::size_t{0}, std::size_t{2}, kind, offset,
+        offset + encoded.size() - 1, phase, marker, claim, claim + 16,
+        claim + 24, claim + 32, claim + 40, claim + 48, claim + 56, claim + 64,
+        claim + 72, claim + 104, claim + 136, claim + 168}) {
     auto corrupt = bytes;
     corrupt[pos] ^= 1;
     const auto result = MetaOperationStore::Deserialize(corrupt);
@@ -1012,7 +1116,7 @@ TEST_F(SlotMoveTest, ClaimBudgetRejectionReplaysAfterBoundedAuditRotation) {
                                MoveClaimStep::kClaiming,
                                begin.task_.target_.owner_assignment_,
                                704};
-  ASSERT_NO_FATAL_FAILURE(FillSnapshotBudget(18000, nullptr));
+  ASSERT_NO_FATAL_FAILURE(FillSnapshotBudget(31600, nullptr));
   const auto first = Apply(claim);
   ASSERT_EQ(first.verdict_, MetaAuditVerdict::kRejected);
   ASSERT_EQ(first.detail_, "slot claim exceeds remaining snapshot budget");
