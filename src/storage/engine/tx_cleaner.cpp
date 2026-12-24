@@ -278,7 +278,8 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
   constexpr std::uint64_t kRetryMs = 50;
   // An unreadable block keeps its backlog for as long as it stays damaged, and
   // so do the blocks that hold its commit decisions. Polling them at kRetryMs
-  // would cost CPU for no progress; newly sealed blocks can wait this long.
+  // would cost CPU for no progress. A writer that needs space ends this pause,
+  // because blocks sealed since the last round can still be freed.
   constexpr std::uint64_t kUnreadableRetryMs = 1000;
   std::uint64_t failure_delay_ms = kRetryMs;
   for (;;) {
@@ -351,6 +352,9 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
         const auto elapsed_ms =
             static_cast<std::uint64_t>(MonotonicMillis() - wait_started);
         if (elapsed_ms >= delay_ms) break;
+        if (status.ok() &&
+            tx_cleaner_wanted_.exchange(false, std::memory_order_acq_rel))
+          break;
         // Keep configuration and shutdown responsive even when persistent
         // errors have reached a long cooldown. Lowered cooldowns also shorten
         // an already pending retry; these timer wakes do not run a new round.
@@ -396,7 +400,8 @@ void StorageEngine::Impl::NotifyTxCleanerCapacityWaiters() noexcept {
 
 Task<bool> StorageEngine::Impl::AwaitRunningTxCleanerForCapacity(
     WorkerStore& store, std::uint64_t completed_before,
-    std::uint64_t space_before) {
+    std::uint64_t space_before,
+    std::chrono::steady_clock::time_point next_round_deadline) {
   store.tx_cleaner_capacity_waiters_.fetch_add(1, std::memory_order_seq_cst);
   struct Registration {
     std::atomic<unsigned>& count_;
@@ -416,8 +421,19 @@ Task<bool> StorageEngine::Impl::AwaitRunningTxCleanerForCapacity(
     if (!tx_cleaner_running_.load(std::memory_order_acquire)) {
       // Observing the guard's release store also makes its completion visible.
       // Recheck: the round may have ended between our two loads above.
-      co_return tx_cleaner_completed_rounds_.load(std::memory_order_acquire) !=
-          completed_before;
+      if (tx_cleaner_completed_rounds_.load(std::memory_order_acquire) !=
+          completed_before)
+        co_return true;
+      // The driver pauses between rounds. Nothing announces the next one.
+      if (!HasSealedTxBacklog() ||
+          std::chrono::steady_clock::now() >= next_round_deadline)
+        co_return false;
+      if (tx_cleaner_unreadable_.load(std::memory_order_acquire))
+        tx_cleaner_wanted_.store(true, std::memory_order_release);
+      const auto waited = co_await bycorf::SleepFor(
+          *store.worker_, std::chrono::milliseconds(1));
+      if (!waited.ok()) co_return false;
+      continue;
     }
     if (space_reclaim_generation_.load(std::memory_order_acquire) !=
         space_before)
@@ -489,13 +505,18 @@ Task<absl::Status> StorageEngine::Impl::MaybeRunTxCleaner(bool force) {
   }
   struct RunningGuard {
     Impl* engine_;
+    std::uint64_t retired_before_;
     ~RunningGuard() {
+      engine_->tx_cleaner_progressed_.store(
+          engine_->tx_cleaner_retired_blocks_.load(std::memory_order_relaxed) !=
+              retired_before_,
+          std::memory_order_release);
       engine_->tx_cleaner_completed_rounds_.fetch_add(
           1, std::memory_order_release);
       engine_->tx_cleaner_running_.store(false, std::memory_order_release);
       engine_->NotifyTxCleanerCapacityWaiters();
     }
-  } guard{this};
+  } guard{this, tx_cleaner_retired_blocks_.load(std::memory_order_relaxed)};
 
   tx_cleaner_dirty_.store(false, std::memory_order_release);
   tx_cleaner_unreadable_.store(false, std::memory_order_release);
