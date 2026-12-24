@@ -2,7 +2,7 @@
 # Copyright (C) 2026 EloqData Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Recover acknowledged transactions after foreground commit space returns."""
+"""Keep acknowledged transactions when commit records meet a full device."""
 
 import argparse
 import contextlib
@@ -106,22 +106,34 @@ def natural(binary, path, kind, checkpoint, shutdown=False):
     path.mkdir()
     with (path / "data").open("wb") as disk:
         disk.truncate(96 * 1024 * 1024)
-    # One ordinary block plus two exactly full transaction blocks leaves no
-    # foreground successor for the decision. The protected reserve stays free.
-    keys = [f"k{i:07d}".encode() for i in range(4092)]
+    # One ordinary block plus two transaction blocks take all space but the
+    # protected reserve. The values fill both transaction blocks up to the room
+    # for commit records, so the decision must fit there.
+    keys = [f"k{i:07d}".encode() for i in range(3836)]
     value = b"x" * 4008
     with server(binary, path, checkpoint=checkpoint) as (client, process):
         assert command(client, "SELECT", 1) == b"OK"
         assert command(client, "SET", "filler", "ordinary") == b"OK"
         drain(client)
         assert command(client, "SELECT", 0) == b"OK"
-        if kind == "mset":
-            assert (
-                command(
+
+        def mset(keys):
+            try:
+                return command(
                     client, "MSET", *(part for key in keys for part in (key, value))
                 )
-                == b"OK"
-            )
+            except AssertionError as error:
+                assert b"out of disk space" in error.args[0], error.args[0]
+                return b"refused"
+
+        if shutdown:
+            # Values that would leave no room for their own decision are refused
+            # instead of acknowledged and lost.
+            more = [f"m{i:07d}".encode() for i in range(4092)]
+            assert mset(more) == b"refused"
+            wait_for(lambda: mset(keys) == b"OK", "refused values keep their space")
+        elif kind == "mset":
+            assert mset(keys) == b"OK"
         elif kind == "exec":
             assert command(client, "MULTI") == b"OK"
             assert client.batch([[b"SET", key, value] for key in keys]) == [
@@ -140,38 +152,63 @@ def natural(binary, path, kind, checkpoint, shutdown=False):
                 )
                 == b"OK"
             )
-        wait_for(
-            lambda: "commit append failed: out of disk space"
-            in (path / "server.log").read_text(),
-            "commit never exhausted space",
-        )
-        assert stats(client)[b"storage_tx_commits_pending"] == b"1", (
-            "failed commit was discarded"
-        )
-        assert command(client, "GET", keys[0]) == value
         if shutdown:
-            start = time.monotonic()
             process.send_signal(signal.SIGTERM)
-            assert process.wait(timeout=4) != 0, (
-                "shutdown certified an abandoned commit"
-            )
-            assert time.monotonic() - start < 4, "shutdown added a retry drain window"
+            assert process.wait(timeout=30) == 0, "shutdown abandoned a commit"
         else:
-            assert command(client, "SELECT", 1) == b"OK"
-            assert command(client, "FLUSHDB") == b"OK"
-            assert command(client, "DEFRAG", "RESUME") == b"OK"
-            assert command(client, "SELECT", 0) == b"OK"
             drain(client)
-            values = stats(client)
-            assert int(values[b"tx_commit_retries"]) > 0
-            assert values[b"storage_durability_failed"] == b"0"
-    assert process.returncode == (1 if shutdown else 0), (
-        path / "server.log"
-    ).read_text()
+            assert stats(client)[b"storage_tx_commits_pending"] == b"0"
+            assert command(client, "GET", keys[0]) == value
+        log = (path / "server.log").read_text()
+        assert "commit append failed" not in log
+    assert process.returncode == 0, (path / "server.log").read_text()
     with server(binary, path, checkpoint=checkpoint) as (client, process):
-        assert command(client, "DBSIZE") == (b"0" if shutdown else b"4092")
-        assert command(client, "GET", keys[0]) == (None if shutdown else value)
-        assert command(client, "GET", keys[-1]) == (None if shutdown else value)
+        assert command(client, "DBSIZE") == b"3836"
+        assert command(client, "GET", keys[0]) == value
+        assert command(client, "GET", keys[-1]) == value
+    assert process.returncode == 0
+
+
+def joined(binary, path):
+    """Ordinary writes to keys of a pending transaction leave it its room."""
+    path.mkdir()
+    with (path / "data").open("wb") as disk:
+        disk.truncate(96 * 1024 * 1024)
+    base = path / "commit"
+    pause = Path(str(base) + ".pause")
+    # As in natural(): the values leave only the room for commit records.
+    keys = [f"k{i:07d}".encode() for i in range(3836)]
+    value = b"x" * 4008
+    with server(
+        binary,
+        path,
+        checkpoint=False,
+        environment={"LAVIK_TX_COMMIT_TEST_GATE": str(base)},
+    ) as (client, process):
+        assert command(client, "SELECT", 1) == b"OK"
+        assert command(client, "SET", "filler", "ordinary") == b"OK"
+        drain(client)
+        assert command(client, "SELECT", 0) == b"OK"
+        pause.touch()
+        pairs = [part for key in keys for part in (key, value)]
+        assert command(client, "MSET", *pairs) == b"OK"
+        accepted = 0
+        for key in keys[:16]:
+            try:
+                command(client, "SET", key, b"y" * 4008)
+                accepted += 1
+            except AssertionError as error:
+                assert b"out of disk space" in error.args[0], error.args[0]
+        # Rounding can leave space for a record in front of the room.
+        assert accepted <= 2, f"{accepted} writes used the room for commit records"
+        assert stats(client)[b"storage_tx_commits_pending"] == b"1"
+        pause.unlink()
+        drain(client)
+        assert command(client, "GET", keys[16]) == value
+    assert process.returncode == 0, (path / "server.log").read_text()
+    with server(binary, path, checkpoint=False) as (client, process):
+        assert command(client, "DBSIZE") == b"3836"
+        assert command(client, "GET", keys[-1]) == value
     assert process.returncode == 0
 
 
@@ -929,12 +966,13 @@ def main():
             "superseded",
             "dependent",
             "overwritten",
+            "joined",
         ),
         default="all",
     )
     args = parser.parse_args()
     if (
-        args.case in ("injected", "superseded", "matrix", "dependent", "overwritten")
+        args.case not in ("all", "natural", "shutdown")
         and os.environ.get("LAVIK_TEST_FAULTS_AVAILABLE", "1") != "1"
     ):
         # Standalone fault cases have no coverage without the hooks. Keep the
@@ -1004,6 +1042,12 @@ def main():
                 print(f"PASS overwritten {name}", flush=True)
         overwritten_backpressure(args.binary, root / "overwritten-backpressure")
         print("PASS overwritten backpressure", flush=True)
+    if (
+        args.case in ("all", "joined")
+        and os.environ.get("LAVIK_TEST_FAULTS_AVAILABLE", "1") == "1"
+    ):
+        joined(args.binary, root / "joined")
+        print("PASS joined", flush=True)
     for checkpoint in (False, True):
         if args.case in ("all", "natural"):
             for kind in ("mset", "exec", "lua"):

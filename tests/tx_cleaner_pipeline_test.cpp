@@ -369,6 +369,25 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     return std::move(task).TakeResult();
   }
 
+  // Whether a round seals an open block that is full up to the room for commit
+  // records.
+  bool RoundSealsNearlyFullBlock() {
+    auto& store = Store(0);
+    store.active_tx_block_ = ActiveBlock{
+        .block_id_ = 1,
+        .allocation_epoch_ = 7,
+        .committed_bytes_ =
+            kStorageBlockBytes - StorageEngine::Impl::kTxCommitRoomBytes,
+        .kind_ = BlockKind::kTransaction,
+    };
+    auto task = storage_.impl_->InspectTxBlocksLocal(store, true);
+    StartTask(task, 0);
+    EXPECT_TRUE(PumpUntil([&] { return task.done(); }));
+    const bool sealed = !store.active_tx_block_;
+    store.active_tx_block_.reset();
+    return sealed;
+  }
+
   Task<absl::Status> Promotion(std::uint64_t epoch = 7,
                                bool shutdown_drain = false) {
     // Keep the inspected snapshot alive across the real promotion's waits.
@@ -1639,6 +1658,30 @@ TEST_F(TxCleanerPipelineTestPeer, ExhaustedOrCancelledScanIsRetried) {
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(promotion_scans_, 3);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, QueuedCommitOfAnotherWorkerKeepsItsRoom) {
+  PreparePromotion();
+  auto& predecessor = receipts_.emplace_back();
+  On(1);
+  storage_.InitializeTxWrites(1, std::span(&predecessor, 1));
+  std::vector<TxShardWrites> writes(1);
+  writes[0].predecessors_.push_back(
+      {.txid_ = 1, .lease_ = predecessor.transaction_lease_});
+  writes[0].transaction_lease_ = std::make_shared<TransactionLease>(2);
+  writes[0].transaction_lease_->JoinChain(*predecessor.transaction_lease_, 0);
+  // It waits for the predecessor in the queue of worker 0, but is counted on
+  // worker 1.
+  ASSERT_TRUE(EnqueueDiagnosticCommit(2, std::move(writes), 1));
+  ASSERT_TRUE(PumpUntil(
+      [&] { return storage_.TxCommitBatchStats().queue_depth_ == 1; }));
+  EXPECT_FALSE(RoundSealsNearlyFullBlock());
+
+  receipts_.clear();
+  ASSERT_TRUE(PumpUntil(
+      [&] { return Diagnostics().durability_.tx_commits_pending_ == 0; }));
+  Pump();
+  EXPECT_TRUE(RoundSealsNearlyFullBlock());
 }
 
 TEST_F(TxCleanerPipelineTestPeer, FullDeviceStillRetiresPromotedBlocks) {
