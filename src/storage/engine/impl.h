@@ -1117,10 +1117,18 @@ inline constexpr std::size_t kCacheLineBytes = 64;
 struct ReservedBlock {
   std::uint64_t block_id_ = 0;
   std::uint64_t allocation_epoch_ = 0;
+  ReserveTier tier_ = ReserveTier::kForeground;
 };
 
 enum class AllocationPurpose : std::uint8_t {
   kForeground,
+  // Deletions free more space than their records need, so they may use the
+  // upper part of the protected reserve. A full device then still accepts them.
+  kDelete,
+  // A commit record is small and completes data that is already stored. Until
+  // it is written, the cleaner cannot free the blocks of its transaction, so it
+  // may use all of the reserve but the last block, which keeps defrag going.
+  kCommit,
   kDefrag,
   // Export-only history may fail without stalling foreground writes or taking
   // blocks protected for defragmentation.
@@ -1129,6 +1137,15 @@ enum class AllocationPurpose : std::uint8_t {
   // have been frozen, but it never waits for reclamation or consumes the
   // reserve that guarantees defrag can make progress.
   kShutdownMetadata,
+};
+
+// Whether an allocation that finds no space may have fuller blocks compacted.
+enum class CompactFullerBlocks : std::uint8_t {
+  // For callers that hold store state: they would block the compaction.
+  kNever,
+  // Not while the transaction cleaner frees blocks, which costs less.
+  kAfterCleaner,
+  kAlways,
 };
 
 struct CheckpointRoot {
@@ -1269,6 +1286,9 @@ struct DeviceAllocator {
   // Blocks kept out of the free pools because of that flag. Owner-written.
   std::atomic<std::uint64_t> quarantined_blocks_{0};
   bool quarantine_full_ = false;
+  // Blocks whose live records are being copied elsewhere. Only the owner
+  // increments it.
+  std::atomic<unsigned> active_relocations_{0};
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
   // This is a discovery index for one-shot shutdown checkpoint blocks. It is
@@ -2943,6 +2963,8 @@ class StorageEngine::Impl {
             defrag_config_.record_sleep_us_.load(std::memory_order_acquire),
         .active_ = active_defrags_.load(std::memory_order_acquire),
         .pending_ = pending_defrags_.load(std::memory_order_acquire),
+        .live_limit_permille_ =
+            defrag_live_limit_.load(std::memory_order_acquire),
     };
   }
 
@@ -4107,6 +4129,21 @@ class StorageEngine::Impl {
   Task<absl::Status> RefillReadyBlocksLocal(std::size_t device_index,
                                             DeviceAllocator& allocator);
 
+  // Free blocks that an allocation for `purpose` has to leave on the device.
+  std::size_t ReservedBlocks(std::size_t device_index,
+                             AllocationPurpose purpose) const noexcept;
+  // For the allocator's owner only.
+  std::size_t FreeBlocks(std::size_t device_index) const noexcept;
+  // Moving the live records out of a block takes up to one new block, and the
+  // old one becomes free only at the end. Waits until the device has a block
+  // for each such copy in progress and for this one, so that none of them stops
+  // half-way with nothing left to free. The caller decrements
+  // `active_relocations_` when its copy ends.
+  Task<absl::Status> AdmitRelocation(WorkerStore& store,
+                                     std::size_t device_index);
+  // Whether the device of `block_id` still has all of them.
+  Task<bool> ReserveIsWhole(std::uint64_t block_id, AllocationPurpose purpose);
+
   Task<absl::StatusOr<ReservedBlock>> AllocateFromDeviceLocal(
       std::size_t device_index, AllocationPurpose purpose);
 
@@ -4478,14 +4515,21 @@ class StorageEngine::Impl {
   }
 
   void ConfigureDefragReserves() {
-    defrag_reserve_blocks_.assign(devices_.size(),
-                                  kDefragReserveBlocksPerDevice);
+    defrag_reserve_blocks_.clear();
+    for (const StorageDevice& device : devices_) {
+      // Deletions can use all but kDefragOnlyBlocksPerDevice of the reserve. A
+      // share of the capacity lets them free enough of a large full device for
+      // defrag to find blocks worth compacting.
+      defrag_reserve_blocks_.push_back(std::max<std::size_t>(
+          kDefragReserveBlocksPerDevice, device.data_block_count_ / 128));
+    }
   }
 
   absl::Status ConfigureWorkerDeviceAffinity();
 
-  Task<absl::StatusOr<ReservedBlock>> AllocateBlock(WorkerStore& store,
-                                                    AllocationPurpose purpose);
+  Task<absl::StatusOr<ReservedBlock>> AllocateBlock(
+      WorkerStore& store, AllocationPurpose purpose,
+      CompactFullerBlocks compact = CompactFullerBlocks::kAfterCleaner);
 
   std::size_t DefragReserveForDevice(std::size_t device_index) const noexcept {
     assert(device_index < defrag_reserve_blocks_.size());
@@ -4615,7 +4659,7 @@ class StorageEngine::Impl {
       const MutationPrecondition* mutation_precondition = nullptr,
       GroupMutationWrite* grouped = nullptr,
       const InlineRecordPayload* inline_payload = nullptr,
-      SetLatencyTrace* trace = nullptr);
+      SetLatencyTrace* trace = nullptr, bool expiration = false);
 
   Task<absl::Status> CaptureRdbSnapshotBeforeWriteLocked(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
@@ -4709,9 +4753,8 @@ class StorageEngine::Impl {
   static constexpr absl::string_view kDiskSpaceExhaustionTypeUrl =
       "type.googleapis.com/lavik.storage.DiskSpaceExhaustion";
 
-  Task<absl::StatusOr<ReservedBlock>> AcquireWriteBlock(WorkerStore& store,
-                                                        bool for_defrag,
-                                                        bool unlock_writer);
+  Task<absl::StatusOr<ReservedBlock>> AcquireWriteBlock(
+      WorkerStore& store, AllocationPurpose purpose, bool unlock_writer);
 
   Task<absl::Status> ReturnReservedBlock(ReservedBlock block);
 
@@ -4976,6 +5019,9 @@ class StorageEngine::Impl {
     bool key_indirect_ : 1 = false;
     bool mark_watched_ : 1 = false;
     bool indirect_key_record_ : 1 = false;
+    // Expiration of a key that shields no older value has a fallback that needs
+    // no space, so it leaves the reserve to deletions.
+    bool expiration_ : 1 = false;
   };
   static_assert(sizeof(RecordWriteRequest) == 144);
 
@@ -5241,6 +5287,9 @@ class StorageEngine::Impl {
   // Queues all blocks that qualify with a higher share. This frees less space
   // for each byte written, so it is for callers that need the garbage gone.
   Task<absl::Status> QueueDefragUpTo(std::uint64_t max_live_permille);
+  // Lets defrag take fuller blocks and queues those that now qualify. Returns
+  // false when `limit`, the value the caller saw, is already the highest one.
+  Task<absl::StatusOr<bool>> RaiseDefragLiveLimit(std::uint32_t limit);
 
   bool TryAcquireDefragPermit(std::size_t device_index);
 
@@ -5414,6 +5463,12 @@ class StorageEngine::Impl {
     std::atomic<std::uint32_t> block_sleep_ms_{0};
     std::atomic<std::uint32_t> record_sleep_us_{0};
   } defrag_config_;
+  // The share that currently qualifies for every caller. It rises only when an
+  // allocation would otherwise be refused.
+  static constexpr std::array<std::uint32_t, 4> kDefragLiveLimits{
+      kDefragMaxLivePermille, 625, 750, 875};
+  std::atomic<std::uint32_t> defrag_live_limit_{kDefragLiveLimits.front()};
+  std::atomic<bool> defrag_limit_raising_{false};
   struct alignas(64) TombRaiderRuntimeConfig {
     // Even values are stable scheduler generations; odd means a worker-0
     // configuration update is publishing new fields.
@@ -5512,6 +5567,7 @@ class StorageEngine::Impl {
   std::atomic<bool> checkpoint_load_fell_back_{false};
   std::int64_t recovery_started_ms_ = 0;
   static constexpr std::size_t kDefragReserveBlocksPerDevice = 8;
+  static constexpr std::size_t kDefragOnlyBlocksPerDevice = 4;
   std::array<std::atomic<std::uint64_t>, kLogicalDatabaseCount> db_epochs_{};
   std::array<std::atomic<std::uint64_t>, kLogicalStorageShards>
       remote_replication_epochs_{};

@@ -2014,7 +2014,8 @@ Task<absl::Status> StorageEngine::Impl::SettleJoinedRetirements(
 // state. A final refusal belongs to this elected allocator; queued appends
 // recheck the stream after acquiring that gate.
 Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
-    WorkerStore& store, bool for_defrag, bool unlock_writer) {
+    WorkerStore& store, AllocationPurpose purpose, bool unlock_writer) {
+  const bool for_defrag = purpose == AllocationPurpose::kDefrag;
   if (unlock_writer) {
     store.store_state_mutex_.Unlock(*store.worker_);
   }
@@ -2060,6 +2061,8 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
     // and waiter registration still earns one final allocation attempt. These
     // loads occur only when acquiring a physical block, not on every append.
     const bool may_wait_for_cleaner = !for_defrag && unlock_writer;
+    const auto compact = unlock_writer ? CompactFullerBlocks::kAfterCleaner
+                                       : CompactFullerBlocks::kNever;
     auto completed_before =
         may_wait_for_cleaner
             ? tx_cleaner_completed_rounds_.load(std::memory_order_acquire)
@@ -2068,14 +2071,15 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
         may_wait_for_cleaner
             ? space_reclaim_generation_.load(std::memory_order_acquire)
             : 0;
-    allocated = co_await AllocateBlock(
-        store, for_defrag ? AllocationPurpose::kDefrag
-                          : AllocationPurpose::kForeground);
+    allocated = co_await AllocateBlock(store, purpose, compact);
     if (may_wait_for_cleaner) {
       const auto give_up = std::chrono::steady_clock::now() + kMaxCleanerWait;
-      while (!allocated.ok() && allocated.status()
-                                    .GetPayload(kDiskSpaceExhaustionTypeUrl)
-                                    .has_value()) {
+      const auto device_full = [&] {
+        return !allocated.ok() && allocated.status()
+                                      .GetPayload(kDiskSpaceExhaustionTypeUrl)
+                                      .has_value();
+      };
+      while (device_full()) {
         const bool retry = co_await AwaitRunningTxCleanerForCapacity(
             store, completed_before, space_before,
             tx_cleaner_progressed_.load(std::memory_order_acquire) ||
@@ -2088,8 +2092,7 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
             tx_cleaner_completed_rounds_.load(std::memory_order_acquire);
         space_before =
             space_reclaim_generation_.load(std::memory_order_acquire);
-        allocated =
-            co_await AllocateBlock(store, AllocationPurpose::kForeground);
+        allocated = co_await AllocateBlock(store, purpose, compact);
         // Several owners can wake for one block. A loser can wait for further
         // progress in this same round, and for the next round if this one
         // retired blocks. Never follow the persistent driver's no-progress
@@ -2101,6 +2104,11 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
           completed_before = completed;
         }
       }
+      // The cleaner did not help in time.
+      if (device_full() && defrag_live_limit_.load(std::memory_order_acquire) <
+                               kDefragLiveLimits.back())
+        allocated = co_await AllocateBlock(store, purpose,
+                                           CompactFullerBlocks::kAlways);
     }
   }
   if (unlock_writer) {
@@ -2305,7 +2313,8 @@ StorageEngine::Impl::WriteExtentValueLocked(
       co_await store.store_state_mutex_.Lock();
     } else {
       reserved =
-          co_await AcquireWriteBlock(store, false, /*unlock_writer=*/true);
+          co_await AcquireWriteBlock(store, AllocationPurpose::kForeground,
+                                     /*unlock_writer=*/true);
     }
     if (!reserved.ok()) {
       reclaim_allocated();
@@ -2550,7 +2559,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     bool capture_fullsync, TxUndoLog* replacement_undo,
     const MutationPrecondition* mutation_precondition,
     GroupMutationWrite* grouped, const InlineRecordPayload* inline_payload,
-    SetLatencyTrace* trace) {
+    SetLatencyTrace* trace, bool expiration) {
   if (RuntimeFailureLatched()) {
     co_return absl::FailedPreconditionError(
         "storage writer is stopped after an IO failure");
@@ -2752,6 +2761,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
         .value_type_ = value_type,
         .key_indirect_ = key_indirect,
         .mark_watched_ = true,
+        .expiration_ = expiration,
     };
     status = co_await WriteRecordLocked(
         store, record_write, nullptr, std::move(commit_retirements), trace,
@@ -3556,8 +3566,19 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
     return active_stream() &&
            active_stream()->committed_bytes_ + append_bytes <= append_limit();
   };
+  const bool commits = request.kind_ == RecordKind::kTxCommit;
+  const bool deletes =
+      request.kind_ == RecordKind::kTombstone && !request.expiration_;
+  const auto purpose = request.for_defrag_ ? AllocationPurpose::kDefrag
+                       : commits           ? AllocationPurpose::kCommit
+                       : deletes           ? AllocationPurpose::kDelete
+                                           : AllocationPurpose::kForeground;
+  const auto tier = request.for_defrag_ || commits ? ReserveTier::kDefrag
+                    : deletes                      ? ReserveTier::kDelete
+                                                   : ReserveTier::kForeground;
   const auto append_ready = [&] {
-    return fits() && active_stream()->write_buffer_id_ != 0;
+    return fits() && active_stream()->write_buffer_id_ != 0 &&
+           active_stream()->tier_ <= tier;
   };
 acquire_active_stream:
   if (deferred_batch && deferred_batch->append_prefix_) {
@@ -3608,6 +3629,37 @@ acquire_active_stream:
     if (store.write_failed_ || RuntimeFailureLatched())
       co_return absl::FailedPreconditionError(
           "storage writer is stopped after an IO failure");
+    if (fits() && active_stream()->tier_ > tier) {
+      // This block came out of the reserve. Before the writer fills it, the
+      // reserve has to be whole again, if necessary with a block that the
+      // writer may use. Sealing the stream instead would waste the rest of its
+      // block.
+      const auto block_id = active_stream()->block_id_;
+      const auto allocation_epoch = active_stream()->allocation_epoch_;
+      if (!co_await ReserveIsWhole(block_id, purpose)) {
+        absl::StatusOr<ReservedBlock> replacement{
+            absl::UnavailableError("no standby block is available")};
+        if (!transaction_append && !request.indirect_key_record_ &&
+            store.standby_block_.has_value()) {
+          replacement = *store.standby_block_;
+          store.standby_block_.reset();
+        } else {
+          replacement = co_await AcquireWriteBlock(
+              store, purpose, request.unlock_writer_while_waiting_);
+        }
+        if (replacement.ok()) {
+          absl::Status returned = co_await return_reserved(*replacement);
+          if (!returned.ok()) co_return returned;
+        } else if (!co_await ReserveIsWhole(block_id, purpose)) {
+          co_return replacement.status();
+        }
+      }
+      if (active_stream().has_value() &&
+          active_stream()->block_id_ == block_id &&
+          active_stream()->allocation_epoch_ == allocation_epoch)
+        active_stream()->tier_ = std::min(active_stream()->tier_, tier);
+      continue;
+    }
     if (fits()) {
       const auto block_id = active_stream()->block_id_;
       const auto allocation_epoch = active_stream()->allocation_epoch_;
@@ -3712,7 +3764,7 @@ acquire_active_stream:
       store.standby_block_.reset();
     } else {
       allocated = co_await AcquireWriteBlock(
-          store, request.for_defrag_, request.unlock_writer_while_waiting_);
+          store, purpose, request.unlock_writer_while_waiting_);
     }
     if (!allocated.ok()) {
       co_return allocated.status();
@@ -3744,6 +3796,7 @@ acquire_active_stream:
           .max_lsn_ = 0,
           .write_buffer_id_ = 0,
           .kind_ = append_block_kind,
+          .tier_ = allocated->tier_,
       };
       if (!transaction_append && !request.indirect_key_record_) {
         store.standby_prefetch_for_block_.reset();

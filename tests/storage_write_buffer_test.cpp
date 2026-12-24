@@ -1557,7 +1557,8 @@ class WriteBufferTestPeer {
     // that gate: its owner can itself be waiting for defrag to reclaim space.
     if (!store.standby_block_) {
       co_await store.store_state_mutex_.Lock();
-      auto reserved = co_await impl.AcquireWriteBlock(store, true, true);
+      auto reserved = co_await impl.AcquireWriteBlock(
+          store, AllocationPurpose::kDefrag, true);
       store.store_state_mutex_.Unlock(worker);
       if (!reserved.ok()) co_return reserved.status();
       store.standby_block_ = *reserved;
