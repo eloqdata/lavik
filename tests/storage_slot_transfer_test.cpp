@@ -33,6 +33,7 @@
 #include "lavik/storage/detail/ordered_compact_codec.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/slot_capture.h"
+#include "support/slot_command.h"
 #include "support/test_data_path.h"
 
 namespace lavik::storage {
@@ -70,6 +71,7 @@ class SlotImportTestPeer {
 namespace {
 
 using namespace std::chrono_literals;
+using slot_test::Dispatch;
 using Source = SlotCaptureSource;
 using Transfer = SlotTransfer;
 using slot_wire::Reader;
@@ -196,6 +198,7 @@ enum class Action {
   kCrashSourceStop,
   kRestartSourceStop,
   kRestartB,
+  kRestartLostSeal,
   kRestartPartial,
   kCrashReceiving,
   kRestartReceiving
@@ -456,6 +459,92 @@ class TransferService final : public bycorf::Service {
     co_return absl::OkStatus();
   }
 
+  Task<absl::Status> CheckServing(bool target) {
+    auto& e = storage_;
+    const auto key = Key(target ? 9000 : 7999);
+    const auto other = "{" + key + "}serving";
+    const auto selected = Key(8000);
+    EXPECT_TRUE(e.SlotTransferPaused(8000));
+    EXPECT_TRUE(e.SlotTransferPaused(8191));
+    EXPECT_FALSE(e.SlotTransferPaused(7999));
+    EXPECT_FALSE(e.SlotTransferPaused(9000));
+    ConnectionContext client;
+    client.conn_id_ = 91;
+    EXPECT_EQ((co_await Dispatch(client, "PING")).value_or(""), "+PONG\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "SET", other, "yes")).value_or(""),
+              "+OK\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "GET", other)).value_or(""),
+              "$3\r\nyes\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "MULTI")).value_or(""), "+OK\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "SET", other, "new")).value_or(""),
+              "+QUEUED\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "EXEC")).value_or(""),
+              "*1\r\n+OK\r\n");
+    EXPECT_EQ((co_await Dispatch(client, "GET", other)).value_or(""),
+              "$3\r\nnew\r\n");
+    auto unavailable = [](const auto& result) {
+      EXPECT_TRUE(result.ok()) << result.status();
+      if (result.ok()) EXPECT_TRUE(result->starts_with("-TRYAGAIN")) << *result;
+    };
+    unavailable(co_await Dispatch(client, "GET", selected));
+    unavailable(co_await Dispatch(client, "SET", Key(8191), "late"));
+    unavailable(co_await Dispatch(client, "MGET", other, selected));
+    unavailable(co_await Dispatch(client, "EVAL", "return 1", "1", selected));
+    unavailable(co_await Dispatch(client, "BLPOP", selected, "0.01"));
+    unavailable(co_await Dispatch(client, "SCAN", "0"));
+    unavailable(co_await Dispatch(client, "DBSIZE"));
+    unavailable(co_await Dispatch(client, "FLUSHDB"));
+    co_return absl::OkStatus();
+  }
+
+#if LAVIK_FAULTS_ENABLED
+  // Hold a real GET across the start of the stop. The selected read must
+  // finish before the cut, but an unrelated write on that worker can finish
+  // before the read releases its DB admission.
+  Task<absl::Status> StopWithRead(const SlotTransferSession& s,
+                                  const SlotBarrier& stop) {
+    const auto hold = path_ + ".hold";
+    Save(hold, "hold");
+    ConnectionContext reader, writer;
+    reader.conn_id_ = 74;
+    writer.conn_id_ = 75;
+    bool entered = false, read = false;
+    auto get = [&]() -> Task<absl::Status> {
+      entered = true;
+      const auto result = co_await Dispatch(reader, "GET", Key(8004));
+      EXPECT_EQ(result.value_or(""), "$3\r\nnew\r\n");
+      read = true;
+      co_return absl::OkStatus();
+    };
+    auto& worker = *bycorf::ThisWorker().self_;
+    worker.Spawn(get());
+    const auto limit = std::chrono::steady_clock::now() + 5s;
+    auto yield = [&]() {
+      if (std::chrono::steady_clock::now() > limit) std::_Exit(63);
+      return bycorf::SleepFor(worker, 1ms);
+    };
+    while (!entered || (!read && !CommandDbOperationsActive()))
+      (co_await yield()).IgnoreError();
+    EXPECT_FALSE(read);
+    std::optional<absl::Status> stopped;
+    auto pause = [&]() -> Task<absl::Status> {
+      stopped = co_await Transfer::StopSource(storage_, s, stop, SampleA);
+      co_return absl::OkStatus();
+    };
+    worker.Spawn(pause());
+    while (!stopped && !storage_.SlotTransferPaused(8004))
+      (co_await yield()).IgnoreError();
+    auto reply =
+        co_await Dispatch(writer, "SET", "{" + Key(7998) + "}during", "safe");
+    EXPECT_EQ(reply.value_or(""), "+OK\r\n");
+    EXPECT_FALSE(read);
+    EXPECT_FALSE(stopped.has_value());
+    EXPECT_EQ(unlink(hold.c_str()), 0);
+    while (!read || !stopped) (co_await yield()).IgnoreError();
+    co_return *stopped;
+  }
+#endif
+
   Task<absl::Status> Send() {
     auto& e = storage_;
     auto s = Offer();
@@ -539,11 +628,66 @@ class TransferService final : public bycorf::Service {
     status = co_await bycorf::SubmitTaskTo(1, [&] { return pump(1); });
     if (!status.ok()) co_return status;
     EXPECT_FALSE((co_await Transfer::StopSource(e, s, *stop, SampleB)).ok());
+    // Admission before the stop cannot authorize a later EXEC. A WATCH
+    // participates even when the queued command only names an unmoved slot.
+    ConnectionContext queued, watched;
+    queued.conn_id_ = 71;
+    watched.conn_id_ = 72;
+    EXPECT_EQ((co_await Dispatch(queued, "MULTI")).value_or(""), "+OK\r\n");
+    EXPECT_EQ(
+        (co_await Dispatch(queued, "SET", Key(8000), "late")).value_or(""),
+        "+QUEUED\r\n");
+    EXPECT_EQ((co_await Dispatch(watched, "WATCH", Key(8000))).value_or(""),
+              "+OK\r\n");
+    EXPECT_EQ((co_await Dispatch(watched, "MULTI")).value_or(""), "+OK\r\n");
+    EXPECT_EQ(
+        (co_await Dispatch(watched, "SET", Key(7998), "late")).value_or(""),
+        "+QUEUED\r\n");
+    // A dormant pop on a different owner holds no admission. It must
+    // recheck the new mask even if the list never receives a value.
+    ConnectionContext waiting;
+    waiting.conn_id_ = 73;
+    bool woke = false;
+    auto pop = [&]() -> Task<absl::Status> {
+      auto r =
+          co_await Dispatch(waiting, "BLPOP", "{" + Key(8001) + "}wait", "10");
+      EXPECT_TRUE(r.value_or("").starts_with("-TRYAGAIN")) << r.value_or("");
+      woke = true;
+      co_return absl::OkStatus();
+    };
+    auto& worker = *bycorf::ThisWorker().self_;
+    worker.Spawn(pop());
+    auto limit = std::chrono::steady_clock::now() + 5s;
+    while (!(co_await CollectWorkerMetrics()).blocked_clients_ && !woke) {
+      if (std::chrono::steady_clock::now() > limit) std::_Exit(61);
+      (co_await bycorf::SleepFor(worker, 1ms)).IgnoreError();
+    }
+    EXPECT_FALSE(woke);
     Source::WriteAdmission pending;
     EXPECT_TRUE(pending.Select(e, s.plan_.claim_.slots_.front()));
-    status = co_await Transfer::StopSource(e, s, *stop, SampleA);
+#if LAVIK_FAULTS_ENABLED
+    if (dense)
+      status = co_await StopWithRead(s, *stop);
+    else
+#endif
+      status = co_await Transfer::StopSource(e, s, *stop, SampleA);
+    while (!woke) {
+      if (std::chrono::steady_clock::now() > limit) std::_Exit(62);
+      (co_await bycorf::SleepFor(worker, 1ms)).IgnoreError();
+    }
     if (!status.ok()) co_return status;
     EXPECT_TRUE(e.SlotTransferPaused());
+    for (auto* ctx : {&queued, &watched}) {
+      auto res = co_await Dispatch(*ctx, "EXEC");
+      EXPECT_TRUE(res.value_or("").starts_with("-TRYAGAIN"))
+          << res.value_or("");
+      EXPECT_FALSE(ctx->in_multi_);
+      EXPECT_TRUE(ctx->watched_.empty());
+    }
+    // Owner 1 has an empty tail. Even these successful writes must not
+    // append a Skip after the final position has been sampled.
+    status = co_await CheckServing(false);
+    if (!status.ok()) co_return status;
     // An admission that started before Stop cannot time out the frozen
     // attempt even with an oversized estimate and unacknowledged deltas.
     status = co_await pending.Acquire(s.plan_.log_bytes_, 1);
@@ -566,6 +710,8 @@ class TransferService final : public bycorf::Service {
         1, [&] { return Transfer::SendNext(e, s, 1, lose_end); });
     EXPECT_TRUE(absl::IsUnavailable(lost_end.status()));
     EXPECT_FALSE((co_await Transfer::SealSource(e, s)).ok());
+    status = co_await Put(e, "{" + Key(7998) + "}retry", "during-retry");
+    if (!status.ok()) co_return status;
     status = co_await bycorf::SubmitTaskTo(1, [&] { return pump(1); });
     if (!status.ok()) co_return status;
     auto seal = co_await Transfer::SealSource(e, s);
@@ -626,6 +772,8 @@ class TransferService final : public bycorf::Service {
       if (!marker || marker->phase_ != SlotSealPhase::kStopping)
         co_return absl::NotFoundError("source stop not recovered");
       EXPECT_TRUE(e.SlotTransferPaused());
+      auto serving = co_await CheckServing(false);
+      if (!serving.ok()) co_return serving;
       auto rebuilt = co_await e.Get(0, Key(8004));
       if (!rebuilt.ok()) co_return rebuilt.status();
       EXPECT_EQ(AsText(rebuilt->value_bytes()), "new");
@@ -655,11 +803,16 @@ class TransferService final : public bycorf::Service {
     if (!stop.ok()) co_return stop.status();
     stop->target_stop_index_ = 40;
     if (action_ == Action::kRestartA || action_ == Action::kRestartB ||
+        action_ == Action::kRestartLostSeal ||
         action_ == Action::kRestartPartial ||
         action_ == Action::kRestartReceiving) {
       auto state = Transfer::Inspect(e);
       if (!state) co_return absl::NotFoundError("missing durable slot barrier");
       EXPECT_EQ(e.SlotTransferPaused(), action_ != Action::kRestartReceiving);
+      if (action_ != Action::kRestartReceiving) {
+        auto serving = co_await CheckServing(action_ != Action::kRestartA);
+        if (!serving.ok()) co_return serving;
+      }
       if (action_ == Action::kRestartA) {
         auto replay = co_await Transfer::SealSource(e, s);
         if (!replay.ok()) co_return replay.status();
@@ -671,9 +824,11 @@ class TransferService final : public bycorf::Service {
         if (action_ != Action::kRestartReceiving) {
           auto value = co_await e.Get(0, active);
           if (!value.ok()) co_return value.status();
-          EXPECT_EQ(AsText(value->value_bytes()), "200");
+          EXPECT_EQ(AsText(value->value_bytes()),
+                    action_ == Action::kRestartB ? "300" : "200");
         }
-        if (action_ == Action::kRestartB) {
+        if (action_ == Action::kRestartB ||
+            action_ == Action::kRestartLostSeal) {
           if (!replay.ok()) co_return replay.status();
           EXPECT_EQ(*replay, *state);
           EXPECT_EQ(state->transcript_, sealed->transcript_);
@@ -779,7 +934,14 @@ class TransferService final : public bycorf::Service {
     auto target = co_await Transfer::SealTarget(e, s, *stop, *sealed, SampleB);
     if (!target.ok()) co_return target.status();
     EXPECT_TRUE(e.SlotTransferPaused());
-    EXPECT_FALSE((co_await Put(e, active, "late")).ok());
+    auto serving = co_await CheckServing(true);
+    if (!serving.ok()) co_return serving;
+    auto late = co_await Put(e, active, "300");
+    if (!late.ok()) co_return late;
+    // A later durable write to B's incumbent slot must not invalidate the
+    // stored migration receipt or get rolled back by recovery.
+    auto durable = co_await e.MakeDurable(*SampleB(), {});
+    if (!durable.ok()) co_return durable;
     auto checked = co_await CheckImportedValues(dense);
     if (!checked.ok()) co_return checked;
     EXPECT_EQ(target->source_, sealed->source_);
@@ -790,6 +952,11 @@ class TransferService final : public bycorf::Service {
     auto pair = Transfer::Evidence(s, &*sealed, &*target);
     if (!pair.ok()) co_return pair.status();
     EXPECT_EQ(pair->target_receipt_, Transfer::Receipt(*target));
+    auto coverage = *target;
+    coverage.slots_.pop_back();
+    EXPECT_FALSE(Transfer::Evidence(s, &*sealed, &coverage).ok());
+    coverage.slots_.push_back(coverage.slots_.back());
+    EXPECT_FALSE(DecodeSlotSeal(EncodeSlotSeal(coverage)).ok());
     auto tampered = *target;
     ++tampered.positions_[0];
     EXPECT_FALSE(Transfer::Evidence(s, &*sealed, &tampered).ok());
@@ -817,6 +984,10 @@ void RunChild(const std::vector<std::string>& files, Action action,
   if (action == Action::kCrashSeal)
     setenv("LAVIK_CRASH_POINT", "slot-seal-durable", 1);
 
+  if (action == Action::kSendDense) {
+    setenv("LAVIK_DB_OPERATION_HOLD_KEY", Key(8004).c_str(), 1);
+    setenv("LAVIK_DB_OPERATION_HOLD_FILE", (path + ".hold").c_str(), 1);
+  }
   InitWorkerMetrics(2);
   ASSERT_TRUE(InitMemoryLimit(1024 * kMiB, 2).ok());
   tx::TxRuntime::Create(2);
@@ -828,6 +999,7 @@ void RunChild(const std::vector<std::string>& files, Action action,
   options.defrag_paused_ = true;
   options.flush_max_ms_ = 60 * 60 * 1000;
   StorageEngine storage(std::move(options));
+  InitStorage(&storage, nullptr);
   auto prepared = storage.Prepare(2);
   if (!prepared.ok()) std::cerr << prepared << std::endl;
   ASSERT_TRUE(prepared.ok()) << prepared;
@@ -862,7 +1034,7 @@ class SlotTransferTest : public testing::Test {
   }
   void TearDown() override {
     for (const auto& path : files_) unlink(path.c_str());
-    for (const char* suffix : {".id", ".offer", ".seal", ".packets"})
+    for (const char* suffix : {".id", ".offer", ".seal", ".packets", ".hold"})
       unlink((files_[0] + suffix).c_str());
   }
 
@@ -938,7 +1110,7 @@ TEST_F(SlotTransferTest, LostSealReplyReplaysPersistedProof) {
   Boot(Action::kInit);
   Boot(Action::kSend);
   Boot(Action::kCrashSeal);
-  Boot(Action::kRestartB);
+  Boot(Action::kRestartLostSeal);
 }
 #endif
 }  // namespace

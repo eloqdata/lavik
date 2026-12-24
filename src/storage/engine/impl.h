@@ -329,6 +329,9 @@ inline std::string EncodeManifest(std::span<const ExtentRef> refs) {
 // write buffer. Only active or still-staged blocks need it; keeping it in a
 // side table avoids charging every allocated block for this state.
 struct StagingSlot {
+  // A rolled-over block can still be dirty. Keep its identity here so
+  // online durability fences only need to visit the bounded staging pool.
+  std::uint64_t block_id_ = 0;
   std::uint16_t write_buffer_id_ = 0;
   // A rebound buffer contains only this tail, not the durable prefix on disk.
   std::uint32_t buffer_begin_ = kBlockHeaderBytes;
@@ -1766,6 +1769,19 @@ class StorageEngine::Impl {
     };
 
     struct PartitionStore {
+      // Owner-local operations that can publish without a Redis command
+      // (in particular the disk-full expiration fallback).
+      std::uint32_t active_slot_mutations_ = 0;
+      struct MutationGuard {
+        explicit MutationGuard(PartitionStore* p) : partition_(p) {
+          if (partition_) ++partition_->active_slot_mutations_;
+        }
+        MutationGuard(const MutationGuard&) = delete;
+        ~MutationGuard() {
+          if (partition_) --partition_->active_slot_mutations_;
+        }
+        PartitionStore* partition_;
+      };
       struct RdbSnapshotValue {
         enum class Phase : std::uint8_t {
           kOldValue,
@@ -2024,6 +2040,10 @@ class StorageEngine::Impl {
     // run on this worker. Keeping receipts here replaces one detached
     // coroutine frame per transaction with one bounded-size batch runner.
     std::deque<PendingTxCommit> tx_commit_queue_;
+    // The single local runner finishes complete FIFO batches. A slot
+    // cut waits for its accepted prefix, even if later enqueues never stop.
+    std::uint64_t tx_commit_accepted_ = 0;
+    std::uint64_t tx_commit_completed_ = 0;
     bool tx_commit_runner_ = false;
     AsyncNotification tx_commit_capacity_;
     RecoveryWorkerState recovery_;
@@ -5217,9 +5237,32 @@ class StorageEngine::Impl {
   // Worker zero serializes source lifetime against population changes.
   std::shared_ptr<SlotCaptureState> slot_capture_state_;
   std::atomic<bool> slot_capture_active_{false};
-  // The receiver is local to worker zero. The pause is also read directly
-  // by the dispatch and storage publication paths on every worker.
   std::shared_ptr<SlotTransferState> slot_transfer_;
+  // Worker zero publishes the selected words before the admission flag.
+  // The words remain atomic because an old reader can outlive a failed
+  // attempt and overlap installation of another mask. Each new cut must
+  // visit every admission worker before it can sample any frontier.
+  struct SlotGate {
+    std::array<std::atomic<std::uint64_t>, kLogicalStorageShards / 64> words_{};
+    std::atomic<bool> closed_{false};
+
+    void Close(std::span<const std::uint16_t> slots) noexcept;
+    void Open() noexcept { closed_.store(false, std::memory_order_release); }
+    bool Contains(std::uint16_t slot) const noexcept {
+      return closed_.load(std::memory_order_acquire) &&
+             slot < kLogicalStorageShards &&
+             (words_[slot / 64].load(std::memory_order_relaxed) &
+              (std::uint64_t{1} << (slot % 64)));
+    }
+  } slot_gate_;
+  Task<absl::Status> FlushSlotCut(
+      std::chrono::steady_clock::time_point deadline);
+  Task<absl::Status> DrainSlotGate(
+      StorageEngine& engine, std::span<const std::uint16_t> slots,
+      std::chrono::steady_clock::time_point deadline);
+  // Publish the storage fence only after admitted commands have finished,
+  // including transaction compensation. Administrative changes still
+  // conflict with any durable slot stop.
   std::atomic<bool> slot_paused_{false};
   std::atomic<bool> slot_receiver_attached_{false};
   std::atomic<bool> import_active_{false};

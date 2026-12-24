@@ -380,13 +380,17 @@ absl::Status StorageEngine::Impl::PrepareImportRecovery() {
     if (seal->storage_set_id_ != storage_set_id_ ||
         seal->db_epoch_ != epoch_values_[0] ||
         seal->target_ != (m && m->phase_ == Phase::kImporting) ||
-        (seal->target_ && seal->claim_index_ != m->claim_.id_.claim_index_) ||
+        (seal->target_ && (seal->claim_index_ != m->claim_.id_.claim_index_ ||
+                           seal->slots_ != m->claim_.slots_)) ||
         (seal->phase_ != SlotSealPhase::kReceiving &&
          (seal->catalog_ != system_state_.catalog_token_ ||
           seal->epochs_ != SlotEpochDigest(epoch_values_))))
       return absl::DataLossError(
           "slot seal conflicts with recovered population");
-    slot_paused_.store(seal->phase_ != SlotSealPhase::kReceiving);
+    if (seal->phase_ != SlotSealPhase::kReceiving) {
+      slot_gate_.Close(seal->slots_);
+      slot_paused_.store(true);
+    }
     slot_receiver_attached_.store(seal->target_);
   }
   if (!m) return absl::OkStatus();

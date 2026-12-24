@@ -55,6 +55,9 @@ struct SlotSeal {
   std::uint64_t storage_set_id_ = 0;
   std::uint64_t db_epoch_ = 0;
   std::uint64_t claim_index_ = 0;
+  // Sorted Claim slots. A source has no import manifest from which to
+  // reconstruct its admission fence after a crash.
+  std::vector<std::uint16_t> slots_;
   std::uint64_t stop_index_ = 0;
   std::uint64_t time_ms_ = 0;
   CatalogDurabilityToken catalog_;
@@ -101,8 +104,8 @@ class SlotTransfer {
   static bycorf::Task<absl::Status> ReceivePacket(StorageEngine& engine,
                                                   bycorf::TcpStream& stream);
 
-  // A committed stop intent is required. Drain admitted operations, sample
-  // the native cursor and publish an EndCut on every source flow.
+  // A committed stop intent is required. Drain only the claimed slots,
+  // sample the native cursor and publish an EndCut on each source flow.
   static bycorf::Task<absl::Status> StopSource(
       StorageEngine& engine, const SlotTransferSession& session,
       const SlotBarrier& committed, const Sample& sample);
@@ -110,8 +113,8 @@ class SlotTransfer {
   // after recovery uses the sealed cut without reading business values.
   static bycorf::Task<absl::StatusOr<SlotSeal>> SealSource(
       StorageEngine& engine, const SlotTransferSession& session);
-  // B may serve its incumbent slots until this call. Match A's cut against
-  // B's applied flows and persist both histories after B's durability fence.
+  // Match A's cut against B's applied flows and persist both histories
+  // after B's durability fence. B continues serving its incumbent slots.
   static bycorf::Task<absl::StatusOr<SlotSeal>> SealTarget(
       StorageEngine& engine, const SlotTransferSession& session,
       const SlotBarrier& committed, const SlotSeal& source,

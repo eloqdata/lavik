@@ -223,6 +223,12 @@ void SlotCaptureFlow::Release(std::size_t bytes) {
 }
 
 void SlotCaptureFlow::Publish(std::shared_ptr<Buffered> frame) {
+  // A native event after the cut cannot extend its Skip tail. A selected
+  // event here would mean the admission drain missed a real effect.
+  if (state_->cut_frozen_.load()) {
+    if (frame) state_->Fail(Failure::kGap);
+    return;
+  }
   auto& position = progress_.produced_position_;
   if (position == UINT64_MAX) {
     state_->Fail(Failure::kGap);
@@ -380,6 +386,12 @@ Task<bool> StorageEngine::Impl::ResolveCapturedGroups(TxShardWrites& shard,
 
 void SlotCaptureFlow::Commit(const TxShardWrites& tx) {
   if (state_->failure_.load() != Failure::kNone) return;
+  // The storage fence excludes selected mutations. Later transactions on
+  // incumbent slots can neither extend nor invalidate the frozen history.
+  if (state_->cut_frozen_.load()) {
+    if (pending_.contains(tx.txid_)) state_->Fail(Failure::kGap);
+    return;
+  }
   if (tx.slot_rollback_changes_ > tx.dataset_changes_) {
     state_->Fail(Failure::kGap);
     return;
@@ -477,25 +489,17 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
   using Clock = std::chrono::steady_clock;
   const auto deadline = SlotCaptureState::Deadline(plan.max_write_pause_ms_);
   const auto over_budget = [&] { return Clock::now() >= deadline; };
-  bool gated = false;
-  absl::Cleanup gates = [&gated] {
-    if (gated) OpenAllCommandDbGates();
+  if (engine.SlotTransferPaused())
+    co_return absl::UnavailableError("another slot cut is in progress");
+  const bool gated = !e.slot_capture_active_.load();
+  absl::Cleanup gates = [&] {
+    if (gated) e.slot_gate_.Open();
   };
-  if (!e.slot_capture_active_.load()) {
-    gated = CloseAllCommandDbGates();
-    if (!gated)
-      co_return absl::UnavailableError("another database cut is in progress");
-    while (CommandDbOperationsActive()) {
-      const auto now = Clock::now();
-      if (now >= deadline)
-        co_return absl::UnavailableError(
-            "retry slot cut after active commands");
-      auto wait = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_,
-          std::min<Clock::duration>(deadline - now,
-                                    std::chrono::milliseconds(1)));
-      if (!wait.ok()) co_return wait;
-    }
+  if (gated) {
+    e.slot_gate_.Close(plan.claim_.slots_);
+    auto drained =
+        co_await e.DrainSlotGate(engine, plan.claim_.slots_, deadline);
+    if (!drained.ok()) co_return drained;
   }
   if (over_budget() || !TrySlotCutLock(e.system_state_mutex_))
     co_return absl::UnavailableError(
@@ -523,14 +527,7 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
       co_return Stale();
   }
 
-  // Cancellation may have won the lock while an active retry waited.
-  if (!gated || !CloseSnapshotTransactionGate())
-    co_return absl::UnavailableError("retry slot cut after competing snapshot");
-  absl::Cleanup transactions = [] { OpenSnapshotTransactionGate(); };
-  if (SnapshotTransactionsActive())
-    co_return absl::UnavailableError(
-        "retry slot cut after active transactions");
-
+  if (!gated) co_return Stale();
   auto state = std::make_shared<SlotCaptureState>();
   state->plan_ = plan;
   state->view_ = view;
@@ -543,14 +540,9 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
   cut.flows_ = e.worker_count_;
   cut.baseline_.resize(plan.claim_.slots_.size());
 
-  // Expiration is an independent writer. Drain it before sampling versions.
+  // The scoped drain also covers active expiration, including its
+  // disk-full fallback. Other partitions can continue expiring keys.
   e.slot_capture_active_.store(true);
-  auto paused = co_await e.QuiesceExpiration(deadline);
-  if (!paused.ok()) {
-    e.slot_capture_active_.store(false);
-    co_return paused;
-  }
-  absl::Cleanup resume = [&e] { e.ResumeExpiration(); };
   cut.time_ms_ = UnixTimeMillis();
   cut.db_epoch_ = e.DbEpoch(0);
   const auto prior = std::exchange(e.slot_capture_state_, state);
@@ -573,7 +565,8 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
       for (std::size_t i = 0; i < slots.size(); ++i) {
         if (slots[i] % e.worker_count_ != w) continue;
         const auto& p = e.PartitionFor(store, slots[i]);
-        if (p.indexes_.hidden_ || p.replica_sync_ || p.replica_value_stage_ ||
+        if (p.active_slot_mutations_ || p.indexes_.hidden_ || p.replica_sync_ ||
+            p.replica_value_stage_ ||
             p.replica_candidate_epoch_ != p.replication_epoch_ ||
             p.mutation_sequence_ == UINT64_MAX)
           co_return Stale();
@@ -600,14 +593,12 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
     if (status.ok() && over_budget())
       status = absl::DeadlineExceededError("slot capture pause limit reached");
     if (!status.ok()) {
-      // A partial installation is never published. Do not extend the DB
+      // A partial installation is never published. Do not extend the slot
       // pause to cover cleanup on a busy worker. Keep competing cuts out
       // with the active token until every installed reader is gone.
       state->Fail(Failure::kCancelled);
       state->draining_ = true;
       guard.Unlock();
-      std::move(resume).Invoke();
-      std::move(transactions).Invoke();
       std::move(gates).Invoke();
       auto cleanup = co_await Drain(engine);
       state->draining_ = false;

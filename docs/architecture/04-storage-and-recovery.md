@@ -1472,25 +1472,29 @@ the scan and finishes the retirement root once allocators are available.
 The common system manifest can contain a length-delimited slot barrier
 before its optional import suffix. The flag is absent on older roots. A
 receiving marker binds one target Claim to a transfer session. Losing the
-volatile duplicate window requires retiring that Claim. A stopping marker
-survives restart and prevents both command admission and expiration. It
-binds the storage set, DB and partition epochs, catalog, stop decision,
-native history and final positions. A target also pins the source receipt.
+volatile duplicate window requires retiring that Claim. Each marker
+carries the Claim's strictly increasing slot list. A stopping marker
+binds that list to the storage set, DB and partition epochs, catalog, stop
+decision, native history and final positions. The target also checks the
+import manifest and pins the source receipt.
 
-The stop marker follows a durability barrier for data and transaction
-decisions. The last incumbent write survives a crash before sealing.
+Before persisting the stop, storage waits for the accepted prefix of
+each transaction commit queue, then for the accepted bytes of all dirty
+staging blocks, including rolled-over blocks. This covers both imported
+and incumbent writes through the sampled native frontier. Further work
+on unrelated slots can continue while these prefixes become durable.
 The seal binds the [acknowledged transfer cut](05-replication.md#slot-transfer-and-final-cut)
-and transcript to this durable state. The target records both native
-frontiers and the exact source receipt. The barrier covers imported and
-incumbent writes through the accepted storage prefixes. Sealing and
-replaying the receipt require no index traversal or value reads.
+and transcript to this durable state. Sealing and replaying a receipt
+require no index traversal or value reads.
 
 Recovery checks the common root, storage identity, epochs and catalog.
-A retry can return a complete persisted seal for the same session. A
-stopping marker alone cannot reconstruct the acknowledgement state, so
-the process stays closed after restart. A matching Abort clears the
-target barrier and records retirement in one common-root decision.
-Sealing alone leaves the target indexes hidden.
+Both stopping and sealed markers restore the exact admission, mutation
+and expiration fence, including on a source with no live capture. Other
+slots retain normal service eligibility. A retry can return a complete
+persisted seal for the same session. A stopping marker alone cannot
+reconstruct acknowledgements, so the claimed slots stay fenced. A matching
+Abort clears the target barrier and records retirement in one common-root
+decision. Sealing alone leaves the target indexes hidden.
 
 Epoch invalidation is durable, but cluster readiness is not a storage property.
 After restart, storage may recover records from the latest local epochs while

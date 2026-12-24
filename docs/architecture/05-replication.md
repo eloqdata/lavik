@@ -962,8 +962,10 @@ compatibility, TTL semantics, verification and rerun steps.
 A [claimed slot move](08-meta-control-plane.md) authorizes an internal
 storage capture for a subset of the source's DB0 slots. Worker zero checks
 the local assignment, boot, history, ownership and manifest. It closes
-command admission, drains outstanding operations and expiration, then
-installs a filtered RDB snapshot and a change queue on every source worker.
+[command admission](02-request-serving.md) for the claimed slots and drains
+their in-flight requests and expiration work. It then installs a filtered
+RDB snapshot and a change queue on every source worker. Other slots remain
+available, including those on the same worker.
 The cut uses one monotonic pause deadline. Contended system, replica and
 storage locks cause a retry. A failed cut reopens admission before draining
 any partially installed snapshot. Each selected partition's mutation
@@ -976,9 +978,9 @@ since the cut. A selected event carries complete after-images with absolute
 expiry times or deletes. A same-slot transaction publishes one event at the
 local decision. Rolling back a command discards only the effects and byte
 charges since its undo checkpoint. Aborting the transaction discards the
-whole event. Unrelated events advance the position and produce a contiguous
-Skip without key data. These
-positions and acknowledgements are independent of native replication and
+whole event. Until the cut freezes, unrelated events advance the position
+and produce a contiguous Skip without key data. Transfer positions and
+acknowledgements are independent of native replication and
 `WAIT`. Only the outstanding frame can advance a flow. Until acknowledged,
 retries return that same frame.
 
@@ -1026,16 +1028,17 @@ application and the source advances on acknowledgement. An exact retry
 does not advance either side twice.
 
 All flows must acknowledge their snapshot end before the source can stop.
-Under a committed source stop, admission and expiration drain before the
-replication coordinator samples the native frontier and freezes a vector
-of final transfer positions. Each flow must acknowledge its EndCut at
-that position, including flows with an empty tail. The source then joins
-the flow digests in source order into the transcript bound by its
-[storage seal](04-storage-and-recovery.md#slot-transfer-barriers).
+Under a committed source stop, only operations touching the claimed
+slots drain. The source freezes the transfer positions and samples the
+native frontier. Subsequent commits on other slots can advance native
+replication without adding Skip frames. Each flow must acknowledge its
+EndCut at the frozen position, including flows with an empty tail. The
+source joins the flow digests in source order into the transcript bound by
+its [storage seal](04-storage-and-recovery.md#slot-transfer-barriers).
 
-The target serves its original slots until its separate stop. It matches
-the source vector and transcript against its own applied flows, samples
-its native frontier and seals both populations together. This relies on
+The target continues serving its original slots throughout its own stop
+and seal. It matches the source vector and transcript against its applied
+flows and samples a native frontier for durability. This relies on
 atomic frame application and storage durability. The transcript covers
 transferred events and provides no independent audit of stored values.
 Neither transfer progress nor a seal grants service or changes routing.

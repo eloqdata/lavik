@@ -929,6 +929,49 @@ bool UsesLocalGroupAuthority(const CommandRequest& request) {
            CmpCaseInsensitive(request.args_[1], "list")));
 }
 
+constexpr char kSlotStopped[] = "TRYAGAIN slot migration has stopped this slot";
+
+// A command with an unbounded read set can observe a moving key even when
+// its explicit key is elsewhere. Pure connection/control commands (including
+// PING and DISCARD) never inspect the stopped population.
+bool SlotRequestBlocked(const CommandRequest& request) {
+  if (!g_storage || !g_storage->SlotTransferPaused()) return false;
+  switch (request.kind_) {
+    case CommandKind::kFlushDb:
+    case CommandKind::kFlushAll:
+    case CommandKind::kKeys:
+    case CommandKind::kScan:
+    case CommandKind::kDbSize:
+    case CommandKind::kRandomKey:
+    case CommandKind::kSave:
+    case CommandKind::kBgSave:
+      return true;
+    case CommandKind::kFunction:
+      return IsFunctionCatalogMutation(request);
+    case CommandKind::kPublish:
+      return request.args_.size() >= 2 &&
+             g_storage->SlotTransferPaused(
+                 storage::RedisSlot(request.args_[1]));
+    case CommandKind::kSort:
+    case CommandKind::kSortRo:
+      if (SortReadsPatternKeys(request)) return true;
+      break;
+    default:
+      break;
+  }
+  if (!request.spec_ || (request.spec_->flags_ & kCmdNoKeys)) return false;
+  // Only inspect immutable arguments here. A worker visiting suspended
+  // guards must not borrow the mutable routing cache from an owner hop.
+  const auto keys = DetermineKeys(*request.spec_, request.args_);
+  if (!keys.ok() || keys->empty()) return false;
+  for (std::size_t n = keys->first_; n <= keys->last_; n += keys->step_) {
+    if (g_storage->SlotTransferPaused(storage::RedisSlot(request.args_[n])))
+      return true;
+    if (keys->last_ - n < keys->step_) break;
+  }
+  return false;
+}
+
 // Runs the cluster admission gate for one dispatched command. Returns true
 // when the request was answered terminally; otherwise a write carries the
 // guard-issued admission proof used by every owner-side re-check.
@@ -10199,6 +10242,12 @@ Task<CommandReply> ExecuteExecBody(
         CommandErrorReason::kExecAbort,
         "EXECABORT Transaction discarded because of previous errors."));
   }
+  SlotCommandGuard slot_access;
+  if (!slot_access.Enter(queued, &ctx)) {
+    co_await DropWatches(ctx);
+    co_return BuiltReply(reply_builder.AppendRejectedError(
+        CommandErrorReason::kTryAgain, kSlotStopped));
+  }
   if (queued.empty()) {
     const bool clean = ctx.watched_.empty() ||
                        co_await CheckConnectionWatches(ctx, diagnostics);
@@ -11808,6 +11857,45 @@ Task<CommandReply> ExecuteExec(ConnectionContext& ctx,
 
 }  // namespace
 
+thread_local SlotCommandGuard* SlotCommandGuard::head_ = nullptr;
+
+SlotCommandGuard::~SlotCommandGuard() {
+  if (!previous_) return;
+  *previous_ = next_;
+  if (next_) next_->previous_ = previous_;
+}
+
+bool SlotCommandGuard::Enter(std::span<const CommandRequest> commands,
+                             const ConnectionContext* watches) {
+  assert(!previous_);
+  commands_ = commands;
+  watches_ = watches;
+  // Admission and insertion run without suspension on this worker. A
+  // rejected request (e.g. an EXEC dropping watches) owns no key access.
+  if (Blocked()) return false;
+  previous_ = &head_;
+  next_ = head_;
+  if (next_) next_->previous_ = &next_;
+  head_ = this;
+  return true;
+}
+
+bool SlotCommandGuard::Blocked() const {
+  if (!g_storage || !g_storage->SlotTransferPaused()) return false;
+  if (watches_)
+    for (const auto& watch : watches_->watched_)
+      if (g_storage->SlotTransferPaused(storage::RedisSlot(watch.key_)))
+        return true;
+  return std::any_of(commands_.begin(), commands_.end(), SlotRequestBlocked);
+}
+
+bool SlotCommandGuard::Conflicts(const storage::StorageEngine& engine) {
+  if (g_storage != &engine) return false;
+  for (auto* op = head_; op; op = op->next_)
+    if (op->Blocked()) return true;
+  return false;
+}
+
 Task<absl::Status> ReplaceLuaFunctionCatalog(
     const std::vector<std::string>& library_codes) {
   auto operation = co_await AcquireFunctionCatalogOperation();
@@ -13144,8 +13232,8 @@ CommandReply ClusterValidatorFailureReply(
 
 const char* CommandServingGenerationError(
     const CommandRequest& request) noexcept {
-  if (g_storage && g_storage->SlotTransferPaused())
-    return "TRYAGAIN slot migration has stopped this population";
+  // The slot guard drains an admitted operation as a whole. Rechecking
+  // the mask here could reject a nested child midway through EXEC or Lua.
   if (request.replication_origin_ || !request.serving_generation_valid_ ||
       g_replication == nullptr) {
     return nullptr;
@@ -13182,12 +13270,6 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
                                        Builder& reply_builder,
                                        CommandIdentity identity) {
   const CommandKind kind = request.kind_;
-  if (g_storage && g_storage->SlotTransferPaused()) [[unlikely]] {
-    if (ctx.in_multi_) ctx.multi_dirty_ = true;
-    co_return BuiltReply(reply_builder.AppendRejectedError(
-        CommandErrorReason::kAuthority,
-        "TRYAGAIN slot migration has stopped this population"));
-  }
   if (request.spec_ != nullptr) {
     const CommandSpec& spec = *request.spec_;
     const std::size_t argc = request.args_.size();
@@ -13253,6 +13335,17 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
     if (ctx.in_multi_) ctx.multi_dirty_ = true;
     co_return BuiltReply(
         reply_builder.AppendRejectedError(CommandErrorReason::kMoved, *moved));
+  }
+  // Preserve the existing routing decision, including MOVED on the target.
+  // Queue admission alone is insufficient: EXEC must check the entire batch
+  // after any publisher waits. WATCH and PUBLISH bypass ExecuteCommandBody.
+  SlotCommandGuard direct_access;
+  const bool direct = !ctx.in_multi_ && (kind == CommandKind::kWatch ||
+                                         kind == CommandKind::kPublish);
+  if (direct ? !direct_access.Enter(request) : SlotRequestBlocked(request)) {
+    if (ctx.in_multi_) ctx.multi_dirty_ = true;
+    co_return BuiltReply(reply_builder.AppendRejectedError(
+        CommandErrorReason::kTryAgain, kSlotStopped));
   }
   if (ctx.in_multi_) {
     switch (kind) {
@@ -13613,6 +13706,10 @@ Task<CommandReply> ExecuteCommandBody(
         CommandErrorReason::kOom,
         "OOM command not allowed when used memory > 'maxmemory'."));
   }
+  SlotCommandGuard slot_access;
+  if (!(cmd_flags & kCmdMayBlock) && !slot_access.Enter(request))
+    co_return BuiltReply(reply_builder.AppendRejectedError(
+        CommandErrorReason::kTryAgain, kSlotStopped));
   if (request.kind_ == CommandKind::kFlushDb ||
       request.kind_ == CommandKind::kFlushAll) {
     co_return co_await ExecuteFlush(request, reply_builder);

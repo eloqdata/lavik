@@ -76,6 +76,8 @@ std::string EncodeSlotSeal(const SlotSeal& s) {
   w.U(s.storage_set_id_);
   w.U(s.db_epoch_);
   w.U(s.claim_index_);
+  w.U(s.slots_.size());
+  for (auto slot : s.slots_) w.U(slot);
   w.U(s.stop_index_);
   w.U(s.time_ms_);
   w.U(s.catalog_.catalog_generation_);
@@ -92,13 +94,22 @@ std::string EncodeSlotSeal(const SlotSeal& s) {
 absl::StatusOr<SlotSeal> DecodeSlotSeal(std::string_view bytes) {
   Reader r{bytes};
   SlotSeal s;
-  std::uint64_t version;
+  std::uint64_t version, count;
   if (!r.U(version) || version != 1 || !r.U(s.phase_) ||
       s.phase_ < Phase::kReceiving || s.phase_ > Phase::kSealed ||
       !r.U(s.target_) || !r.Fixed(s.session_) || s.session_ == SlotDigest{} ||
       !r.U(s.storage_set_id_) || !s.storage_set_id_ || !r.U(s.db_epoch_) ||
-      !s.db_epoch_ || !r.U(s.claim_index_) || !s.claim_index_ ||
-      !r.U(s.stop_index_) || !r.U(s.time_ms_) ||
+      !s.db_epoch_ || !r.U(s.claim_index_) || !s.claim_index_ || !r.U(count) ||
+      !count || count >= kLogicalStorageShards)
+    return absl::DataLossError("malformed slot barrier identity");
+  s.slots_.resize(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    auto& slot = s.slots_[i];
+    if (!r.U(slot) || slot >= kLogicalStorageShards ||
+        (i && slot <= s.slots_[i - 1]))
+      return absl::DataLossError("invalid slot barrier coverage");
+  }
+  if (!r.U(s.stop_index_) || !r.U(s.time_ms_) ||
       !r.U(s.catalog_.catalog_generation_) || !r.U(s.catalog_.dump_crc64_) ||
       !ReadFrontier(r, s.source_) || !ReadFrontier(r, s.target_frontier_) ||
       !r.Positions(s.positions_) || !r.Fixed(s.transcript_) ||
@@ -141,6 +152,7 @@ absl::StatusOr<SlotBarrier> SlotTransfer::Evidence(const SlotTransferSession& s,
   auto matches = [&](const SlotSeal& proof) {
     return proof.phase_ == Phase::kSealed && proof.session_ == out.session_ &&
            proof.claim_index_ == s.plan_.claim_.id_.claim_index_ &&
+           proof.slots_ == s.plan_.claim_.slots_ &&
            proof.source_.history_context_ == s.source_context_ &&
            proof.positions_.size() == s.cut_.flows_ &&
            DecodeSlotSeal(EncodeSlotSeal(proof)).ok();
@@ -165,8 +177,98 @@ absl::StatusOr<SlotBarrier> SlotTransfer::Evidence(const SlotTransferSession& s,
   return out;
 }
 
+void StorageEngine::Impl::SlotGate::Close(
+    std::span<const std::uint16_t> slots) noexcept {
+  assert(!closed_.load());
+  std::array<std::uint64_t, kLogicalStorageShards / 64> bits{};
+  for (auto slot : slots) bits[slot / 64] |= std::uint64_t{1} << (slot % 64);
+  for (std::size_t i = 0; i < bits.size(); ++i)
+    words_[i].store(bits[i], std::memory_order_relaxed);
+  closed_.store(true, std::memory_order_release);
+}
+
 bool StorageEngine::SlotTransferPaused() const noexcept {
-  return impl_->slot_paused_.load(std::memory_order_acquire);
+  return impl_->slot_gate_.closed_.load(std::memory_order_acquire);
+}
+
+bool StorageEngine::SlotTransferPaused(std::uint16_t slot) const noexcept {
+  return impl_->slot_gate_.Contains(slot);
+}
+
+// A request stays on its coordinator's list across owner hops. The message
+// to each worker is ordered after publication of the mask. An entrant must
+// either see the mask or already be visible to that worker's drain. Do not
+// hold the system lock while draining commands: an admitted EXEC can
+// still need it.
+Task<absl::Status> StorageEngine::Impl::DrainSlotGate(
+    StorageEngine& engine, std::span<const std::uint16_t> slots,
+    std::chrono::steady_clock::time_point deadline) {
+  // The second pass runs under the system lock after closing storage
+  // publication. It only observes outstanding low-level mutations.
+  const bool commands = !slot_paused_.load();
+  for (unsigned w = 0; w < worker_count_; ++w) {
+    auto drain = [&]() -> Task<absl::Status> {
+      auto& store = CurrentStore();
+      auto busy = [&] {
+        if (commands && SlotCommandGuard::Conflicts(engine)) return true;
+        for (auto slot : slots)
+          if (slot % worker_count_ == w &&
+              PartitionFor(store, slot).active_slot_mutations_)
+            return true;
+        return false;
+      };
+      while (busy()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+          co_return absl::DeadlineExceededError("slot drain timed out");
+        auto waited = co_await bycorf::SleepFor(
+            *store.worker_, std::min<std::chrono::steady_clock::duration>(
+                                deadline - now, std::chrono::milliseconds(1)));
+        if (!waited.ok()) co_return waited;
+      }
+      co_return absl::OkStatus();
+    };
+    auto status = co_await bycorf::SubmitTaskTo(w, drain);
+    if (!status.ok()) co_return status;
+  }
+  co_return absl::OkStatus();
+}
+
+// MakeDurable requires a quiescent population. Here an unrelated write
+// may start at any point. First wait for previously accepted transaction
+// decisions (which can append on another owner), then fence each owner's
+// accepted block prefixes. Neither wait follows a moving high-water mark.
+Task<absl::Status> StorageEngine::Impl::FlushSlotCut(
+    std::chrono::steady_clock::time_point deadline) {
+  using Clock = std::chrono::steady_clock;
+  for (unsigned w = 0; w < worker_count_; ++w) {
+    auto decisions = [&]() -> Task<absl::Status> {
+      auto& store = CurrentStore();
+      const auto accepted = store.tx_commit_accepted_;
+      while (store.tx_commit_completed_ < accepted) {
+        if (DurabilityFailed())
+          co_return absl::FailedPreconditionError("transaction commit failed");
+        if (Clock::now() >= deadline)
+          co_return absl::DeadlineExceededError("slot commit drain timed out");
+        auto waited = co_await bycorf::SleepFor(*store.worker_,
+                                                std::chrono::milliseconds(1));
+        if (!waited.ok()) co_return waited;
+      }
+      co_return absl::OkStatus();
+    };
+    auto status = co_await bycorf::SubmitTaskTo(w, decisions);
+    if (!status.ok()) co_return status;
+  }
+  for (unsigned w = 0; w < worker_count_; ++w) {
+    if (Clock::now() >= deadline)
+      co_return absl::DeadlineExceededError("slot flush timed out");
+    auto flush = [this] { return FlushAcceptedPrefixLocal(CurrentStore()); };
+    auto status = co_await bycorf::SubmitTaskTo(w, flush);
+    if (!status.ok()) co_return status;
+  }
+  if (DurabilityFailed())
+    co_return absl::FailedPreconditionError("slot durability failed");
+  co_return absl::OkStatus();
 }
 
 std::optional<SlotSeal> SlotTransfer::Inspect(StorageEngine& engine) {
@@ -216,31 +318,31 @@ Task<absl::Status> SlotTransfer::Pause(StorageEngine& engine,
     co_return Conflict();
   if (auto old = Inspect(engine); old && old->phase_ != Phase::kReceiving) {
     if (old->session_ != identity || old->stop_index_ != index ||
-        old->target_ != target ||
+        old->target_ != target || old->slots_ != s.plan_.claim_.slots_ ||
         (target && old->source_receipt_ != Receipt(*source)))
       co_return Conflict();
     co_return absl::OkStatus();
   }
 
-  // A queued command may itself need the system lock. Acquire it only
-  // after closing command admission and draining the old generation.
   const auto deadline = SlotCaptureState::Deadline(s.plan_.max_write_pause_ms_);
   auto expired = [&] { return std::chrono::steady_clock::now() >= deadline; };
-  if (!CloseAllCommandDbGates()) co_return Conflict();
-  absl::Cleanup gate = [] { OpenAllCommandDbGates(); };
-  while (CommandDbOperationsActive()) {
-    if (expired())
-      co_return absl::DeadlineExceededError("slot drain timed out");
-    auto wait = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
-                                          std::chrono::milliseconds(1));
-    if (!wait.ok()) co_return wait;
+  if (engine.SlotTransferPaused()) co_return Conflict();
+  // Do not install even a transient mask on behalf of a stale or unrelated
+  // session. Repeat the checks under the lock after the worker drain.
+  if (target) {
+    if (!e.slot_transfer_ || e.slot_transfer_->identity_ != identity)
+      co_return Conflict();
+  } else if (!e.slot_capture_active_.load() || !e.slot_capture_state_ ||
+             e.slot_capture_state_->plan_ != s.plan_ ||
+             e.slot_capture_state_->cut_ != s.cut_ ||
+             e.storage_set_id_ != s.source_storage_) {
+    co_return Conflict();
   }
-  if (!CloseSnapshotTransactionGate()) co_return Conflict();
-  absl::Cleanup tx = [] { OpenSnapshotTransactionGate(); };
-  if (SnapshotTransactionsActive()) co_return Conflict();
-  auto status = co_await e.QuiesceExpiration(deadline);
+  e.slot_gate_.Close(s.plan_.claim_.slots_);
+  absl::Cleanup gate = [&] { e.slot_gate_.Open(); };
+  auto status =
+      co_await e.DrainSlotGate(engine, s.plan_.claim_.slots_, deadline);
   if (!status.ok()) co_return status;
-  absl::Cleanup resume = [&] { e.ResumeExpiration(); };
   if (expired() || !TrySlotCutLock(e.system_state_mutex_))
     co_return absl::UnavailableError(
         "slot stop blocked by system state update");
@@ -254,11 +356,23 @@ Task<absl::Status> SlotTransfer::Pause(StorageEngine& engine,
   marker->target_ = target;
   marker->storage_set_id_ = e.storage_set_id_;
   marker->claim_index_ = s.cut_.token_.id_.claim_index_;
+  marker->slots_ = s.plan_.claim_.slots_;
   marker->stop_index_ = index;
   marker->db_epoch_ = e.DbEpoch(0);
   marker->phase_ = Phase::kStopping;
   marker->catalog_ = e.system_state_.catalog_token_;
   marker->epochs_ = SlotEpochDigest(e.epoch_values_);
+  // From here, reject new publication on the selected partitions. Drain
+  // raw storage calls that could have started during command drain. Redis
+  // commands and expiration can no longer start in this range.
+  e.slot_paused_.store(true, std::memory_order_release);
+  std::shared_ptr<SlotCaptureState> frozen;
+  absl::Cleanup release = [&] {
+    if (frozen) frozen->cut_frozen_.store(false);
+    e.slot_paused_.store(false, std::memory_order_release);
+  };
+  status = co_await e.DrainSlotGate(engine, marker->slots_, deadline);
+  if (!status.ok()) co_return status;
   if (target) {
     const auto& manifest = e.system_state_.slot_import_;
     auto state = e.slot_transfer_;
@@ -291,6 +405,8 @@ Task<absl::Status> SlotTransfer::Pause(StorageEngine& engine,
         e.storage_set_id_ != s.source_storage_ ||
         !e.slot_capture_state_->Status().ok())
       co_return Conflict();
+    frozen = e.slot_capture_state_;
+    frozen->cut_frozen_.store(true);
     for (unsigned i = 0; i < e.worker_count_; ++i) {
       auto collect = [&]() -> absl::Status {
         auto f = e.CurrentStore().slot_capture_;
@@ -333,36 +449,38 @@ Task<absl::Status> SlotTransfer::Pause(StorageEngine& engine,
   // command count. Race their timeout here, before any durable side effect.
   if (!target && !e.slot_capture_state_->admission_open_.exchange(false))
     co_return Conflict();
-  e.slot_paused_.store(true, std::memory_order_release);
   // The stop is a recovery point even if no EndCut or seal reply ever
   // arrives. Flush both the native population and accepted hidden writes
   // before making the stop observable on any device.
-  status = co_await engine.MakeDurable(*frontier, {});
+  status = co_await e.FlushSlotCut(deadline);
   if (status.ok() && expired())
     status = absl::DeadlineExceededError("slot durable drain timed out");
   if (status.ok()) status = co_await Persist(engine, marker);
-  if (!status.ok()) {
-    if (!e.RuntimeFailureLatched()) {
-      if (!target) e.slot_capture_state_->admission_open_.store(true);
-      e.slot_paused_.store(false);
-    }
+  if (!status.ok() && !e.RuntimeFailureLatched()) {
+    if (frozen) frozen->admission_open_.store(true);
     co_return status;
   }
+  // An uncertain common-root write is also fail-closed. Recovery will
+  // decide which root won before any slot can be admitted again.
+  std::move(release).Cancel();
+  std::move(gate).Cancel();
+  if (!status.ok()) co_return status;
   LAVIK_MAYBE_CRASH_AT("slot-stop-durable");
-  if (!target) {
-    for (unsigned i = 0; i < e.worker_count_; ++i) {
-      auto freeze = [&] {
+  for (unsigned i = 0; i < e.worker_count_; ++i) {
+    auto freeze = [&] {
+      if (!target) {
         auto& f = *e.CurrentStore().slot_capture_;
         f.session_ = identity;
         f.final_position_ = marker->positions_[i];
-        return absl::OkStatus();
-      };
-      if (!i)
-        status = freeze();
-      else
-        status = co_await bycorf::SubmitTo(i, freeze);
-      if (!status.ok()) co_return status;
-    }
+      }
+      WakeStoppedSlotWaiters(engine);
+      return absl::OkStatus();
+    };
+    if (!i)
+      status = freeze();
+    else
+      status = co_await bycorf::SubmitTo(i, freeze);
+    if (!status.ok()) co_return status;
   }
   co_return absl::OkStatus();
 }
@@ -403,14 +521,15 @@ Task<absl::StatusOr<SlotSeal>> SlotTransfer::Finish(
       marker->session_ != Identity(s) || e.RuntimeFailureLatched() ||
       marker->storage_set_id_ != e.storage_set_id_ ||
       marker->claim_index_ != s.plan_.claim_.id_.claim_index_ ||
+      marker->slots_ != s.plan_.claim_.slots_ ||
       marker->positions_.size() != s.cut_.flows_ ||
       marker->catalog_ != e.system_state_.catalog_token_ ||
       marker->epochs_ != SlotEpochDigest(e.epoch_values_) ||
       marker->db_epoch_ != e.DbEpoch(0))
     co_return Conflict();
 
-  // MakeDurable precedes the stop marker. With writes and expiration
-  // fenced, the stable cut and the transcript are sufficient for a retry.
+  // The durability barrier precedes the marker. With selected writes and
+  // expiration fenced, the cut and transcript suffice for a retry.
   // Recovery validates the storage epochs and the common system root.
   // A partial stop cannot reconstruct the live ACK window after restart.
   const auto validate = [&](const SlotSeal* seal) {
@@ -504,6 +623,7 @@ Task<absl::Status> SlotTransfer::Abort(StorageEngine& engine,
   // is stopped, match the exact session and that side's committed index.
   if (marker->target_ != target ||
       marker->claim_index_ != claim.id_.claim_index_ ||
+      marker->slots_ != claim.slots_ ||
       (marker->stop_index_ &&
        (marker->session_ != barrier.session_ ||
         marker->stop_index_ != (target ? barrier.target_stop_index_
@@ -536,7 +656,10 @@ Task<absl::Status> SlotTransfer::Abort(StorageEngine& engine,
   }
   auto status = co_await e.CommitSystemState(std::move(next), {}, false, true);
   if (!status.ok()) co_return status;
-  e.slot_paused_.store(false, std::memory_order_release);
+  if (marker->phase_ != Phase::kReceiving) {
+    e.slot_paused_.store(false, std::memory_order_release);
+    e.slot_gate_.Open();
+  }
   e.slot_receiver_attached_.store(false);
   e.slot_transfer_.reset();
   lock.Unlock();

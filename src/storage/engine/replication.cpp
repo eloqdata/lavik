@@ -2077,30 +2077,28 @@ Task<absl::Status> StorageEngine::Impl::FlushAcceptedPrefixLocal(
     WorkerStore& store) {
   // RequestFlush coalesces with an older in-flight snapshot. Its completion
   // can empty the queue while a below-threshold tail is still dirty. Fence
-  // the accepted prefix of each stream before checking queue quiescence.
-  std::array<RelocationDurabilityFence, 3> prefixes;
-  unsigned count = 0;
+  // accepted prefix of every dirty staging slot, including older blocks
+  // still queued after rollover. An online slot cut cannot wait for an
+  // empty flush queue while unrelated slots keep appending.
+  std::vector<RelocationDurabilityFence> prefixes;
   {
     co_await store.store_state_mutex_.Lock();
     UnlockGuard write_unlock(&store.store_state_mutex_, store.worker_);
-    for (const auto* active :
-         {&store.active_block_, &store.active_indirect_key_block_,
-          &store.active_tx_block_}) {
-      if (!*active) continue;
-      auto block = (*active)->block_id_;
-      const auto* state = FindBlockState(store, block);
-      if (state && state->committed_bytes_ > kBlockHeaderBytes) {
-        prefixes[count++] = {
-            .block_id_ = block,
-            .allocation_epoch_ = state->allocation_epoch_,
-            .block_owner_ = static_cast<std::uint16_t>(store.worker_->id()),
-            .committed_bytes_ = state->committed_bytes_};
-      }
+    for (const auto& slot : store.staging_slots_) {
+      if (slot.durable_bytes_ >= slot.committed_bytes_) continue;
+      const auto* state = FindBlockState(store, slot.block_id_);
+      if (!state || StagingFor(store, *state) != &slot)
+        co_return absl::DataLossError("dirty staging block identity changed");
+      prefixes.push_back(
+          {.block_id_ = slot.block_id_,
+           .allocation_epoch_ = state->allocation_epoch_,
+           .block_owner_ = static_cast<std::uint16_t>(store.worker_->id()),
+           .committed_bytes_ = state->committed_bytes_});
     }
     FlushActiveBlock(store);
   }
-  for (unsigned i = 0; i < count; ++i) {
-    auto status = co_await AwaitRelocationDurableLocal(store, prefixes[i]);
+  for (const auto& fence : prefixes) {
+    auto status = co_await AwaitRelocationDurableLocal(store, fence);
     if (!status.ok()) co_return status;
   }
   co_return absl::OkStatus();

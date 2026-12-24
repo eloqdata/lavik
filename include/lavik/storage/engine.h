@@ -1536,9 +1536,11 @@ class StorageEngine {
   // requires the matching committed decision, including for a lost Claim.
   std::uint64_t StorageSetId() const noexcept;
   std::optional<SlotImportManifest> GetImportState() const;
-  // A durable migration pause survives a restart. Only the controller may
-  // release it after a matching committed decision.
+  // The aggregate indicates a cut that conflicts with whole-DB operations.
+  // Keyed requests must check their own slots. A durable stop retains exactly
+  // the claimed set across restart until a matching committed decision.
   bool SlotTransferPaused() const noexcept;
+  bool SlotTransferPaused(std::uint16_t slot) const noexcept;
   bycorf::Task<absl::Status> ClaimImportPartitions(const SlotImportClaim& claim,
                                                    const SlotImportView& view);
   bycorf::Task<absl::Status> AbortImportPartitions(const SlotImportClaim& claim,

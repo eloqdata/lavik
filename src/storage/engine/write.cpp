@@ -933,6 +933,7 @@ bool StorageEngine::Impl::EnqueueTxCommit(std::uint64_t txid,
       .txid_ = txid,
       .writes_ = std::move(writes),
   });
+  ++store.tx_commit_accepted_;
   // Pending counts track queue-owned receipts so shutdown drains exactly the
   // work whose ownership has transferred to the background coordinator.
   auto& counters = tx_commit_counters_[store.worker_->id()];
@@ -1235,6 +1236,9 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
       if (batch_status.ok()) batch_status = flushed;
     }
     if (outcome.ok() && !batch_status.ok()) outcome = batch_status;
+    // Grouped decisions can finish out of order within this batch. Only
+    // its end advances a contiguous durability prefix.
+    store->tx_commit_completed_ += count;
     // Local grouped successors wait for the decision, not merely its last
     // data/header flush. Wake after outcome publication, also when a failed
     // CommitTxWrites poisoned the decision while unwinding its guard.
@@ -3151,7 +3155,9 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
       partition_ptr ? partition_ptr->replication_epoch_ : 0;
   auto import_conflict = [&] {
     if (!partition_ptr || request.for_defrag_) return false;
-    if (slot_paused_.load(std::memory_order_acquire)) return true;
+    if (slot_paused_.load(std::memory_order_acquire) &&
+        slot_gate_.Contains(partition_ptr->id_))
+      return true;
     const bool importing =
         (request.explicit_root_ && request.explicit_root_->importing_) ||
         (auxiliary && txid && txid == partition_ptr->import_txid_);
@@ -3161,6 +3167,8 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
   };
   if (import_conflict()) [[unlikely]]
     co_return absl::FailedPreconditionError("partition unavailable for write");
+  WorkerStore::PartitionStore::MutationGuard mutation(
+      request.for_defrag_ ? nullptr : partition_ptr);
   if (partition_ptr != nullptr) {
     const auto activation = EnsureDatabaseIndexes(store, request.db_id_);
     if (!activation.ok()) co_return activation;
@@ -3451,6 +3459,7 @@ acquire_active_stream:
       }
       state.staging_slot_ = AcquireStagingSlot(store);
       StagingSlot& staging_state = store.staging_slots_[state.staging_slot_];
+      staging_state.block_id_ = block_id;
       staging_state.write_buffer_id_ = 0;
       staging_state.committed_bytes_ = kBlockHeaderBytes;
       store.staged_records_.erase(block_id);

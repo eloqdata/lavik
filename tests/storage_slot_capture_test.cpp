@@ -27,6 +27,7 @@
 #include "lavik/session.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/slot_capture.h"
+#include "support/slot_command.h"
 #include "support/test_data_path.h"
 
 namespace lavik::storage {
@@ -43,6 +44,12 @@ class ExpirationAuthorityTestPeer {
   }
   static auto& Local(StorageEngine& engine) {
     return engine.impl_->CurrentStore();
+  }
+
+  static auto HoldMutation(StorageEngine& engine, std::uint16_t slot) {
+    auto& e = *engine.impl_;
+    return StorageEngine::Impl::WorkerStore::PartitionStore::MutationGuard(
+        &e.PartitionFor(e.CurrentStore(), slot));
   }
 
   static Task<absl::Status> Expire(StorageEngine& engine,
@@ -86,6 +93,7 @@ class ExpirationAuthorityTestPeer {
 namespace {
 
 using namespace std::chrono_literals;
+using slot_test::Dispatch;
 using Source = SlotCaptureSource;
 using Kind = SlotCaptureKind;
 
@@ -138,6 +146,7 @@ enum class Action {
   kGroupedUndo,
   kCancelLockOrder,
   kPauseDeadline,
+  kScopedDrain,
   kPressureAck,
   kPressureNativeExec,
   kDormantCredit,
@@ -189,43 +198,6 @@ Task<absl::StatusOr<Source::Frame>> Take(StorageEngine& s,
   if (!ack.ok()) co_return ack;
   EXPECT_TRUE(Source::Ack(s, token, flow, number).ok());
   co_return *frame;
-}
-
-// Use client dispatch so EXEC rollback and write admission cross the same
-// command boundaries as requests on the wire.
-Task<absl::StatusOr<std::string>> DispatchArgs(ConnectionContext& connection,
-                                               std::vector<std::string> args) {
-  auto request = lavik::BuildCommandRequest(
-      lavik::RespCommand{.args_ = lavik::CommandArgsHandle(
-                             std::make_move_iterator(args.begin()),
-                             std::make_move_iterator(args.end()))},
-      connection.selected_db_);
-  if (!request.ok()) co_return request.status();
-  connection.reply_builder_.Reset();
-  auto reply = co_await lavik::DispatchCommand(connection, *request);
-  std::string actual(reply.encoded_);
-  if (reply.disk_value_.valid()) {
-    actual.clear();
-    reply.disk_value_.AppendNetworkBytes(actual);
-  }
-  if (reply.continuation_) {
-    for (const auto& fragment : reply.continuation_->fragments_)
-      actual.append(fragment);
-    if (reply.continuation_->source_) {
-      for (;;) {
-        auto next = co_await reply.continuation_->source_();
-        if (!next.ok()) co_return next.status();
-        if (next->empty()) break;
-        actual.append(*next);
-      }
-    }
-  }
-  co_return actual;
-}
-
-template <class... Args>
-auto Dispatch(ConnectionContext& connection, Args... args) {
-  return DispatchArgs(connection, std::vector<std::string>{std::move(args)...});
 }
 
 template <class Ready>
@@ -467,6 +439,7 @@ class CaptureService final : public bycorf::Service {
     plan.max_write_pause_ms_ = 5;
     auto check = [&] {
       EXPECT_FALSE(Source::Active(s));
+      EXPECT_FALSE(s.SlotTransferPaused());
       EXPECT_EQ(ExpirationAuthorityTestPeer::PauseCount(s), 0u);
       if (TryBeginCommandDbOperation(0))
         EndCommandDbOperation(0);
@@ -480,18 +453,70 @@ class CaptureService final : public bycorf::Service {
     EXPECT_TRUE(absl::IsUnavailable(locked.status())) << locked.status();
     check();
     system.Unlock(worker);
-    store.expiry_cycle_running_ = true;
-    auto draining = co_await Source::Begin(s, plan, View());
-    EXPECT_TRUE(absl::IsDeadlineExceeded(draining.status()))
-        << draining.status();
-    check();
-    store.expiry_cycle_running_ = false;
+    {
+      auto expiry = ExpirationAuthorityTestPeer::HoldMutation(s, 8000);
+      auto draining = co_await Source::Begin(s, plan, View());
+      EXPECT_TRUE(absl::IsDeadlineExceeded(draining.status()))
+          << draining.status();
+      check();
+    }
     co_await store.store_state_mutex_.Lock();
     auto writing = co_await Source::Begin(s, plan, View());
     EXPECT_TRUE(absl::IsUnavailable(writing.status())) << writing.status();
     check();
     store.store_state_mutex_.Unlock(worker);
     co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> ScopedDrain() {
+    auto& s = storage_;
+    auto plan = Plan();
+    plan.claim_.slots_ = {8000, 8002, 8191};
+    // An active expiry on the same worker and an unrelated database
+    // request cannot prevent the filtered cut or lose their admission.
+    auto unrelated = ExpirationAuthorityTestPeer::HoldMutation(s, 7998);
+    auto get = BuildCommandRequest(RespCommand{.args_ = {"GET", Key(7999)}}, 0);
+    if (!get.ok()) co_return get.status();
+    SlotCommandGuard command;
+    EXPECT_TRUE(command.Enter(*get));
+    EXPECT_TRUE(TryBeginCommandDbOperation(0));
+    std::optional<absl::StatusOr<SlotCaptureCut>> cut;
+    auto begin = [&]() -> Task<absl::Status> {
+      cut.emplace(co_await Source::Begin(s, plan, View()));
+      co_return absl::OkStatus();
+    };
+    ConnectionContext client;
+    {
+      // A delayed selected expiration keeps the cut open. A real client
+      // on the same worker can still read and write the hole in this plan.
+      auto selected = ExpirationAuthorityTestPeer::HoldMutation(s, 8000);
+      bycorf::ThisWorker().self_->Spawn(begin());
+      EXPECT_TRUE((co_await WaitUntil([&] {
+                    return cut.has_value() || s.SlotTransferPaused(8000);
+                  })).ok());
+      EXPECT_FALSE(cut.has_value());
+      EXPECT_FALSE(s.SlotTransferPaused(8001));
+      EXPECT_TRUE(s.SlotTransferPaused(8002));
+      EXPECT_TRUE((co_await Dispatch(client, "GET", Key(8000)))
+                      .value_or("")
+                      .starts_with("-TRYAGAIN"));
+      EXPECT_EQ(
+          (co_await Dispatch(client, "SET", Key(8001), "live")).value_or(""),
+          "+OK\r\n");
+      EXPECT_EQ((co_await Dispatch(client, "GET", Key(8001))).value_or(""),
+                "$4\r\nlive\r\n");
+      EXPECT_EQ(
+          (co_await Dispatch(client, "SET", Key(7998), "ok")).value_or(""),
+          "+OK\r\n");
+    }
+    EXPECT_TRUE((co_await WaitUntil([&] { return cut.has_value(); })).ok());
+    EndCommandDbOperation(0);
+    if (!cut->ok()) co_return cut->status();
+    EXPECT_FALSE(s.SlotTransferPaused());
+    EXPECT_EQ(
+        (co_await Dispatch(client, "SET", Key(8000), "again")).value_or(""),
+        "+OK\r\n");
+    co_return co_await Source::Cancel(s, (*cut)->token_);
   }
 
   Task<absl::Status> DormantCredit(const SlotCaptureToken& token) {
@@ -703,6 +728,7 @@ class CaptureService final : public bycorf::Service {
     absl::Status status;
     std::uint64_t expires = 0;
     const auto tag = "{" + key + "}";
+    if (action_ == Action::kScopedDrain) co_return co_await ScopedDrain();
     if (action_ == Action::kPauseDeadline) {
       status = co_await PauseDeadline();
       if (!status.ok()) co_return status;
@@ -762,12 +788,18 @@ class CaptureService final : public bycorf::Service {
       wrong.owned_.reset(7999);
       bad = co_await Source::Begin(s, plan, wrong);
       EXPECT_FALSE(bad.ok());
-      EXPECT_TRUE(TryBeginCommandDbOperation(0));
-      auto brief = plan;
-      brief.max_write_pause_ms_ = 5;
-      bad = co_await Source::Begin(s, brief, view);
-      EndCommandDbOperation(0);
-      EXPECT_TRUE(absl::IsUnavailable(bad.status()));
+      {
+        auto get =
+            BuildCommandRequest(RespCommand{.args_ = {"GET", Key(8000)}}, 0);
+        if (!get.ok()) co_return get.status();
+        SlotCommandGuard command;
+        EXPECT_TRUE(command.Enter(*get));
+        auto brief = plan;
+        brief.max_write_pause_ms_ = 5;
+        bad = co_await Source::Begin(s, brief, view);
+        EXPECT_TRUE(absl::IsDeadlineExceeded(bad.status()));
+        EXPECT_FALSE(s.SlotTransferPaused());
+      }
       status = co_await bycorf::SubmitTo(
           1, [&s] { return s.BeginRdbSnapshot(80, 1); });
       if (!status.ok()) co_return status;
@@ -1104,6 +1136,9 @@ TEST_F(SlotCaptureTest, PartialCommandRollbackReleasesOnlyItsBytes) {
 }
 TEST_F(SlotCaptureTest, PartialCommandRollbackRestoresGroupedPrefix) {
   Boot(Action::kGroupedUndo);
+}
+TEST_F(SlotCaptureTest, InitialCutOnlyDrainsSelectedSlotsAcrossWorkers) {
+  Boot(Action::kScopedDrain);
 }
 TEST_F(SlotCaptureTest, PauseDeadlineReopensGatesBeforeBlockerReleases) {
   Boot(Action::kPauseDeadline);

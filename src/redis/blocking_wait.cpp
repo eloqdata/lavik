@@ -433,12 +433,13 @@ class BlockingWaitRegistry {
     }
   }
 
-  void NotifyAll() {
-    // A generation fence invalidates every waiter rather than transferring
-    // FIFO ownership for one key. Signal all registrations; a waiter present
-    // in several lanes accepts only its first idempotent ready transition.
+  void NotifyAll(const storage::StorageEngine* stopped = nullptr) {
+    // A serving-generation fence covers every lane. A slot stop covers
+    // only matching registrations. A waiter present in several lanes
+    // accepts only its first idempotent ready transition.
     for (auto& [key, state] : queues_) {
-      (void)key;
+      if (stopped && !stopped->SlotTransferPaused(storage::RedisSlot(key.key_)))
+        continue;
       for (const Entry& entry : state.entries_) {
         if (const auto waiter = entry.waiter_.lock()) {
           SignalBlockingReady(waiter, nullptr);
@@ -715,6 +716,10 @@ std::optional<CommandReply> RegisterClusterBlockingWriteAttempt(
                                                  guards);
 }
 
+void WakeStoppedSlotWaiters(const storage::StorageEngine& engine) {
+  if (g_storage == &engine) LocalBlockingWaiters().NotifyAll(&engine);
+}
+
 void NotifyServingGenerationChanged() noexcept {
   const bycorf::CurrentWorker& current = bycorf::ThisWorker();
   if (current.self_ == nullptr || current.cross_core_ == nullptr) return;
@@ -937,6 +942,14 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       }
       if (!CommandWriteAdmissionIsCurrent(request)) {
         co_return absl::AbortedError("replication role changed; retry command");
+      }
+      SlotCommandGuard slot_access;
+      if (!slot_access.Enter(request)) {
+        CommandReply reply;
+        reply.encoded_ = reply_builder.AppendRejectedError(
+            CommandErrorReason::kTryAgain,
+            "TRYAGAIN slot migration has stopped this slot");
+        co_return complete(std::move(reply));
       }
       if (const char* error = CommandServingGenerationError(request);
           error != nullptr) [[unlikely]] {

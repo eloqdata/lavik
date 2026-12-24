@@ -50,6 +50,9 @@ struct SlotCaptureState {
   // Once stop wins, a waiter proceeds to the normal DB/authority recheck
   // and cannot invalidate the already frozen source.
   std::atomic<bool> admission_open_{true};
+  // Once selected writers drain, unrelated commits still advance native
+  // replication but must no longer advance the migration's Skip position.
+  std::atomic<bool> cut_frozen_{false};
   std::atomic<std::uint64_t> log_bytes_{0};
   std::atomic<std::uint64_t> admitted_bytes_{0};
   std::atomic<std::uint64_t> backpressure_waits_{0};

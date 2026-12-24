@@ -245,6 +245,7 @@ Task<absl::Status> SlotTransfer::Attach(StorageEngine& engine,
   state->flows_.resize(s.cut_.flows_);
   auto seal = std::make_shared<SlotSeal>();
   seal->target_ = true;
+  seal->slots_ = m->claim_.slots_;
   seal->storage_set_id_ = e.storage_set_id_;
   seal->session_ = state->identity_;
   seal->claim_index_ = m->claim_.id_.claim_index_;

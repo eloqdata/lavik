@@ -319,6 +319,21 @@ FULL snapshot's UNSTARTED partition guard. The refreshed authority proof
 reaches the outer reply finalizer so a partial cross-worker refusal closes
 the connection.
 
+A [slot migration cut](05-replication.md#slot-migration-source) closes
+admission for the Claim's exact slot set. Workers track concrete command
+access across owner hops. Once the set is published, each worker drains
+intersecting operations before the cut. A request already queued for
+publisher capacity must pass this check when it starts execution.
+`EXEC` includes its queued commands and watched keys. Lua uses its
+declared keys. Each blocking attempt enters separately. A durable stop
+wakes waiters registered on affected keys so an indefinite wait can finish
+with `TRYAGAIN`.
+
+Whole-database reads such as `SCAN`, `KEYS`, `DBSIZE` and `RANDOMKEY`,
+dynamic SORT pattern reads and operations that replace shared state
+conflict with a cut. Ordinary commands confined to other slots, connection
+management and topology discovery retain their usual admission rules.
+
 External data commands capture the replication manager's packed
 serving-generation/open token at dispatch and revalidate it after obtaining
 database admission. This includes ordinary shared-gate commands and commands

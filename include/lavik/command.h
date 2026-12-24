@@ -596,6 +596,41 @@ struct ConnectionContext;
 Task<CommandReply> DispatchCommand(ConnectionContext& ctx,
                                    CommandRequest& request);
 
+// Register a concrete key access on its coordinating worker. The command
+// arguments must remain stable until the guard leaves scope. Dormant waiters
+// register each attempt separately. Only the rare slot cut walks the list,
+// on its owning worker, so the ordinary path needs no shared counter or hash.
+class SlotCommandGuard {
+ public:
+  SlotCommandGuard() = default;
+  SlotCommandGuard(const SlotCommandGuard&) = delete;
+  SlotCommandGuard& operator=(const SlotCommandGuard&) = delete;
+  ~SlotCommandGuard();
+
+  // Check and register in one non-suspending worker turn. A rejected
+  // command retains no access while formatting its error or cleaning up.
+  bool Enter(std::span<const CommandRequest> commands,
+             const ConnectionContext* watches = nullptr);
+  bool Enter(const CommandRequest& command) {
+    return Enter(std::span(&command, 1));
+  }
+  // Run on each worker after publishing the gate. Never hold a lock while
+  // waiting for an admitted command to finish.
+  static bool Conflicts(const storage::StorageEngine& engine);
+
+ private:
+  bool Blocked() const;
+  std::span<const CommandRequest> commands_;
+  const ConnectionContext* watches_ = nullptr;
+  SlotCommandGuard** previous_ = nullptr;
+  SlotCommandGuard* next_ = nullptr;
+  static thread_local SlotCommandGuard* head_;
+};
+
+// On the key owner, wake dormant consumers for a durable migration stop.
+// Their next attempt must recheck admission even if no new value arrives.
+void WakeStoppedSlotWaiters(const storage::StorageEngine& engine);
+
 // Revalidates an external data command after it obtains ordinary database
 // admission or drains a self-managed exclusive database cut.
 // Replication-origin and internally nested requests are intentionally

@@ -108,7 +108,6 @@ bool StorageEngine::Impl::ExpirationAuthorityIsValid(
 std::shared_ptr<StorageEngine::Impl::ExpirationAuthorityGrant>
 StorageEngine::Impl::CurrentExpirationAuthority(
     WorkerStore& store) const noexcept {
-  if (slot_paused_.load()) return nullptr;
   const auto version =
       expiration_authority_version_.load(std::memory_order_acquire);
   if (store.expiration_authority_version_ != version) [[unlikely]] {
@@ -287,7 +286,7 @@ void StorageEngine::Impl::QueueExpiredCandidate(WorkerStore& store,
                                                 const RecordIndex::Entry& entry,
                                                 std::string_view known_key) {
   auto expiration_authority = CurrentExpirationAuthority(store);
-  if (expiration_authority == nullptr ||
+  if (expiration_authority == nullptr || slot_gate_.Contains(partition_id) ||
       store.expired_candidates_.size() >= kMaxQueuedExpiredCandidates ||
       entry.value_.kind() != RecordKind::kValue || ExpireAt(entry) == 0) {
     return;
@@ -347,6 +346,10 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     co_return absl::OkStatus();
   }
   auto& partition = PartitionFor(store, candidate.partition_id_);
+  // Scope both deletion paths to this partition. A candidate queued
+  // before the cut may wake later, including after a failed append.
+  if (slot_gate_.Contains(partition.id_)) co_return absl::OkStatus();
+  WorkerStore::PartitionStore::MutationGuard mutation(&partition);
   auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
       candidate.db_id_, tx::FingerprintOf(candidate.digest_),
       tx::LockMode::kExclusive, lavik::storage::RedisSlot(candidate.key_));
@@ -354,7 +357,7 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   // A queued business expiration can outlive its old slot generation.
   // An imported record may reuse both its sequence and its timestamp.
-  if (slot_paused_.load() || partition.indexes_.hidden_)
+  if (slot_gate_.Contains(partition.id_) || partition.indexes_.hidden_)
     co_return absl::OkStatus();
   auto resolved =
       co_await FindVerifiedEntry(store, partition.indexes_[candidate.db_id_],
@@ -602,7 +605,7 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
          ++step) {
       auto& partition = store->partitions_[store->expiry_partition_cursor_];
       const std::uint8_t db_id = store->expiry_db_cursor_;
-      if (partition.indexes_.hidden_ ||
+      if (partition.indexes_.hidden_ || slot_gate_.Contains(partition.id_) ||
           partition.expiring_key_count_[db_id] == 0) {
         AdvanceExpiryMap(*store);
       } else {
