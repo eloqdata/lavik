@@ -285,6 +285,62 @@ Task<absl::Status> StorageEngine::Impl::RefillReadyBlocksLocal(
   co_return absl::OkStatus();
 }
 
+std::size_t StorageEngine::Impl::ReservedBlocks(
+    std::size_t device_index, AllocationPurpose purpose) const noexcept {
+  switch (purpose) {
+    case AllocationPurpose::kDefrag:
+      return 0;
+    case AllocationPurpose::kCommit:
+      return 1;
+    case AllocationPurpose::kDelete:
+      return kDefragOnlyBlocksPerDevice;
+    case AllocationPurpose::kRedisExportBacklog:
+      // Redis export history is disposable. Keep two more free blocks per
+      // device for ordinary writes; a full export aborts instead of consuming
+      // the last foreground headroom or parking a foreground allocator behind
+      // its own log.
+      return DefragReserveForDevice(device_index) + 2;
+    default:
+      return DefragReserveForDevice(device_index);
+  }
+}
+
+std::size_t StorageEngine::Impl::FreeBlocks(
+    std::size_t device_index) const noexcept {
+  const DeviceAllocator& allocator = *device_allocators_[device_index];
+  return allocator.ready_blocks_.size() + allocator.cold_free_.size() +
+         (devices_[device_index].capacity_blocks_ - allocator.next_pristine_);
+}
+
+Task<absl::Status> StorageEngine::Impl::AdmitRelocation(
+    WorkerStore& store, std::size_t device_index) {
+  DeviceAllocator& allocator = *device_allocators_[device_index];
+  for (;;) {
+    const bool admitted = co_await bycorf::SubmitTo(
+        allocator.owner_, [this, &allocator, device_index] {
+          const unsigned active =
+              allocator.active_relocations_.load(std::memory_order_acquire);
+          if (active != 0 && FreeBlocks(device_index) <= active) return false;
+          allocator.active_relocations_.fetch_add(1, std::memory_order_relaxed);
+          return true;
+        });
+    if (admitted) co_return absl::OkStatus();
+    absl::Status waited =
+        co_await bycorf::SleepFor(*store.worker_, std::chrono::milliseconds(1));
+    if (!waited.ok()) co_return waited;
+  }
+}
+
+Task<bool> StorageEngine::Impl::ReserveIsWhole(std::uint64_t block_id,
+                                               AllocationPurpose purpose) {
+  const std::size_t device_index = DeviceIndexForBlock(block_id);
+  co_return co_await bycorf::SubmitTo(
+      device_allocators_[device_index]->owner_, [this, device_index, purpose] {
+        return FreeBlocks(device_index) >=
+               ReservedBlocks(device_index, purpose);
+      });
+}
+
 Task<absl::StatusOr<ReservedBlock>>
 StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
                                              AllocationPurpose purpose) {
@@ -295,14 +351,8 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
   if (allocator.failed_.has_value()) {
     co_return *allocator.failed_;
   }
-  // Redis export history is disposable. Keep two more free blocks per device
-  // for ordinary writes; a full export aborts instead of consuming the last
-  // foreground headroom or parking a foreground allocator behind its own log.
-  const std::size_t reserve =
-      purpose == AllocationPurpose::kDefrag
-          ? 0
-          : DefragReserveForDevice(device_index) +
-                (purpose == AllocationPurpose::kRedisExportBacklog ? 2 : 0);
+  const std::size_t protected_blocks = DefragReserveForDevice(device_index);
+  const std::size_t reserve = ReservedBlocks(device_index, purpose);
   if (allocator.ready_blocks_.size() <= reserve) {
     absl::Status refill =
         co_await RefillReadyBlocksLocal(device_index, allocator);
@@ -328,9 +378,23 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     // drain has already declared the worker quiescent.
     MaybeRefillDeviceInBackground(device_index, allocator);
   }
+  const std::size_t left = allocator.ready_blocks_.size();
+  const std::size_t comfortable =
+      protected_blocks +
+      std::max<std::size_t>(protected_blocks,
+                            devices_[device_index].data_block_count_ / 32);
+  if (defrag_live_limit_.load(std::memory_order_relaxed) !=
+          kDefragLiveLimits.front() &&
+      left + allocator.cold_free_.size() > comfortable) {
+    defrag_live_limit_.store(kDefragLiveLimits.front(),
+                             std::memory_order_relaxed);
+  }
   co_return ReservedBlock{
       .block_id_ = block_id,
       .allocation_epoch_ = allocator.next_allocation_epoch_++,
+      .tier_ = left >= protected_blocks             ? ReserveTier::kForeground
+               : left >= kDefragOnlyBlocksPerDevice ? ReserveTier::kDelete
+                                                    : ReserveTier::kDefrag,
   };
 }
 
@@ -901,7 +965,8 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValues(
 }
 
 Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
-    WorkerStore& store, AllocationPurpose purpose) {
+    WorkerStore& store, AllocationPurpose purpose,
+    CompactFullerBlocks compact) {
   std::vector<std::size_t> home_order(store.home_devices_.size());
   for (std::size_t i = 0; i < home_order.size(); ++i) {
     home_order[i] = i;
@@ -945,7 +1010,9 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
     }
   }
   while (true) {
-    if (purpose == AllocationPurpose::kForeground &&
+    if ((purpose == AllocationPurpose::kForeground ||
+         purpose == AllocationPurpose::kDelete ||
+         purpose == AllocationPurpose::kCommit) &&
         shutdown_flush_requested_.load(std::memory_order_acquire)) {
       co_return absl::UnavailableError("storage is shutting down");
     }
@@ -956,6 +1023,8 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
     }
     const std::uint64_t generation_before =
         space_reclaim_generation_.load(std::memory_order_acquire);
+    const std::uint32_t live_limit =
+        defrag_live_limit_.load(std::memory_order_acquire);
     for (const std::size_t device_index : attempt_order) {
       auto allocated = co_await AllocateFromDevice(device_index, purpose);
       if (allocated.ok()) {
@@ -1015,6 +1084,19 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
     if (space_reclaim_generation_.load(std::memory_order_acquire) !=
         generation_after) {
       continue;
+    }
+    // Compacting fuller blocks costs more writes for each block it frees, but
+    // that is better than a refusal while the device still holds garbage.
+    const bool cleaner_helps =
+        tx_cleaner_running_.load(std::memory_order_acquire) ||
+        (tx_cleaner_progressed_.load(std::memory_order_acquire) &&
+         HasSealedTxBacklog());
+    if ((compact == CompactFullerBlocks::kAlways ||
+         (compact == CompactFullerBlocks::kAfterCleaner && !cleaner_helps)) &&
+        !defrag_config_.paused_.load(std::memory_order_acquire)) {
+      auto raised = co_await RaiseDefragLiveLimit(live_limit);
+      if (!raised.ok()) co_return raised.status();
+      if (*raised) continue;
     }
     std::string devices;
     for (std::size_t d = 0; d < device_allocators_.size(); ++d) {

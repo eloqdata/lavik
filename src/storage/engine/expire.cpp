@@ -391,7 +391,8 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     durable = co_await AppendLocked(
         store, partition, candidate.db_id_, candidate.key_, candidate.digest_,
         {}, RecordKind::kTombstone, ValueType::kNone, 0, nullptr, 0, nullptr,
-        nullptr, &replication, true, nullptr, &expiration_precondition);
+        nullptr, &replication, true, nullptr, &expiration_precondition, nullptr,
+        nullptr, nullptr, /*expiration=*/!current->value_.shielding());
 #if LAVIK_FAULTS_ENABLED
   }
 #endif

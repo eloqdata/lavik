@@ -805,13 +805,22 @@ jobs from starting but lets an already active job finish; queued candidates are
 woken by `RESUME`. Pausing defrag indefinitely can eventually prevent writes
 from reclaiming space on a nearly full device.
 
+Defrag normally compacts blocks that are at most half live. When a write would
+otherwise fail for lack of space, the limit rises in steps up to 87.5% live
+before the write is refused, and returns to 50% when space is available again.
+`INFO stats` shows it as `defrag_live_limit_permille`. A value above 500 means
+that the device is nearly full and that each reclaimed block costs more
+relocation I/O. `DEL` and `UNLINK` can also use part of the protected reserve,
+so they keep working after other writes are refused.
+
 - `lavik_storage_defrag_runs_total{result}`: completed defrag attempts,
   classified as `success`, `resource_exhausted`, or `error`.
 - `lavik_storage_defrag_active`: defrag jobs currently running.
 - `lavik_storage_defrag_pending`: workers waiting to start a defrag job.
 - `lavik_storage_capacity_bytes{device,path}`: usable data capacity.
 - `lavik_storage_available_bytes{device,path}`: space available to normal
-  writes after preserving the defrag reserve. This is the capacity metric to
+  writes after preserving the protected reserve, which is eight blocks of 8 MiB
+  or 1/128 of the device if that is more. This is the capacity metric to
   alert on when Lavik is close to rejecting writes.
 - `lavik_storage_quarantined_blocks{device,path}`: free 8 MiB blocks that stay
   unused until a restart because a read of them failed, at most 1% of the

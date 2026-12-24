@@ -185,6 +185,8 @@ struct DefragTotals {
   std::uint32_t record_sleep_us_ = 0;
   unsigned active_ = 0;
   unsigned pending_ = 0;
+  // Share of live bytes up to which a block is compacted.
+  std::uint32_t live_limit_permille_ = 0;
 };
 
 // Cold-path observability for tests and operators that need to know whether
@@ -1450,6 +1452,8 @@ struct TxShardWrites {
   };
   std::vector<Fence> fences_;
   std::vector<Retired> retirements_;
+  // Set by the first record that is not a deletion.
+  bool stores_values_ = false;
   // Final metadata is collected while the key lock is held and collapsed
   // before publication. Its charge outlives the actual vector/key buffers.
   RetainedMemoryCharge expiration_charge_;

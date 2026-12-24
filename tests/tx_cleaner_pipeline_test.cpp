@@ -160,6 +160,9 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     for (std::uint64_t id = 1; id <= 8; ++id)
       allocator->ready_blocks_.push_back(id);
     engine.device_allocators_.push_back(std::move(allocator));
+    // The fixture has no block map to compact, and these tests are about the
+    // space that the cleaner frees.
+    engine.defrag_config_.paused_.store(true);
     for (unsigned owner = 0; owner < kWorkers; ++owner) {
       Store(owner).home_devices_.push_back(0);
       Store(owner).home_device_allocations_.push_back(0);
@@ -190,8 +193,8 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     UnlockGuard gate(&store.active_block_allocation_mutex_, store.worker_);
     co_await store.store_state_mutex_.Lock();
     UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
-    auto result =
-        co_await storage_.impl_->AcquireWriteBlock(store, false, unlock_writer);
+    auto result = co_await storage_.impl_->AcquireWriteBlock(
+        store, AllocationPurpose::kForeground, unlock_writer);
     // Probe without enqueuing a second lock waiter. If restoration regresses,
     // take the missing lock so the guard can still clean up safely.
     auto probe = store.store_state_mutex_.Lock();

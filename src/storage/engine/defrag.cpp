@@ -200,8 +200,10 @@ void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
   // is exactly 1000 * live < (limit + 1) * used for positive used. Both
   // products fit in uint64_t, so candidate checks need no division or rounding
   // change.
+  const std::uint64_t limit = std::max<std::uint64_t>(
+      max_live_permille, defrag_live_limit_.load(std::memory_order_relaxed));
   if (static_cast<std::uint64_t>(state->live_bytes_) * 1000 >=
-      used * (max_live_permille + 1)) {
+      used * (limit + 1)) {
     state->OpenRemotePins();
     return;
   }
@@ -226,6 +228,28 @@ Task<absl::Status> StorageEngine::Impl::QueueDefragUpTo(
     });
   }
   co_return absl::OkStatus();
+}
+
+Task<absl::StatusOr<bool>> StorageEngine::Impl::RaiseDefragLiveLimit(
+    std::uint32_t limit) {
+  const auto next = std::upper_bound(kDefragLiveLimits.begin(),
+                                     kDefragLiveLimits.end(), limit);
+  if (next == kDefragLiveLimits.end()) co_return false;
+  if (defrag_limit_raising_.exchange(true, std::memory_order_acq_rel)) {
+    // Another allocator is queueing candidates. Let the caller look again.
+    absl::Status waited = co_await bycorf::SleepFor(
+        *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
+    if (!waited.ok()) co_return waited;
+    co_return true;
+  }
+  if (defrag_live_limit_.compare_exchange_strong(limit, *next,
+                                                 std::memory_order_acq_rel)) {
+    spdlog::info("defrag: space is short, compacting blocks up to {}% live",
+                 *next / 10.0);
+    (void)co_await QueueDefragUpTo(*next);
+  }
+  defrag_limit_raising_.store(false, std::memory_order_release);
+  co_return true;
 }
 
 Task<absl::Status> StorageEngine::Impl::ConfigureDefrag(
@@ -926,6 +950,13 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
     FixedBuffer block_data,
     std::shared_ptr<const absl::flat_hash_set<std::uint64_t>> committed_txids,
     bool stop_on_shutdown) {
+  const std::size_t device_index = DeviceIndexForBlock(block_id);
+  absl::Status admitted = co_await AdmitRelocation(store, device_index);
+  if (!admitted.ok()) co_return admitted;
+  struct RelocationGuard {
+    std::atomic<unsigned>& active_;
+    ~RelocationGuard() { active_.fetch_sub(1, std::memory_order_release); }
+  } relocation{device_allocators_[device_index]->active_relocations_};
   // Bound maintenance I/O in flight on the foreground device queue. An 8 MiB
   // request can fan out into many NVMe commands before a later client read is
   // submitted. Await each aligned chunk so foreground reads can interleave,

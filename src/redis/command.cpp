@@ -5363,7 +5363,9 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
         "defrag_record_sleep_us:" + std::to_string(defrag.record_sleep_us_) +
         "\r\n";
     info += "defrag_active:" + std::to_string(defrag.active_) + "\r\n";
-    info += "defrag_pending:" + std::to_string(defrag.pending_) + "\r\n\r\n";
+    info += "defrag_pending:" + std::to_string(defrag.pending_) + "\r\n";
+    info += "defrag_live_limit_permille:" +
+            std::to_string(defrag.live_limit_permille_) + "\r\n\r\n";
     info += "tx_cleaner_rounds:" + std::to_string(tx_cleaner.rounds_) + "\r\n";
     info +=
         "tx_cleaner_failures:" + std::to_string(tx_cleaner.failures_) + "\r\n";

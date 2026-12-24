@@ -425,7 +425,7 @@ including direct segment indexing and root-only TTL updates, is described in
 flush alignment, per-device defrag concurrency, configured
 paths, capacities, and membership. A fresh regular file must be an 8 MiB
 multiple. A raw device uses its complete 8 MiB blocks and ignores a shorter
-tail. With the current fixed metadata and eight-block per-device defrag reserve,
+tail. With the current fixed metadata and a per-device reserve of at least eight blocks,
 each device needs at least 80 MiB. A fresh set with no system-state root denotes
 the canonical empty Function catalog and consumes no foreground block merely
 to record that absence. Catalog bodies and manifests use the ordinary
@@ -1213,8 +1213,26 @@ buffers so already staged reads do not follow recycled memory.
 ### Allocation bitmap and cold reuse
 
 The persistent allocation bitmap is the recovery authority, not merely an
-allocation hint. Device allocators activate ready IDs in batches and preserve
-eight allocatable blocks per device for defrag. Each worker first balances
+allocation hint. Device allocators activate ready IDs in batches and keep a protected
+reserve per device: eight blocks, or 1/128 of the data blocks if that is more.
+Relocation may use all of it. Transaction commit records may use all but the
+last block: they are small, and the cleaner cannot free the blocks of a
+transaction before its commit is durable. Deletions may use the reserve down to
+the last four blocks, because they free more space than their records need; a
+full device therefore still accepts them. Every other write is limited to the
+blocks above the reserve. It can fill a block that was opened from the reserve
+only when the reserve is whole again, if necessary after it has put a normal
+block in its place. Growing writes therefore cannot use up the reserve through
+the append streams that they share with relocation and deletion. Active
+expiration of a key that shields no older value does not use the reserve; it has
+its own fallback for a [full device](#expiry-and-tombstones).
+
+Emptying a block needs up to one new block before the old one becomes free. If
+many workers did this at the same time with little space left, all of them could
+stop half-way. A relocation pass therefore starts only if the device has a free
+block for every pass in progress and one more, or if no other pass is running.
+
+Each worker first balances
 foreground allocations across its weighted home devices. io_uring can then
 fall back to every other configured device; SPDK allocates only from its home
 devices, even when spare qpairs give it read access to other controllers.
@@ -1224,7 +1242,11 @@ space; it reports exhaustion only after a stable observation with no progress
 in flight. A queued defrag while defrag is paused is deliberately not counted
 as runnable progress, so a full-device write reports exhaustion instead of
 waiting forever. Resuming defrag allows later allocation to wait for and use
-the reclaimed block.
+the reclaimed block. Before an allocation reports exhaustion it raises the live
+share up to which blocks are defrag candidates, in steps from 50 to 87.5
+percent, and queues the blocks that now qualify. It does this only when the
+transaction cleaner, which costs less, did not free a block in time. The share
+returns to 50 percent when the device has space again.
 
 A foreground writer that has released worker store state also waits for an
 already running transaction-cleaner round before treating exhaustion as final.
@@ -1284,7 +1306,8 @@ An extent owner waits for pins, removes runtime state, and returns the ID throug
 the cold-free bitmap lifecycle.
 
 An ordinary records block becomes a defrag candidate only when it is durable,
-inactive, unpinned, and at most 50 percent live. Its owner scans the committed
+inactive, unpinned, and at most 50 percent live, or more while
+[space is short](#allocation-bitmap-and-cold-reuse). Its owner scans the committed
 image and asks each current key owner to relocate only an index-current record,
 preserving mutation sequence, epochs, expiry, and logical type. Concurrent
 mutation, epoch change, or prior relocation makes the candidate stale rather
