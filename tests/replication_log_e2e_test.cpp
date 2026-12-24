@@ -2457,23 +2457,26 @@ class ReplicationLogService final : public bycorf::Service {
     for (const auto& item : *expiry_filler)
       storage_->AcknowledgeFullSyncPublishItem(kSession, item.id_);
     storage_->ResumeExpiration();
-    std::optional<lavik::storage::FullSyncPublishItem> expired_delete;
+    std::optional<lavik::storage::FullSyncPublishItem> expired_replacement;
     for (unsigned attempt = 0; attempt < 200; ++attempt) {
       auto batch = storage_->PeekFullSyncPublishItems(kSession, 1);
       if (!batch.ok()) co_return batch.status();
       if (!batch->empty()) {
-        expired_delete.emplace(batch->front());
+        expired_replacement.emplace(batch->front());
         break;
       }
       slept =
           co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(10));
       if (!slept.ok()) co_return slept;
     }
-    Check(expired_delete.has_value() && expired_delete->command_ != nullptr &&
-              expired_delete->command_->args_ ==
-                  std::vector<std::string>({"DEL", expiring_key}),
+    Check(expired_replacement.has_value() &&
+              expired_replacement->record_.has_value() &&
+              expired_replacement->record_->key_ == expiring_key &&
+              expired_replacement->record_->kind_ ==
+                  lavik::storage::SnapshotRecord::Kind::kDelete,
           "active expiration did not resume after full-sync credit was freed");
-    storage_->AcknowledgeFullSyncPublishItem(kSession, expired_delete->id_);
+    storage_->AcknowledgeFullSyncPublishItem(kSession,
+                                             expired_replacement->id_);
     queue_capacity =
         co_await storage_->SetReplicationPublishQueueCapacity(kMiB);
     if (!queue_capacity.ok()) co_return queue_capacity;
@@ -3263,9 +3266,45 @@ class ReplicationLogService final : public bycorf::Service {
     Check(!invalid.ok() && absl::IsInvalidArgument(invalid.status()) &&
               !cancelled.queued_,
           "failed publisher request stranded an ordered intent");
-    auto final = co_await storage_->AcquireReplicationPublisherAdmission(kMiB);
-    if (!final.ok()) co_return final.status();
-    storage_->ReleaseReplicationPublisherAdmission(*final, kMiB);
+
+    // No FULL session is present. Hold the entire live publisher budget
+    // across the deadline so only the live-log gate can delay retirement.
+    constexpr std::uint8_t kDb = 2;
+    const std::string key = "live-admission-expiry";
+    const auto before = storage_->LocalSize(kDb);
+    status = co_await storage_->QuiesceExpiration();
+    if (!status.ok()) co_return status;
+    std::vector<std::string> args{"SET", key, "v", "PX", "20"};
+    status = co_await ExecuteClientCommand(kDb, std::move(args), "+OK\r\n");
+    if (!status.ok()) co_return status;
+    auto held = co_await storage_->AcquireReplicationPublisherAdmission(kMiB);
+    if (!held.ok()) co_return held.status();
+    status = co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(50));
+    if (!status.ok()) co_return status;
+    storage_->ResumeExpiration();
+    // EXISTS queues this key immediately. Give maintenance several cycles
+    // to try admission without relying on the partition scan cursor.
+    Check(!co_await storage_->Exists(kDb, key),
+          "live admission test key did not expire");
+    status =
+        co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(100));
+    if (!status.ok()) co_return status;
+    Check(storage_->LocalSize(kDb) == before + 1 &&
+              storage_->LocalReplicationLogInfo().tail_lsn_ == 1,
+          "expiration bypassed live publisher admission");
+    storage_->ReleaseReplicationPublisherAdmission(*held, kMiB);
+    status = co_await WaitForReplicationTail(2);
+    if (!status.ok()) co_return status;
+    auto batch = co_await storage_->ReadReplicationLog({.lsn_ = 2}, kMiB, 1);
+    if (!batch.ok()) co_return batch.status();
+    Check(storage_->LocalSize(kDb) == before && batch->frames_.size() == 1 &&
+              batch->at_tail_,
+          "expiration failed to retire exactly once after admission resumed");
+    auto del = lavik::DecodeReplicationCommand(batch->frames_.front().payload_);
+    if (!del.ok()) co_return del.status();
+    Check(del->db_id_ == kDb &&
+              del->args_ == std::vector<std::string>({"DEL", key}),
+          "expiration published the wrong deletion");
     status = co_await storage_->DisableReplicationLog();
     if (!status.ok()) co_return status;
     status = co_await storage_->SetReplicationPublishQueueCapacity(16 * kMiB);
