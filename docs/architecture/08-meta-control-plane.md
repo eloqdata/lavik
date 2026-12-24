@@ -1382,9 +1382,10 @@ commit index, and any creating phase or terminal failure summary. While
 `Creating`, the server locates that exact root id and retains only the declared
 Data ids needed for diagnostics; it does not scan operation kinds. The
 `cluster_create_active` blocker means that durable workflow remains
-non-terminal. The server also exposes specific `meta_catching_up`,
-`data_unregistered`, `data_unregistered_retrying`, `data_unobserved`, and
-`data_session_missing` blockers. The public command remains `clusterstatus 1`;
+non-terminal. `topology_converged`, and with it `cluster_ready`, stay false until
+the workflow ends, even when every Group already serves. The server also exposes
+specific `meta_catching_up`, `data_unregistered`, `data_unregistered_retrying`,
+`data_unobserved`, and `data_session_missing` blockers. The public command remains `clusterstatus 1`;
 its strict inner payload and JSON rendering both use schema v1. Every Group
 includes `automatic_failover_state`, optional
 `current_reason`, `suspect_elapsed_ms`, `effective_threshold_ms`, and optional
