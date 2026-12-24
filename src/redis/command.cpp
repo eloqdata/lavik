@@ -5315,6 +5315,8 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
             std::to_string(g_storage->QuarantinedBlocks()) + "\r\n";
     info += "storage_dirty_staging_bytes:" +
             std::to_string(durability.dirty_staging_bytes_) + "\r\n";
+    info += "storage_oldest_unflushed_ms:" +
+            std::to_string(durability.oldest_unflushed_ms_) + "\r\n";
     const auto& flights = diagnostics.read_flights_;
     absl::StrAppend(
         &info, "storage_read_flight_eligible_attempts:",
