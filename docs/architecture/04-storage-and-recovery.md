@@ -871,7 +871,11 @@ Multi-key durable writes use transaction blocks. Each participant's
 tagged records become durable first. `CommitTxWrites` waits for all participant
 durability fences, then appends a keyless `kTxCommit` and requests its flush.
 Recovery keeps tagged records only when that decision exists. Superseded
-versions remain charged until the commit record itself is durable.
+versions remain charged until the commit record itself is durable. Until then,
+an ordinary write that replaces a tagged record is itself tagged with the same
+transaction, and a transaction that replaces one orders its commit record after
+the pending one. See
+[Durable commit handoff](03-transaction-coordination.md#durable-commit-handoff).
 
 Successful common multi-key, keyed write-capable Lua, and EXEC paths hand their
 receipts to a worker-local commit coordinator instead of spawning one coroutine
@@ -1531,7 +1535,9 @@ failure skips the checkpoint rather than weakening cold recovery.
 - Extent children become durable before a manifest root can reference them,
   and dependent extents outlive every root record that can still recover.
 - Tagged transaction records survive only with a global durable commit
-  decision; a missing decision drops the complete transaction at recovery.
+  decision; a missing decision drops the complete transaction at recovery,
+  together with the ordinary writes that replaced its records before the
+  decision was durable.
 - Database and partition epochs are persisted before logical invalidation is
   published, so recovery cannot resurrect a detached population.
 - A replica handoff belongs to the target-local epoch returned by its reset;
