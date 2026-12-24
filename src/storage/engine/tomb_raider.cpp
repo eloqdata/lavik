@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <cstdlib>
 #include <ctime>
 #include <optional>
 
@@ -35,6 +36,16 @@ constexpr auto kMaxScheduleSleep = std::chrono::seconds(1);
 // Long operator-configured pacing sleeps stay cheap while replica transition
 // latency remains independent of that setting.
 constexpr auto kMaxForfeitCheckpointSleep = std::chrono::milliseconds(100);
+
+// The wall clock can run ahead, for example after a boot. A value that looks
+// expired by less than this may become valid again when the clock is corrected.
+std::uint64_t ClockErrorGraceMs() {
+#if LAVIK_FAULTS_ENABLED
+  if (const char* value = std::getenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"))
+    return std::strtoull(value, nullptr, 10);
+#endif
+  return std::chrono::milliseconds(std::chrono::hours(24)).count();
+}
 
 template <typename Duration>
 std::chrono::milliseconds ScheduleSleep(Duration remaining) {
@@ -510,8 +521,11 @@ Task<absl::Status> StorageEngine::Impl::TombClaimLocal(
         co_return absl::OkStatus();
       }
       auto* entry = *resolved;
+      // A value that expired by itself leaves an unshielded tombstone, which
+      // is needed only for older values that are still valid.
       if (entry != nullptr && entry->value_.unclaimed() &&
-          claim.mutation_sequence_ < entry->value_.mutation_sequence_) {
+          claim.mutation_sequence_ < entry->value_.mutation_sequence_ &&
+          (!claim.expired_ || entry->value_.shielding())) {
         entry->value_.set_unclaimed(false);
       }
     }
@@ -649,6 +663,7 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
                           std::uint32_t begin, std::uint32_t end,
                           bool pinned) -> Task<absl::Status> {
     const std::uint64_t now_ms = UnixTimeMillis();
+    const std::uint64_t grace_ms = ClockErrorGraceMs();
     std::uint32_t record_offset = begin;
     std::size_t decoded = 0;
     while (record_offset < end) {
@@ -687,13 +702,14 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
       }
       record_offset += record.total_disk_bytes_;
       // Only a value that could still be alive claims its key's candidate:
-      // expired values are suppressed by their own timestamp, tombstones
-      // and commit records suppress nothing worth keeping a marker for,
-      // and records from a flushed database epoch are already condemned.
+      // values that expired long ago are suppressed by their own timestamp,
+      // tombstones and commit records suppress nothing worth keeping a marker
+      // for, and records from a flushed database epoch are already condemned.
       if (record.kind_ == RecordKind::kValue &&
           record.db_id_ < options_.database_count_ &&
           record.db_epoch_ == round.db_epochs_[record.db_id_] &&
-          (record.expire_at_ms_ == 0 || record.expire_at_ms_ > now_ms)) {
+          (record.expire_at_ms_ == 0 || record.expire_at_ms_ > now_ms ||
+           now_ms - record.expire_at_ms_ < grace_ms)) {
         std::string loaded_key;
         if (record.key_indirect_) [[unlikely]] {
           // Resolve on this physical owner before yielding. The per-block
@@ -731,6 +747,8 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
             .digest_ = ComputeDigest(record_key),
             .key_ = std::string(record_key),
             .db_id_ = record.db_id_,
+            .expired_ =
+                record.expire_at_ms_ != 0 && record.expire_at_ms_ <= now_ms,
         });
         if (pending[key_owner].size() >= 512) {
           absl::Status flushed = co_await flush_claims(key_owner);

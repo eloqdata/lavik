@@ -42,6 +42,9 @@ Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero
 starts in off mode.
 
+A tombstone of a key that was deleted before its TTL ended stays until one day
+after that deadline, in case the system clock is ahead.
+
 ## Population availability
 
 Cleanup requires a complete, usable local population. A complete replica can
