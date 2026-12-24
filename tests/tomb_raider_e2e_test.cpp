@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -1156,11 +1157,12 @@ class TombRaiderControllerService final : public bycorf::Service {
         kDb, key, "lock-wait",
         {.expire_at_ms_ = static_cast<std::uint64_t>(expiry)});
     if (!wrote.ok()) co_return wrote.status();
+    // The tombstone of a value that was still valid would be kept.
+    status = co_await bycorf::SleepFor(*worker_, 300ms);
+    if (!status.ok()) co_return status;
     auto removed = co_await storage_->Delete(kDb, key);
     if (!removed.ok()) co_return removed.status();
     status = co_await Peer::SealForSweep(*storage_);
-    if (!status.ok()) co_return status;
-    status = co_await bycorf::SleepFor(*worker_, 300ms);
     if (!status.ok()) co_return status;
     const auto before_wait = storage_->TombRaiderStats();
     status = co_await Peer::FlushWhileReapWaitsForKey(*storage_, kDb, key);
@@ -1307,13 +1309,19 @@ class TombRaiderMultiworkerService final : public bycorf::Service {
             auto wrote =
                 co_await storage_.Set(kDb, keys_[owner], "old", options);
             if (!wrote.ok()) co_return wrote.status();
+            if (expiring) {
+              // The tombstone of a value that was still valid would be kept.
+              auto expired =
+                  co_await bycorf::SleepFor(*bycorf::ThisWorker().self_, 300ms);
+              if (!expired.ok()) co_return expired;
+            }
             auto deleted = co_await storage_.Delete(kDb, keys_[owner]);
             if (!deleted.ok()) co_return deleted.status();
             co_return co_await Peer::SealForSweep(storage_);
           });
       if (!status.ok()) co_return status;
     }
-    co_return co_await bycorf::SleepFor(*bycorf::ThisWorker().self_, 300ms);
+    co_return absl::OkStatus();
   }
 
   bycorf::Task<absl::Status> Exercise() {
@@ -1885,13 +1893,17 @@ int main(int argc, char** argv) {
       }
 
       // Reapable: the only older record expires on its own, after which
-      // nothing on disk needs the tombstone. Leave room for CI scheduling
+      // nothing on disk needs the tombstone.
+      constexpr auto ttl = 5000ms;
+      const std::string ttl_ms = std::to_string(ttl.count());
+      Expect(client.Command({"SET", "reapable", "v", "PX", ttl_ms}), "+OK",
+             "reapable SET");
+      // Not reapable yet: the clock may be ahead, and then the deleted value
+      // becomes valid again when it is corrected. Leave room for CI scheduling
       // delays between SET and DEL so expiration does not win the deletion.
-      constexpr auto reapable_ttl = 5000ms;
-      const std::string reapable_ttl_ms = std::to_string(reapable_ttl.count());
-      Expect(client.Command({"SET", "reapable", "v", "PX", reapable_ttl_ms}),
-             "+OK", "reapable SET");
-      Expect(client.Command({"DEL", "reapable"}), ":1", "reapable DEL");
+      Expect(client.Command({"SET", "recent", "v", "PX", ttl_ms}), "+OK",
+             "recent SET");
+      Expect(client.Command({"DEL", "recent"}), ":1", "recent DEL");
       // Not reapable: the buried value never expires, so the tombstone is
       // the only thing standing between it and resurrection.
       Expect(client.Command({"SET", "kept", "v"}), "+OK", "kept SET");
@@ -1907,10 +1919,11 @@ int main(int argc, char** argv) {
       // Untouched live key, as a control across the restart below.
       Expect(client.Command({"SET", "control", "c"}), "+OK", "control SET");
 
-      // Let the buried TTL lapse, then require a round that started after
-      // that: its sweep must see the value as expired and reap exactly the
-      // one tombstone.
-      std::this_thread::sleep_for(reapable_ttl + 100ms);
+      // Let the TTLs lapse, then require a round that started after that: its
+      // sweep must see the values as expired and reap exactly the one
+      // tombstone.
+      std::this_thread::sleep_for(ttl + 100ms);
+      Expect(client.Command({"GET", "reapable"}), "$-1", "expired GET");
       long long rounds = AwaitRoundBeyond(client, 0);
       rounds = AwaitRoundBeyond(client, rounds);
       const auto deadline = std::chrono::steady_clock::now() + 30s;
@@ -1951,8 +1964,26 @@ int main(int argc, char** argv) {
              "restart reapable GET");
       Expect(client.Command({"GET", "control"}), "$1\r\nc",
              "restart control GET");
+      Expect(client.Command({"GET", "recent"}), "$-1", "restart recent GET");
       server.Stop();
     }
+#if LAVIK_FAULTS_ENABLED
+    {
+      // The deleted value has been expired for long enough.
+      (void)::setenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS", "1", 1);
+      ServerProcess server(argv[1], port, data_path, log_path);
+      (void)::unsetenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS");
+      RespClient client = Connect(port);
+      const auto deadline = std::chrono::steady_clock::now() + 30s;
+      while (StatField(client, "tomb_raider_reaped") < 1) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          Fail("tombstone of a long expired value was never reaped");
+        }
+        std::this_thread::sleep_for(50ms);
+      }
+      server.Stop();
+    }
+#endif
     VerifyTombRaiderController(quiesce_path);
     VerifyTombRaiderController(quiesce_path, true);
     VerifyRetirementRaces(quiesce_path);

@@ -2020,6 +2020,9 @@ TEST(GroupedRecoveryE2e, CheckpointRestoresGroupedGraphAndExternalPayload) {
 // writes after a checkpoint restart must still get sequences above it, or the
 // next record scan prefers the tombstone and drops them.
 TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
+  // The round takes the tombstone soon after the deadline, not a day later.
+  const grouped_e2e::ScopedEnvironment grace("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS",
+                                             "1");
   RecordImage image(64);
   image.Finish();
   const auto info = [](ChildServer& server, std::string_view field) {
