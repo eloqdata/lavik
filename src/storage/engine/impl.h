@@ -73,6 +73,7 @@
 #include "lavik/storage/detail/record_payload_cursor.h"
 #include "lavik/storage/detail/replica_collection_stage.h"
 #include "lavik/storage/detail/tx_block_leases.h"
+#include "lavik/storage/device_writes.h"
 #include "lavik/storage/format.h"
 #include "lavik/storage/scan_hash_map.h"
 #include "lavik/tx/tx_shard.h"
@@ -1367,9 +1368,22 @@ inline Task<absl::StatusOr<std::size_t>> WriteStorageBuffer(
       co_return absl::Status(absl::StatusCode::kInternal,
                              "invalid registered write buffer");
     }
+    PendingDeviceWrites::Scope pending(PendingDeviceWrites::Local());
     co_return co_await bycorf::WriteFixed(worker, file, target, offset);
   }
+  PendingDeviceWrites::Scope pending(PendingDeviceWrites::Local());
   co_return co_await bycorf::Write(worker, file, buffer, offset);
+}
+
+inline Task<absl::Status> SyncStorageFile(Worker& worker, FixedFile file) {
+  PendingDeviceWrites::Scope pending(PendingDeviceWrites::Local());
+  LAVIK_FAULT_INJECT({
+    // A device that takes a request and does not answer.
+    auto held = co_await fault_injection::PauseWhileFileExists(
+        "LAVIK_DEVICE_SYNC_HOLD_FILE");
+    if (!held.ok()) co_return held;
+  });
+  co_return co_await bycorf::Fdatasync(worker, file);
 }
 
 #if LAVIK_FAULTS_ENABLED

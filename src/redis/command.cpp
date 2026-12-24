@@ -87,6 +87,7 @@
 #include "lavik/session.h"
 #include "lavik/slowlog.h"
 #include "lavik/storage/detail/pinned_string.h"
+#include "lavik/storage/device_writes.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/format.h"
 #include "lavik/tx/lock_set.h"
@@ -5338,6 +5339,8 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
             std::to_string(durability.flushes_pending_) + "\r\n";
     info += "storage_tx_commits_pending:" +
             std::to_string(durability.tx_commits_pending_) + "\r\n";
+    info += "storage_oldest_device_write_ms:" +
+            std::to_string(storage::OldestDeviceWriteMs()) + "\r\n";
     info += std::string("storage_durability_failed:") +
             (durability.failed_ ? "1\r\n" : "0\r\n");
     info += std::string("storage_durability_pending:") +

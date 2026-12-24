@@ -344,6 +344,7 @@ struct MetaControlClientOptions {
   std::string node_id_;
   unsigned request_worker_count_ = 0;
   unsigned control_worker_id_ = 0;
+  std::uint32_t storage_stall_unready_ms_ = 0;
   // Null means plaintext. When present, the same CA/client identity used for
   // Data-to-Data replication is reused for Meta control mTLS.
   std::shared_ptr<bycorf::TlsContext> tls_context_;
