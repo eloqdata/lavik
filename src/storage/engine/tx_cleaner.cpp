@@ -565,8 +565,11 @@ StorageEngine::Impl::InspectTxBlocksLocal(WorkerStore& store, bool seal) {
   {
     co_await store.store_state_mutex_.Lock();
     UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
-    bool active_writers = false;
-    if (store.active_tx_block_) {
+    // The queue can hold commits of other workers, which count them.
+    bool active_writers = store.tx_commit_runner_ ||
+                          tx_commit_counters_[store.worker_->id()].active_.load(
+                              std::memory_order_acquire) != 0;
+    if (store.active_tx_block_ && !active_writers) {
       const auto found =
           store.tx_blocks_.find(store.active_tx_block_->block_id_);
       if (found != store.tx_blocks_.end())
@@ -574,10 +577,12 @@ StorageEngine::Impl::InspectTxBlocksLocal(WorkerStore& store, bool seal) {
     }
     // A cleaner round must not discard usable space in the current append
     // block. Rollovers seal it normally; this path handles a nearly full tail
-    // whose writers have settled but cannot allocate a successor yet.
+    // whose writers have settled but cannot allocate a successor yet. It is
+    // nearly full if a segment of a grouped value may not fit before the room
+    // for commit records. Queued commits still need that room.
     if (seal && store.active_tx_block_ && !active_writers &&
         store.active_tx_block_->committed_bytes_ >=
-            kStorageBlockBytes - 2 * kDirectIoAlignment) {
+            kStorageBlockBytes - kTxCommitRoomBytes - 4 * kDirectIoAlignment) {
       const ActiveBlock block = *store.active_tx_block_;
       SealAppendStream(store, store.active_tx_block_);
       fence = RelocationDurabilityFence{
