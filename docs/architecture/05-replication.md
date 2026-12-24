@@ -304,9 +304,12 @@ restore an old proof.
 Client read checks consume the published generation; no second population
 registry, read lease or blocking cross-worker request lock is introduced.
 `replica-serve-stale-data no` additionally requires an online replication link.
-Expired values remain invisible on replicas without granting authority to delete
-them. Cluster preserves its existing READONLY and loading rules. Both managed
-modes share Recovery, Prepare, Activate and Follow Owner.
+Replicas hide expired values by deadline without local deletion authority.
+When the owner retires an expired key, it publishes a `DEL` at the removal's
+partition sequence under the key lock. Incremental replay retires the replica
+index entry even if the value is already invisible. Cluster preserves its
+existing READONLY and loading rules. Both managed modes share Recovery,
+Prepare, Activate and Follow Owner.
 
 The configured stable data-node identity is also the
 ReplicationManager's local node identity. Status, the boot-scoped

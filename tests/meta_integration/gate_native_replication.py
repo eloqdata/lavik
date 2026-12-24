@@ -1250,12 +1250,23 @@ def replay_and_reconnect(root):
                 assert reader.call("GET", "{native}mixed") == "written"
             finally:
                 subscriber.close()
-            # Expiration comes from the authoritative source and is replayed.
-            writer.call("PEXPIRE", "{native}ttl", 20)
+            # EXISTS alone also succeeds when the replica only hides the
+            # expired value. Both indexes must retire the original entry.
+            before = writer.call("DBSIZE")
+            assert reader.call("DBSIZE") == before
+            assert writer.call("PEXPIRE", "{native}ttl", 20) == 1
             H.wait_until(
                 "replicated authoritative expiration",
                 10,
-                lambda: reader.call("EXISTS", "{native}ttl") == 0,
+                lambda: reader.call("EXISTS", "{native}ttl") == 0
+                and writer.call("DBSIZE") == reader.call("DBSIZE") == before - 1,
+            )
+            writer.call("SET", "{native}ttl", "replacement")
+            H.wait_until(
+                "replacement after expiration",
+                10,
+                lambda: reader.call("GET", "{native}ttl") == "replacement"
+                and reader.call("DBSIZE") == before,
             )
         finally:
             reader.close()
