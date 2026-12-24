@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <fstream>
+#include <map>
 
 #include "../src/storage/engine/impl.h"
 #include "../src/storage/engine/slot_wire.h"
@@ -29,11 +30,42 @@
 #include "gtest/gtest.h"
 #include "lavik/command.h"
 #include "lavik/metrics.h"
+#include "lavik/storage/detail/ordered_compact_codec.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/slot_capture.h"
 #include "support/test_data_path.h"
 
 namespace lavik::storage {
+
+// Validate the applied values independently of the transport receipts.
+// Only tests may read the hidden index while the target is stopped.
+class SlotImportTestPeer {
+ public:
+  static Task<absl::StatusOr<RawValue>> ReadHidden(StorageEngine& engine,
+                                                   std::string key) {
+    auto& e = *engine.impl_;
+    auto& store = e.CurrentStore();
+    auto& p = e.PartitionForKey(store, key);
+    if (!p.indexes_.hidden_)
+      co_return absl::InternalError("import became visible");
+    const auto digest = ComputeDigest(key);
+    const auto* index = p.indexes_.Physical(0);
+    const auto* entry = index ? index->Find(digest, key) : nullptr;
+    if (!entry || entry->value_.kind() != RecordKind::kValue)
+      co_return absl::NotFoundError(key);
+    const auto loc = e.MaterializeIndexLocation(*entry);
+    auto loaded = co_await e.LoadValue(store, p, 0, key, digest, loc,
+                                       e.ExtentsFor(store, entry));
+    if (!loaded.ok()) co_return loaded.status();
+    auto bytes = loaded->value();
+    co_return RawValue{
+        .encoded_ = std::string(reinterpret_cast<const char*>(bytes.data()),
+                                bytes.size()),
+        .logical_size_ = loc.logical_size_,
+        .expire_at_ms_ = loc.expire_at_ms_,
+        .value_type_ = loc.value_type()};
+  }
+};
 
 namespace {
 
@@ -152,6 +184,8 @@ Task<absl::Status> Put(StorageEngine& s, const std::string& key,
 enum class Action {
   kInit,
   kSend,
+  kSendDense,
+  kReceiveDense,
   kReceive,
   kCrashStop,
   kCrashData,
@@ -253,6 +287,7 @@ class TransferService final : public bycorf::Service {
   }
   void SaveOffer(const SlotTransferSession& s) {
     Writer w;
+    w.U(s.plan_.staging_bytes_);
     w.U(s.source_storage_);
     w.U(s.cut_.token_.generation_);
     w.U(s.cut_.time_ms_);
@@ -270,9 +305,10 @@ class TransferService final : public bycorf::Service {
     cut.token_.boot_ = View().boot_;
     cut.token_.history_ = View().history_;
     cut.token_.source_assignment_ = s.plan_.source_assignment_;
-    EXPECT_TRUE(r.U(s.source_storage_) && r.U(cut.token_.generation_) &&
-                r.U(cut.time_ms_) && r.U(cut.db_epoch_) &&
-                r.Positions(cut.baseline_) && r.bytes.empty());
+    EXPECT_TRUE(r.U(s.plan_.staging_bytes_) && r.U(s.source_storage_) &&
+                r.U(cut.token_.generation_) && r.U(cut.time_ms_) &&
+                r.U(cut.db_epoch_) && r.Positions(cut.baseline_) &&
+                r.bytes.empty());
     return s;
   }
   static absl::StatusOr<DurabilityFrontier> SampleA() {
@@ -317,6 +353,78 @@ class TransferService final : public bycorf::Service {
     co_return restored.status();
   }
 
+  Task<absl::Status> CheckImportedValues(bool dense) {
+    const auto tag = "{" + Key(8000) + "}";
+    auto read = [&](std::string key) {
+      return SlotImportTestPeer::ReadHidden(storage_, std::move(key));
+    };
+    auto removed = co_await read(Key(8002));
+    EXPECT_TRUE(absl::IsNotFound(removed.status())) << removed.status();
+    auto recreated = co_await read(Key(8004));
+    if (!recreated.ok()) co_return recreated.status();
+    EXPECT_EQ(recreated->encoded_, "new");
+    for (auto name : {"x", "y"}) {
+      auto value = co_await read(tag + name);
+      if (!value.ok()) co_return value.status();
+      EXPECT_EQ(value->encoded_, name);
+    }
+    if (dense) {
+      auto last = co_await read(tag + "dense" + std::to_string(kDenseKeys - 1));
+      if (!last.ok()) co_return last.status();
+      EXPECT_EQ(last->encoded_, "v");
+      co_return absl::OkStatus();
+    }
+    auto str = co_await read(tag + "str");
+    if (!str.ok()) co_return str.status();
+    EXPECT_EQ(str->expire_at_ms_, 4102444800000ULL);
+    EXPECT_TRUE(str->encoded_ == std::string(200000, 'b'));
+    auto stream = co_await read(tag + "stream");
+    if (!stream.ok()) co_return stream.status();
+    EXPECT_TRUE(stream->encoded_ == Stream(2, true, 58000));
+
+    for (auto type : {ValueType::kHash, ValueType::kSet, ValueType::kList,
+                      ValueType::kSortedSet}) {
+      auto value = co_await read(tag + std::to_string(static_cast<int>(type)));
+      if (!value.ok()) co_return value.status();
+      EXPECT_EQ(value->value_type_, type);
+      EXPECT_EQ(value->expire_at_ms_, 4102444800000ULL);
+      EXPECT_EQ(value->logical_size_, 96u);
+      auto member = [](unsigned i) {
+        return std::string(900, 'b') + std::to_string(i);
+      };
+      if (type == ValueType::kHash || type == ValueType::kSet) {
+        auto decoded = DecodeHashValue(value->encoded_);
+        if (!decoded.ok()) co_return decoded.status();
+        std::map<std::string, std::string> expected;
+        for (unsigned i = 0; i < 96; ++i) {
+          if (type == ValueType::kHash)
+            expected.emplace(std::to_string(i), member(i));
+          else
+            expected.emplace(member(i), "");
+        }
+        for (const auto& field : decoded->entries_) {
+          auto it = expected.find(field.field_);
+          if (it == expected.end() || it->second != field.value_)
+            co_return absl::DataLossError("unexpected imported field");
+          expected.erase(it);
+        }
+        EXPECT_TRUE(expected.empty());
+      } else {
+        auto kind = type == ValueType::kList
+                        ? OrderedCollectionKind::kList
+                        : OrderedCollectionKind::kSortedSet;
+        auto items = DecodeOrderedCompactValue(kind, value->encoded_, 96);
+        if (!items.ok()) co_return items.status();
+        for (unsigned i = 0; i < items->size(); ++i) {
+          EXPECT_EQ((*items)[i].value_, member(i));
+          if (type == ValueType::kSortedSet)
+            EXPECT_EQ((*items)[i].score_, i + 0.125);
+        }
+      }
+    }
+    co_return absl::OkStatus();
+  }
+
   Task<absl::Status> Transaction() {
     auto& e = storage_;
     auto id = StorageEngine::AllocateWriteTxid();
@@ -335,11 +443,31 @@ class TransferService final : public bycorf::Service {
     co_return co_await e.CommitTxWrites(id, std::move(shards));
   }
 
+  // Every frame fits the staging budget, but even one digest per key in
+  // this slot would exceed it. Seal must use only the already applied cut.
+  static constexpr unsigned kDenseBudget = 4096;
+  static constexpr unsigned kDenseKeys = kDenseBudget / sizeof(SlotDigest) + 1;
+  Task<absl::Status> FillSlot(unsigned slot) {
+    const auto tag = "{" + Key(slot) + "}dense";
+    for (unsigned i = 0; i < kDenseKeys; ++i) {
+      auto st = co_await Put(storage_, tag + std::to_string(i), "v");
+      if (!st.ok()) co_return st;
+    }
+    co_return absl::OkStatus();
+  }
+
   Task<absl::Status> Send() {
     auto& e = storage_;
     auto s = Offer();
     s.source_storage_ = e.StorageSetId();
-    auto status = co_await Values('a');
+    const bool dense = action_ == Action::kSendDense;
+    absl::Status status;
+    if (dense) {
+      s.plan_.staging_bytes_ = kDenseBudget;
+      status = co_await FillSlot(7998);
+    } else {
+      status = co_await Values('a');
+    }
     if (!status.ok()) co_return status;
     status = co_await bycorf::SubmitTaskTo(1, [&]() -> Task<absl::Status> {
       co_return co_await Put(e, Key(8001), "odd");
@@ -380,9 +508,16 @@ class TransferService final : public bycorf::Service {
     };
     status = co_await pump(0);
     if (!status.ok()) co_return status;
-    EXPECT_TRUE(retried_);
-    status = co_await Values('b');
-    if (!status.ok()) co_return status;
+    if (dense) {
+      // Grow the moving slot through deltas after its baseline. This
+      // isolates seal accounting from the snapshot's dirty-key map.
+      status = co_await FillSlot(8000);
+      if (!status.ok()) co_return status;
+    } else {
+      EXPECT_TRUE(retried_);
+      status = co_await Values('b');
+      if (!status.ok()) co_return status;
+    }
     for (const auto& key : {deleted, recreated}) {
       auto removed = co_await e.Delete(0, key);
       if (!removed.ok()) co_return removed.status();
@@ -420,11 +555,25 @@ class TransferService final : public bycorf::Service {
     EXPECT_FALSE((co_await Put(e, Key(8000), "late")).ok());
     status = co_await pump(0);
     if (!status.ok()) co_return status;
+    // Flow 1 has a zero-length tail. Simulate losing its EndCut ACK after
+    // delivery. Its position already matches, but sealing must still fail.
+    Transfer::Exchange lose_end =
+        [&](std::string_view bytes) -> Task<absl::StatusOr<std::string>> {
+      w.Blob(bytes);
+      co_return absl::UnavailableError("lost EndCut ACK");
+    };
+    auto lost_end = co_await bycorf::SubmitTaskTo(
+        1, [&] { return Transfer::SendNext(e, s, 1, lose_end); });
+    EXPECT_TRUE(absl::IsUnavailable(lost_end.status()));
+    EXPECT_FALSE((co_await Transfer::SealSource(e, s)).ok());
     status = co_await bycorf::SubmitTaskTo(1, [&] { return pump(1); });
     if (!status.ok()) co_return status;
     auto seal = co_await Transfer::SealSource(e, s);
     if (!seal.ok()) co_return seal.status();
-    EXPECT_GE(seal->positions_[0], 8u);
+    EXPECT_GE(seal->positions_[0], dense ? 4u : 8u);
+    EXPECT_EQ(seal->positions_.at(1), 0u);
+    EXPECT_NE(seal->transcript_, SlotDigest{});
+    EXPECT_EQ(seal->source_, *SampleA());
     EXPECT_EQ(seal->phase_, SlotSealPhase::kSealed);
     Save(path_ + ".seal", EncodeSlotSeal(*seal));
     Save(path_ + ".packets", w.bytes);
@@ -456,7 +605,7 @@ class TransferService final : public bycorf::Service {
     auto& e = storage_;
     auto active = Key(9000);
     if (action_ == Action::kCrashSourceStop || action_ == Action::kInit ||
-        action_ == Action::kSend) {
+        action_ == Action::kSend || action_ == Action::kSendDense) {
       auto cat = co_await e.CommitFunctionCatalog("catalog");
       if (!cat.ok()) co_return cat.status();
       if (action_ != Action::kInit) co_return co_await Send();
@@ -527,7 +676,12 @@ class TransferService final : public bycorf::Service {
         if (action_ == Action::kRestartB) {
           if (!replay.ok()) co_return replay.status();
           EXPECT_EQ(*replay, *state);
-          EXPECT_EQ(state->content_, sealed->content_);
+          EXPECT_EQ(state->transcript_, sealed->transcript_);
+          EXPECT_EQ(state->positions_, sealed->positions_);
+          EXPECT_EQ(state->source_receipt_, Transfer::Receipt(*sealed));
+          auto checked = co_await CheckImportedValues(s.plan_.staging_bytes_ ==
+                                                      kDenseBudget);
+          if (!checked.ok()) co_return checked;
         } else {
           EXPECT_FALSE(replay.ok());
           EXPECT_NE(state->phase_, SlotSealPhase::kSealed);
@@ -554,6 +708,11 @@ class TransferService final : public bycorf::Service {
     EXPECT_FALSE(
         (co_await Transfer::SealTarget(e, s, *stop, *sealed, SampleB)).ok());
     EXPECT_FALSE(e.SlotTransferPaused());
+    const bool dense = action_ == Action::kReceiveDense;
+    if (dense) {
+      auto filled = co_await FillSlot(9000);
+      if (!filled.ok()) co_return filled;
+    }
     auto data = Load(path_ + ".packets");
     Reader r{data};
     int count = 0;
@@ -598,24 +757,43 @@ class TransferService final : public bycorf::Service {
     EXPECT_GT(count, 12);
     auto absent = co_await e.Get(0, "{" + Key(8000) + "}str");
     EXPECT_TRUE(absl::IsNotFound(absent.status()));
-    EXPECT_EQ(e.LocalSize(0), 1u);
+    EXPECT_EQ(e.LocalSize(0), dense ? kDenseKeys + 1 : 1u);
     auto wrong = *sealed;
     wrong.transcript_[0] ^= 1;
     EXPECT_FALSE(
         (co_await Transfer::SealTarget(e, s, *stop, wrong, SampleB)).ok());
     EXPECT_FALSE(e.SlotTransferPaused());
+    // Even a matching Meta receipt for a different transcript or cut
+    // cannot override B's own record of complete apply decisions.
+    auto mismatch = *stop;
+    mismatch.source_receipt_ = Transfer::Receipt(wrong);
+    EXPECT_FALSE(
+        (co_await Transfer::SealTarget(e, s, mismatch, wrong, SampleB)).ok());
+    EXPECT_FALSE(e.SlotTransferPaused());
+    wrong = *sealed;
+    ++wrong.positions_[1];
+    mismatch.source_receipt_ = Transfer::Receipt(wrong);
+    EXPECT_FALSE(
+        (co_await Transfer::SealTarget(e, s, mismatch, wrong, SampleB)).ok());
+    EXPECT_FALSE(e.SlotTransferPaused());
     auto target = co_await Transfer::SealTarget(e, s, *stop, *sealed, SampleB);
     if (!target.ok()) co_return target.status();
     EXPECT_TRUE(e.SlotTransferPaused());
     EXPECT_FALSE((co_await Put(e, active, "late")).ok());
+    auto checked = co_await CheckImportedValues(dense);
+    if (!checked.ok()) co_return checked;
     EXPECT_EQ(target->source_, sealed->source_);
-    EXPECT_EQ(target->content_, sealed->content_);
-    EXPECT_NE(target->incumbent_, sealed->incumbent_);
+    EXPECT_EQ(target->positions_, sealed->positions_);
+    EXPECT_EQ(target->transcript_, sealed->transcript_);
+    EXPECT_EQ(target->source_receipt_, Transfer::Receipt(*sealed));
     EXPECT_EQ(target->target_frontier_, *SampleB());
     auto pair = Transfer::Evidence(s, &*sealed, &*target);
     if (!pair.ok()) co_return pair.status();
     EXPECT_EQ(pair->target_receipt_, Transfer::Receipt(*target));
-    target->content_[0] ^= 1;
+    auto tampered = *target;
+    ++tampered.positions_[0];
+    EXPECT_FALSE(Transfer::Evidence(s, &*sealed, &tampered).ok());
+    target->transcript_[0] ^= 1;
     EXPECT_FALSE(Transfer::Evidence(s, &*sealed, &*target).ok());
     co_return absl::OkStatus();
   }
@@ -695,7 +873,8 @@ class SlotTransferTest : public testing::Test {
         {
           auto off = (action == Action::kCrashSourceStop ||
                       action == Action::kRestartSourceStop ||
-                      action == Action::kSend || action == Action::kRestartA)
+                      action == Action::kSend || action == Action::kSendDense ||
+                      action == Action::kRestartA)
                          ? 2
                          : 0;
           RunChild({files_[off], files_[off + 1]}, action, files_[0]);
@@ -710,6 +889,13 @@ TEST_F(SlotTransferTest, SnapshotAllTypesDeltasIdempotentSealAndRecovery) {
   Boot(Action::kInit);
   Boot(Action::kSend);
   Boot(Action::kReceive);
+  Boot(Action::kRestartB);
+  Boot(Action::kRestartA);
+}
+TEST_F(SlotTransferTest, SealAndReplayAreIndependentOfSlotCardinality) {
+  Boot(Action::kInit);
+  Boot(Action::kSendDense);
+  Boot(Action::kReceiveDense);
   Boot(Action::kRestartB);
   Boot(Action::kRestartA);
 }

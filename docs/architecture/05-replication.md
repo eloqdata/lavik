@@ -1020,14 +1020,24 @@ under ordinary admission rules. Final stop closes migration admission
 before persisting its frontier so a waiting writer cannot invalidate a
 frozen cut.
 
+Each flow accumulates an ordered digest of its complete frames, including
+the baseline, skips and end markers. The target advances on successful
+application and the source advances on acknowledgement. An exact retry
+does not advance either side twice.
+
 All flows must acknowledge their snapshot end before the source can stop.
 Under a committed source stop, admission and expiration drain before the
-replication coordinator samples the native frontier and each flow publishes
-its final position. Only acknowledged EndCut frames on all flows permit a
-source [storage seal](04-storage-and-recovery.md#slot-transfer-barriers).
-The target continues serving its original slots until its separate stop.
-It verifies the source proof, complete positions and transcript, then
-samples its own native frontier and seals both populations together.
+replication coordinator samples the native frontier and freezes a vector
+of final transfer positions. Each flow must acknowledge its EndCut at
+that position, including flows with an empty tail. The source then joins
+the flow digests in source order into the transcript bound by its
+[storage seal](04-storage-and-recovery.md#slot-transfer-barriers).
+
+The target serves its original slots until its separate stop. It matches
+the source vector and transcript against its own applied flows, samples
+its native frontier and seals both populations together. This relies on
+atomic frame application and storage durability. The transcript covers
+transferred events and provides no independent audit of stored values.
 Neither transfer progress nor a seal grants service or changes routing.
 
 ## Full-sync lifecycle

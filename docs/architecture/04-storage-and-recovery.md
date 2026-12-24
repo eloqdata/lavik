@@ -1479,14 +1479,18 @@ native history and final positions. A target also pins the source receipt.
 
 The stop marker follows a durability barrier for data and transaction
 decisions. The last incumbent write survives a crash before sealing.
-Each side reads back its logical content, including the target's hidden
-roots. Per-slot hashes are independent of index order and physical page
-layout. The target checks the moving data and transfer transcript against
-the source and separately commits to its incumbent data. A retry rechecks
-the recovered roots before returning the same proof. A stopped process
-without the complete proof stays closed after restart. A matching Abort
-clears the target barrier and records retirement in one common-root
-decision. Sealing alone leaves the target indexes hidden.
+The seal binds the [acknowledged transfer cut](05-replication.md#slot-transfer-and-final-cut)
+and transcript to this durable state. The target records both native
+frontiers and the exact source receipt. The barrier covers imported and
+incumbent writes through the accepted storage prefixes. Sealing and
+replaying the receipt require no index traversal or value reads.
+
+Recovery checks the common root, storage identity, epochs and catalog.
+A retry can return a complete persisted seal for the same session. A
+stopping marker alone cannot reconstruct the acknowledgement state, so
+the process stays closed after restart. A matching Abort clears the
+target barrier and records retirement in one common-root decision.
+Sealing alone leaves the target indexes hidden.
 
 Epoch invalidation is durable, but cluster readiness is not a storage property.
 After restart, storage may recover records from the latest local epochs while

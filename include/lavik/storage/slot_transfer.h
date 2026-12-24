@@ -46,8 +46,8 @@ struct SlotTransferSession {
 enum class SlotSealPhase : std::uint8_t { kReceiving = 1, kStopping, kSealed };
 
 // Proof for one storage set. Both native frontiers are sampled by their
-// replication coordinators under closed admission. Transfer offsets count
-// logical events after the snapshot and belong to the source flow space.
+// replication coordinators under closed admission. The transfer cut uses
+// source flow order even when the destination has a different worker count.
 struct SlotSeal {
   SlotSealPhase phase_ = SlotSealPhase::kReceiving;
   bool target_ = false;
@@ -60,10 +60,10 @@ struct SlotSeal {
   CatalogDurabilityToken catalog_;
   DurabilityFrontier source_;
   DurabilityFrontier target_frontier_;
+  // Positions count events after SnapshotEnd. The transcript also covers
+  // the snapshot and EndCut, including on flows with zero tail events.
   std::vector<std::uint64_t> positions_;
   SlotDigest transcript_{};
-  SlotDigest content_{};
-  SlotDigest incumbent_{};
   SlotDigest epochs_{};
   SlotDigest source_receipt_{};
   bool operator==(const SlotSeal&) const = default;
@@ -106,11 +106,12 @@ class SlotTransfer {
   static bycorf::Task<absl::Status> StopSource(
       StorageEngine& engine, const SlotTransferSession& session,
       const SlotBarrier& committed, const Sample& sample);
-  // Require every EndCut ACK and a durable local data frontier.
+  // Require every EndCut ACK and a durable local data frontier. A retry
+  // after recovery uses the sealed cut without reading business values.
   static bycorf::Task<absl::StatusOr<SlotSeal>> SealSource(
       StorageEngine& engine, const SlotTransferSession& session);
-  // B may serve its incumbent slots until this call. Validate A's seal,
-  // freeze B, then bind both histories to the same durable storage set.
+  // B may serve its incumbent slots until this call. Match A's cut against
+  // B's applied flows and persist both histories after B's durability fence.
   static bycorf::Task<absl::StatusOr<SlotSeal>> SealTarget(
       StorageEngine& engine, const SlotTransferSession& session,
       const SlotBarrier& committed, const SlotSeal& source,
