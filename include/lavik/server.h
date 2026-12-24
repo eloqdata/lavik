@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "bycorf/runtime/coroutine_frame_pool.h"
 #include "lavik/client_mode.h"
 #include "lavik/logging.h"
 #include "lavik/memory.h"
@@ -84,6 +85,8 @@ struct ServerOptions {
   std::vector<unsigned> cpu_ids_;
   int idle_timeout_ms_ = -1;
   unsigned recv_buffer_count_ = 1024;
+  // Payload per Bycorf worker, excluding range metadata. Fixed at startup.
+  unsigned coroutine_frame_pool_mib_ = bycorf::kDefaultCoroutineFramePoolMiB;
   unsigned busy_poll_us_ = 20;
   unsigned foreground_budget_us_ = 1000;
   unsigned background_budget_us_ = 10;
