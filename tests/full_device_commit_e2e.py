@@ -163,6 +163,68 @@ def refuse_multi_key_writes(port):
     return refused
 
 
+def refuse_stores(port):
+    """A STORE command whose result does not fit keeps its destination, and the
+    server goes on, also when the old value is too large to be written again."""
+    client = ReplyClient(port)
+    # More than the room that an open block can still have.
+    members = [b"%04d" % i + b"m" * 10_000 for i in range(1000)]
+    client.command(b"RPUSH", b"{s}list", *members)
+    destination = b"{s}destination"
+    stores = [(b"SORT", b"{s}list", b"BY", b"nosort", b"STORE", destination)]
+    cases = [(mode, s) for s in stores for mode in ("plain", "exec", "script")]
+
+    def run(mode, command):
+        if mode == "plain":
+            return client.command(*command)
+        if mode == "exec":
+            return client.batch([(b"MULTI",), command, (b"EXEC",)])[-1][0]
+        script = b"return redis.pcall(unpack(ARGV))"
+        keys = [arg for arg in command if arg.startswith(b"{s}")]
+        return client.command(b"EVAL", script, b"%d" % len(keys), *keys, *command)
+
+    old = b"o" * 16_000_000
+    assert client.command(b"SET", destination, old, b"EX", b"100000") == b"OK"
+    # Until the server has not found any more space for two seconds.
+    number = 0
+    full = time.monotonic() + 2
+    while time.monotonic() < full:
+        replies = client.batch(
+            [(b"SET", b"fill:%d" % (number + i), b"f" * 4000) for i in range(200)]
+        )
+        number += 200
+        if set(replies) != {b"-ERR out of disk space"}:
+            full = time.monotonic() + 2
+    for case in cases:
+        reply = run(*case)
+        assert reply == b"-ERR out of disk space", (case, reply)
+        assert client.command(b"GET", destination) == old, case
+        assert int(client.command(b"TTL", destination)) > 0, case
+    deadline = time.monotonic() + 60
+    for first in range(0, number, 200):
+        keys = [b"fill:%d" % (first + i) for i in range(200)]
+        while client.command(b"DEL", *keys)[:1] == b"-":
+            assert time.monotonic() < deadline, "deletion refused"
+            time.sleep(0.02)
+    for case in cases:
+        while client.command(b"SET", destination, b"old", b"EX", b"100000") != b"OK":
+            assert time.monotonic() < deadline, "deletions made no room"
+            time.sleep(0.05)
+        while (reply := run(*case)) != b"%d" % len(members):
+            assert reply == b"-ERR out of disk space", (case, reply)
+            assert time.monotonic() < deadline, "deletions made no room"
+            time.sleep(0.05)
+        assert client.command(b"TTL", destination) == b"-1", case
+        kind = client.command(b"TYPE", destination)
+        read = {
+            b"list": (b"LRANGE", destination, b"0", b"-1"),
+        }[kind]
+        stored = client.command(*read)
+        assert sorted(stored) == members, (case, len(stored), stored[:100])
+    client.close()
+    return len(cases)
+
+
 def refuse_segmented_writes(port, metrics):
     """A refused write gives back the segments that it has already stored."""
     client = ReplyClient(port)
@@ -275,6 +337,15 @@ def main():
         with server(binary, path, threads=4) as (port, _):
             refused = refuse_multi_key_writes(port)
         print(f"{refused} refused multi-key writes were rolled back")
+    with tempfile.TemporaryDirectory(prefix="lavik-full-store-") as directory:
+        path = Path(directory)
+        # Not a sparse file: large reads from one can fail under load.
+        with (path / "data").open("wb") as data:
+            for _ in range(32):
+                data.write(bytes(BLOCK))
+        with server(binary, path, threads=2) as (port, _):
+            refused = refuse_stores(port)
+        print(f"{refused} refused STORE commands kept their destination")
     with tempfile.TemporaryDirectory(prefix="lavik-full-segments-") as directory:
         path = Path(directory)
         with (path / "data").open("wb") as data:
