@@ -666,22 +666,25 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
             "active-expiration replacement identity is too large");
       }
       replacement_bytes += front.key_.size() * 2;
-      auto admission = TryAcquireFullSyncReplacementAdmission(
-          replacement_bytes,
+      // Reserve a live DEL and any FULL after-image before removing the
+      // candidate. Both queues share an admission size. Never bypass waiting
+      // foreground writers or block maintenance on a stalled publisher.
+      if (store->replication_publisher_waiters_head_ != nullptr) break;
+      const auto del_bytes = ReplicationCommandStagingBytes(
+          2, sizeof("DEL") - 1 + front.key_.size());
+      if (!del_bytes) break;
+      const auto admission_bytes = std::max(replacement_bytes, *del_bytes);
+      auto admission = TryGrantReplicationPublisherAdmission(
+          admission_bytes,
           ReplicationPublisherTarget{.partition_id_ = front.partition_id_,
                                      .db_id_ = front.db_id_});
-      if (!admission.has_value()) {
-        // Expiration is maintenance and expired records are already logically
-        // invisible. Leave the candidate queued and retry next cycle rather
-        // than waiting behind a slow full-sync replica or foreground writer.
-        break;
-      }
+      if (!admission.ok() || !admission->has_value()) break;
       WorkerStore::ExpireCandidate candidate =
           std::move(store->expired_candidates_.front());
       store->expired_candidates_.pop_front();
       absl::Status expired =
           co_await ExpireCandidate(*store, std::move(candidate));
-      ReleaseReplicationPublisherAdmission(*admission, replacement_bytes);
+      ReleaseReplicationPublisherAdmission(**admission, admission_bytes);
       if (!expired.ok()) {
         // Do not terminate this worker's lifetime expiration coroutine. The
         // key remains indexed as expired and a later map pass will enqueue it
