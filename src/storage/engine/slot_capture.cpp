@@ -108,7 +108,7 @@ bool SlotCaptureSource::WriteAdmission::Select(StorageEngine& engine,
 }
 
 Task<absl::Status> SlotCaptureSource::WriteAdmission::Acquire(
-    std::size_t bytes, std::size_t keys) {
+    std::size_t bytes, std::size_t keys, std::function<bool()> cancelled) {
   if (!state_ || !keys) co_return absl::OkStatus();
   assert(!bytes_);
   const auto estimate = keys > (SIZE_MAX - bytes) / kRecordOverhead
@@ -135,6 +135,8 @@ Task<absl::Status> SlotCaptureSource::WriteAdmission::Acquire(
       bytes_ = estimate;
       co_return absl::OkStatus();
     }
+    if (cancelled && cancelled())
+      co_return absl::CancelledError("slot admission cancelled");
     if (!waited) {
       state.backpressure_waits_.fetch_add(1, std::memory_order_relaxed);
       waited = true;

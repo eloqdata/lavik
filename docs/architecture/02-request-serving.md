@@ -319,6 +319,14 @@ FULL snapshot's UNSTARTED partition guard. The refreshed authority proof
 reaches the outer reply finalizer so a partial cross-worker refusal closes
 the connection.
 
+Client deadlines, disconnects and `CLIENT UNBLOCK` also terminate waits for
+publisher capacity. A first attempt that encounters backpressure registers
+the client and timer without joining a key queue. Retries reuse the existing
+key waiter. The command worker waits for every participant to withdraw its
+native and FULL publisher intent and releases any racing grants before
+returning the terminal reply. Cancellation stops at entry to the storage
+attempt so a completed mutation keeps its result.
+
 A [slot migration cut](05-replication.md#slot-migration-source) closes
 admission for the Claim's exact slot set. Workers track concrete command
 access across owner hops. Once the set is published, each worker drains

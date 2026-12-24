@@ -1877,8 +1877,12 @@ Task<CommandReply> ExecuteRead(
     };
     absl::Status attempted;
     if (group_read && locked_keys.empty()) {
-      attempted =
-          co_await RunReplicationAdmittedAttempt(attempt_request, attempt);
+      BlockingAdmission admission(wait_handle, client_id, deadline);
+      auto* cancellation = block && !has_history ? &admission : nullptr;
+      attempted = co_await RunReplicationAdmittedAttempt(attempt_request,
+                                                         attempt, cancellation);
+      if (absl::IsCancelled(attempted) && cancellation && admission.Cancelled())
+        continue;
     } else {
       attempted = co_await attempt();
     }

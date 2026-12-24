@@ -41,6 +41,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2786,7 +2787,8 @@ Task<absl::Status> ReleaseReplicationPublisherAdmission(
 Task<absl::StatusOr<ReplicationPublisherAdmission>>
 AcquireReplicationPublisherAdmission(
     std::size_t logical_bytes, const CommandRequest* request = nullptr,
-    OnlineLatencyTrace* diagnostics = nullptr) {
+    OnlineLatencyTrace* diagnostics = nullptr,
+    BlockingAdmission* cancellation = nullptr) {
   TraceSpanScope admission_wait(diagnostics ? diagnostics
                                 : request   ? request->latency_trace_
                                             : nullptr,
@@ -2851,7 +2853,9 @@ AcquireReplicationPublisherAdmission(
     }
   }
   admission.worker_tokens_.reserve(scopes.size());
-  if (scopes.size() == 1) {
+  // Cancellable attempts need a stable intent even for one owner. The
+  // single-owner shortcut keeps its waiter private to the storage coroutine.
+  if (scopes.size() == 1 && !cancellation) {
     // The ordinary owner-local path needs neither a global priority nor a
     // fanout round unless it actually encounters contention.
     const auto& scope = scopes.front();
@@ -2881,6 +2885,10 @@ AcquireReplicationPublisherAdmission(
       });
     };
     for (;;) {
+      if (cancellation && cancellation->Cancelled()) {
+        (void)co_await finish();
+        co_return absl::CancelledError("publisher admission cancelled");
+      }
       // Each remote attempt is nonblocking and touches a distinct scope. Join
       // ALL replies before rollback: no late grant can survive its round.
       auto tried = co_await ForEachParticipantParallel(
@@ -2937,8 +2945,8 @@ AcquireReplicationPublisherAdmission(
       // write, so retries cannot form a hold-and-wait cycle or be overtaken by
       // an unbounded stream of newer writes. Readiness notifications replace
       // polling; a late earlier registration merely forces another round.
-      const auto ready = co_await ForEachParticipantParallel(
-          scopes.size(), [&](std::size_t index) {
+      auto wait =
+          ForEachParticipantParallel(scopes.size(), [&](std::size_t index) {
             auto* scope = &scopes[index];
             return std::pair{
                 scope->worker_, [scope, bytes = admission.logical_bytes_]() {
@@ -2946,6 +2954,30 @@ AcquireReplicationPublisherAdmission(
                       scope->waiter_, bytes, scope->target_);
                 }};
           });
+      absl::Status ready;
+      if (cancellation) {
+        // All tentative grants have been returned. Only the owning worker
+        // can unlink an intent and wake its native/FULL capacity wait. Join
+        // both rounds before reusing or freeing scopes, even if readiness
+        // wins just as the command worker receives a terminal wake.
+        WorkerJoin cleanup;
+        auto stop = cancellation->Arm();
+        {
+          std::stop_callback cancel(stop, [&] {
+            cleanup.pending_ = 1;
+            SpawnOnCurrentWorker(
+                RunJoinedStep(ThisWorker().id_, finish, &cleanup));
+          });
+          ready = co_await std::move(wait);
+        }
+        if (stop.stop_requested()) {
+          co_await cleanup.Join();
+          if (!cleanup.error_.ok()) co_return cleanup.error_;
+          co_return absl::CancelledError("publisher admission cancelled");
+        }
+      } else {
+        ready = co_await std::move(wait);
+      }
       if (!ready.ok()) {
         (void)co_await finish();
         co_return ready;
@@ -11654,7 +11686,8 @@ Task<CommandReply> ExecuteExecBody(
 // Keyless commands and writes outside the approved slots take no credit.
 Task<absl::Status> AcquireSlotWriteAdmission(
     storage::SlotCaptureSource::WriteAdmission& admission,
-    std::span<const CommandRequest> commands) {
+    std::span<const CommandRequest> commands,
+    BlockingAdmission* cancellation = nullptr) {
   std::size_t bytes = 0, count = 0;
   for (const auto& command : commands) {
     if (command.replication_origin_ || !ExecCommandMayWrite(command)) continue;
@@ -11670,6 +11703,12 @@ Task<absl::Status> AcquireSlotWriteAdmission(
     }
     if (before != count)
       bytes = SaturatingAdd(bytes, RequestArgumentBytes(command));
+  }
+  if (cancellation) {
+    co_return co_await admission.Acquire(bytes, count, [cancellation] {
+      cancellation->Arm();
+      return cancellation->Cancelled();
+    });
   }
   co_return co_await admission.Acquire(bytes, count);
 }
@@ -14418,28 +14457,39 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
 }  // namespace
 
 Task<absl::Status> RunReplicationAdmittedAttempt(
-    const CommandRequest& request,
-    std::function<Task<absl::Status>()> attempt) {
+    const CommandRequest& request, std::function<Task<absl::Status>()> attempt,
+    BlockingAdmission* cancellation) {
   if (request.replication_origin_ || !g_storage) co_return co_await attempt();
   storage::SlotCaptureSource::WriteAdmission slot_credit;
   if (storage::SlotCaptureSource::Active(*g_storage)) [[unlikely]] {
-    auto admitted =
-        co_await AcquireSlotWriteAdmission(slot_credit, std::span(&request, 1));
+    auto admitted = co_await AcquireSlotWriteAdmission(
+        slot_credit, std::span(&request, 1), cancellation);
     if (!admitted.ok()) co_return admitted;
   }
-  if (!g_storage->ReplicationLogActive()) co_return co_await attempt();
-  const std::size_t event_bytes = ReplicationEventAdmissionBytes(request);
-  if (ReplicationEventExceedsBacklog(event_bytes)) {
-    co_return absl::ResourceExhaustedError(
-        "replication event exceeds repl-backlog-size");
+  std::optional<ReplicationPublisherAdmission> admission;
+  if (g_storage->ReplicationLogActive()) {
+    const std::size_t event_bytes = ReplicationEventAdmissionBytes(request);
+    if (ReplicationEventExceedsBacklog(event_bytes)) {
+      co_return absl::ResourceExhaustedError(
+          "replication event exceeds repl-backlog-size");
+    }
+    auto granted = co_await AcquireReplicationPublisherAdmission(
+        RequestArgumentBytes(request), &request, nullptr, cancellation);
+    if (!granted.ok()) co_return granted.status();
+    admission.emplace(std::move(*granted));
   }
-  auto admission = co_await AcquireReplicationPublisherAdmission(
-      RequestArgumentBytes(request), &request);
-  if (!admission.ok()) co_return admission.status();
-  absl::Status result = co_await attempt();
-  absl::Status released =
-      co_await ReleaseReplicationPublisherAdmission(*admission);
-  co_return released.ok() ? result : released;
+  // A terminal wake can race the last grant or the cross-worker join.
+  // Skip the mutation but release every token through the same path.
+  absl::Status result;
+  if (cancellation && !cancellation->BeginAttempt())
+    result = absl::CancelledError("blocking admission cancelled");
+  else
+    result = co_await attempt();
+  if (admission) {
+    auto released = co_await ReleaseReplicationPublisherAdmission(*admission);
+    if (!released.ok()) co_return released;
+  }
+  co_return result;
 }
 
 bool CommandWriteAdmissionIsCurrent(const CommandRequest& request) noexcept {

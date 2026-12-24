@@ -152,6 +152,16 @@ enum class Action {
   kPressureAck,
   kPressureNativeExec,
   kDormantCredit,
+  kSlotCreditTimeout,
+  kPublisherDeadline,
+  kPublisherUnblock,
+  kPublisherError,
+  kPublisherDisconnect,
+  kGrantRace,
+  kGrantedUnblock,
+  kStreamUnblock,
+  kFullUnblock,
+  kInitialUnblock,
   kPressureTimeout,
   kPressureCancel,
   kTransaction,
@@ -623,6 +633,202 @@ class CaptureService final : public bycorf::Service {
     co_return absl::OkStatus();
   }
 
+  Task<absl::Status> CancelPublisherWait(const SlotCaptureToken& token) {
+    auto& s = storage_;
+    auto& local = ExpirationAuthorityTestPeer::Local(s);
+    const bool stream = action_ == Action::kStreamUnblock;
+    const bool full = action_ == Action::kFullUnblock;
+    const bool initial = action_ == Action::kInitialUnblock;
+    const bool race =
+        action_ == Action::kGrantRace || action_ == Action::kGrantedUnblock;
+    const bool timeout = action_ == Action::kPublisherDeadline;
+    // BLPOP and XREADGROUP reserve all participants. A producer on owner
+    // one can commit and wake the client while owner zero stays saturated.
+    const auto key = Key(8001);
+    ConnectionContext producer, client, control;
+    client.conn_id_ = 42;
+    if (stream) {
+      EXPECT_EQ((co_await Dispatch(producer, "XGROUP", "CREATE", key, "g", "0",
+                                   "MKSTREAM"))
+                    .value_or(""),
+                "+OK\r\n");
+    }
+    if (full) {
+      auto cancelled = co_await Source::Cancel(s, token);
+      if (!cancelled.ok()) co_return cancelled;
+    }
+    auto enable = [&s] { return s.EnableReplicationLog(17, 8 * kMiB); };
+    auto st = co_await enable();
+    if (!st.ok()) co_return st;
+    st = co_await bycorf::SubmitTaskTo(1, enable);
+    if (!st.ok()) co_return st;
+    if (full) {
+      auto session = s.BeginFullSyncSession(71);
+      if (!session.ok()) co_return session.status();
+    }
+
+    auto& worker = *bycorf::ThisWorker().self_;
+    std::optional<std::string> reply;
+    auto block = [&]() -> Task<absl::Status> {
+      if (stream) {
+        reply = (co_await Dispatch(client, "XREADGROUP", "GROUP", "g", "c",
+                                   "BLOCK", "0", "STREAMS", key, ">"))
+                    .value_or("");
+      } else {
+        reply = (co_await Dispatch(client, "BLPOP", key, timeout ? "1" : "0"))
+                    .value_or("");
+      }
+      co_return absl::OkStatus();
+    };
+    const auto started = std::chrono::steady_clock::now();
+    auto start_client = [&]() -> Task<absl::Status> {
+      worker.Spawn(block());
+      // A local intent can be queued before the other worker reports
+      // contention. CLIENT UNBLOCK applies once the client is registered.
+      while (!(co_await CollectWorkerMetrics()).blocked_clients_ && !reply) {
+        if (std::chrono::steady_clock::now() - started > 5s) std::_Exit(65);
+        (co_await bycorf::SleepFor(worker, 1ms)).IgnoreError();
+      }
+      EXPECT_FALSE(reply.has_value());
+      co_return absl::OkStatus();
+    };
+    if (!initial) co_await start_client();
+    const auto bytes =
+        s.LocalReplicationLogInfo().publish_queue_capacity_bytes_;
+    auto held = co_await s.AcquireReplicationPublisherAdmission(bytes);
+    if (!held.ok()) co_return held.status();
+    if (full) {
+      // Keep only FULL exhausted so the wait must use its own notification.
+      ReplicationPublisherAdmission native;
+      native.log_epoch_ = std::exchange(held->log_epoch_, 0);
+      s.ReleaseReplicationPublisherAdmission(native, bytes);
+    }
+    bool produced = false;
+    auto write = [&]() -> Task<absl::Status> {
+      if (stream) {
+        EXPECT_EQ((co_await Dispatch(producer, "XADD", key, "1-0", "f", "v"))
+                      .value_or(""),
+                  "$3\r\n1-0\r\n");
+      } else {
+        EXPECT_EQ(
+            (co_await Dispatch(producer, "LPUSH", key, "item")).value_or(""),
+            ":1\r\n");
+      }
+      produced = true;
+      co_return absl::OkStatus();
+    };
+    if (initial) {
+      co_await write();
+      co_await start_client();
+    } else {
+      worker.Spawn(write());
+    }
+    EXPECT_TRUE((co_await WaitUntil([&] {
+                  return reply ||
+                         (local.replication_publisher_waiters_head_ &&
+                          (!full || local.fullsync_publisher_capacity_waits_));
+                })).ok());
+    EXPECT_FALSE(reply.has_value());
+    const auto cancelled_at = std::chrono::steady_clock::now();
+    if (race) {
+      s.ReleaseReplicationPublisherAdmission(*held, bytes);
+      if (action_ == Action::kGrantedUnblock) {
+        // Finish unlinks the local intent after all grants. It enqueues
+        // this observer before the command worker can join the finish
+        // round, so the client cancels with real outstanding tokens.
+        co_await local.replication_publisher_admission_ready_.Wait();
+        EXPECT_GT(local.replication_log_.publisher_admitted_bytes_, 0u);
+      }
+      EXPECT_TRUE(
+          UnblockClientOnCurrentWorker(42, ClientUnblockMode::kTimeout));
+    } else if (action_ == Action::kPublisherDisconnect) {
+      EXPECT_TRUE(CancelBlockedClientOnCurrentWorker(42));
+    } else if (!timeout) {
+      EXPECT_EQ(
+          (co_await Dispatch(
+               control, "CLIENT", "UNBLOCK", "42",
+               action_ == Action::kPublisherUnblock ? "TIMEOUT" : "ERROR"))
+              .value_or(""),
+          ":1\r\n");
+    }
+    EXPECT_TRUE((co_await WaitUntil([&] { return reply && produced; })).ok());
+    auto now = std::chrono::steady_clock::now();
+    if (timeout) {
+      EXPECT_GE(now - started, 900ms);
+      EXPECT_LT(now - started, 2500ms);
+    } else {
+      EXPECT_LT(now - cancelled_at, 1s);
+    }
+    if (timeout || race || action_ == Action::kPublisherUnblock)
+      EXPECT_EQ(*reply, "*-1\r\n");
+    else if (action_ == Action::kPublisherDisconnect)
+      EXPECT_TRUE(reply->starts_with("-ERR blocking List wait cancelled"))
+          << *reply;
+    else
+      EXPECT_EQ(*reply, "-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+    EXPECT_FALSE(CancelBlockedClientOnCurrentWorker(42));
+    EXPECT_EQ((co_await CollectWorkerMetrics()).blocked_clients_, 0u);
+    EXPECT_EQ(local.replication_publisher_waiters_head_, nullptr);
+    if (!race) s.ReleaseReplicationPublisherAdmission(*held, bytes);
+    if (full) {
+      EXPECT_EQ(s.LocalReplicationLogInfo().fullsync_publisher_admitted_bytes_,
+                0u);
+      s.EndFullSyncSession(71);
+    } else {
+      auto p = Source::Progress(s, token, 0);
+      if (!p.ok()) co_return p.status();
+      EXPECT_EQ(p->admitted_bytes_, 0u);
+    }
+    auto clean = [&s] {
+      const auto& owner = ExpirationAuthorityTestPeer::Local(s);
+      return !owner.replication_publisher_waiters_head_ &&
+             !owner.replication_publisher_waiters_tail_ &&
+             !owner.replication_log_.publisher_admitted_bytes_ &&
+             !owner.replication_log_.publisher_admitted_items_;
+    };
+    EXPECT_TRUE(clean());
+    EXPECT_TRUE(co_await bycorf::SubmitTo(1, clean));
+    if (stream) {
+      auto pending = co_await Dispatch(control, "XPENDING", key, "g");
+      EXPECT_TRUE(pending.value_or("").starts_with("*4\r\n:0\r\n"));
+      auto next = co_await Dispatch(control, "XREADGROUP", "GROUP", "g", "c",
+                                    "STREAMS", key, ">");
+      EXPECT_NE(next.value_or("").find("1-0"), std::string::npos);
+    } else {
+      EXPECT_EQ((co_await Dispatch(control, "LPOP", key)).value_or(""),
+                "$4\r\nitem\r\n");
+    }
+    if (full) co_return absl::OkStatus();
+    co_return co_await Source::Cancel(s, token);
+  }
+
+  Task<absl::Status> SlotCreditTimeout(const SlotCaptureToken& token) {
+    auto& s = storage_;
+    ConnectionContext client;
+    client.conn_id_ = 42;
+    {
+      Source::WriteAdmission held;
+      EXPECT_TRUE(held.Select(s, 8000));
+      auto status = co_await held.Acquire(Plan().log_bytes_, 1);
+      if (!status.ok()) co_return status;
+      const auto start = std::chrono::steady_clock::now();
+      EXPECT_EQ(
+          (co_await Dispatch(client, "BLPOP", Key(8000), "0.1")).value_or(""),
+          "*-1\r\n");
+      EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+      auto p = Source::Progress(s, token, 0);
+      if (!p.ok()) co_return p.status();
+      EXPECT_GT(p->backpressure_waits_, 0u);
+    }
+    EXPECT_EQ(
+        (co_await Dispatch(client, "SET", Key(8000), "alive")).value_or(""),
+        "+OK\r\n");
+    auto delta = co_await Take(s, token, Kind::kDelta);
+    if (!delta.ok()) co_return delta.status();
+    EXPECT_EQ((*delta)->records_.at(0).value_, "alive");
+    co_return co_await Source::Cancel(s, token);
+  }
+
   Task<absl::Status> Pressure(const SlotCaptureToken& token) {
     auto& s = storage_;
     auto key = Key(8000);
@@ -1025,6 +1231,25 @@ class CaptureService final : public bycorf::Service {
 #endif
     const bool undo =
         action_ == Action::kCommandUndo || action_ == Action::kGroupedUndo;
+    switch (action_) {
+      case Action::kSlotCreditTimeout: {
+        auto end = co_await Take(s, token, Kind::kSnapshotEnd);
+        if (!end.ok()) co_return end.status();
+        co_return co_await SlotCreditTimeout(token);
+      }
+      case Action::kPublisherDeadline:
+      case Action::kPublisherUnblock:
+      case Action::kPublisherError:
+      case Action::kPublisherDisconnect:
+      case Action::kGrantRace:
+      case Action::kGrantedUnblock:
+      case Action::kStreamUnblock:
+      case Action::kFullUnblock:
+      case Action::kInitialUnblock:
+        co_return co_await CancelPublisherWait(token);
+      default:
+        break;
+    }
     if (action_ == Action::kDormantCredit) {
       status = co_await DormantCredit(token);
       if (!status.ok()) co_return status;
@@ -1214,6 +1439,7 @@ class CaptureService final : public bycorf::Service {
 
 void RunChild(const std::vector<std::string>& files, Action action) {
   unsetenv("LAVIK_CRASH_POINT");
+  SetServerInfo("127.0.0.1", 0, 2, "");
   InitWorkerMetrics(2);
   ASSERT_TRUE(InitMemoryLimit(1024 * kMiB, 2).ok());
   tx::TxRuntime::Create(2);
@@ -1317,6 +1543,36 @@ TEST_F(SlotCaptureTest, PressureWaitsForAckWithoutBlockingOtherSlots) {
 }
 TEST_F(SlotCaptureTest, BlockingPopReleasesCreditBeforeSleep) {
   Boot(Action::kDormantCredit);
+}
+TEST_F(SlotCaptureTest, BlockingPopDeadlineCancelsPublisherWait) {
+  Boot(Action::kPublisherDeadline);
+}
+TEST_F(SlotCaptureTest, ClientUnblockTimeoutCancelsPublisherWait) {
+  Boot(Action::kPublisherUnblock);
+}
+TEST_F(SlotCaptureTest, ClientUnblockErrorCancelsPublisherWait) {
+  Boot(Action::kPublisherError);
+}
+TEST_F(SlotCaptureTest, DisconnectCancelsPublisherWait) {
+  Boot(Action::kPublisherDisconnect);
+}
+TEST_F(SlotCaptureTest, UnblockRacingPublisherReadinessPreservesItem) {
+  Boot(Action::kGrantRace);
+}
+TEST_F(SlotCaptureTest, UnblockAfterPublisherGrantReturnsAllTokens) {
+  Boot(Action::kGrantedUnblock);
+}
+TEST_F(SlotCaptureTest, StreamUnblockPreservesGroupCursor) {
+  Boot(Action::kStreamUnblock);
+}
+TEST_F(SlotCaptureTest, UnblockCancelsFullPublisherWait) {
+  Boot(Action::kFullUnblock);
+}
+TEST_F(SlotCaptureTest, UnblockBeforeFirstKeyAttemptPreservesItem) {
+  Boot(Action::kInitialUnblock);
+}
+TEST_F(SlotCaptureTest, BlockingTimeoutLeavesMigrationActive) {
+  Boot(Action::kSlotCreditTimeout);
 }
 TEST_F(SlotCaptureTest, PressureBeforeExecLeavesNativePublisherAvailable) {
   Boot(Action::kPressureNativeExec);

@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -115,6 +116,10 @@ class BlockingWaitHandle {
   BlockingWaitHandle& operator=(const BlockingWaitHandle&) = delete;
 
  private:
+  friend class BlockingAdmission;
+  static std::unique_ptr<BlockingWaitHandle> RegisterClient(
+      std::uint64_t client_id,
+      std::optional<std::chrono::steady_clock::time_point> deadline);
   struct Impl;
   explicit BlockingWaitHandle(std::unique_ptr<Impl> impl);
 
@@ -150,6 +155,33 @@ bycorf::Task<BlockingWakeReason> WaitForBlockingReady(
 BlockingWakeReason BlockingWaitState(const BlockingWaitHandle& handle);
 BlockingWakeCascade* ResetBlockingReady(BlockingWaitHandle& handle);
 void FinishBlockingWait(BlockingWaitHandle& handle);
+
+// Command-worker only. Reuse the key waiter on retries. If the initial
+// attempt encounters backpressure before inspecting any key, register only
+// the client and timer until capacity is granted. Never enter a key FIFO
+// or report an uncontended first attempt as a blocked client.
+class BlockingAdmission {
+ public:
+  BlockingAdmission(
+      std::unique_ptr<BlockingWaitHandle>& waiter, std::uint64_t client_id,
+      std::optional<std::chrono::steady_clock::time_point> deadline)
+      : waiter_(waiter), client_id_(client_id), deadline_(deadline) {}
+
+  // Arm only while actually waiting. Terminal notifications run callbacks
+  // synchronously on this worker. Readiness alone never cancels admission.
+  std::stop_token Arm();
+  bool Cancelled();
+  // Final check before entering storage. A cancellation leaves the waiter
+  // intact so the outer loop can produce its command-specific terminal reply.
+  bool BeginAttempt();
+
+ private:
+  std::unique_ptr<BlockingWaitHandle>& waiter_;
+  std::uint64_t client_id_;
+  std::optional<std::chrono::steady_clock::time_point> deadline_;
+  bool temporary_ = false;
+  bool started_ = false;
+};
 
 // Runs the common check/register/recheck/wait state machine used by blocking
 // collection commands. The attempt callback explicitly distinguishes an

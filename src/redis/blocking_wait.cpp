@@ -219,6 +219,16 @@ class BlockingWaiter : public std::enable_shared_from_this<BlockingWaiter> {
 
   WakeReason reason() const noexcept { return reason_; }
 
+  std::stop_token AdmissionToken() {
+    if (!admission_stop_.stop_possible()) {
+      admission_stop_ = std::stop_source{};
+      // EOF may have been replayed synchronously by SetClientBlocked.
+      if (reason_ != WakeReason::kWaiting && reason_ != WakeReason::kReady)
+        admission_stop_.request_stop();
+    }
+    return admission_stop_.get_token();
+  }
+
   BlockingWakeCascade* ResetReady() noexcept {
     if (reason_ != WakeReason::kReady) return nullptr;
     reason_ = WakeReason::kWaiting;
@@ -244,6 +254,9 @@ class BlockingWaiter : public std::enable_shared_from_this<BlockingWaiter> {
       cascade_ = nullptr;
     }
     reason_ = reason;
+    // During publisher admission the coroutine is asleep on storage's
+    // capacity notification, not on handle_. Only terminal wakes cancel it.
+    admission_stop_.request_stop();
     std::coroutine_handle<> handle = std::exchange(handle_, {});
     if (handle) worker_->Enqueue(handle);
     return true;
@@ -277,6 +290,7 @@ class BlockingWaiter : public std::enable_shared_from_this<BlockingWaiter> {
   bycorf::Worker* worker_ = nullptr;
   std::uint64_t ticket_ = 0;
   WakeReason reason_ = WakeReason::kWaiting;
+  std::stop_source admission_stop_{std::nostopstate};
   BlockingWakeCascade* cascade_ = nullptr;
   std::coroutine_handle<> handle_{};
 };
@@ -831,6 +845,12 @@ Task<absl::StatusOr<std::unique_ptr<BlockingWaitHandle>>>
 RegisterClientBlockingWait(
     std::uint64_t client_id,
     std::optional<std::chrono::steady_clock::time_point> deadline) {
+  co_return BlockingWaitHandle::RegisterClient(client_id, deadline);
+}
+
+std::unique_ptr<BlockingWaitHandle> BlockingWaitHandle::RegisterClient(
+    std::uint64_t client_id,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
   auto impl = std::make_unique<BlockingWaitHandle::Impl>();
   impl->client_id_ = client_id;
   impl->waiter_ = std::make_shared<BlockingWaiter>(
@@ -841,8 +861,37 @@ RegisterClientBlockingWait(
     bycorf::SpawnOnCurrentWorker(
         TimeoutBlockingWaiter(impl->waiter_, *deadline));
   }
-  co_return std::unique_ptr<BlockingWaitHandle>(
+  return std::unique_ptr<BlockingWaitHandle>(
       new BlockingWaitHandle(std::move(impl)));
+}
+
+std::stop_token BlockingAdmission::Arm() {
+  if (!waiter_) {
+    waiter_ = BlockingWaitHandle::RegisterClient(client_id_, deadline_);
+    temporary_ = true;
+  }
+  return waiter_->impl_->waiter_->AdmissionToken();
+}
+
+bool BlockingAdmission::Cancelled() {
+  // A closed DB gate alone does not establish an empty result. Preserve
+  // the initial probe unless we actually blocked on credit. Once storage
+  // starts, its errors must never become client timeout replies.
+  if (!waiter_ || started_) return false;
+  // A grant can race the timer's dispatch. Latch the deadline here too,
+  // preserving an earlier CLIENT UNBLOCK ERROR or disconnect.
+  if (deadline_ && std::chrono::steady_clock::now() >= *deadline_) {
+    waiter_->impl_->waiter_->SignalTimeout();
+  }
+  const auto state = BlockingWaitState(*waiter_);
+  return state != WakeReason::kWaiting && state != WakeReason::kReady;
+}
+
+bool BlockingAdmission::BeginAttempt() {
+  if (Cancelled()) return false;
+  started_ = true;
+  if (temporary_) waiter_.reset();
+  return true;
 }
 
 Task<BlockingWakeReason> WaitForBlockingReady(BlockingWaitHandle& handle) {
@@ -928,18 +977,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
         co_return absl::OkStatus();
       }
       absl::Cleanup gate = [&] { EndCommandDbOperation(request.db_id_); };
-      // Admission can suspend while a registered client times out or is
-      // disconnected. Recheck before touching keys on its behalf.
-      if (waiter) {
-        auto state = BlockingWaitState(*waiter);
-        if (state == BlockingWakeReason::kTimeout ||
-            (deadline && std::chrono::steady_clock::now() >= *deadline))
-          co_return complete(timeout_reply());
-        if (state == BlockingWakeReason::kUnblockedError)
-          co_return complete(unblock_error_reply());
-        if (state == BlockingWakeReason::kCancelled)
-          co_return absl::CancelledError(cancellation_message);
-      }
       if (!CommandWriteAdmissionIsCurrent(request)) {
         co_return absl::AbortedError("replication role changed; retry command");
       }
@@ -974,8 +1011,11 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       result = co_await attempt(attempt_cascade);
       co_return absl::OkStatus();
     };
-    auto admitted =
-        co_await RunReplicationAdmittedAttempt(request, run_attempt);
+    BlockingAdmission admission(waiter, client_id, deadline);
+    auto admitted = co_await RunReplicationAdmittedAttempt(request, run_attempt,
+                                                           &admission);
+    // The loop owns the protocol-specific timeout and UNBLOCK replies.
+    if (absl::IsCancelled(admitted) && admission.Cancelled()) continue;
     if (!admitted.ok()) co_return status_reply(admitted);
     cascade_completion.Finish();
     if (db_gate_closed) {

@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "lavik/storage/engine.h"
 #include "lavik/storage/slot_capture_plan.h"
 
@@ -123,7 +125,10 @@ class SlotCaptureSource {
     bool Select(StorageEngine& engine, std::uint16_t slot);
     // Wait only within the approved pause budget. An unsustainable queue
     // invalidates migration, leaving the original write free to proceed.
-    bycorf::Task<absl::Status> Acquire(std::size_t bytes, std::size_t keys);
+    // On contention, check the optional client cancellation predicate on
+    // the calling worker before charging a migration timeout to the capture.
+    bycorf::Task<absl::Status> Acquire(std::size_t bytes, std::size_t keys,
+                                       std::function<bool()> cancelled = {});
 
    private:
     std::shared_ptr<SlotCaptureState> state_;
