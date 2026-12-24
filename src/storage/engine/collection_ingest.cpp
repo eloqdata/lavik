@@ -71,10 +71,10 @@ Task<absl::StatusOr<RestoreRawResult>> StorageEngine::RestoreCollectionValue(
     std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
-  return impl_->RestoreCollectionValue(db_id, key, type, expire_at_ms, replace,
-                                       expected_items, std::move(reader),
-                                       replication, mutation_precondition);
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
+  return impl_->RestoreCollectionValue(
+      db_id, key, type, expire_at_ms, replace, expected_items,
+      std::move(reader), replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -95,14 +95,14 @@ StorageEngine::Impl::RestoreCollectionValue(
     std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   const auto digest = ComputeDigest(key);
   auto hold = co_await tx::CurrentTxShard().AcquireKey(
       db_id, tx::FingerprintOf(digest), tx::LockMode::kExclusive,
       lavik::storage::RedisSlot(key));
   co_return co_await RestoreCollectionValueLocked(
       db_id, key, digest, type, expire_at_ms, replace, expected_items,
-      std::move(reader), nullptr, replication, mutation_precondition);
+      std::move(reader), nullptr, replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -129,6 +129,7 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
   if (exists && !replace) co_return RestoreRawResult{.busy_ = true};
   if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
+    if (replication) replication->args_ = {"DEL", std::string(key)};
     auto deleted =
         co_await DeleteLocked(db_id, key, digest, outer, replication,
                               mutation_precondition, nullptr, now_ms);

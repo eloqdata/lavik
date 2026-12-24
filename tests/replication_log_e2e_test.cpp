@@ -1112,7 +1112,7 @@ class ReplicationLogService final : public bycorf::Service {
     status = co_await DispatchClientCommand(connection, std::move(restore_args),
                                             "+OK\r\n");
     if (!status.ok()) co_return status;
-    status = co_await lavik::ApplyReplicatedCommand(body);
+    status = co_await lavik::ApplyReplicatedCommand(body, lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     std::vector<std::string> get_args{"GET", first};
     status = co_await DispatchClientCommand(connection, std::move(get_args),
@@ -1550,18 +1550,24 @@ class ReplicationLogService final : public bycorf::Service {
       commands.push_back(ReplicationTransactionBody(std::move(*decoded)));
     }
 
-    const auto list_source_effect = ReplicatedEffectAt(commands[0], 0);
-    Check(list_source_effect ==
+    // Both destinations are created, so a DEL comes first.
+    Check(ReplicatedEffectAt(commands[0], 0) ==
+              std::vector<std::string>({"DEL", "late-list-destination"}),
+          "LMOVE did not delete an expired destination");
+    Check(ReplicatedEffectAt(commands[0], 1) ==
               std::vector<std::string>({"RPOP", "late-list-source"}),
           "LMOVE source effect was not deterministic");
-    Check(ReplicatedEffectAt(commands[0], 1) ==
+    Check(ReplicatedEffectAt(commands[0], 2) ==
               std::vector<std::string>(
                   {"LPUSH", "late-list-destination", "moved"}),
           "LMOVE destination effect omitted the moved value");
     Check(ReplicatedEffectAt(commands[1], 0) ==
+              std::vector<std::string>({"DEL", "late-smove-destination"}),
+          "SMOVE did not delete an expired destination");
+    Check(ReplicatedEffectAt(commands[1], 1) ==
               std::vector<std::string>({"SREM", "late-smove-source", "moved"}),
           "SMOVE source effect was not deterministic");
-    Check(ReplicatedEffectAt(commands[1], 1) ==
+    Check(ReplicatedEffectAt(commands[1], 2) ==
               std::vector<std::string>(
                   {"SADD", "late-smove-destination", "moved"}),
           "SMOVE destination effect omitted the moved member");
@@ -1603,7 +1609,8 @@ class ReplicationLogService final : public bycorf::Service {
         co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(2100));
     if (!status.ok()) co_return status;
     for (const ReplicatedCommand& command : commands) {
-      status = co_await lavik::ApplyReplicatedCommand(command);
+      status =
+          co_await lavik::ApplyReplicatedCommand(command, lavik::kReplayTimeMs);
       if (!status.ok()) co_return status;
     }
     status = co_await ExecuteClientCommand(
@@ -2973,7 +2980,8 @@ class ReplicationLogService final : public bycorf::Service {
         co_await storage_->Set(2, "replica-flush-victim", "gone", {});
     if (!replica_victim.ok()) co_return replica_victim.status();
     flush_command->args_[2] = std::to_string(storage_->DbEpoch(2) + 1);
-    status = co_await lavik::ApplyReplicatedCommand(*flush_command);
+    status = co_await lavik::ApplyReplicatedCommand(*flush_command,
+                                                    lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     Check(!co_await storage_->Exists(2, "replica-flush-victim") &&
               co_await storage_->Exists(3, "flush-survivor"),
@@ -3027,7 +3035,8 @@ class ReplicationLogService final : public bycorf::Service {
       flushall_command->args_[2 + db_id] =
           std::to_string(storage_->DbEpoch(db_id) + 1);
     }
-    status = co_await lavik::ApplyReplicatedCommand(*flushall_command);
+    status = co_await lavik::ApplyReplicatedCommand(*flushall_command,
+                                                    lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     for (const std::uint8_t db_id :
          {std::uint8_t{0}, std::uint8_t{3}, std::uint8_t{15}}) {
@@ -3774,7 +3783,7 @@ class ReplicationLogService final : public bycorf::Service {
             {"PEXPIREAT", key, deadline},
             {"XADD", stream, "1-0", "field", "value"}};
         ReplicationLogCursor cursor;
-        for (const auto& effect : expected) {
+        for (std::size_t i = 0; i < expected.size(); ++i) {
           auto batch = co_await storage_->ReadReplicationLog(cursor, kMiB, 1);
           if (!batch.ok()) co_return batch.status();
           Check(batch->frames_.size() == 1,
@@ -3782,10 +3791,12 @@ class ReplicationLogService final : public bycorf::Service {
           auto decoded =
               lavik::DecodeReplicationCommand(batch->frames_.front().payload_);
           if (!decoded.ok()) co_return decoded.status();
-          Check(
-              ReplicatedEffectAt(
-                  ReplicationTransactionBody(std::move(*decoded)), 0) == effect,
-              "standalone journal lost canonical arguments without capture");
+          const auto body = ReplicationTransactionBody(std::move(*decoded));
+          // XADD creates its key, so a DEL precedes it.
+          Check(ReplicatedEffectAt(body, i) == expected[i] &&
+                    (i == 0 || ReplicatedEffectAt(body, 0) ==
+                                   std::vector<std::string>({"DEL", stream})),
+                "standalone journal lost canonical arguments without capture");
           cursor = batch->next_;
         }
       }
@@ -3939,7 +3950,8 @@ class ReplicationLogService final : public bycorf::Service {
     if (!removed_set.ok()) co_return removed_set.status();
     if (!removed_large.ok()) co_return removed_large.status();
     for (const ReplicatedCommand& command : commands) {
-      status = co_await lavik::ApplyReplicatedCommand(command);
+      status =
+          co_await lavik::ApplyReplicatedCommand(command, lavik::kReplayTimeMs);
       if (!status.ok()) {
         (void)co_await ReportStorageFailure("published String replay",
                                             command.db_id_, command.args_);
@@ -3993,7 +4005,8 @@ class ReplicationLogService final : public bycorf::Service {
     if (!status.ok()) co_return status;
     auto recreated = co_await storage_->Set(2, "replication-set", "again", {});
     if (!recreated.ok()) co_return recreated.status();
-    status = co_await lavik::ApplyReplicatedCommand(*del_command);
+    status = co_await lavik::ApplyReplicatedCommand(*del_command,
+                                                    lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     Check(!co_await storage_->Exists(2, "replication-set"),
           "replica DEL did not remove the key");
@@ -4087,16 +4100,16 @@ class ReplicationLogService final : public bycorf::Service {
     Check(family_commands.size() == expected_names.size(),
           "single-key command journal count changed");
     for (std::size_t i = 0; i < expected_names.size(); ++i) {
-      const auto effect = ReplicatedEffectAt(family_commands[i], 0);
-      Check(family_commands[i].db_id_ == 4 && !effect.empty() &&
+      // The first four create their key. The replica can still hold an expired
+      // one, so a DEL comes first.
+      const std::size_t position = i < 4 ? 1 : 0;
+      const auto effect = ReplicatedEffectAt(family_commands[i], position);
+      Check(family_commands[i].db_id_ == 4 && effect.size() > 1 &&
                 effect.front() == expected_names[i],
             "single-key command journal order changed");
-    }
-    for (std::size_t i = 0; i < 4; ++i) {
-      const auto create = ReplicatedEffectAt(family_commands[i], 0);
-      Check(ReplicatedEffectAt(family_commands[i], 1) ==
-                std::vector<std::string>({"PERSIST", create[1]}),
-            "collection creation lost its final persistence effect");
+      Check(position == 0 || ReplicatedEffectAt(family_commands[i], 0) ==
+                                 std::vector<std::string>({"DEL", effect[1]}),
+            "collection creation did not delete an expired predecessor");
     }
     const std::vector<std::vector<std::string>> persistent_updates{
         {"HSET", "journal-hash", "old", "extra"},
@@ -4127,7 +4140,8 @@ class ReplicationLogService final : public bycorf::Service {
       if (!removed.ok()) co_return removed.status();
     }
     for (const ReplicatedCommand& command : family_commands) {
-      status = co_await lavik::ApplyReplicatedCommand(command);
+      status =
+          co_await lavik::ApplyReplicatedCommand(command, lavik::kReplayTimeMs);
       if (!status.ok()) co_return status;
     }
     status =
@@ -4197,7 +4211,8 @@ class ReplicationLogService final : public bycorf::Service {
     status =
         co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(250));
     if (!status.ok()) co_return status;
-    status = co_await lavik::ApplyReplicatedCommand(late_command);
+    status = co_await lavik::ApplyReplicatedCommand(late_command,
+                                                    lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     Check(!co_await storage_->Exists(5, "late-ttl"),
           "delayed collection replay resurrected an expired key");
@@ -4216,7 +4231,8 @@ class ReplicationLogService final : public bycorf::Service {
                   "INCR", "strict-counter", "6", "4", "HSET",
                   "strict-wrongtype", "field", "value"},
     };
-    status = co_await lavik::ApplyReplicatedCommand(strict_exec);
+    status = co_await lavik::ApplyReplicatedCommand(strict_exec,
+                                                    lavik::kReplayTimeMs);
     Check(!status.ok(), "replicated EXEC acknowledged a child command error");
     status = co_await ExecuteClientCommand(6, {"GET", "strict-counter"},
                                            "$1\r\n1\r\n");
@@ -4296,12 +4312,12 @@ class ReplicationLogService final : public bycorf::Service {
     const std::string script =
         "redis.call('HSET', KEYS[1], 'a', '1'); "
         "return redis.call('HSET', KEYS[1], 'b', '2')";
-    Case create{
-        {"EVAL", script, "1", hash},
-        ":1\r\n",
-        lavik::EncodeReplicationCommandEffects({{db, {"HSET", hash, "a", "1"}},
-                                                {db, {"HSET", hash, "b", "2"}},
-                                                {db, {"PERSIST", hash}}})};
+    Case create{{"EVAL", script, "1", hash},
+                ":1\r\n",
+                lavik::EncodeReplicationCommandEffects(
+                    {{db, {"DEL", hash}},
+                     {db, {"HSET", hash, "a", "1"}},
+                     {db, {"HSET", hash, "b", "2"}}})};
     co_return co_await check(create);
   }
 
@@ -4420,7 +4436,8 @@ class ReplicationLogService final : public bycorf::Service {
     } while (cursor.lsn_ == 1);
     auto command = lavik::DecodeReplicationCommand(encoded);
     if (!command.ok()) co_return command.status();
-    Check(command->db_id_ == kDb && ReplicatedEffectAt(*command, 0) == args,
+    // Effect 0 is the DEL that precedes the creation of a key.
+    Check(command->db_id_ == kDb && ReplicatedEffectAt(*command, 1) == args,
           "wide-argument SADD lost arguments in the replication log");
 
     status = co_await storage_->DisableReplicationLog();
@@ -4428,7 +4445,8 @@ class ReplicationLogService final : public bycorf::Service {
     auto removed = co_await storage_->Delete(kDb, key);
     if (!removed.ok()) co_return removed.status();
     Check(*removed, "wide-argument SADD did not create its source key");
-    status = co_await lavik::ApplyReplicatedCommand(*command);
+    status =
+        co_await lavik::ApplyReplicatedCommand(*command, lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     std::vector<std::string> replayed_cardinality_args{"SCARD", key};
     status = co_await ExecuteClientCommand(
@@ -4568,8 +4586,8 @@ class ReplicationLogService final : public bycorf::Service {
                                                             sequence);
     if (!begun.ok()) co_return begun;
     ReplicatedCommand command{.db_id_ = database, .args_ = std::move(args)};
-    auto applied = co_await lavik::ApplyFullSyncCommand(command, session,
-                                                        partition, sequence);
+    auto applied = co_await lavik::ApplyFullSyncCommand(
+        command, session, partition, sequence, lavik::kReplayTimeMs);
     auto ended =
         co_await storage_->EndReplicaTailCommand(session, partition, sequence);
     co_return applied.ok() ? ended : applied;
@@ -5019,12 +5037,14 @@ class ReplicationLogService final : public bycorf::Service {
       auto apply = [&]() -> bycorf::Task<absl::Status> {
         started = true;
         if (kind == 0) {
-          replay = co_await lavik::ApplyReplicatedCommand(native_command);
+          replay = co_await lavik::ApplyReplicatedCommand(native_command,
+                                                          lavik::kReplayTimeMs);
         } else if (kind == 1) {
           replay =
               co_await lavik::ApplyRedisReplicatedTransaction(redis_commands);
         } else {
-          replay = co_await lavik::ApplyReplicatedCommand(copy_command);
+          replay = co_await lavik::ApplyReplicatedCommand(copy_command,
+                                                          lavik::kReplayTimeMs);
         }
         finished = true;
         co_return absl::OkStatus();

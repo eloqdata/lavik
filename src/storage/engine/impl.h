@@ -2806,13 +2806,13 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<RestoreRawResult>> RestoreRawValue(
       std::uint8_t db_id, std::string_view key, const RawValue& value,
       bool replace, ReplicationCommandAppend* replication,
-      const MutationPrecondition* mutation_precondition);
+      const MutationPrecondition* mutation_precondition, std::uint64_t now_ms);
   Task<absl::StatusOr<RestoreRawResult>> RestoreCollectionValue(
       std::uint8_t db_id, std::string_view key, ValueType type,
       std::uint64_t expire_at_ms, bool replace,
       std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
       ReplicationCommandAppend* replication,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition, std::uint64_t now_ms);
   Task<absl::StatusOr<RestoreRawResult>> RestoreCollectionValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       ValueType type, std::uint64_t expire_at_ms, bool replace,
@@ -2837,7 +2837,7 @@ class StorageEngine::Impl {
       std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
       ExpirationCondition condition, ReplicationCommandAppend* replication,
       const MutationPrecondition* mutation_precondition,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics, std::uint64_t now_ms);
 
   // Caller holds the key lock (exclusive); takes store_state_mutex internally.
   Task<absl::StatusOr<bool>> UpdateExpirationLocked(

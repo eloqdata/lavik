@@ -758,10 +758,10 @@ Task<absl::StatusOr<bool>> StorageEngine::UpdateExpiration(
     std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
     ExpirationCondition condition, ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   return impl_->UpdateExpiration(db_id, key, expire_at_ms, condition,
                                  replication, mutation_precondition,
-                                 diagnostics);
+                                 diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Delete(
@@ -873,9 +873,9 @@ Task<absl::StatusOr<RawValue>> StorageEngine::ReadRawValue(
 Task<absl::StatusOr<RestoreRawResult>> StorageEngine::RestoreRawValue(
     std::uint8_t db_id, std::string_view key, const RawValue& value,
     bool replace, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   return impl_->RestoreRawValue(db_id, key, value, replace, replication,
-                                mutation_precondition);
+                                mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>> StorageEngine::RestoreRawValueLocked(
