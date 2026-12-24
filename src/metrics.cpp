@@ -904,7 +904,7 @@ void AppendStorageDiagnostics(
          durability.dirty_staging_bytes_);
   append("oldest_unflushed_seconds", "gauge",
          "Age of the oldest committed staging bytes not yet durable. A crash "
-         "of the server loses acknowledged writes at least this old.",
+         "of the server can lose acknowledged writes up to this age.",
          static_cast<double>(durability.oldest_unflushed_ms_) / 1000.0);
   append("flushes_pending", "gauge",
          "Active per-worker flush runners sampled conservatively; not queued "

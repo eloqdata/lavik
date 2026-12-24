@@ -1769,6 +1769,9 @@ TEST(MetricsE2eTest, StorageDiagnosticsRemainResponsiveDuringPausedFlush) {
   EXPECT_GT(MetricNumber(blocked, "lavik_storage_oldest_unflushed_seconds"), 0);
   EXPECT_NE(blocked.find("# TYPE lavik_storage_oldest_unflushed_seconds gauge"),
             std::string::npos);
+  // The value is the oldest write at risk, so a crash loses younger ones too.
+  EXPECT_NE(blocked.find("can lose acknowledged writes up to this age"),
+            std::string::npos);
   EXPECT_EQ(MetricValue(blocked, "lavik_storage_flushes_pending"), 1);
   EXPECT_EQ(MetricValue(blocked, "lavik_storage_durability_pending"), 1);
   CheckDiagnosticContract(blocked, client.Command({"INFO", "STATS"}));
