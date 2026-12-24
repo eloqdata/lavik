@@ -153,6 +153,13 @@ class ExpirationAuthorityTestPeer {
     storage.impl_->expiration_test_hook_ = std::move(hook);
   }
 
+  // Exposes the state between the two steps of a flush: its epoch is
+  // published, and the index is not detached yet.
+  static void AdvanceEpochOnly(StorageEngine& storage, std::uint8_t db_id,
+                               std::int64_t steps) {
+    storage.impl_->db_epochs_[db_id].fetch_add(steps);
+  }
+
   static bycorf::Task<absl::Status> ResumeAndExpireFront(
       StorageEngine& storage) {
     auto& store = storage.impl_->CurrentStore();
@@ -323,6 +330,8 @@ class FiniteExpirationAuthorityService final : public bycorf::Service {
     if (!result_.ok()) co_return Finish();
     result_ = co_await ExerciseCurrentGrant();
     if (!result_.ok()) co_return Finish();
+    result_ = co_await ExerciseFlushedGroupedValue();
+    if (!result_.ok()) co_return Finish();
     result_ = co_await ExerciseCachedGrantTransitions();
 #endif
     co_return Finish();
@@ -387,9 +396,10 @@ class FiniteExpirationAuthorityService final : public bycorf::Service {
     co_return removed.status();
   }
 
-  bycorf::Task<absl::Status> SeedExpired(std::string_view key) {
+  bycorf::Task<absl::Status> SeedExpired(std::string_view key,
+                                         std::string_view value = "value") {
     auto seeded = co_await storage_->Set(
-        0, key, "value", lavik::storage::SetOptions{.expire_at_ms_ = 1});
+        0, key, value, lavik::storage::SetOptions{.expire_at_ms_ = 1});
     if (!seeded.ok()) co_return seeded.status();
     co_return co_await QueueExpired(key);
   }
@@ -453,6 +463,29 @@ class FiniteExpirationAuthorityService final : public bycorf::Service {
     }
     co_return storage_->SetExpirationAuthorityUntil(
         FarFutureExpirationDeadline());
+  }
+
+  bycorf::Task<absl::Status> ExerciseFlushedGroupedValue() {
+    using Peer = lavik::storage::ExpirationAuthorityTestPeer;
+    constexpr std::string_view kKey = "expiration-flushed-{foo}";
+    const std::uint64_t size = storage_->LocalSize(0);
+    absl::Status prepared =
+        co_await SeedExpired(kKey, std::string(64 * 1024, 'v'));
+    if (!prepared.ok()) co_return prepared;
+    Peer::AdvanceEpochOnly(*storage_, 0, 1);
+    expiration_paused_ = false;
+    const absl::Status expired = co_await Peer::ResumeAndExpireFront(*storage_);
+    Peer::AdvanceEpochOnly(*storage_, 0, -1);
+    absl::Status paused = co_await storage_->QuiesceExpiration();
+    expiration_paused_ = paused.ok();
+    if (!paused.ok()) co_return paused;
+    if (!expired.ok()) co_return expired;
+    if (storage_->LocalSize(0) != size + 1) {
+      co_return absl::FailedPreconditionError(
+          "expiration changed an index that a flush is about to detach");
+    }
+    auto removed = co_await storage_->Delete(0, kKey);
+    co_return removed.status();
   }
 
   bycorf::Task<absl::Status> ExerciseDiskFullFallbackPrecondition() {

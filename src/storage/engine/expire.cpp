@@ -355,6 +355,16 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   if (!matches_candidate(current)) {
     co_return absl::OkStatus();
   }
+  // A flush publishes its epoch before it detaches the index. In between, an
+  // indexed grouped key still has the object of the old epoch.
+  const auto flushed = [&] {
+    const auto object =
+        partition.grouped_objects_[candidate.db_id_].CurrentForMutation(
+            candidate.key_);
+    return object != nullptr &&
+           object->version().db_epoch_ !=
+               EffectiveRecordDbEpoch(partition, candidate.db_id_);
+  };
   // Prefer a durable delete so a later wall-clock rollback cannot expose the
   // expired value again. If the device has no foreground space left, an
   // unshielded record is nevertheless safe to retire in memory: there is no
@@ -385,7 +395,9 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
 #if LAVIK_FAULTS_ENABLED
   }
 #endif
-  if (IsExpirationAuthorityCancellation(durable)) co_return absl::OkStatus();
+  if (IsExpirationAuthorityCancellation(durable) ||
+      (absl::IsDataLoss(durable) && flushed()))
+    co_return absl::OkStatus();
   if (durable.ok() || durable.code() != absl::StatusCode::kResourceExhausted)
     co_return durable;
 
@@ -416,7 +428,10 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
             .replication_epoch_ = partition.replication_epoch_,
             .index_generation_ =
                 partition.grouped_generations_[candidate.db_id_]});
-    if (!view.ok()) co_return view.status();
+    if (!view.ok()) {
+      if (flushed()) co_return absl::OkStatus();
+      co_return view.status();
+    }
     if (*view == nullptr)
       co_return absl::DataLossError("missing expired grouped view");
     grouped = std::move(*view);
