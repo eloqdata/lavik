@@ -1503,6 +1503,10 @@ Recovery restores import isolation only. Cluster admission depends on
 [Meta's committed decision](08-meta-control-plane.md#boundary-and-state-model)
 after a restart. A matching Abort releases a live source gate and durably
 retires the target Claim even if both processes lost the transfer session.
+If the source misses Abort, a matching [Owner view and live lease](06-cluster-data-plane.md)
+can revoke the same capture and reopen its gate without a root write.
+Revocation precedes the asynchronous reader drain so a delayed stop cannot
+reuse that capture. Target retirement still requires the committed Abort.
 
 Epoch invalidation is durable, but cluster readiness is not a storage property.
 After restart, storage may recover records from the latest local epochs while

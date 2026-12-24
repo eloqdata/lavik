@@ -2857,7 +2857,11 @@ absl::Status WriteDesiredGroup(Writer& writer, const WireDesiredGroup& group) {
   writer.Fixed(group.manifest_digest);
   writer.U64(group.partition_replication_epoch);
   writer.Bool(group.steady_replication_enabled);
-  writer.Bool(group.failover_transition.has_value());
+  // Keep the original 0/1 encoding until the first release. Older readers
+  // reject the extended tag instead of misreading the following group.
+  writer.U8((group.failover_transition ? 1 : 0) |
+            (group.last_released_move_seq ? 2 : 0));
+  if (group.last_released_move_seq) writer.U64(group.last_released_move_seq);
   if (group.failover_transition.has_value()) {
     return WriteFailoverTransition(writer, *group.failover_transition, group);
   }
@@ -2937,11 +2941,16 @@ absl::StatusOr<WireDesiredGroup> ReadDesiredGroup(Reader& reader) {
     return steady_replication_enabled.status();
   }
   group.steady_replication_enabled = *steady_replication_enabled;
-  auto has_failover_transition = reader.Bool();
-  if (!has_failover_transition.ok()) {
-    return has_failover_transition.status();
+  auto flags = reader.U8();
+  if (!flags.ok()) return flags.status();
+  if (*flags > 3) return ProtocolError("unknown desired group flags");
+  if (*flags & 2) {
+    auto seq = reader.U64();
+    if (!seq.ok()) return seq.status();
+    if (!*seq) return ProtocolError("invalid released move sequence");
+    group.last_released_move_seq = *seq;
   }
-  if (*has_failover_transition) {
+  if (*flags & 1) {
     auto transition = ReadFailoverTransition(reader, group);
     if (!transition.ok()) return transition.status();
     group.failover_transition = std::move(*transition);

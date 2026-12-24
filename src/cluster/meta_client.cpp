@@ -57,6 +57,7 @@
 #include "lavik/metrics.h"
 #include "lavik/numeric_endpoint.h"
 #include "lavik/replication.h"
+#include "lavik/storage/slot_transfer.h"
 #include "spdlog/spdlog.h"
 
 namespace lavik::cluster {
@@ -1578,6 +1579,7 @@ struct MetaControlClientService::Impl {
     detail::MetaHeartbeatProjectionGate heartbeat_projection_gate_;
     bool heartbeat_running_ = false;
     bool directive_runner_running_ = false;
+    bool slot_release_running_ = false;
     bool directive_dispatch_enabled_ = true;
     bool closing_ = false;
 
@@ -2720,6 +2722,58 @@ struct MetaControlClientService::Impl {
     co_return result;
   }
 
+  // Reader drain may wait for a data worker. Keep it off the heartbeat
+  // path, but join it with the session before destroying the client.
+  bycorf::Task<absl::Status> ReconcileSlotSource(
+      std::shared_ptr<SessionState> state,
+      std::shared_ptr<const control::NodeControlState> desired,
+      std::shared_ptr<const LeaseDeadline> lease) {
+    const auto& group = desired->local.groups.front();
+    storage::SlotSourceRelease release{
+        .cluster_root_ = desired->service.creation_id,
+        .genesis_commit_index_ = desired->service.genesis_commit_index,
+        .group_ = group.group_id,
+        .assignment_ = *group.owner_assignment_id,
+        .released_seq_ = group.last_released_move_seq,
+        .lease_ = std::move(lease)};
+    for (const auto& range : group.slot_ranges)
+      for (unsigned slot = range.first; slot <= range.last; ++slot)
+        release.owned_.set(slot);
+    auto status = co_await bycorf::SubmitTaskTo(0, [this, &release] {
+      return storage::SlotTransfer::ReconcileSource(*options_.storage_,
+                                                    release);
+    });
+    state->slot_release_running_ = false;
+    --state->active_tasks_;
+    state->tasks_changed_.NotifyAll(*state->worker_);
+    if (!status.ok()) state->Fail(status);
+    co_return status;
+  }
+
+  void CheckSlotRelease(const std::shared_ptr<SessionState>& state,
+                        const AuthorityMessage& message) {
+    if (!options_.storage_ || state->closing_ || state->slot_release_running_ ||
+        !storage::SlotCaptureSource::Active(*options_.storage_))
+      return;
+    const auto& local = state->desired_->local;
+    if (local.groups.size() != 1 ||
+        local.revision != message.projection_.control_revision_)
+      return;
+    const auto& group = local.groups.front();
+    if (!group.last_released_move_seq || !group.grant_active ||
+        group.owner_node_id != options_.node_id_ ||
+        group.group_id != message.anchor_.group_id_ ||
+        group.group_term != message.anchor_.group_term_ ||
+        group.owner_assignment_id != message.anchor_.assignment_id_.bytes())
+      return;
+    auto lease = installer_.InstalledLease(message);
+    if (!lease) return;
+    state->slot_release_running_ = true;
+    ++state->active_tasks_;
+    state->worker_->Spawn(
+        ReconcileSlotSource(state, state->desired_, std::move(lease)));
+  }
+
   bycorf::Task<absl::Status> HandleHeartbeatAck(
       const std::shared_ptr<SessionState>& state,
       const control::HeartbeatAck& ack) {
@@ -2822,6 +2876,9 @@ struct MetaControlClientService::Impl {
             "lease installation overtook queued directive admission");
       }
       if (!renewed) state->directive_dispatch_enabled_ = true;
+      // Both bootstrap and live local updates converge on a grant for the
+      // installed projection, even if Abort and target retirement raced.
+      CheckSlotRelease(state, authority_message);
       state->heartbeat_interval_ = std::chrono::milliseconds(
           control::DataHeartbeatIntervalMs(grant->granted_duration_ms));
       RecordClusterControlLeaseGrant();

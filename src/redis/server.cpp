@@ -2447,6 +2447,7 @@ int RunServer(ServerOptions options) {
             .service_ = service_declaration,
             .capabilities_ = service_capabilities,
             .incompatible_service_ = [] { ShutdownSignalHandler(0); },
+            .storage_ = &storage,
         },
         cluster::GetClusterRuntime()->node_control_installer_,
         cluster::GetClusterRuntime()->topology_cache_, replication);

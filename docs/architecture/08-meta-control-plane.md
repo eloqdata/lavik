@@ -369,14 +369,14 @@ remain reserved and all original grants must still match to advance.
 `Prepared` it commits the Abort index and enters `Aborting`. The source is
 free to fail over even if the target never replied. The target stays
 reserved until a retirement receipt matches the assignment, storage set,
-Claim, Abort indexes and committed barrier. Both sides can project the
-cancellation while the move is active. Target retirement removes that
-projection without waiting for a source acknowledgement. A live source
-needs the matching Abort to reopen its gate. A restarted source has no
-local stop to clear and can serve its unchanged slots once readmitted,
-even if it missed the Abort.
-Each Group's released resize sequence advances once. The journal retains
-it across archival and pruning.
+Claim, Abort indexes and committed barrier. While the reservation exists,
+each side can project the cancellation even if the volatile offer was lost.
+The source's released resize sequence advances at Abort and the target's
+at retirement. Both survive archival and pruning. Meta projects this value
+with Group ownership from the same committed state into the Owner's
+bootstrap and live local updates. A source that missed Abort can reconcile after
+target retirement without delaying release for a source acknowledgement.
+A restarted source has no local stop to clear and may serve its unchanged slots once readmitted.
 
 From `StoppingA` through `Prepared`, the Data publication view carries
 both Owner identities and the current Abort CAS. A replacement control
@@ -384,7 +384,7 @@ session cannot prove that a local stop survived. After binding the node,
 the leader proposes `AbortMove` and closes that handshake. A retry reads
 the committed result before bootstrap. A stop racing the initial state
 installation also forces a retry before authority issuance. Existing
-sessions can renew leases without releasing their local gates.
+sessions keep their local gates closed while the stop is in force.
 
 Generic operations cannot advance a move. These internal commands leave
 slot ownership, manifests and grants unchanged. The control transport does

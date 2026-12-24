@@ -508,6 +508,11 @@ absl::StatusOr<control::FullDesiredState> ProjectNodeState(
       if (owner != source.members_.end()) {
         projected.owner_node_id = source.record_.owner_;
         projected.owner_assignment_id = owner->assignment_id_;
+        // Only the local Owner can hold the source gate. Keep unrelated
+        // nodes' bootstrap and incremental projections unchanged.
+        if (node_id == owner->node_id_)
+          projected.last_released_move_seq =
+              view.LastReleasedMoveSeq(source.group_id_);
       }
     }
 

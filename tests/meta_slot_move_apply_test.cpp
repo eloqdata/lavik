@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "lavik/meta/control_projector.h"
 #include "lavik/meta/data_publication_view.h"
 #include "lavik/meta/failover.h"
 #include "lavik/meta/hash.h"
@@ -576,6 +577,7 @@ TEST_F(SlotMoveTest, StopRequiresExactPredecessorReceiptsAcrossSnapshots) {
   const auto a = begin.task_.source_.owner_assignment_;
   const auto b = begin.task_.target_.owner_assignment_;
   Accept(begin);
+  const auto submit_index = index_;
   AdvanceMoveClaim cmd{{}, {}, kMoveId, 1, 1, 1, MoveClaimStep::kClaiming,
                        b,  701};
   Accept(cmd);
@@ -661,7 +663,10 @@ TEST_F(SlotMoveTest, StopRequiresExactPredecessorReceiptsAcrossSnapshots) {
   abort.expected_revision_ = 6;
   EXPECT_EQ(bootstrap().SlotAbortForBootstrap(kOwnerA), abort);
   EXPECT_EQ(bootstrap().SlotAbortForBootstrap(kOwnerB), abort);
+  EXPECT_EQ(bootstrap().LastReleasedMoveSeq("a"), 0u);
   Accept(abort);
+  EXPECT_EQ(bootstrap().LastReleasedMoveSeq("a"), 1u);
+  EXPECT_EQ(bootstrap().LastReleasedMoveSeq("b"), 0u);
   EXPECT_FALSE(bootstrap().SlotAbortForBootstrap(kOwnerA));
   EXPECT_FALSE(bootstrap().SlotAbortForBootstrap(kOwnerB));
   const auto aborted = index_;
@@ -689,6 +694,22 @@ TEST_F(SlotMoveTest, StopRequiresExactPredecessorReceiptsAcrossSnapshots) {
   EXPECT_FALSE(ProjectSlotImport(stores_, a).ok());
   EXPECT_FALSE(bootstrap().SlotAbortForBootstrap(kOwnerA));
   EXPECT_EQ(stores_.topology_.Serialize(), before);
+  // A missed Abort and reconnects after B retired and Meta pruned the move.
+  Accept(ArchiveOperations{{}, {}, {submit_index}});
+  Accept(PruneOperationArchive{{}, {}, {submit_index}});
+  Restore();
+  EXPECT_FALSE(ProjectSlotImport(stores_, a).ok());
+  auto batch = MetaControlProjector::ProjectNode(bootstrap(), kOwnerA);
+  ASSERT_TRUE(batch.ok()) << batch.status();
+  auto decoded =
+      cluster::control::DecodeFullDesiredState(batch->encoded_full_state);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  ASSERT_EQ(decoded->groups.size(), 2u);
+  for (const auto& group : decoded->groups)
+    EXPECT_EQ(group.last_released_move_seq, group.group_id == "a" ? 1u : 0u);
+  auto local = cluster::control::SelectNodeControlState(*decoded, kOwnerA);
+  ASSERT_EQ(local.local.groups.size(), 1u);
+  EXPECT_EQ(local.local.groups.front().last_released_move_seq, 1u);
 }
 
 TEST_F(SlotMoveTest, ClaimedBatchRequiresMatchingRetirement) {

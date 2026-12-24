@@ -19,6 +19,7 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "impl.h"
+#include "lavik/cluster/lease_clock.h"
 #include "lavik/command.h"
 #include "slot_capture.h"
 #include "slot_import.h"
@@ -272,6 +273,7 @@ Task<absl::Status> SlotTransfer::Pause(StorageEngine& engine,
     if (!e.slot_transfer_ || e.slot_transfer_->identity_ != identity)
       co_return Conflict();
   } else if (!e.slot_capture_active_.load() || !e.slot_capture_state_ ||
+             !e.slot_capture_state_->Status().ok() ||
              e.slot_capture_state_->plan_ != s.plan_ ||
              e.slot_capture_state_->cut_ != s.cut_ ||
              e.storage_set_id_ != s.source_storage_) {
@@ -520,6 +522,53 @@ Task<absl::StatusOr<SlotSeal>> SlotTransfer::Finish(
   co_return *proof;
 }
 
+void SlotTransfer::RevokeSourceLocked(StorageEngine& engine) {
+  auto& e = *engine.impl_;
+  // A delayed StopSource must fail even during the asynchronous reader drain.
+  e.slot_capture_state_->Fail(SlotCaptureState::Failure::kCancelled);
+  if (e.slot_seal_) {
+    e.slot_seal_.reset();
+    e.slot_paused_.store(false, std::memory_order_release);
+    e.slot_gate_.Open();
+  }
+}
+
+Task<absl::Status> SlotTransfer::ReconcileSource(
+    StorageEngine& engine, const SlotSourceRelease& release) {
+  if (bycorf::ThisWorker().id_) co_return Conflict();
+  auto& e = *engine.impl_;
+  co_await e.system_state_mutex_.Lock();
+  UnlockGuard lock(&e.system_state_mutex_, bycorf::ThisWorker().self_);
+  const auto& state = e.slot_capture_state_;
+  if (!e.slot_capture_active_.load() || !state || state->draining_ ||
+      e.RuntimeFailureLatched())
+    co_return absl::OkStatus();
+  const auto& claim = state->plan_.claim_;
+  const auto& id = claim.id_;
+  if (release.cluster_root_ != id.cluster_root_ ||
+      release.genesis_commit_index_ != id.genesis_commit_index_ ||
+      release.group_ != id.source_group_ ||
+      release.assignment_ != state->plan_.source_assignment_ ||
+      release.released_seq_ < id.resize_seq_)
+    co_return absl::OkStatus();
+  // A completed move also releases its reservation. Only the original
+  // Owner retaining the entire batch can reopen the old source gate.
+  for (auto slot : claim.slots_)
+    if (!release.owned_.test(slot)) co_return absl::OkStatus();
+  if (const auto& marker = e.slot_seal_;
+      marker && (marker->target_ || marker->claim_index_ != id.claim_index_ ||
+                 marker->storage_set_id_ != e.storage_set_id_ ||
+                 marker->slots_ != claim.slots_))
+    co_return Conflict();
+  const auto token = state->cut_.token_;
+  if (!release.lease_ ||
+      !release.lease_->valid_at(cluster::LeaseClockNow().time_since_epoch()))
+    co_return absl::OkStatus();
+  RevokeSourceLocked(engine);
+  lock.Unlock();
+  co_return co_await SlotCaptureSource::Cancel(engine, token);
+}
+
 Task<absl::Status> SlotTransfer::Abort(StorageEngine& engine,
                                        const SlotImportClaim& claim,
                                        const SlotBarrier& barrier,
@@ -553,12 +602,7 @@ Task<absl::Status> SlotTransfer::Abort(StorageEngine& engine,
   if (!target) {
     // Meta's committed Abort also covers a source that lost its capture.
     if (!token) co_return marker ? Conflict() : absl::OkStatus();
-    e.slot_capture_state_->Fail(SlotCaptureState::Failure::kCancelled);
-    e.slot_seal_.reset();
-    if (marker) {
-      e.slot_paused_.store(false, std::memory_order_release);
-      e.slot_gate_.Open();
-    }
+    RevokeSourceLocked(engine);
     lock.Unlock();
     co_return co_await SlotCaptureSource::Cancel(engine, *token);
   }

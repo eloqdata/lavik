@@ -43,7 +43,10 @@ class TlsContext;
 
 namespace lavik {
 class ReplicationManager;
+namespace storage {
+class StorageEngine;
 }
+}  // namespace lavik
 
 namespace lavik::cluster {
 
@@ -352,6 +355,8 @@ struct MetaControlClientOptions {
   // Startup declaration/capability disagreement is terminal for this boot.
   // The callback wakes the main thread; worker-zero still performs its drain.
   std::function<void()> incompatible_service_;
+  // Borrowed through session shutdown. Only the Data process has slot gates.
+  storage::StorageEngine* storage_ = nullptr;
 };
 
 class MetaControlClientService final : public bycorf::Service {

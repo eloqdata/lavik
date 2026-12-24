@@ -19,6 +19,7 @@
 #include <chrono>
 #include <functional>
 
+#include "lavik/lease_deadline.h"
 #include "lavik/storage/slot_barrier.h"
 #include "lavik/storage/slot_capture.h"
 
@@ -27,6 +28,18 @@ class TcpStream;
 }
 
 namespace lavik::storage {
+
+// Taken from one installed local Group projection and its matching Owner
+// lease. A release alone does not authorize reopening any migrated slot.
+struct SlotSourceRelease {
+  std::array<std::uint8_t, 16> cluster_root_{};
+  std::uint64_t genesis_commit_index_ = 0;
+  std::string group_;
+  std::array<std::uint8_t, 16> assignment_{};
+  std::uint64_t released_seq_ = 0;
+  std::bitset<16384> owned_{};
+  std::shared_ptr<const LeaseDeadline> lease_;
+};
 
 // Both peers obtain this offer from authenticated controller channels.
 // Equality includes the cut, both installations, and the complete slot list.
@@ -135,6 +148,11 @@ class SlotTransfer {
   // Worker zero only. A restart discards both stops and completed reports.
   // The controller must reconcile with Meta before granting access.
   static std::optional<SlotSeal> Inspect(StorageEngine& engine);
+  // Worker zero. A fresh Owner view can retire an obsolete local source
+  // capture even when the explicit Abort is no longer available from Meta.
+  // Unrelated views and stale releases leave the current transfer untouched.
+  static bycorf::Task<absl::Status> ReconcileSource(
+      StorageEngine& engine, const SlotSourceRelease& release);
   // Abort takes only durable Meta fields. It remains possible after both
   // peers lose the offer and ACK window. Before StoppingA, the barrier is
   // empty. A later Abort must supersede both committed stop decisions.
@@ -153,6 +171,7 @@ class SlotTransfer {
       const SlotSeal* target = nullptr);
 
  private:
+  static void RevokeSourceLocked(StorageEngine& engine);
   static bycorf::Task<absl::StatusOr<std::size_t>> Send(
       StorageEngine& engine, const SlotTransferSession& session, unsigned flow,
       const Exchange* exchange, bycorf::TcpStream* stream,

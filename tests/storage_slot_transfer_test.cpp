@@ -203,6 +203,7 @@ enum class Action {
   kSendRolling,
   kAbortCollection,
   kAbortSource,
+  kReleaseSource,
   kAbortTarget,
   kReceiveDense,
   kReceive,
@@ -1171,6 +1172,81 @@ class TransferService final : public bycorf::Service {
     wrong.session_[0] ^= 1;
     EXPECT_FALSE((co_await Transfer::Abort(e, s.plan_.claim_, wrong, 50)).ok());
     EXPECT_TRUE(e.SlotTransferPaused());
+    if (action_ == Action::kReleaseSource) {
+      // The control connection was lost, but the process and gate survived.
+      // Meta has already forgotten ActiveMove. No Abort is delivered here.
+      const auto& id = s.plan_.claim_.id_;
+      auto lease =
+          std::make_shared<LeaseDeadline>(std::chrono::nanoseconds::max());
+      SlotSourceRelease release{
+          .cluster_root_ = id.cluster_root_,
+          .genesis_commit_index_ = id.genesis_commit_index_,
+          .group_ = id.source_group_,
+          .assignment_ = s.plan_.source_assignment_,
+          .released_seq_ = id.resize_seq_,
+          .owned_ = s.plan_.source_owned_,
+          .lease_ = lease};
+      auto rejected = [&](const SlotSourceRelease& view) -> Task<absl::Status> {
+        auto result = co_await Transfer::ReconcileSource(e, view);
+        EXPECT_TRUE(e.SlotTransferPaused(8000));
+        EXPECT_TRUE(Source::Active(e));
+        EXPECT_EQ(Transfer::Inspect(e), *seal);
+        co_return result;
+      };
+      auto stale = release;
+      --stale.released_seq_;
+      EXPECT_TRUE((co_await rejected(stale)).ok());
+      stale = release;
+      ++stale.cluster_root_[0];
+      EXPECT_TRUE((co_await rejected(stale)).ok());
+      stale = release;
+      ++stale.genesis_commit_index_;
+      EXPECT_TRUE((co_await rejected(stale)).ok());
+      stale = release;
+      stale.group_ = id.target_group_;
+      EXPECT_TRUE((co_await rejected(stale)).ok());
+      stale = release;
+      ++stale.assignment_[0];
+      EXPECT_TRUE((co_await rejected(stale)).ok());
+      stale = release;
+      stale.owned_.reset(s.plan_.claim_.slots_.back());
+      EXPECT_TRUE((co_await rejected(stale)).ok());
+      stale = release;
+      stale.lease_.reset();
+      EXPECT_TRUE((co_await rejected(stale)).ok());
+      stale.lease_ =
+          std::make_shared<LeaseDeadline>(std::chrono::nanoseconds(1));
+      EXPECT_TRUE((co_await rejected(stale)).ok());
+      lease->Revoke();
+      EXPECT_TRUE((co_await rejected(release)).ok());
+      EXPECT_FALSE((co_await Put(e, Key(8000), "blocked")).ok());
+      release.lease_ =
+          std::make_shared<LeaseDeadline>(std::chrono::nanoseconds::max());
+      status = co_await Transfer::ReconcileSource(e, release);
+      if (!status.ok()) co_return status;
+      EXPECT_FALSE(e.SlotTransferPaused());
+      EXPECT_FALSE(Source::Active(e));
+      EXPECT_FALSE(Transfer::Inspect(e));
+      EXPECT_EQ(SlotImportTestPeer::SystemGeneration(e), generation);
+      EXPECT_TRUE((co_await Transfer::ReconcileSource(e, release)).ok());
+      EXPECT_FALSE((co_await Transfer::StopSource(e, s, *stop, SampleA)).ok());
+      EXPECT_FALSE((co_await Source::Begin(e, s.plan_, View())).ok());
+      status = co_await Put(e, Key(8000), "resumed");
+      if (!status.ok()) co_return status;
+      auto next = s.plan_;
+      ++next.claim_.id_.resize_seq_;
+      ++next.claim_.id_.operation_id_[0];
+      next.claim_.id_.claim_index_ = 60;
+      auto fresh = co_await Source::Begin(e, next, View());
+      if (!fresh.ok()) co_return fresh.status();
+      EXPECT_TRUE((co_await Transfer::ReconcileSource(e, release)).ok());
+      EXPECT_TRUE(Source::Active(e));
+      // A may have missed several releases since its previous projection.
+      release.released_seq_ = next.claim_.id_.resize_seq_ + 1;
+      status = co_await Transfer::ReconcileSource(e, release);
+      EXPECT_FALSE(Source::Active(e));
+      co_return status;
+    }
     if (action_ == Action::kAbortSource) {
       status = co_await Transfer::Abort(e, s.plan_.claim_, *stop, 50);
       if (!status.ok()) co_return status;
@@ -1212,8 +1288,9 @@ class TransferService final : public bycorf::Service {
         action_ == Action::kAckTimeout || action_ == Action::kAckCancel)
       co_return co_await PacedSend();
     if (action_ == Action::kCrashSourceStop || action_ == Action::kInit ||
-        action_ == Action::kAbortSource || action_ == Action::kSend ||
-        action_ == Action::kSendRolling || action_ == Action::kSendDense) {
+        action_ == Action::kAbortSource || action_ == Action::kReleaseSource ||
+        action_ == Action::kSend || action_ == Action::kSendRolling ||
+        action_ == Action::kSendDense) {
       auto cat = co_await e.CommitFunctionCatalog("catalog");
       if (!cat.ok()) co_return cat.status();
       if (action_ != Action::kInit) co_return co_await Send();
@@ -1634,8 +1711,9 @@ class SlotTransferTest : public testing::Test {
               (action == Action::kCrashSourceStop ||
                action == Action::kAbortSource ||
                action == Action::kRestartSourceWithoutAbort ||
-               action == Action::kSend || action == Action::kSendRolling ||
-               action == Action::kSendDense || action == Action::kPacedCancel ||
+               action == Action::kReleaseSource || action == Action::kSend ||
+               action == Action::kSendRolling || action == Action::kSendDense ||
+               action == Action::kPacedCancel ||
                action == Action::kPacedRetry || action == Action::kAckCancel ||
                action == Action::kAckTimeout || action == Action::kRestartA)
                   ? 2
@@ -1713,6 +1791,10 @@ TEST_F(SlotTransferTest, GapRequiresAbort) {
 TEST_F(SlotTransferTest, AbortReleasesLiveSourceWithoutRootWrite) {
   Boot(Action::kInit);
   Boot(Action::kAbortSource);
+}
+TEST_F(SlotTransferTest, ReconnectReleasesOnlyTheRetiredSourceWithoutAbort) {
+  Boot(Action::kInit);
+  Boot(Action::kReleaseSource);
 }
 TEST_F(SlotTransferTest, SourceRestartsAfterMissingAbortAndTargetRetires) {
   Boot(Action::kInit);

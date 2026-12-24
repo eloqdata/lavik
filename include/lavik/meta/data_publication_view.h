@@ -59,6 +59,8 @@ class MetaDataPublicationView final : public MetaCommittedFacts {
   const MetaMemberRecord* FindMetaMember(std::uint32_t id) const;
   const MetaTopologyGroupView* FindGroup(std::string_view id) const;
   const MetaGroupAuthorityView* AuthorityFor(std::string_view id) const;
+  // Captured with the slot map, even after the move journal is pruned.
+  std::uint64_t LastReleasedMoveSeq(std::string_view group_id) const;
   // Selection lookup, not a live/archive existence query. Publication asks
   // only for its lifecycle's Creating root and its retained current tasks.
   const MetaOperationRecord* FindOperation(const MetaOperationId& id) const;
@@ -102,6 +104,7 @@ class MetaDataPublicationView final : public MetaCommittedFacts {
     std::vector<MetaTopologyGroupView> groups_;
     // Same sorted Group domain as groups_, including fenced authorities.
     std::vector<MetaGroupAuthorityView> authorities_;
+    std::vector<std::uint64_t> released_move_sequences_;
     std::vector<MetaSlotAssignment> slots_;
     std::vector<MetaOperationRecord> operations_;
     struct StoppedMove {

@@ -34,10 +34,13 @@ MetaDataPublicationView::CaptureData MetaDataPublicationView::Extract(
   data.groups_ = stores.topology_.Groups();
   data.slots_ = stores.topology_.SlotRanges();
   data.authorities_.reserve(data.groups_.size());
+  data.released_move_sequences_.reserve(data.groups_.size());
   std::set<MetaHash256> manifests;
   for (const auto& group : data.groups_) {
     data.authorities_.push_back(
         *stores.topology_.AuthorityFor(group.group_id_));
+    data.released_move_sequences_.push_back(
+        stores.operation_.LastReleasedMoveSeq(group.group_id_));
     if (group.record_.population_manifest_revision_ != 0)
       manifests.insert(group.record_.population_manifest_digest_);
   }
@@ -119,6 +122,12 @@ const MetaGroupAuthorityView* MetaDataPublicationView::AuthorityFor(
     std::string_view id) const {
   const auto* group = FindGroup(id);
   return group ? &data_.authorities_[group - data_.groups_.data()] : nullptr;
+}
+std::uint64_t MetaDataPublicationView::LastReleasedMoveSeq(
+    std::string_view group_id) const {
+  const auto* group = FindGroup(group_id);
+  return group ? data_.released_move_sequences_[group - data_.groups_.data()]
+               : 0;
 }
 const MetaOperationRecord* MetaDataPublicationView::FindOperation(
     const MetaOperationId& id) const {
