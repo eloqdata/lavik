@@ -13702,8 +13702,13 @@ Task<CommandReply> DispatchForContext(Context& ctx, CommandRequest& request) {
       RecordCommandResult(result_id, outcome, execution_ticks);
     }
   }
-  MaybeRecordSlowCommand(request.args_, ctx.peer_address_, ctx.client_name_,
-                         elapsed_ticks, may_block);
+  // An unknown command did no work, and nothing tells which of its arguments
+  // are passwords: ACL SETUSER, MIGRATE and SENTINEL SET all carry some. Redis
+  // does not record unknown commands either.
+  if (request.spec_ != nullptr) {
+    MaybeRecordSlowCommand(request.args_, ctx.peer_address_, ctx.client_name_,
+                           elapsed_ticks, may_block);
+  }
   co_return reply;
 }
 
