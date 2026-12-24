@@ -480,8 +480,8 @@ class RedisService final : public TcpService, public ClientLimit {
   void FinalizeWorker(Worker& worker) noexcept override {
     storage_->FinalizeWorker(worker);
   }
-  bool runtime_failure_cleanup_failed() const noexcept {
-    return runtime_failure_cleanup_failed_.load(std::memory_order_acquire);
+  bool stopped_by_storage_failure() const noexcept {
+    return stopped_by_storage_failure_.load(std::memory_order_acquire);
   }
   bool ready() const noexcept { return ready_.load(std::memory_order_acquire); }
   void BindServer(Server* server) noexcept { server_ = server; }
@@ -565,7 +565,7 @@ class RedisService final : public TcpService, public ClientLimit {
   std::atomic<std::size_t> client_query_buffer_limit_bytes_;
   const ClientBufferLimit resp_buffer_cache_limit_;
   std::atomic<std::uint64_t> active_clients_{0};
-  std::atomic<bool> runtime_failure_cleanup_failed_{false};
+  std::atomic<bool> stopped_by_storage_failure_{false};
   std::atomic<bool> ready_{false};
   // The process main thread requests this barrier only after closing client
   // admission. Worker zero performs the coroutine-affine cancellation and
@@ -1205,6 +1205,7 @@ Task<absl::Status> RedisService::TrimRespBuffers(Worker& worker,
 }
 
 Task<absl::Status> RedisService::MonitorRuntimeHealth(Worker& worker) {
+  absl::Status result = absl::OkStatus();
   bool storage_failure_handled = false;
   bool replication_quiesce_handled = false;
   bool requests_aborted = false;
@@ -1233,23 +1234,29 @@ Task<absl::Status> RedisService::MonitorRuntimeHealth(Worker& worker) {
               return runtime->node_control_installer_
                   .LoseStorageReadinessTransition();
             });
-        if (!fenced.ok()) {
-          runtime_failure_cleanup_failed_.store(true,
-                                                std::memory_order_release);
+        // Only a restart clears the failure latch, and until then Meta cannot
+        // give this node any role. End the process, so that a supervisor can
+        // restart it, instead of keeping one that answers PING but never
+        // serves again.
+        stopped_by_storage_failure_.store(true, std::memory_order_release);
+        if (fenced.ok()) {
+          spdlog::critical(
+              "runtime storage failure fenced cluster authority and "
+              "replication capabilities; stopping the process, start it again "
+              "once its storage works");
+        } else {
           spdlog::critical(
               "runtime storage failure cleanup is uncertain; stopping the "
               "process: {}",
               fenced.message());
-          if (server_ != nullptr) {
-            server_->RequestStop();
-          } else {
-            worker.RequestStop();
-          }
-          co_return fenced;
         }
-        spdlog::error(
-            "runtime storage failure fenced cluster authority and "
-            "replication capabilities until restart");
+        if (server_ != nullptr) {
+          server_->RequestStop();
+        } else {
+          worker.RequestStop();
+        }
+        result = fenced;
+        break;
       } else {
         // LatchRuntimeFailure already closed the process-wide request gate.
         // Standalone mode has no cluster capabilities left to join.
@@ -1259,18 +1266,17 @@ Task<absl::Status> RedisService::MonitorRuntimeHealth(Worker& worker) {
     }
     absl::Status slept =
         co_await bycorf::SleepFor(worker, std::chrono::milliseconds(100));
-    if (!slept.ok()) {
-      co_return absl::OkStatus();
-    }
+    if (!slept.ok()) break;
   }
-  if (!replication_quiesce_handled &&
-      replication_quiesce_requested_.load(std::memory_order_acquire)) {
+  // Publish an outcome even if nobody asked yet: a shutdown signal can still
+  // arrive while the server stops, and the main thread then waits for one.
+  if (!replication_quiesce_handled) {
     replication_quiesce_status_ = absl::CancelledError(
         "replication shutdown monitor stopped before target quiescence");
     replication_quiesce_complete_.store(true, std::memory_order_release);
     replication_quiesce_complete_.notify_all();
   }
-  co_return absl::OkStatus();
+  co_return result;
 }
 
 Task<absl::Status> RedisService::Serve(TcpStream stream) {
@@ -2663,7 +2669,7 @@ int RunServer(ServerOptions options) {
   server.WaitUntilStopped();
   StopLatencyDiagnostics();
   InitClientLimit(nullptr);
-  int exit_code = startup.failed() || redis.runtime_failure_cleanup_failed() ||
+  int exit_code = startup.failed() || redis.stopped_by_storage_failure() ||
                           shutdown_exit_code != 0
                       ? 1
                       : server.exit_code();

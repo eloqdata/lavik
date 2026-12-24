@@ -682,8 +682,9 @@ INFO and Prometheus share `StorageEngine::CollectDiagnostics()`. The following
 names have the prefix `lavik_storage_`. A ready process exports 21 process-wide
 series and one queue peak per worker, including zero values. Idle pending gauges
 return to zero. Counters and queue peaks retain their history. Before startup readiness, only `lavik_server_ready`
-is emitted. After a latched runtime storage failure withdraws readiness,
-`durability_failed=1` remains exported without visiting failed workers.
+is emitted. After a latched runtime storage failure withdraws readiness on a
+standalone server, `durability_failed=1` remains exported without visiting failed
+workers. A Meta-managed node exits with status 1 instead.
 
 | Metric suffix | Type | INFO STATS field / interpretation |
 |---|---|---|
