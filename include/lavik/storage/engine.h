@@ -741,6 +741,8 @@ struct FullSyncPublishItem {
 };
 
 struct FullSyncPublishQueueInfo {
+  std::size_t queued_items_ = 0;
+  // Includes the credit of replacements that are still outside the queue.
   std::size_t queued_bytes_ = 0;
   std::size_t admitted_bytes_ = 0;
   std::size_t capacity_bytes_ = 0;
