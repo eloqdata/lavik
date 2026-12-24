@@ -86,6 +86,8 @@ def run(binary, root, name, flush):
                 120,
             )
             os.kill(pid, signal.SIGSTOP)
+            # The threads stop only when they return from the kernel.
+            os.waitid(os.P_PID, pid, os.WSTOPPED)
             try:
                 hold.unlink()
                 started = time.monotonic()
