@@ -486,18 +486,22 @@ exceeds
 `lua-time-limit`, however, a process-wide busy flag makes ordinary non-replay
 commands return `BUSY`; the matching `SCRIPT KILL` or `FUNCTION KILL` and
 `FUNCTION STATS` bypass the ordinary execution gates and remain admissible.
-Lua 5.1 cannot yield across a protected-call C boundary, however, so a script
-that repeatedly catches its instruction-hook error can monopolize its worker.
-The same holds for one that stays inside a coroutine of its own, where a yield
-could not reach the host. All coroutines of an invocation share its instruction
-hook, so the threshold and a kill still apply to them. For the same reason
-`redis.call` and `redis.pcall` raise an error, without running the command,
-inside `pcall`, coroutines, library callbacks and metamethods.
-A kill connection accepted by that same worker cannot be read until the
-invocation yields; callers must retry through another connection while this
-worker-affinity limitation remains. An invocation that has written or came
-from replication cannot be killed in a way that would expose partial effects.
-Process shutdown follows the same rule and waits for such an invocation.
+From then on the invocation gives its worker a turn after every 100,000 Lua
+instructions, so a kill can arrive on any connection. Only one long call of a C
+library function, such as a slow pattern match, holds the worker until it
+returns.
+
+Lua 5.1 cannot yield below a C function, so an invocation runs on a C stack of
+its own (`src/redis/script_stack.h`), which the worker reuses for the next one.
+`redis.call` and the instruction hook leave that stack for the worker's. Both
+therefore work at any depth of `pcall`, coroutines, library callbacks and
+metamethods, and all coroutines of an invocation share its instruction hook. An
+invocation that is destroyed while suspended drops its stack without unwinding
+it, so nothing on that stack may own memory.
+
+An invocation that has written or came from replication cannot be killed in a
+way that would expose partial effects. Process shutdown follows the same rule
+and waits for such an invocation.
 
 ## Pub/Sub mode
 
@@ -666,7 +670,7 @@ real server executable.
 | Final logical-mutation precondition and WATCH/publication seam | `include/lavik/storage/engine.h`, `src/storage/engine/write.cpp`, `src/storage/engine/hash_tree.cpp` |
 | Type-family command handlers | `src/redis/string_command.cpp`, `src/redis/list_command.cpp`, `src/redis/hash_command.cpp`, `src/redis/set_command.cpp`, `src/redis/zset_command.cpp`, `src/redis/stream_command.cpp`, `src/redis/sort_command.cpp` |
 | Blocking waiter ownership and wakeups | `src/redis/blocking_wait.h`, `src/redis/blocking_wait.cpp` |
-| Worker-local Lua VM, script cache, Function runtime staging, invocation state, and command re-entry | `src/redis/lua_eval.h`, `src/redis/lua_eval.cpp`, `src/redis/command.cpp` |
+| Worker-local Lua VM, script cache, Function runtime staging, invocation state, and command re-entry | `src/redis/lua_eval.h`, `src/redis/lua_eval.cpp`, `src/redis/script_stack.h`, `src/redis/script_stack.cpp`, `src/redis/command.cpp` |
 | Durable process-global Function catalog lifecycle | `src/redis/function_catalog.h`, `src/redis/function_catalog.cpp`, `src/storage/engine/system_state.cpp` |
 | Pub/Sub session queues, worker-local registries, fan-out, and subscribed connection serving | `include/lavik/pubsub.h`, `src/redis/pubsub.cpp`, `src/redis/server.cpp` |
 | SLOWLOG shards, command-stat reset, and client/Sentinel administration | `include/lavik/slowlog.h`, `src/redis/slowlog.cpp`, `include/lavik/metrics.h`, `src/metrics.cpp`, `src/redis/command.cpp` |
