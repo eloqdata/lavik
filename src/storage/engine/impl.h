@@ -3337,9 +3337,6 @@ class StorageEngine::Impl {
       ReplicationPublisherWaiter& waiter, std::size_t logical_bytes,
       std::optional<ReplicationPublisherTarget> target);
   void FinishReplicationPublisherAdmission(ReplicationPublisherWaiter& waiter);
-  std::optional<ReplicationPublisherAdmission>
-  TryAcquireFullSyncReplacementAdmission(std::size_t logical_bytes,
-                                         ReplicationPublisherTarget target);
   void ReleaseReplicationPublisherAdmission(
       const ReplicationPublisherAdmission& admission,
       std::size_t logical_bytes);

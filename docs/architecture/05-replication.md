@@ -939,6 +939,12 @@ worker logs, and requires full sync. An already-admitted head item may drain
 above the current waterline to preserve forward progress; new admissions remain
 blocked until occupancy falls below it.
 
+Active expiration reserves the live log slot and relevant FULL queue slots
+together before taking the key lock. The shared byte reservation covers the
+larger of the DEL command and the FULL after-image. If a foreground writer
+is waiting or capacity is unavailable, the candidate stays queued for a later
+cycle while reads continue to hide it by deadline.
+
 ## RedisShake import into managed targets
 
 RedisShake's SyncReader consumes a Redis snapshot and its ongoing replication
