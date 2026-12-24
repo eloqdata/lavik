@@ -302,6 +302,18 @@ drain window. Before the final storage flush, shutdown waits for unfinished
 normal commits while they keep finishing and fails when none does for five
 seconds. Recovery drops tagged records whose durable commit decision is absent.
 
+## Command time
+
+A command, a transaction and a script each use one time to decide which keys
+have expired. The first shard callback of a multi-shard command reads the clock
+once its shard holds the keys, and the other shards use that value. `EXEC` and
+`EVAL` read the clock after all their locks are held and before the WATCH check,
+and pass it to every child. It is also the base of relative TTLs and TTL
+replies. So a key that a child has seen cannot expire before the last child.
+Commands without key locks, such as `SCAN` and `RANDOMKEY`, and background
+expiration read the clock themselves. An active-expiration delete needs the
+key's exclusive lock and therefore cannot interleave.
+
 ## WATCH integration
 
 WATCH registration is split between connection and shard state. The

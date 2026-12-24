@@ -35,6 +35,7 @@
 #include "bycorf/runtime/task.h"
 #include "lavik/cluster/topology.h"
 #include "lavik/command_args.h"
+#include "lavik/expiration.h"
 #include "lavik/resp_version.h"
 #include "lavik/retained_allocator.h"
 #include "lavik/storage/engine.h"
@@ -438,6 +439,10 @@ struct alignas(std::max_align_t) CommandRequest {
   // because its outer command already owns the fence. Its valid bit shares the
   // compact control byte above.
   std::uint64_t serving_generation_ = 0;
+  // One Unix time in milliseconds for all commands of an EXEC or a script,
+  // taken once their keys are locked: it decides which keys have expired and is
+  // the base of relative TTLs. Zero in other commands, which read the clock.
+  std::uint64_t now_ms_ = 0;
   const CommandSpec* spec_ = nullptr;
   // Cluster admission needs the first slot plus at most one different-slot
   // witness: two distinct slots already make the request terminally
@@ -466,6 +471,10 @@ struct alignas(std::max_align_t) CommandRequest {
     routed_key_argument_ = argument;
   }
   void ClearRoutedPartition() noexcept { routed_key_argument_ = 0; }
+  // Base of a relative TTL and of a TTL reply.
+  std::uint64_t TimeMs() const noexcept {
+    return now_ms_ != 0 ? now_ms_ : RedisUnixTimeMillis();
+  }
   void ClearClusterSlots() noexcept { cluster_slot_sample_count_ = 0; }
   void AddClusterSlot(std::uint16_t slot) noexcept {
     if (cluster_slot_sample_count_ == 0) {
@@ -511,6 +520,7 @@ struct alignas(std::max_align_t) CommandRequest {
         .exclusive_db_access_ = exclusive_db_access_,
         .write_admission_role_epoch_ = write_admission_role_epoch_,
         .serving_generation_ = serving_generation_,
+        .now_ms_ = now_ms_,
         .spec_ = spec_,
         .cluster_slot_samples_ = cluster_slot_samples_,
         .routed_key_argument_ = routed_key_argument_,

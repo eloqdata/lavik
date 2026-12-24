@@ -562,8 +562,9 @@ Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteListLocked(
       found != nullptr && found->value_.kind() == RecordKind::kValue;
   // Non-expiring existing Lists keep the metadata-only clock-free path.
   // Creation/expiry needs one fixed observation time for later validation.
-  const auto now_ms =
-      stored_value && !found->value_.has_expiry() ? 0 : UnixTimeMillis();
+  const auto now_ms = stored_value && !found->value_.has_expiry() ? 0
+                      : operation.now_ms_ != 0 ? operation.now_ms_
+                                               : UnixTimeMillis();
   const bool exists = stored_value && !IsExpired(*found, now_ms);
   if (!exists && stored_value && found->value_.grouped()) {
     auto metadata = co_await ReadKeyMetadataLocked(db_id, key, digest);

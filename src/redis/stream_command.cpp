@@ -921,7 +921,7 @@ Task<absl::Status> RunCompact(
     const CommandRequest& request, const storage::Digest* digest,
     storage::TxShardWrites* tx, bool read_only,
     const storage::CompactValueCallback& callback,
-    storage::ReplicationCommandAppend* replication,
+    storage::ReplicationCommandAppend* replication, std::uint64_t now_ms,
     const storage::CompactReadResult* compact = nullptr) {
   const std::string_view key = request.args_[KeyIndex(request.kind_)];
   std::optional<MemoryReservation> append_admission;
@@ -1150,11 +1150,11 @@ Task<absl::Status> RunCompact(
         ClusterMutationPrecondition(request);
     co_return co_await g_storage->ExecuteCompact(
         request.db_id_, key, storage::ValueType::kStream, read_only, callback,
-        0, replication, &mutation_precondition, std::move(access));
+        now_ms, replication, &mutation_precondition, std::move(access));
   }
   co_return co_await g_storage->ExecuteCompactLocked(
       request.db_id_, key, *digest, storage::ValueType::kStream, read_only,
-      callback, tx, 0, replication, nullptr, std::move(access));
+      callback, tx, now_ms, replication, nullptr, std::move(access));
 }
 
 void AppendEntry(auto& builder, const Entry& entry) {
@@ -1324,7 +1324,8 @@ PrepareStreamRangeReply(std::uint8_t db, std::string_view key,
                         const storage::StreamRangeAccess& range,
                         RespVersion version,
                         const storage::CompactReadResult* compact = nullptr,
-                        OnlineLatencyTrace* diagnostics = nullptr) {
+                        OnlineLatencyTrace* diagnostics = nullptr,
+                        std::uint64_t now_ms = 0) {
   tx::TxShard::Guard guard;
   absl::StatusOr<storage::TransferValue> source;
   std::optional<storage::CompactValueView> compact_view;
@@ -1341,8 +1342,8 @@ PrepareStreamRangeReply(std::uint8_t db, std::string_view key,
           db, tx::FingerprintOf(digest), tx::LockMode::kShared,
           lavik::storage::RedisSlot(key));
     }
-    source = co_await g_storage->ReadValueForTransferLocked(db, key, digest,
-                                                            range, diagnostics);
+    source = co_await g_storage->ReadValueForTransferLocked(
+        db, key, digest, range, diagnostics, now_ms);
     if (!source.ok()) co_return source.status();
     if (source->metadata_.value_type_ != storage::ValueType::kStream)
       co_return WrongTypeError();
@@ -1415,7 +1416,7 @@ Task<CommandReply> ExecuteStreamRangeReply(
   }
   auto state = co_await PrepareStreamRangeReply(
       request.db_id_, a[1], digest, range, request.resp_version_, compact,
-      request.latency_trace_);
+      request.latency_trace_, request.now_ms_);
   if (!state.ok()) {
     if (absl::IsNotFound(state.status()))
       co_return Built(
@@ -1447,7 +1448,7 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
     bool new_messages, bool noack, std::uint64_t count,
     const storage::Digest* locked_digest = nullptr,
     storage::TxShardWrites* tx = nullptr,
-    const CommandRequest* request = nullptr) {
+    const CommandRequest* request = nullptr, std::uint64_t now_ms = 0) {
   if (!group_read && !dollar) {
     auto state = co_await PrepareStreamRangeReply(
         db_id, key, locked_digest,
@@ -1455,7 +1456,7 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
                                    .count_ = count,
                                    .first_exclusive_ = true},
         request ? request->resp_version_ : RespVersion::k2, nullptr,
-        request ? request->latency_trace_ : nullptr);
+        request ? request->latency_trace_ : nullptr, now_ms);
     if (!state.ok()) {
       if (absl::IsNotFound(state.status()))
         co_return ReadOneResult{.cursor_ = cursor};
@@ -1472,6 +1473,8 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
         lavik::storage::RedisSlot(key));
     locked_digest = &delivery_digest;
   }
+  // The delivery and the reply that follows it see the same key.
+  if (now_ms == 0) now_ms = RedisUnixTimeMillis();
   const storage::MutationPrecondition mutation_precondition =
       request != nullptr ? ClusterMutationPrecondition(*request)
                          : storage::MutationPrecondition{};
@@ -1606,13 +1609,13 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
   absl::Status status;
   if (locked_digest == nullptr) {
     status = co_await g_storage->ExecuteCompact(
-        db_id, key, storage::ValueType::kStream, !group_read, callback, 0,
+        db_id, key, storage::ValueType::kStream, !group_read, callback, now_ms,
         replication ? &*replication : nullptr, mutation_precondition_ptr,
         std::move(access));
   } else {
     status = co_await g_storage->ExecuteCompactLocked(
         db_id, key, *locked_digest, storage::ValueType::kStream, !group_read,
-        callback, group_read ? tx : nullptr, 0,
+        callback, group_read ? tx : nullptr, now_ms,
         replication ? &*replication : nullptr, mutation_precondition_ptr,
         std::move(access));
   }
@@ -1641,7 +1644,7 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
     auto state = co_await PrepareStreamRangeReply(
         db_id, key, locked_digest, range,
         request ? request->resp_version_ : RespVersion::k2, nullptr,
-        request ? request->latency_trace_ : nullptr);
+        request ? request->latency_trace_ : nullptr, now_ms);
     if (!state.ok()) co_return state.status();
     result.stream_ = std::move(*state);
     result.stream_->selection_charge_.Adopt(&*selection_charge,
@@ -1867,7 +1870,7 @@ Task<CommandReply> ExecuteRead(
               request.db_id_, key, cursors[k], initialize, group_read,
               group_name, consumer_name, new_messages[k], noack, count,
               locked_digest ? &*locked_digest : nullptr, local_tx,
-              &attempt_request);
+              &attempt_request, attempt_request.now_ms_);
         } else {
           one = co_await bycorf::SubmitTaskTo(
               owner,
@@ -1880,7 +1883,7 @@ Task<CommandReply> ExecuteRead(
                     db, std::move(key), cursor, initialize, group_read,
                     std::move(group_name), std::move(consumer_name), is_new,
                     noack, count, locked_digest ? &*locked_digest : nullptr,
-                    local_tx, request_ptr);
+                    local_tx, request_ptr, request_ptr->now_ms_);
               });
         }
         if (!one.ok()) co_return one.status();
@@ -2109,8 +2112,8 @@ Task<CommandReply> ExecuteImpl(
       }
       return Changed(std::move(stream));
     };
-    absl::Status restored_status =
-        co_await RunCompact(request, digest, tx, false, restore, nullptr);
+    absl::Status restored_status = co_await RunCompact(
+        request, digest, tx, false, restore, nullptr, request.now_ms_);
     co_return restored_status.ok()
         ? Built(builder.AppendSimpleString("OK"))
         : Built(StorageError(builder, restored_status));
@@ -2249,6 +2252,7 @@ Task<CommandReply> ExecuteImpl(
     }
   }
 
+  std::uint64_t now_ms = request.now_ms_;
   tx::TxShard::Guard inspection_guard;
   storage::Digest inspection_digest;
   std::shared_ptr<StreamRangeReplyState> info_entries;
@@ -2260,11 +2264,13 @@ Task<CommandReply> ExecuteImpl(
           tx::LockMode::kShared, lavik::storage::RedisSlot(a[2]));
       digest = &inspection_digest;
     }
+    // XINFO STREAM ... FULL looks the key up twice, for its entries and groups.
+    if (now_ms == 0 && compact == nullptr) now_ms = RedisUnixTimeMillis();
     auto prepared = co_await PrepareStreamRangeReply(
         request.db_id_, a[2], digest,
         storage::StreamRangeAccess{.count_ = xinfo_count == 0 ? UINT64_MAX
                                                               : xinfo_count},
-        request.resp_version_, compact, request.latency_trace_);
+        request.resp_version_, compact, request.latency_trace_, now_ms);
     if (!prepared.ok())
       co_return Built(StorageError(builder, prepared.status()));
     info_entries = std::move(*prepared);
@@ -3136,9 +3142,9 @@ Task<CommandReply> ExecuteImpl(
     }
   };
 
-  absl::Status status =
-      co_await RunCompact(request, digest, tx, read_only, callback,
-                          replication ? &*replication : nullptr, compact);
+  absl::Status status = co_await RunCompact(
+      request, digest, tx, read_only, callback,
+      replication ? &*replication : nullptr, now_ms, compact);
   if (!status.ok()) co_return Built(StorageError(builder, status));
   if (!captured_group_args.empty()) {
     CaptureReplicationCommand(request, std::move(captured_group_args));

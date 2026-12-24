@@ -41,7 +41,8 @@ inline std::uint64_t RedisUnixTimeMillis() noexcept {
 
 inline absl::StatusOr<std::uint64_t> ParseRedisExpirationDeadline(
     std::string_view text, bool seconds, bool absolute,
-    std::string_view command, PastExpirationPolicy past_policy) {
+    std::string_view command, PastExpirationPolicy past_policy,
+    std::uint64_t now_ms) {
   std::int64_t value = 0;
   if (!ParseRedisInt64(text, &value)) {
     return absl::InvalidArgumentError(
@@ -60,7 +61,7 @@ inline absl::StatusOr<std::uint64_t> ParseRedisExpirationDeadline(
   }
   if (seconds) value *= 1000;
 
-  const std::int64_t now = static_cast<std::int64_t>(RedisUnixTimeMillis());
+  const std::int64_t now = static_cast<std::int64_t>(now_ms);
   if (!absolute) {
     if (value > std::numeric_limits<std::int64_t>::max() - now) {
       return invalid();

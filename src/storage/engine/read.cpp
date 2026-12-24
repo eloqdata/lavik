@@ -794,16 +794,17 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
 
 Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    ReadLatencyTrace* trace, std::optional<std::uint16_t> routed_partition_id) {
+    ReadLatencyTrace* trace, std::optional<std::uint16_t> routed_partition_id,
+    std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
-  return GetWithLockState(db_id, key, digest, trace, routed_partition_id,
-                          false);
+  return GetWithLockState(db_id, key, digest, trace, routed_partition_id, false,
+                          false, now_ms);
 }
 
 Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
     std::uint8_t db_id, std::string_view key, Digest digest,
     ReadLatencyTrace* trace, std::optional<std::uint16_t> routed_partition_id,
-    bool acquire_key_lock, bool optimistic_read) {
+    bool acquire_key_lock, bool optimistic_read, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   assert(!routed_partition_id.has_value() ||
          *routed_partition_id == RedisSlot(key));
@@ -859,7 +860,7 @@ Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
     }
     const auto readable = ValidateGroupedRead(partition, db_id, key, found);
     if (!readable.ok()) co_return readable;
-    if (IsExpiredNow(*found)) {
+    if (IsExpiredAt(*found, now_ms)) {
       QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
       if (trace != nullptr && !trace->diagnostics_) [[unlikely]] {
         trace->lookup_done_ns_ = trace->NowNanos();
@@ -903,7 +904,7 @@ Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
 
 Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
     std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   auto detail = MakeReadTrace(diagnostics);
   TraceSpanScope lookup_scope(diagnostics, TraceStage::kLookup);
@@ -928,7 +929,7 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
   candidates.reserve(requests.size());
   fallbacks.reserve(requests.size());
 
-  const std::uint64_t now_ms = UnixTimeMillis();
+  if (now_ms == 0) now_ms = UnixTimeMillis();
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const BatchGetRequest& request = requests[i];
     auto& partition = PartitionForKey(store, request.key_);
@@ -1215,8 +1216,8 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
 
   for (const std::size_t index : fallbacks) {
     const BatchGetRequest& request = requests[index];
-    auto value =
-        co_await GetLocked(db_id, request.key_, request.digest_, detail.get());
+    auto value = co_await GetLocked(db_id, request.key_, request.digest_,
+                                    detail.get(), std::nullopt, now_ms);
     if (value.ok()) {
       const std::span<const std::byte> bytes = value->value_bytes();
       results[index] = std::optional<std::string>(
@@ -1247,7 +1248,7 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLength(
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLengthLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   TraceSpanScope lookup(diagnostics, TraceStage::kLookup);
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
@@ -1265,7 +1266,7 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLengthLocked(
   }
   const auto readable = ValidateGroupedRead(partition, db_id, key, found);
   if (!readable.ok()) co_return readable;
-  const bool expired = found != nullptr && IsExpiredNow(*found);
+  const bool expired = found != nullptr && IsExpiredAt(*found, now_ms);
   if (found == nullptr || found->value_.kind() != RecordKind::kValue ||
       expired) {
     if (expired) {
@@ -1286,8 +1287,8 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::ReadKeyMetadata(
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::ReadKeyMetadataLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
-  return impl_->ReadKeyMetadataLocked(db_id, key, digest, diagnostics);
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+  return impl_->ReadKeyMetadataLocked(db_id, key, digest, diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadata(
@@ -1305,7 +1306,7 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadata(
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadataLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   if (db_id >= options_.database_count_ || digest != ComputeDigest(key))
     co_return absl::InvalidArgumentError("invalid metadata key identity");
   auto& store = CurrentStore();
@@ -1333,7 +1334,7 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadataLocked(
                  .index_generation_ = partition.grouped_generations_[db_id]});
     if (!readable.ok()) co_return readable.status();
   }
-  if (IsExpiredNow(*found)) {
+  if (IsExpiredAt(*found, now_ms)) {
     QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
     co_return ExpirationInfo{};
   }
@@ -1353,7 +1354,8 @@ Task<ExpirationInfo> StorageEngine::Impl::GetExpiration(std::uint8_t db_id,
 }
 
 Task<ExpirationInfo> StorageEngine::Impl::GetExpirationLocked(
-    std::uint8_t db_id, std::string_view key, const Digest& digest) {
+    std::uint8_t db_id, std::string_view key, const Digest& digest,
+    std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionForKey(store, key);
@@ -1371,7 +1373,7 @@ Task<ExpirationInfo> StorageEngine::Impl::GetExpirationLocked(
   if (found == nullptr || found->value_.kind() != RecordKind::kValue) {
     co_return ExpirationInfo{};
   }
-  if (IsExpiredNow(*found)) {
+  if (IsExpiredAt(*found, now_ms)) {
     QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
     co_return ExpirationInfo{};
   }
@@ -1384,7 +1386,7 @@ Task<ExpirationInfo> StorageEngine::Impl::GetExpirationLocked(
 
 Task<absl::StatusOr<RawValue>> StorageEngine::Impl::ReadRawValueLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   auto detail = MakeReadTrace(diagnostics);
   WorkerStore& store = CurrentStore();
@@ -1404,12 +1406,13 @@ Task<absl::StatusOr<RawValue>> StorageEngine::Impl::ReadRawValueLocked(
     if (!resolved.ok()) co_return resolved.status();
     found = *resolved;
   }
-  if (found != nullptr && found->value_.grouped() && IsExpiredNow(*found)) {
+  if (found != nullptr && found->value_.grouped() &&
+      IsExpiredAt(*found, now_ms)) {
     auto metadata = co_await ReadKeyMetadataLocked(db_id, key, digest);
     if (!metadata.ok()) co_return metadata.status();
   }
   if (found == nullptr || found->value_.kind() != RecordKind::kValue ||
-      IsExpiredNow(*found)) {
+      IsExpiredAt(*found, now_ms)) {
     if (found != nullptr && found->value_.kind() == RecordKind::kValue) {
       QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
     }
@@ -1455,7 +1458,8 @@ Task<absl::StatusOr<RawValue>> StorageEngine::Impl::ReadRawValue(
 
 Task<bool> StorageEngine::Impl::KeyLive(std::uint8_t db_id,
                                         std::string_view key,
-                                        const Digest& digest) {
+                                        const Digest& digest,
+                                        std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionForKey(store, key);
@@ -1471,7 +1475,7 @@ Task<bool> StorageEngine::Impl::KeyLive(std::uint8_t db_id,
     found = *resolved;
   }
   co_return found != nullptr && found->value_.kind() == RecordKind::kValue &&
-      !IsExpiredNow(*found);
+      !IsExpiredAt(*found, now_ms);
 }
 
 Task<bool> StorageEngine::Impl::Exists(std::uint8_t db_id,
@@ -1486,7 +1490,8 @@ Task<bool> StorageEngine::Impl::Exists(std::uint8_t db_id,
 
 Task<bool> StorageEngine::Impl::ExistsLocked(std::uint8_t db_id,
                                              std::string_view key,
-                                             const Digest& digest) {
+                                             const Digest& digest,
+                                             std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionForKey(store, key);
@@ -1504,7 +1509,7 @@ Task<bool> StorageEngine::Impl::ExistsLocked(std::uint8_t db_id,
   if (found == nullptr || found->value_.kind() != RecordKind::kValue) {
     co_return false;
   }
-  if (IsExpiredNow(*found)) {
+  if (IsExpiredAt(*found, now_ms)) {
     QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
     co_return false;
   }
