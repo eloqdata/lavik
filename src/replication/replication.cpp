@@ -10735,43 +10735,73 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
     co_return absl::InternalError("empty function catalog command");
   };
 
-  // A fixed command ratio cannot keep the publisher stable: the number and
-  // byte size of writes arriving during one snapshot slice vary with load,
-  // partition coverage, and storage latency. Normally yield back to the
-  // snapshot after one small quantum. Once this flow's own queue crosses the
-  // high watermark, prioritize live commands until it reaches the low
-  // watermark or its FIFO empties. Queue accounting also includes captured
-  // replacements: only the caller's override drain can release that credit.
-  // Keep it in admission accounting, but never spin an empty FIFO on it.
-  auto drain_interleaved_publish_queue = [&]() -> Task<absl::Status> {
-    auto drained =
-        co_await drain_fullsync_publish_queue(kFullSyncInterleaveCommands);
-    if (!drained.ok()) co_return drained.status();
-
-    if (*drained == 0) co_return absl::OkStatus();
-
+  // Sends at most `max_items` of the items that are queued now. Every item
+  // costs at least one round trip, and an after-image costs a whole value. A
+  // client that writes again within that time would keep the FIFO nonempty, so
+  // what arrives during the call has to wait for the next one.
+  auto drain_queued_items =
+      [&](std::size_t max_items) -> Task<absl::StatusOr<std::size_t>> {
     auto info = storage_->GetFullSyncPublishQueueInfo(session->id_);
     if (!info.ok()) co_return info.status();
+    co_return co_await drain_fullsync_publish_queue(
+        std::min(max_items, info->queued_items_));
+  };
+
+  // A fixed command ratio cannot keep the publisher stable: the number and
+  // byte size of writes arriving during one snapshot slice vary with load,
+  // partition coverage, and storage latency. So the queue and the snapshot take
+  // turns by time. A turn of the queue is normally one small quantum, and then
+  // the snapshot runs for at least as long. A flow visits thousands of
+  // partitions, most of them possibly empty, so a quantum per partition would
+  // let one key that is written all the time hold the scan.
+  // Once this flow's own queue crosses the high watermark, it gets up to
+  // kFullSyncQueueShare times as long as the snapshot, until it reaches the low
+  // watermark or its FIFO empties. It never gets all the time: when writes
+  // arrive faster than the target applies them, the queue does not shrink, and
+  // the scan would not end. The writers then wait for room in the queue.
+  // Queue accounting also includes captured replacements: only the caller's
+  // override drain can release that credit. Keep it in admission accounting,
+  // but never spin an empty FIFO on it.
+  auto queue_turn_end = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::duration snapshot_turn{};
+  auto drain_interleaved_publish_queue = [&]() -> Task<absl::Status> {
+    if (session->cancelled()) {
+      co_return absl::CancelledError(
+          "replication session ended while scanning a full-sync partition");
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto scanned = started - queue_turn_end;
+    if (scanned < snapshot_turn) co_return absl::OkStatus();
+    auto info = storage_->GetFullSyncPublishQueueInfo(session->id_);
+    if (!info.ok()) co_return info.status();
+    if (info->queued_items_ == 0) co_return absl::OkStatus();
     const std::size_t high_watermark =
         std::max<std::size_t>(1, info->capacity_bytes_ / 8);
-    if (info->queued_bytes_ + info->admitted_bytes_ <= high_watermark) {
-      co_return absl::OkStatus();
-    }
     const std::size_t low_watermark =
         std::max<std::size_t>(1, high_watermark / 2);
-    do {
-      // A batch can finish synchronously. Give foreground work and session
-      // cancellation a scheduling opportunity before consuming another one.
-      co_await bycorf::Yield(*bycorf::ThisWorker().self_);
-      drained = co_await drain_fullsync_publish_queue(kBacklogBatchFrames);
+    const bool pressed =
+        info->queued_bytes_ + info->admitted_bytes_ > high_watermark;
+    for (;;) {
+      auto drained = co_await drain_queued_items(
+          pressed ? kBacklogBatchFrames : kFullSyncInterleaveCommands);
       if (!drained.ok()) co_return drained.status();
-      if (*drained == 0) co_return absl::OkStatus();
+      queue_turn_end = std::chrono::steady_clock::now();
+      if (!pressed || *drained == 0 ||
+          queue_turn_end - started >= kFullSyncQueueShare * scanned) {
+        break;
+      }
       info = storage_->GetFullSyncPublishQueueInfo(session->id_);
       if (!info.ok()) co_return info.status();
       // Admitted bytes have reserved capacity but are not dequeueable until
       // their writes commit. Do not spin this worker waiting for those
       // writes.
-    } while (info->queued_bytes_ > low_watermark);
+      if (info->queued_bytes_ <= low_watermark) break;
+      // A batch can finish synchronously. Give foreground work and session
+      // cancellation a scheduling opportunity before consuming another one.
+      co_await bycorf::Yield(*bycorf::ThisWorker().self_);
+    }
+    snapshot_turn =
+        (queue_turn_end - started) / (pressed ? kFullSyncQueueShare : 1);
     co_return absl::OkStatus();
   };
 
@@ -11199,8 +11229,7 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
       cleanup();
       co_return ack_state->status_;
     }
-    auto published =
-        co_await drain_fullsync_publish_queue(kFullSyncReadyWaitCommands);
+    auto published = co_await drain_queued_items(kFullSyncReadyWaitCommands);
     if (!published.ok()) {
       cleanup();
       co_return published.status();
@@ -11220,7 +11249,7 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
   }
   session->MarkSnapshotScanComplete();
   do {
-    auto published = co_await drain_fullsync_publish_queue(
+    auto published = co_await drain_queued_items(
         session->AllSnapshotScansComplete() ? kFullSyncInterleaveCommands
                                             : kFullSyncReadyWaitCommands);
     if (!published.ok()) {
