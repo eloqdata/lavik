@@ -659,6 +659,12 @@ void TestScriptLimits(RespClient& client, std::uint16_t port) {
   // Lua turns hooks off while a hook raises an error, and the message handler
   // of xpcall would run in that state.
   TestScriptKill(port, "while true do xpcall(spin, spin) end");
+  // Below C functions the script waits for commands and gives its worker turns
+  // like anywhere else, so it can be stopped there too.
+  TestScriptKill(port, "while true do pcall(redis.call, 'PING') end");
+  TestScriptKill(port,
+                 "while true do pcall(table.sort, {3, 2, 1}, function(a, b) "
+                 "redis.call('PING') spin() end) end");
   // The threshold passes while the inner coroutine runs. Its only yields must
   // be the ones the script wrote.
   Expect(client.Command({"EVAL",
@@ -725,6 +731,42 @@ void TestScriptsDuringCatalogChange(std::uint16_t port,
          "FCALL after the catalog change");
   Expect(admin.Command({"FUNCTION", "DELETE", "held"}), "+OK",
          "FUNCTION DELETE held");
+}
+
+// Commands run at once wherever the script calls them, and all their writes
+// belong to the one transaction of the script.
+void TestCommandsBelowCFunctions(RespClient& client) {
+  Expect(client.Command(
+             {"EVAL",
+              "local ok = pcall(function() redis.call('SET', KEYS[1], 'a') "
+              "redis.call('INCR', KEYS[1]) redis.call('SET', KEYS[1], 'b') "
+              "end) return {tostring(ok), redis.call('GET', KEYS[1])}",
+              "1", "nested:pcall"}),
+         "*2\r\n$5\r\nfalse\r\n$1\r\na", "commands inside pcall");
+  Expect(
+      client.Command({"EVAL",
+                      "local pop = coroutine.wrap(function() while true do "
+                      "coroutine.yield(redis.call('LPOP', KEYS[1])) end end) "
+                      "redis.call('RPUSH', KEYS[1], 'x', 'y') "
+                      "return {pop(), pop(), redis.call('LLEN', KEYS[1])}",
+                      "1", "nested:coroutine"}),
+      "*3\r\n$1\r\nx\r\n$1\r\ny\r\n:0", "commands inside a coroutine");
+  Expect(client.Command(
+             {"EVAL",
+              "redis.call('ZADD', KEYS[1], 3, 'a', 1, 'b', 2, 'c') "
+              "local t = {'a', 'b', 'c'} table.sort(t, function(x, y) return "
+              "tonumber(redis.call('ZSCORE', KEYS[1], x)) < "
+              "tonumber(redis.call('ZSCORE', KEYS[1], y)) end) return t",
+              "1", "nested:sort"}),
+         "*3\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\na",
+         "commands inside a table.sort callback");
+  Expect(
+      client.Command({"EVAL",
+                      "redis.call('HSET', KEYS[1], 'name', 'lavik') return "
+                      "(string.gsub('hello {name}', '{(%w+)}', function(field) "
+                      "return redis.call('HGET', KEYS[1], field) end))",
+                      "1", "nested:gsub"}),
+      Bulk("hello lavik"), "commands inside a string.gsub callback");
 }
 
 }  // namespace
@@ -1035,6 +1077,8 @@ int main(int argc, char** argv) {
                    "pcall cannot swallow FUNCTION KILL");
     Expect(client.Command({"CONFIG", "SET", "lua-time-limit", "5000"}), "+OK",
            "restore Lua time limit after pcall kill");
+
+    TestCommandsBelowCFunctions(client);
 
     RespClient dirty_script = Connect(port);
     dirty_script.SendCommand(
