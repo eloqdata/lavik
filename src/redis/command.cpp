@@ -5747,8 +5747,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
       }
       co_return value.status().code() == absl::StatusCode::kNotFound
           ? EncodeSemanticNull(request.resp_version_)
-          : EncodeCommandError(absl::StrCat("ERR ", value.status().message()),
-                               CommandErrorReasonForStatus(value.status()));
+          : EncodeStorageError(value.status());
     }
 
     case CommandKind::kPin:

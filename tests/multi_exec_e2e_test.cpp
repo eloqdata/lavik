@@ -838,6 +838,22 @@ void TestCommandsBelowCFunctions(RespClient& client) {
       Bulk("hello lavik"), "commands inside a string.gsub callback");
 }
 
+// Clients read the class of an error from its first word.
+void TestQueuedGetOfAnotherType(RespClient& client) {
+  const std::string error =
+      "-WRONGTYPE Operation against a key holding the wrong kind of value";
+  Expect(client.Command({"RPUSH", "wrong:list", "a"}), ":1", "RPUSH");
+  Expect(client.Command({"GET", "wrong:list"}), error, "GET of a list");
+  Expect(client.Command({"MULTI"}), "+OK", "MULTI");
+  Expect(client.Command({"GET", "wrong:list"}), "+QUEUED", "queued GET");
+  Expect(client.Command({"EXEC"}), "*1\r\n" + error, "queued GET of a list");
+  Expect(client.Command({"EVAL",
+                         "return redis.pcall('GET', KEYS[1]).err:match('^%u+')",
+                         "1", "wrong:list"}),
+         Bulk("WRONGTYPE"), "GET of a list in a script");
+  Expect(client.Command({"DEL", "wrong:list"}), ":1", "DEL");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1148,6 +1164,7 @@ int main(int argc, char** argv) {
            "restore Lua time limit after pcall kill");
 
     TestCommandsBelowCFunctions(client);
+    TestQueuedGetOfAnotherType(client);
 
     // The key count of an unused database tells when the script has written.
     RespClient dirty_script = Connect(port);
