@@ -532,6 +532,12 @@ class TransferService final : public bycorf::Service {
       EXPECT_TRUE(result.ok()) << result.status();
       if (result.ok()) EXPECT_TRUE(result->starts_with("-TRYAGAIN")) << *result;
     };
+    for (const auto* store : {"ZDIFFSTORE", "ZINTERSTORE", "ZUNIONSTORE"})
+      unavailable(co_await Dispatch(client, store, selected, "1", other));
+    unavailable(co_await Dispatch(client, "GEORADIUS", other, "0", "0", "1",
+                                  "km", "STORE", selected));
+    unavailable(co_await Dispatch(client, "GEORADIUSBYMEMBER", other, "m", "1",
+                                  "km", "STOREDIST", selected));
     unavailable(co_await Dispatch(client, "GET", selected));
     unavailable(co_await Dispatch(client, "SET", Key(8191), "late"));
     unavailable(co_await Dispatch(client, "MGET", other, selected));
@@ -1061,6 +1067,24 @@ class TransferService final : public bycorf::Service {
     status = co_await bycorf::SubmitTaskTo(1, [&] { return pump(1); });
     if (!status.ok()) co_return status;
     EXPECT_FALSE((co_await Transfer::StopSource(e, s, *stop, SampleB)).ok());
+    // Only the STORE destination intersects the cut. Checking it inside
+    // the storage write would let the preceding INCR commit first.
+    ConnectionContext pending_store;
+    pending_store.conn_id_ = 81;
+    const auto stable = "{" + Key(7998) + "}stable";
+    const auto input = "{" + Key(7998) + "}input";
+    EXPECT_EQ((co_await Dispatch(pending_store, "ZADD", input, "1", "a"))
+                  .value_or(""),
+              ":1\r\n");
+    EXPECT_EQ((co_await Dispatch(pending_store, "MULTI")).value_or(""),
+              "+OK\r\n");
+    EXPECT_EQ((co_await Dispatch(pending_store, "INCR", stable)).value_or(""),
+              "+QUEUED\r\n");
+    EXPECT_EQ(
+        (co_await Dispatch(pending_store, "ZUNIONSTORE", Key(8000), "1", input))
+            .value_or(""),
+        "+QUEUED\r\n");
+
     // Admission before the stop cannot authorize a later EXEC. A WATCH
     // participates even when the queued command only names an unmoved slot.
     ConnectionContext queued, watched;
@@ -1111,6 +1135,11 @@ class TransferService final : public bycorf::Service {
     }
     if (!status.ok()) co_return status;
     EXPECT_TRUE(e.SlotTransferPaused());
+    auto store_exec = co_await Dispatch(pending_store, "EXEC");
+    EXPECT_TRUE(store_exec.value_or("").starts_with("-TRYAGAIN"))
+        << store_exec.value_or("");
+    EXPECT_EQ((co_await Dispatch(pending_store, "GET", stable)).value_or(""),
+              "$-1\r\n");
     for (auto* ctx : {&queued, &watched}) {
       auto res = co_await Dispatch(*ctx, "EXEC");
       EXPECT_TRUE(res.value_or("").starts_with("-TRYAGAIN"))

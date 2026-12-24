@@ -932,6 +932,30 @@ bool UsesLocalGroupAuthority(const CommandRequest& request) {
 
 constexpr char kSlotStopped[] = "TRYAGAIN slot migration has stopped this slot";
 
+// DetermineKeys returns only the inputs for these commands. Include the
+// separate output in migration admission before any EXEC child can run.
+std::optional<std::uint16_t> ExtraStoreDestinationArg(
+    const CommandRequest& command) {
+  if (command.kind_ == CommandKind::kZDiffStore ||
+      command.kind_ == CommandKind::kZInterStore ||
+      command.kind_ == CommandKind::kZUnionStore)
+    return 1;
+  if (command.kind_ != CommandKind::kGeoRadius &&
+      command.kind_ != CommandKind::kGeoRadiusByMember) {
+    return std::nullopt;
+  }
+  const std::size_t begin = command.kind_ == CommandKind::kGeoRadius ? 6 : 5;
+  for (std::size_t i = begin; i + 1 < command.args_.size(); ++i) {
+    if (CmpCaseInsensitive(command.args_[i], "store") ||
+        CmpCaseInsensitive(command.args_[i], "storedist")) {
+      if (i + 1 <= std::numeric_limits<std::uint16_t>::max())
+        return static_cast<std::uint16_t>(i + 1);
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
 // A command with an unbounded read set can observe a moving key even when
 // its explicit key is elsewhere. Pure connection/control commands (including
 // PING and DISCARD) never inspect the stopped population.
@@ -965,6 +989,10 @@ bool SlotRequestBlocked(const CommandRequest& request) {
   // guards must not borrow the mutable routing cache from an owner hop.
   const auto keys = DetermineKeys(*request.spec_, request.args_);
   if (!keys.ok() || keys->empty()) return false;
+  if (const auto dst = ExtraStoreDestinationArg(request);
+      dst &&
+      g_storage->SlotTransferPaused(storage::RedisSlot(request.args_[*dst])))
+    return true;
   for (std::size_t n = keys->first_; n <= keys->last_; n += keys->step_) {
     if (g_storage->SlotTransferPaused(storage::RedisSlot(request.args_[n])))
       return true;
@@ -7060,24 +7088,6 @@ bool IsExecSequentialStringMulti(CommandKind kind) {
          kind == CommandKind::kLcs || kind == CommandKind::kBitOp;
 }
 
-std::optional<std::uint16_t> GeoStoreDestinationArg(
-    const CommandRequest& command) {
-  if (command.kind_ != CommandKind::kGeoRadius &&
-      command.kind_ != CommandKind::kGeoRadiusByMember) {
-    return std::nullopt;
-  }
-  const std::size_t begin = command.kind_ == CommandKind::kGeoRadius ? 6 : 5;
-  for (std::size_t i = begin; i + 1 < command.args_.size(); ++i) {
-    if (CmpCaseInsensitive(command.args_[i], "store") ||
-        CmpCaseInsensitive(command.args_[i], "storedist")) {
-      if (i + 1 <= std::numeric_limits<std::uint16_t>::max())
-        return static_cast<std::uint16_t>(i + 1);
-      return std::nullopt;
-    }
-  }
-  return std::nullopt;
-}
-
 bool IsExecSequentialStreamRead(CommandKind kind) {
   return kind == CommandKind::kXRead || kind == CommandKind::kXReadGroup;
 }
@@ -10445,15 +10455,12 @@ Task<CommandReply> ExecuteExecBody(
       }
       continue;
     }
-    const bool zset_store = cmd.kind_ == CommandKind::kZDiffStore ||
-                            cmd.kind_ == CommandKind::kZInterStore ||
-                            cmd.kind_ == CommandKind::kZUnionStore ||
+    const auto extra_destination = ExtraStoreDestinationArg(cmd);
+    const bool zset_store = extra_destination.has_value() ||
                             cmd.kind_ == CommandKind::kZRangeStore ||
-                            cmd.kind_ == CommandKind::kGeoSearchStore ||
-                            GeoStoreDestinationArg(cmd).has_value();
+                            cmd.kind_ == CommandKind::kGeoSearchStore;
     const bool bitop_store = cmd.kind_ == CommandKind::kBitOp;
-    const std::uint16_t zset_destination =
-        GeoStoreDestinationArg(cmd).value_or(1);
+    const std::uint16_t zset_destination = extra_destination.value_or(1);
     if (zset_store) {
       cmd_keys[i].push_back(ExecKey{
           .digest_ = storage::ComputeDigest(cmd.args_[zset_destination]),
@@ -11694,6 +11701,10 @@ Task<absl::Status> AcquireSlotWriteAdmission(
     auto keys = DetermineKeys(*command.spec_, command.args_);
     if (!keys.ok() || keys->empty()) continue;
     const auto before = count;
+    if (const auto dst = ExtraStoreDestinationArg(command);
+        dst &&
+        admission.Select(*g_storage, storage::RedisSlot(command.args_[*dst])))
+      ++count;
     for (std::size_t n = keys->first_; n <= keys->last_; n += keys->step_) {
       auto slot = command.HasRoutedPartitionFor(n)
                       ? command.RoutedPartitionId()
