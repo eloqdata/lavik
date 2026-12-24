@@ -665,6 +665,219 @@ def dependent_batch(
     assert process.returncode == 0
 
 
+def overwritten(binary, path, workers, operation, committed):
+    """A successor of a pending transaction never survives it alone."""
+    path.mkdir()
+    with (path / "data").open("wb") as disk:
+        disk.truncate(512 * 1024 * 1024)
+    base = path / "commit"
+    fault = Path(str(base) + ".full")
+    # Only the first transaction meets the fault. Its commit stays pending while
+    # other commit queues keep running.
+    environment = {
+        "LAVIK_TX_COMMIT_TEST_GATE": str(base),
+        "LAVIK_TX_COMMIT_TEST_TXID": "1",
+    }
+    successors = {
+        "set": [("SET", "a", "11"), ("SET", "a", "12")],
+        "delete": [("DEL", "a")],
+        "recreate": [("DEL", "a"), ("SET", "a", "12")],
+        "expire": [("PEXPIRE", "a", 3600000)],
+        "extent": [("SET", "a", b"x" * 300000)],
+        "transaction": [("MSET", "a", "12", "c{}", "1")],
+        "mixed": [("MSET", "a", "11", "c{}", "1"), ("APPEND", "a", "0")],
+        "direct": [("SORT", "list", "STORE", "a")],
+    }[operation]
+    with server(
+        binary, path, checkpoint=False, workers=workers, environment=environment
+    ) as (client, process):
+        assert command(client, "SET", "a", "old") == b"OK"
+        assert command(client, "SET", "b", "old") == b"OK"
+        command(client, "RPUSH", "list", "2", "1")
+        drain(client)
+        fault.touch()
+        assert command(client, "MSET", "a", "10", "b", "10") == b"OK"
+        wait_for(lambda: int(stats(client)[b"tx_commit_retries"]) >= 1, "no retry")
+        # One connection per worker, so that every commit queue is a candidate.
+        port = client.socket.getpeername()[1]
+        others = [Client(port) for _ in range(2 * workers)]
+        for i, other in enumerate(others):
+            for args in successors:
+                args = [str(a).format(i) if a == "c{}" else a for a in args]
+                if operation == "direct":
+                    # Waits for its predecessor while it holds the key.
+                    other.socket.sendall(b"SORT list STORE a\r\n")
+                else:
+                    command(other, *args)
+            if operation == "direct":
+                break
+        if operation == "direct":
+            others[0].socket.settimeout(1)
+            try:
+                raise AssertionError(others[0].socket.recv(100))
+            except TimeoutError:
+                pass
+        if committed:
+            fault.unlink()
+            if operation == "direct":
+                # Nothing is pending for a moment before this one commits.
+                others[0].socket.settimeout(30)
+                assert others[0].response() == b"2"
+            drain(client)
+        else:
+            wait_for(
+                lambda: stats(client)[b"storage_dirty_staging_bytes"] == b"0",
+                "successors were not flushed",
+            )
+            assert stats(client)[b"storage_tx_commits_pending"] != b"0"
+        process.kill()
+        process.wait(timeout=30)
+        for other in others:
+            other.close()
+    log = (path / "server.log").read_text()
+    if not committed:
+        assert "tx commit test appended txid=1 " not in log
+    with server(binary, path, checkpoint=False, workers=workers) as (client, process):
+        kind = command(client, "TYPE", "a")
+        a = command(client, "GET", "a") if kind != b"list" else kind
+        b = command(client, "GET", "b")
+        created = [command(client, "GET", f"c{i}") for i in range(2 * workers)]
+        if not committed:
+            assert (a, b) == (b"old", b"old"), (a and a[:20], b)
+            assert command(client, "PTTL", "a") == b"-1"
+            assert created == [None] * len(created), created
+        else:
+            assert b == b"10", b
+            assert a == {
+                "delete": None,
+                "expire": b"10",
+                "extent": b"x" * 300000,
+                "direct": b"list",
+                "mixed": b"110",
+            }.get(operation, b"12"), a
+            if operation in ("transaction", "mixed"):
+                assert created == [b"1"] * len(created), created
+    assert process.returncode == 0
+
+
+def overwritten_pages(binary, path, operation, committed):
+    """Pages of the version before a transaction stay until its commit."""
+    path.mkdir()
+    with (path / "data").open("wb") as disk:
+        disk.truncate(256 * 1024 * 1024)
+    pause = path / "commit.pause"
+    environment = {"LAVIK_TX_COMMIT_TEST_GATE": str(path / "commit")}
+    # Each hash fills whole blocks, and all of them take a third of the 23
+    # blocks for foreground writes.
+    hashes, fields = [f"hash{i}" for i in range(3)], 100000
+    values = [f"{i:0200}".encode() for i in range(fields)]
+    filler = b"x" * 100000
+
+    with server(binary, path, checkpoint=False, environment=environment) as (
+        client,
+        process,
+    ):
+        for key in hashes:
+            pairs = (x for i in range(fields) for x in (f"f{i}", values[i]))
+            assert int(command(client, "HSET", key, *pairs)) == fields
+        drain(client)
+        pause.touch()
+        for key in hashes:
+            # Replaces one page and the root, shares the other pages.
+            assert command(client, "HSET", key, "f7", "new") == b"0"
+            assert int(command(client, "HLEN", key)) == fields
+            if operation == "set":
+                assert command(client, "SET", key, "new") == b"OK"
+            else:
+                assert command(client, "DEL", key) == b"1"
+        wait_for(
+            lambda: stats(client)[b"storage_dirty_staging_bytes"] == b"0",
+            "successors were not flushed",
+        )
+        assert int(stats(client)[b"storage_tx_commits_pending"]) == len(hashes)
+        if committed:
+            pause.unlink()
+            drain(client)
+        # Fits only if the pages were given back: about 1100 values fit without
+        # them. With them it is at least 1220, and more as cleaning goes on.
+        enough = 1160
+        written = 0
+        deadline = time.monotonic() + (30 if committed else 3)
+        while written < enough and time.monotonic() < deadline:
+            try:
+                command(client, "SET", f"filler{written}", filler)
+                written += 1
+            except AssertionError as error:
+                assert b"disk space" in error.args[0], error
+                time.sleep(0.05)
+        assert (written == enough) == committed, written
+        process.kill()
+        process.wait(timeout=30)
+    with server(binary, path, checkpoint=False) as (client, process):
+        for key in hashes:
+            if committed:
+                expected = b"new" if operation == "set" else None
+                assert command(client, "GET", key) == expected
+            else:
+                names = (f"f{i}" for i in range(fields))
+                assert int(command(client, "HLEN", key)) == fields
+                assert command(client, "HMGET", key, *names) == values
+    assert process.returncode == 0
+
+
+def overwritten_backpressure(binary, path):
+    """A long chain stays in one commit queue and its clients wait for room."""
+    path.mkdir()
+    with (path / "data").open("wb") as disk:
+        disk.truncate(512 * 1024 * 1024)
+    base = path / "commit"
+    fault = Path(str(base) + ".full")
+    environment = {
+        "LAVIK_TX_COMMIT_TEST_GATE": str(base),
+        "LAVIK_TX_COMMIT_TEST_TXID": "1",
+    }
+    connections, requests = 32, 200
+    with server(binary, path, checkpoint=False, workers=4, environment=environment) as (
+        client,
+        process,
+    ):
+        fault.touch()
+        assert command(client, "MSET", "a", "0", "b", "0") == b"OK"
+        wait_for(lambda: int(stats(client)[b"tx_commit_retries"]) >= 1, "no retry")
+        port = client.socket.getpeername()[1]
+        others = [Client(port) for _ in range(connections)]
+        for i, other in enumerate(others):
+            other.socket.sendall(
+                b"".join(
+                    b"MSET a %d b %d\r\n" % (n, n)
+                    for n in range(i * requests + 1, (i + 1) * requests + 1)
+                )
+            )
+        # Every connection has one request more than the queue has room for.
+        wait_for(
+            lambda: int(stats(client)[b"tx_commit_backpressure_waits"]) >= connections,
+            "watermark never reached",
+        )
+        pending = int(stats(client)[b"storage_tx_commits_pending"])
+        assert 4096 <= pending <= 4096 + 2 * connections, pending
+        fault.unlink()
+        for other in others:
+            other.socket.settimeout(60)
+            replies = b""
+            while len(replies) < 5 * requests:
+                replies += other.socket.recv(65536)
+            assert replies == b"+OK\r\n" * requests, replies[:100]
+            other.close()
+        drain(client)
+        final = command(client, "MGET", "a", "b")
+        process.kill()
+        process.wait(timeout=30)
+    with server(binary, path, checkpoint=False, workers=4) as (client, process):
+        assert command(client, "MGET", "a", "b") == final
+        assert final[0] == final[1] != b"0", final
+    assert process.returncode == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
@@ -678,12 +891,13 @@ def main():
             "matrix",
             "superseded",
             "dependent",
+            "overwritten",
         ),
         default="all",
     )
     args = parser.parse_args()
     if (
-        args.case in ("injected", "superseded", "matrix", "dependent")
+        args.case in ("injected", "superseded", "matrix", "dependent", "overwritten")
         and os.environ.get("LAVIK_TEST_FAULTS_AVAILABLE", "1") != "1"
     ):
         # Standalone fault cases have no coverage without the hooks. Keep the
@@ -719,6 +933,40 @@ def main():
         for failure in ("terminal", "flush-fail"):
             dependent_batch(args.binary, root / f"dependent-{failure}", failure=failure)
             print(f"PASS dependent failure={failure}", flush=True)
+    if (
+        args.case in ("all", "overwritten")
+        and os.environ.get("LAVIK_TEST_FAULTS_AVAILABLE", "1") == "1"
+    ):
+        for operation in (
+            "set",
+            "delete",
+            "recreate",
+            "expire",
+            "extent",
+            "transaction",
+            "mixed",
+            "direct",
+        ):
+            for workers in (1, 4):
+                for committed in (False, True):
+                    name = f"{operation}-{workers}-{committed}"
+                    overwritten(
+                        args.binary,
+                        root / f"overwritten-{name}",
+                        workers,
+                        operation,
+                        committed,
+                    )
+                    print(f"PASS overwritten {name}", flush=True)
+        for operation in ("set", "delete"):
+            for committed in (False, True):
+                name = f"pages-{operation}-{committed}"
+                overwritten_pages(
+                    args.binary, root / f"overwritten-{name}", operation, committed
+                )
+                print(f"PASS overwritten {name}", flush=True)
+        overwritten_backpressure(args.binary, root / "overwritten-backpressure")
+        print("PASS overwritten backpressure", flush=True)
     for checkpoint in (False, True):
         if args.case in ("all", "natural"):
             for kind in ("mset", "exec", "lua"):

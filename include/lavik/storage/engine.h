@@ -43,6 +43,7 @@
 #include "lavik/storage/collection_page.h"
 #include "lavik/storage/data_file_lock.h"
 #include "lavik/storage/detail/record_location.h"
+#include "lavik/storage/detail/transaction_lease.h"
 #include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
 #include "lavik/storage/packed_values.h"
@@ -1369,8 +1370,12 @@ struct TxShardWrites {
   std::vector<IndirectKeyCache> indirect_keys_;
   std::uint64_t txid_ = 0;  // input: stamped into every record written
   // All shards share one lease. A Tx block may be cleaned only after the last
-  // receipt is destroyed, so no participant can append another record.
-  std::shared_ptr<void> transaction_lease_;
+  // receipt is destroyed, so no participant can append another record. The
+  // staged commit record holds it as well until its flush completes.
+  std::shared_ptr<TransactionLease> transaction_lease_;
+  // Transactions whose records this one replaced before their commit record was
+  // durable. This commit record must not become durable before theirs.
+  std::vector<TransactionPredecessor> predecessors_;
   // Client transactions carry the same final mutation check on every shard.
   // It is deliberately not consulted for the later durability-only commit
   // record: each keyspace publication already linearized under this check.
