@@ -460,11 +460,9 @@ exists. `cluster-status` requires `--allow-plaintext-admin` for TCP without TLS.
 Each Group also reports `automatic_failover_state`, an exact current failure
 reason when present, elapsed debounce milliseconds, the effective threshold,
 and a blocker code when blocked. The `triggering` state records that a Begin is
-being submitted. A `slot_move_reserved` blocker clears accumulated suspicion
-for the participating Groups. Once released, each Group needs a full new
-suspicion interval before automatic failover can trigger. These leader-local
-diagnostics contain no Policy document, identity, or version and do not
-independently make the cluster unready.
+being submitted. These fields are leader-local diagnostics: they contain no
+Policy document, identity, or version and do not independently make the
+cluster unready.
 Supplying `--tls-ca`, `--tls-cert`, and `--tls-key` together enables mTLS for
 every TCP connection, with the address verified against the server
 certificate's IP SAN. These credentials can accompany a Unix seed and secure
@@ -1165,17 +1163,13 @@ and selects a recovered population with `promote`.
 The same 1,000–86,400,000 ms automatic threshold and 100–86,400,000 ms lease
 range, plus the 0–86,400,000 ms recovery budget, apply to runtime updates. Field reordering is accepted, but whitespace,
 missing/duplicate/unknown fields, other ids or `kind` values, type mismatches,
-and non-consecutive versions are rejected.
-
-**Do not fence Groups to move slots.** A `Created` cluster rejects
-`lavik-ctl setslotmap` even when every affected Group is fenced. The Admin
-handler always requests the next topology epoch. Fencing would interrupt
-service without enabling the replacement. There is currently no operator
-command for slot migration or automatic redistribution when adding a Group.
-
-During provisioning, `setslotmap` replaces the entire map with one inclusive
-range within 0–16383. Every Group whose coverage changes must be grantless.
-Use the Genesis manifest to provision a map with multiple ranges.
+and non-consecutive versions are rejected. `setslotmap` replaces the entire
+slot map with one inclusive range—it is not an incremental assignment command.
+Both slot endpoints must be within 0–16383. If the
+replacement changes a group's slot coverage, every affected
+source and destination group must first be fenced; apply rejects the whole map
+while any such group has an active grant. Activate fresh authorities only
+after the complete replacement commits.
 
 `activateauthority` is the atomic owner/grant commit. The term must already
 have been established with `begingroupterm`, and the owner must hold a current
@@ -1196,8 +1190,9 @@ or Policy reference. Only the cluster-wide topology epoch is derived by the
 leader from its committed snapshot.
 `fencegroup` removes the Grant under the explicit expected-term CAS and
 atomically advances the Group Term by one, leaving that new term grantless.
-Verify the current leader and intended Group and Owner before any authority
-change. Check committed state before retrying an uncertain result.
+Treat `setslotmap`, `activateauthority`, and `fencegroup` as dangerous: verify the
+current leader and intended group/owner before issuing them, and do not retry
+an uncertain result until the committed state has been checked.
 
 These commits alone do not make a newly assigned Data node population-ready.
 Until a reconciliation workflow installs a matching ReadyToken, heartbeats
@@ -1408,22 +1403,19 @@ When that guard fires:
 
 ## Binary replacement and format compatibility
 
-Before any replacement, back up every member and record the membership,
-term, commit index, and snapshot index.
-
-Meta can restore v0.8.0 snapshots and replay their WAL suffixes. For this
-upgrade, stop Meta, replace all Meta binaries together and restart with the
-existing directories. Keep the cluster on a compatible reader thereafter.
-Even a rejected `setslotmap` can write a new Raft command tag before the
-first slot reservation. The first reservation also upgrades the operation
-snapshot to v2. Cancellation retains the resize history and records the
-release sequence for both Groups.
-Do not run v0.8.0 against directories written by the new version.
-
-Meta has no mixed-format window or in-band switch. Only for binary changes
-that preserve every durable and control format, replace one follower at a
-time, wait for catch-up, and replace the leader last. A shared v1 marker
-alone cannot establish compatibility with other development layouts.
+Before the first stable release, all Lavik-owned durable and control formats
+retain their current development versions, including the Raft command envelope, topology store,
+membership descriptors and intents, cluster-create
+intents, and cluster-status binary/JSON payloads. There is no decoder for
+superseded pre-release layouts. Development directories from an incompatible
+layout must be rebuilt even when their markers are also v1; marker checks
+cannot detect every same-marker schema change. Equal version numbers do not
+make incompatible builds safe to mix.
+There is no mixed-format window or in-band format switch. For a binary-only
+change that preserves every durable format, replace one follower at a time,
+wait for catch-up, and replace the leader last. Before any replacement, back
+up every member and record the membership, term, commit index, and snapshot
+index.
 
 For an incompatible pre-release format change, stop the old cluster and create
 fresh data directories with the new binary. Do not add a new-format process to

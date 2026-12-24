@@ -79,9 +79,10 @@
 //      CAS revision once. CommitDirectiveResult repeats the same check before
 //      first commit; snapshot recovery and projection reject any stale entry
 //      that bypassed this invariant.
-//   8. Provisioning cannot alter slot coverage under an active grant.
-//      Once Created, new SetSlotMap commands can only replay the current
-//      map and epoch. Historical tag 7 preserves fenced WAL replacements.
+//   8. SetSlotMap first inspects the command's absolute slot map and rejects
+//      any slot-ownership change that affects a group with an
+//      active grant. Source and destination groups must be fenced before the
+//      cut, so no lease issued for the old projection can span a slot move.
 //   9. A root ClusterCreate submission and the topology store's transition
 //      from Uninitialized to Creating are one aggregate apply. Root completion
 //      or abort atomically enters Created or ProvisioningFailed. Exact replay
@@ -103,9 +104,6 @@
 //      Restore revalidates transition-id uniqueness, coherence with the
 //      Group's current authority and membership, and the Controlled
 //      transition's exact pristine operation link.
-//  12. BeginMove validates a single approved batch and reserves both Groups
-//      without changing either authority or slot ownership. Only the matching
-//      AbortMove releases a reservation. Emergency fencing remains available.
 //
 // MetaStores is the committed aggregate that snapshots serialize as one
 // versioned envelope: per-store length-prefixed versioned blobs in a fixed
@@ -197,11 +195,11 @@ absl::StatusOr<MetaApplyResult> DecodeMetaApplyResult(std::string_view bytes);
 // entry's injected ActorContext fields, carried by the raft-log command
 // encoding as ordinary bounded strings (unforgeability is the entry layer's
 // property); apply only copies them into the audit record
-// and, for SubmitOperation and BeginMove, into the journal record's persisted
-// submitter context.
+// and, for SubmitOperation, into the journal record's persisted submitter
+// context.
 //
 // log_index is the command's raft log index (>= 1; raft indexes start at 1).
-// It keys the audit record and supplies operation_seq for new operations. A
+// It keys the audit record and is the operation_seq of SubmitOperation. A
 // caller that passes 0 has lost the index correspondence; the command is then
 // rejected without dispatch or audit write (the audit store would fail-stop
 // on it), deterministically on every node. The same guard applies to actor

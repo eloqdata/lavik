@@ -23,33 +23,12 @@
 #include <set>
 #include <tuple>
 
-#include "absl/strings/numbers.h"
-#include "absl/strings/str_cat.h"
 #include "lavik/cluster/control_protocol.h"
-#include "lavik/meta/slot_move.h"
 #include "lavik/meta/value_codec.h"
 #include "spdlog/spdlog.h"
 
 namespace lavik::meta {
 namespace {
-
-// Before the first reservation, snapshots and exports retain the original
-// layout. V2 snapshots require the high-water mark even after the last move
-// tombstone is pruned. Both v2 envelopes include resize_seq on summaries.
-constexpr std::uint16_t kResizeFormatVersion = 2;
-constexpr std::string_view kAbortPrefix = "slot-move-aborted@";
-// BeginMove reserves this budget for cancellation. The result adds at most
-// 20 decimal digits after the prefix. Release can insert two length-prefixed
-// Group ids and their sequences, while the phase string shrinks.
-static_assert(kAbortPrefix.size() + 20 + 2 * (4 + kMaxMetaGroupIdBytes + 8) <=
-              kMaxMetaAbortReasonBytes);
-
-bool ValidMoveAbort(std::string_view result, std::uint64_t operation_seq) {
-  if (!result.starts_with(kAbortPrefix)) return false;
-  std::uint64_t index = 0;
-  return absl::SimpleAtoi(result.substr(kAbortPrefix.size()), &index) &&
-         index > operation_seq && result == absl::StrCat(kAbortPrefix, index);
-}
 
 // The apply caller lost the log index <-> operation correspondence (seq = the
 // submit command's own raft log index must be nonzero and unique). Same
@@ -191,13 +170,6 @@ bool ReceiptMatches(const MetaTerminalReceipt& receipt,
 
 absl::StatusOr<MetaSubmitResult> MetaOperationStore::SubmitOperation(
     const lavik::meta::SubmitOperation& command, std::uint64_t operation_seq) {
-  if (command.kind_ == kSlotMoveOperationKind && !command.legacy_move_name_)
-    return MetaDomainRejectError("slot moves require BeginMove");
-  return SubmitImpl(command, operation_seq);
-}
-
-absl::StatusOr<MetaSubmitResult> MetaOperationStore::SubmitImpl(
-    const lavik::meta::SubmitOperation& command, std::uint64_t operation_seq) {
   if (command.kind_.empty() ||
       command.kind_.size() > kMaxMetaOperationKindBytes) {
     return MetaDomainRejectError("operation kind is empty or exceeds its cap");
@@ -208,8 +180,7 @@ absl::StatusOr<MetaSubmitResult> MetaOperationStore::SubmitImpl(
   // Retention-window idempotency on the client-provided id, across live
   // records and archive tombstones.
   if (const auto it = live_.find(command.operation_id_); it != live_.end()) {
-    if (it->second.resize_seq_ ||
-        it->second.intent_hash_ != command.intent_hash_ ||
+    if (it->second.intent_hash_ != command.intent_hash_ ||
         it->second.intent_ != command.intent_) {
       return MetaDomainRejectError(
           "operation id reused with a different intent");
@@ -218,8 +189,7 @@ absl::StatusOr<MetaSubmitResult> MetaOperationStore::SubmitImpl(
   }
   if (const auto it = archived_.find(command.operation_id_);
       it != archived_.end()) {
-    if (it->second.resize_seq_ ||
-        it->second.intent_hash_ != command.intent_hash_) {
+    if (it->second.intent_hash_ != command.intent_hash_) {
       return MetaDomainRejectError(
           "operation id reused with a different intent");
     }
@@ -254,110 +224,6 @@ absl::StatusOr<MetaSubmitResult> MetaOperationStore::SubmitImpl(
   live_by_seq_.emplace(operation_seq, command.operation_id_);
   ++active_count_;
   return MetaSubmitResult{/*.created_=*/true, /*.archived_=*/false};
-}
-
-absl::Status MetaOperationStore::ReserveMove(const BeginMove& cmd,
-                                             const ActorContext& actor,
-                                             std::uint64_t operation_seq) {
-  const auto& task = cmd.task_;
-  auto bytes = EncodeSlotMoveTask(task);
-  if (!bytes.ok()) return bytes.status();
-  if (cmd.operation_id_ == MetaOperationId{} ||
-      cmd.operation_id_ == task.cluster_root_ || !IsCanonicalSlotMoveTask(task))
-    return MetaDomainRejectError("invalid slot move identity or intent");
-  const auto hash = SlotMoveIntentHash(cmd.operation_id_, *bytes);
-  // Resolve retries before checking any mutable preconditions. The caller
-  // validates only new approvals against the current Group state.
-  if (auto it = live_.find(cmd.operation_id_); it != live_.end()) {
-    const auto& op = it->second;
-    if (op.resize_seq_ != task.resize_seq_ || op.intent_hash_ != hash ||
-        op.intent_ != *bytes)
-      return MetaDomainRejectError("slot move id reused with another intent");
-    return absl::OkStatus();
-  }
-  if (auto it = archived_.find(cmd.operation_id_); it != archived_.end()) {
-    if (it->second.resize_seq_ != task.resize_seq_ ||
-        it->second.intent_hash_ != hash)
-      return MetaDomainRejectError(
-          "slot move id conflicts with archived intent");
-    return absl::OkStatus();
-  }
-  if (active_move_ && task.resize_seq_ == active_move_->task_.resize_seq_)
-    return MetaDomainRejectError("BUSY another request reserved this batch");
-  if (task.resize_seq_ <= resize_high_water_)
-    return MetaDomainRejectError("RESULT_PRUNED");
-  if (operation_seq <= task.genesis_commit_index_)
-    return MetaDomainRejectError("slot move must follow Genesis");
-  if (active_move_ || task.resize_seq_ != resize_high_water_ + 1)
-    return MetaDomainRejectError("slot move already active or sequence stale");
-
-  lavik::meta::SubmitOperation submit;
-  submit.operation_id_ = cmd.operation_id_;
-  submit.actor_ = actor;
-  submit.kind_ = kSlotMoveOperationKind;
-  submit.intent_ = std::move(*bytes);
-  submit.intent_hash_ = hash;
-  auto result = SubmitImpl(submit, operation_seq);
-  if (!result.ok()) return result.status();
-  auto& op = live_.at(cmd.operation_id_);
-  op.lifecycle_ = MetaOperationLifecycle::kRunning;
-  op.resize_seq_ = task.resize_seq_;
-  op.kind_phase_blob_ = "Reserved";
-  op.revision_ = 1;
-  resize_high_water_ = task.resize_seq_;
-  active_move_ = SlotMoveReservation{cmd.operation_id_, task};
-  return absl::OkStatus();
-}
-
-absl::Status MetaOperationStore::CancelMove(const AbortMove& cmd,
-                                            std::uint64_t log_index) {
-  if (cmd.attempt_ != 1 || !cmd.resize_seq_ || cmd.expected_revision_ != 1)
-    return MetaDomainRejectError("invalid Reserved slot move CAS");
-  if (active_move_ && cmd.resize_seq_ == active_move_->task_.resize_seq_ &&
-      active_move_->operation_id_ != cmd.operation_id_)
-    return MetaDomainRejectError("slot move reservation mismatch");
-  if (auto it = archived_.find(cmd.operation_id_); it != archived_.end()) {
-    if (it->second.resize_seq_ == cmd.resize_seq_ &&
-        it->second.terminal_lifecycle_ == MetaOperationLifecycle::kAborted)
-      return absl::OkStatus();
-    return MetaDomainRejectError("wrong archived slot move");
-  }
-  auto it = live_.find(cmd.operation_id_);
-  if (it == live_.end())
-    return MetaDomainRejectError(cmd.resize_seq_ <= resize_high_water_
-                                     ? "RESULT_PRUNED"
-                                     : "unknown slot move");
-  auto& op = it->second;
-  if (!op.resize_seq_)
-    return MetaDomainRejectError("operation is not a slot move");
-  if (op.lifecycle_ == MetaOperationLifecycle::kAborted) {
-    if (op.resize_seq_ == cmd.resize_seq_ &&
-        op.revision_ == cmd.expected_revision_ + 1)
-      return absl::OkStatus();
-    return MetaDomainRejectError("wrong aborted slot move");
-  }
-  if (!active_move_ || active_move_->operation_id_ != cmd.operation_id_ ||
-      active_move_->task_.resize_seq_ != cmd.resize_seq_ ||
-      active_move_->task_.attempt_ != cmd.attempt_ ||
-      op.lifecycle_ != MetaOperationLifecycle::kRunning ||
-      op.kind_phase_blob_ != "Reserved" ||
-      op.revision_ != cmd.expected_revision_ || log_index <= op.operation_seq_)
-    return MetaDomainRejectError("slot move reservation mismatch");
-  // This phase has never issued a participant directive. Release is part of
-  // the same committed decision and does not depend on either owner's health.
-  op.lifecycle_ = MetaOperationLifecycle::kAborted;
-  op.kind_phase_blob_ = "Aborted";
-  op.terminal_result_ = absl::StrCat(kAbortPrefix, log_index);
-  ++op.revision_;
-  --active_count_;
-  // The resize sequence is monotonic across pruning. Only the first
-  // committed release reaches this point, so retries cannot restart an
-  // unrelated or later suspicion interval.
-  const auto& task = active_move_->task_;
-  released_moves_[task.source_.group_id_] = task.resize_seq_;
-  released_moves_[task.target_.group_id_] = task.resize_seq_;
-  active_move_.reset();
-  return absl::OkStatus();
 }
 
 std::optional<MetaOperationRecord> MetaOperationStore::FindOperation(
@@ -448,10 +314,6 @@ bool MetaOperationStore::TransitionAlreadyApplied(
 
 bool MetaOperationStore::PopulationManifestInUse(
     const MetaHash256& digest) const {
-  if (active_move_ &&
-      (active_move_->task_.source_.next_manifest_digest_ == digest ||
-       active_move_->task_.target_.next_manifest_digest_ == digest))
-    return true;
   for (const auto& [id, record] : live_) {
     (void)id;
     if (IsTerminal(record.lifecycle_)) continue;
@@ -479,8 +341,6 @@ absl::Status MetaOperationStore::TransitionOperationPhase(
     return MetaDomainRejectError("unknown operation id");
   }
   MetaOperationRecord& record = it->second;
-  if (record.resize_seq_)
-    return MetaDomainRejectError("slot moves require typed commands");
   if (command.expected_revision_ == std::numeric_limits<std::uint64_t>::max()) {
     return MetaDomainRejectError("expected_revision overflow");
   }
@@ -567,8 +427,6 @@ absl::Status MetaOperationStore::CompleteOperation(
     return MetaDomainRejectError("unknown operation id");
   }
   MetaOperationRecord& record = it->second;
-  if (record.resize_seq_)
-    return MetaDomainRejectError("slot moves require typed commands");
   if (command.expected_revision_ == std::numeric_limits<std::uint64_t>::max()) {
     return MetaDomainRejectError("expected_revision overflow");
   }
@@ -606,8 +464,6 @@ absl::Status MetaOperationStore::AbortOperation(
     return MetaDomainRejectError("unknown operation id");
   }
   MetaOperationRecord& record = it->second;
-  if (record.resize_seq_)
-    return MetaDomainRejectError("slot moves require typed commands");
   if (command.expected_revision_ == std::numeric_limits<std::uint64_t>::max()) {
     return MetaDomainRejectError("expected_revision overflow");
   }
@@ -778,8 +634,6 @@ absl::Status MetaOperationStore::ArchiveOperations(
     summary.operation_id_ = record.operation_id_;
     summary.operation_seq_ = record.operation_seq_;
     summary.intent_hash_ = record.intent_hash_;
-    // Move records enter the journal only after strict admission or restore.
-    summary.resize_seq_ = record.resize_seq_;
     summary.actor_ = record.actor_;
     summary.terminal_lifecycle_ = record.lifecycle_;
     summary.terminal_result_ = record.terminal_result_;
@@ -853,12 +707,13 @@ namespace {
 // Wire codecs for the snapshot and archive-export blobs (versioned strict
 // encoding; every decode failure is MetaFailureClass::kFailStop).
 
-absl::StatusOr<bool> ReadResizeFormat(MetaReader& r) {
+absl::Status ReadStoreSchemaVersion(MetaReader& r, std::uint16_t expected) {
   auto version = r.ReadU16();
   if (!version.ok()) return version.status();
-  if (*version == kMetaOperationStoreFormatVersion) return false;
-  if (*version == kResizeFormatVersion) return true;
-  return MetaFailStopError("unsupported operation store schema version");
+  if (*version != expected) {
+    return MetaFailStopError("unsupported operation store schema version");
+  }
+  return absl::OkStatus();
 }
 
 absl::Status ReadLifecycle(MetaReader& r, MetaOperationLifecycle& out) {
@@ -923,8 +778,7 @@ absl::StatusOr<MetaTerminalReceipt> ReadTerminalReceipt(MetaReader& r) {
   return receipt;
 }
 
-void WriteRecord(MetaWriter& w, const MetaOperationRecord& record,
-                 bool resize_format) {
+void WriteRecord(MetaWriter& w, const MetaOperationRecord& record) {
   WriteFixedArray(w, record.operation_id_);
   w.WriteU64(record.operation_seq_);
   w.WriteString(record.kind_);
@@ -943,11 +797,9 @@ void WriteRecord(MetaWriter& w, const MetaOperationRecord& record,
   w.WriteString(record.terminal_result_);
   w.WriteBool(record.data_loss_possible_);
   WriteActorContext(w, record.actor_);
-  if (resize_format) w.WriteU64(record.resize_seq_);
 }
 
-absl::StatusOr<MetaOperationRecord> ReadRecord(MetaReader& r,
-                                               bool resize_format) {
+absl::StatusOr<MetaOperationRecord> ReadRecord(MetaReader& r) {
   MetaOperationRecord record;
   auto id = ReadFixedArray<16>(r);
   if (!id.ok()) return id.status();
@@ -1001,16 +853,10 @@ absl::StatusOr<MetaOperationRecord> ReadRecord(MetaReader& r,
   auto actor = ReadActorContext(r);
   if (!actor.ok()) return actor.status();
   record.actor_ = std::move(*actor);
-  if (resize_format) {
-    auto seq = r.ReadU64();
-    if (!seq.ok()) return seq.status();
-    record.resize_seq_ = *seq;
-  }
   return record;
 }
 
-void WriteSummary(MetaWriter& w, const MetaOperationArchiveSummary& summary,
-                  bool resize_format) {
+void WriteSummary(MetaWriter& w, const MetaOperationArchiveSummary& summary) {
   WriteFixedArray(w, summary.operation_id_);
   w.WriteU64(summary.operation_seq_);
   WriteFixedArray(w, summary.intent_hash_);
@@ -1019,11 +865,9 @@ void WriteSummary(MetaWriter& w, const MetaOperationArchiveSummary& summary,
   w.WriteString(summary.terminal_result_);
   w.WriteBool(summary.data_loss_possible_);
   w.WriteList(summary.terminal_receipts_, WriteTerminalReceipt);
-  if (resize_format) w.WriteU64(summary.resize_seq_);
 }
 
-absl::StatusOr<MetaOperationArchiveSummary> ReadSummary(MetaReader& r,
-                                                        bool resize_format) {
+absl::StatusOr<MetaOperationArchiveSummary> ReadSummary(MetaReader& r) {
   MetaOperationArchiveSummary summary;
   auto id = ReadFixedArray<16>(r);
   if (!id.ok()) return id.status();
@@ -1056,17 +900,6 @@ absl::StatusOr<MetaOperationArchiveSummary> ReadSummary(MetaReader& r,
       [](MetaReader& reader) { return ReadTerminalReceipt(reader); });
   if (!receipts.ok()) return receipts.status();
   summary.terminal_receipts_ = std::move(*receipts);
-  if (resize_format) {
-    auto seq = r.ReadU64();
-    if (!seq.ok()) return seq.status();
-    summary.resize_seq_ = *seq;
-    if (*seq &&
-        (summary.operation_id_ == MetaOperationId{} ||
-         summary.terminal_lifecycle_ != MetaOperationLifecycle::kAborted ||
-         !ValidMoveAbort(summary.terminal_result_, summary.operation_seq_) ||
-         summary.data_loss_possible_ || !summary.terminal_receipts_.empty()))
-      return MetaFailStopError("invalid archived slot move");
-  }
   std::set<std::tuple<MetaDirectiveId, MetaAttemptId, std::uint64_t>>
       receipt_keys;
   for (const MetaTerminalReceipt& receipt : summary.terminal_receipts_) {
@@ -1085,12 +918,9 @@ absl::StatusOr<MetaOperationArchiveSummary> ReadSummary(MetaReader& r,
 template <typename Summaries>
 absl::StatusOr<std::string> EncodeArchive(const Summaries& summaries) {
   MetaWriter writer;
-  const bool resize_format = std::ranges::any_of(
-      summaries, [](const auto& summary) { return summary.resize_seq_ != 0; });
-  writer.WriteU16(resize_format ? kResizeFormatVersion : kMetaFormatVersion);
+  writer.WriteU16(kMetaFormatVersion);
   writer.WriteCount(static_cast<std::uint32_t>(summaries.size()));
-  for (const auto& summary : summaries)
-    WriteSummary(writer, summary, resize_format);
+  for (const auto& summary : summaries) WriteSummary(writer, summary);
   return writer.TakeBuffer();
 }
 
@@ -1113,29 +943,14 @@ absl::StatusOr<std::string> MetaOperationStore::ExportArchive() const {
 }
 
 void MetaOperationStore::WriteSnapshot(MetaWriter& w) const {
-  w.WriteU16(resize_high_water_ ? kResizeFormatVersion
-                                : kMetaOperationStoreFormatVersion);
-  if (resize_high_water_) {
-    w.WriteU64(resize_high_water_);
-    // A missing or damaged type marker must never silently unlock the
-    // Groups on restore. Only the id is redundant, not the plan or phase.
-    w.WriteOptional(active_move_,
-                    [](MetaWriter& out, const SlotMoveReservation& move) {
-                      WriteFixedArray(out, move.operation_id_);
-                    });
-    w.WriteCount(static_cast<std::uint32_t>(released_moves_.size()));
-    for (const auto& [group, seq] : released_moves_) {
-      w.WriteString(group);
-      w.WriteU64(seq);
-    }
-  }
+  w.WriteU16(kMetaOperationStoreFormatVersion);
   w.WriteCount(static_cast<std::uint32_t>(live_.size()));
   for (const auto& [id, record] : live_) {
-    WriteRecord(w, record, resize_high_water_ != 0);
+    WriteRecord(w, record);
   }
   w.WriteCount(static_cast<std::uint32_t>(archived_.size()));
   for (const auto& [id, summary] : archived_) {
-    WriteSummary(w, summary, resize_high_water_ != 0);
+    WriteSummary(w, summary);
   }
 }
 
@@ -1156,38 +971,10 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
     std::uint32_t max_archived,
     std::uint32_t max_terminal_receipts_per_operation) {
   MetaReader r(bytes);
-  auto resize_format = ReadResizeFormat(r);
-  if (!resize_format.ok()) return resize_format.status();
-  MetaOperationStore store(max_active, max_archived,
-                           max_terminal_receipts_per_operation);
-  std::optional<MetaOperationId> reserved_id;
-  if (*resize_format) {
-    auto high_water = r.ReadU64();
-    if (!high_water.ok()) return high_water.status();
-    if (!*high_water) return MetaFailStopError("zero resize high-water mark");
-    store.resize_high_water_ = *high_water;
-    auto id = r.ReadOptional<MetaOperationId>(
-        [](MetaReader& reader) { return ReadFixedArray<16>(reader); });
-    if (!id.ok()) return id.status();
-    reserved_id = *id;
-    const auto last_release = *high_water - reserved_id.has_value();
-    auto count = r.ReadCount(kMaxMetaGroups);
-    if (!count.ok()) return count.status();
-    // Only the latest released pair must still be present together. Later
-    // moves can supersede either participant of an older pair independently.
-    std::map<std::uint64_t, unsigned> participants;
-    for (std::uint32_t i = 0; i < *count; ++i) {
-      auto group = r.ReadString(kMaxMetaGroupIdBytes);
-      if (!group.ok()) return group.status();
-      auto seq = r.ReadU64();
-      if (!seq.ok()) return seq.status();
-      if (group->empty() || !*seq || *seq > last_release ||
-          ++participants[*seq] > 2 ||
-          !store.released_moves_.emplace(*group, *seq).second)
-        return MetaFailStopError("invalid Group slot release sequence");
-    }
-    if (last_release && participants[last_release] != 2)
-      return MetaFailStopError("missing latest slot release pair");
+  if (absl::Status status =
+          ReadStoreSchemaVersion(r, kMetaOperationStoreFormatVersion);
+      !status.ok()) {
+    return status;
   }
   // The live set (terminal records included) never exceeds the joint bound
   // enforced at submit; the decode cap doubles as the allocation guard.
@@ -1195,15 +982,15 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
       static_cast<std::uint64_t>(max_active) + max_archived;
   auto live_records = r.ReadList<MetaOperationRecord>(
       static_cast<std::uint32_t>(max_live),
-      [&](MetaReader& rr) { return ReadRecord(rr, *resize_format); });
+      [](MetaReader& rr) { return ReadRecord(rr); });
   if (!live_records.ok()) return live_records.status();
   auto summaries = r.ReadList<MetaOperationArchiveSummary>(
-      max_archived,
-      [&](MetaReader& rr) { return ReadSummary(rr, *resize_format); });
+      max_archived, [](MetaReader& rr) { return ReadSummary(rr); });
   if (!summaries.ok()) return summaries.status();
   if (absl::Status status = r.Finish(); !status.ok()) return status;
 
-  std::set<std::uint64_t> resize_sequences;
+  MetaOperationStore store(max_active, max_archived,
+                           max_terminal_receipts_per_operation);
   std::set<std::pair<std::string, MetaAssignmentId>> mutating_targets;
   for (auto& record : *live_records) {
     // Identity invariants are part of the durable format: ids and seqs are
@@ -1246,43 +1033,6 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
     if (IsTerminal(record.lifecycle_) && !record.current_directives_.empty()) {
       return MetaFailStopError("terminal operation retains current directives");
     }
-    if (record.resize_seq_) {
-      auto task = DecodeSlotMoveTask(record.intent_);
-      if (record.kind_ != kSlotMoveOperationKind || !task.ok() ||
-          task->resize_seq_ != record.resize_seq_ ||
-          !IsCanonicalSlotMoveTask(*task) ||
-          record.operation_seq_ <= task->genesis_commit_index_ ||
-          task->resize_seq_ > store.resize_high_water_ ||
-          !resize_sequences.insert(task->resize_seq_).second ||
-          record.operation_id_ == MetaOperationId{} ||
-          record.operation_id_ == task->cluster_root_ ||
-          record.intent_hash_ !=
-              SlotMoveIntentHash(record.operation_id_, record.intent_) ||
-          !IsZero(record.replication_history_id_) ||
-          !record.current_directives_.empty() ||
-          !record.terminal_receipts_.empty() || record.data_loss_possible_)
-        return MetaFailStopError("invalid slot move intent in snapshot");
-      if (record.lifecycle_ == MetaOperationLifecycle::kRunning) {
-        if (reserved_id != record.operation_id_ || store.active_move_ ||
-            task->resize_seq_ != store.resize_high_water_ ||
-            record.revision_ != 1 || record.kind_phase_blob_ != "Reserved" ||
-            !record.terminal_result_.empty())
-          return MetaFailStopError(
-              "invalid or duplicate slot move reservation");
-        store.active_move_ =
-            SlotMoveReservation{record.operation_id_, std::move(*task)};
-      } else if (record.lifecycle_ != MetaOperationLifecycle::kAborted ||
-                 store.LastReleasedMoveSeq(task->source_.group_id_) <
-                     task->resize_seq_ ||
-                 store.LastReleasedMoveSeq(task->target_.group_id_) <
-                     task->resize_seq_ ||
-                 record.revision_ != 2 ||
-                 record.kind_phase_blob_ != "Aborted" ||
-                 !ValidMoveAbort(record.terminal_result_,
-                                 record.operation_seq_)) {
-        return MetaFailStopError("invalid slot move terminal decision");
-      }
-    }
     if (!IsTerminal(record.lifecycle_)) ++store.active_count_;
     store.live_by_seq_.emplace(record.operation_seq_, record.operation_id_);
     if (!store.live_.emplace(record.operation_id_, std::move(record)).second) {
@@ -1290,10 +1040,6 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
     }
   }
   for (auto& summary : *summaries) {
-    if (summary.resize_seq_ &&
-        (summary.resize_seq_ > store.resize_high_water_ ||
-         !resize_sequences.insert(summary.resize_seq_).second))
-      return MetaFailStopError("invalid archived resize sequence");
     if (store.live_.contains(summary.operation_id_) ||
         store.archived_by_seq_.contains(summary.operation_seq_) ||
         store.live_by_seq_.contains(summary.operation_seq_)) {
@@ -1324,8 +1070,6 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
       return MetaFailStopError("duplicate archived operation_id in snapshot");
     }
   }
-  if (reserved_id && !store.active_move_)
-    return MetaFailStopError("missing reserved slot move in snapshot");
   if (store.active_count_ > max_active) {
     return MetaFailStopError("snapshot exceeds max_active_operations");
   }
@@ -1335,11 +1079,13 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
 absl::StatusOr<MetaOperationArchiveExport> DecodeMetaOperationArchiveExport(
     std::string_view bytes) {
   MetaReader r(bytes);
-  auto resize_format = ReadResizeFormat(r);
-  if (!resize_format.ok()) return resize_format.status();
+  if (absl::Status status = ReadStoreSchemaVersion(r, kMetaFormatVersion);
+      !status.ok()) {
+    return status;
+  }
   auto summaries = r.ReadList<MetaOperationArchiveSummary>(
       kMaxMetaArchivedOperationSummaries,
-      [&](MetaReader& rr) { return ReadSummary(rr, *resize_format); });
+      [](MetaReader& rr) { return ReadSummary(rr); });
   if (!summaries.ok()) return summaries.status();
   if (absl::Status status = r.Finish(); !status.ok()) return status;
   MetaOperationArchiveExport out;

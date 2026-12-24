@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "absl/strings/str_cat.h"
-#include "lavik/meta/slot_move.h"
 #include "lavik/meta/value_codec.h"
 
 namespace lavik::meta {
@@ -377,8 +376,6 @@ absl::Status CheckSlotRange(const MetaSlotAssignment& range) {
 }
 
 absl::Status WriteCommandBody(MetaWriter& w, const SetSlotMap& cmd) {
-  if (cmd.legacy_replay_)
-    return MetaDomainRejectError("legacy SetSlotMap is replay-only");
   if (auto st = CheckCap("ranges", cmd.ranges_.size(), kMaxMetaSlotRangeCount);
       !st.ok()) {
     return st;
@@ -391,7 +388,7 @@ absl::Status WriteCommandBody(MetaWriter& w, const SetSlotMap& cmd) {
       return st;
     }
   }
-  if (auto st = WriteCommandHeader(w, MetaCommandTag::kSetSlotMapV2,
+  if (auto st = WriteCommandHeader(w, MetaCommandTag::kSetSlotMap,
                                    cmd.request_id_, cmd.actor_);
       !st.ok()) {
     return st;
@@ -1002,9 +999,6 @@ absl::Status ValidateCommand(const BeginUncontrolledFailover& command) {
   }
   const bool automatic =
       command.trigger_reason_ != MetaAutomaticFailoverReason::kManual;
-  if (!automatic && command.expected_last_released_move_seq_)
-    return MetaDomainRejectError(
-        "manual failover cannot carry a detector reservation sequence");
   if (command.candidate_action_.has_value()) {
     if (automatic) {
       return MetaDomainRejectError(
@@ -1304,17 +1298,12 @@ absl::StatusOr<BeginControlledFailover> ReadBeginControlledFailoverBody(
   return command;
 }
 
-MetaCommandTag UncontrolledBeginTag(const BeginUncontrolledFailover& command) {
-  return command.expected_last_released_move_seq_
-             ? MetaCommandTag::kBeginUncontrolledFailoverV2
-             : MetaCommandTag::kBeginUncontrolledFailover;
-}
-
 absl::Status WriteCommandBody(MetaWriter& writer,
                               const BeginUncontrolledFailover& command) {
   if (auto status = ValidateCommand(command); !status.ok()) return status;
-  if (auto status = WriteCommandHeader(writer, UncontrolledBeginTag(command),
-                                       command.request_id_, command.actor_);
+  if (auto status =
+          WriteCommandHeader(writer, MetaCommandTag::kBeginUncontrolledFailover,
+                             command.request_id_, command.actor_);
       !status.ok()) {
     return status;
   }
@@ -1335,12 +1324,9 @@ absl::Status WriteCommandBody(MetaWriter& writer,
         nested.WriteU64(*command.expected_preempted_operation_revision_);
       });
   WriteFailoverGroupAnchorsUnchecked(writer, command);
-  if (command.expected_last_released_move_seq_)
-    writer.WriteU64(command.expected_last_released_move_seq_);
   return absl::OkStatus();
 }
 
-template <bool WithReleaseSequence>
 absl::StatusOr<BeginUncontrolledFailover> ReadBeginUncontrolledFailoverBody(
     MetaReader& reader) {
   auto group_id = ReadGroupId(reader);
@@ -1381,12 +1367,6 @@ absl::StatusOr<BeginUncontrolledFailover> ReadBeginUncontrolledFailoverBody(
   }
   if (auto status = ReadFailoverGroupAnchors(reader, command); !status.ok()) {
     return status;
-  }
-  if constexpr (WithReleaseSequence) {
-    auto seq = reader.ReadU64();
-    if (!seq.ok()) return seq.status();
-    if (!*seq) return MetaFailStopError("zero slot release sequence");
-    command.expected_last_released_move_seq_ = *seq;
   }
   if (auto status = FailStopDecodedFailover(ValidateCommand(command));
       !status.ok()) {
@@ -1764,60 +1744,6 @@ absl::StatusOr<FenceGroup> ReadFenceGroupBody(MetaReader& r) {
 // policy codecs.
 // ---------------------------------------------------------------------------
 
-absl::Status WriteCommandBody(MetaWriter& w, const BeginMove& cmd) {
-  if (auto st = WriteCommandHeader(w, MetaCommandTag::kBeginMove,
-                                   cmd.request_id_, cmd.actor_);
-      !st.ok())
-    return st;
-  auto task = EncodeSlotMoveTask(cmd.task_);
-  if (!task.ok()) return task.status();
-  WriteFixedArray(w, cmd.operation_id_);
-  w.WriteString(*task);
-  return absl::OkStatus();
-}
-
-absl::StatusOr<BeginMove> ReadBeginMoveBody(MetaReader& r) {
-  auto id = ReadFixedArray<16>(r);
-  if (!id.ok()) return id.status();
-  auto bytes = r.ReadString(kMaxMetaPayloadBytes);
-  if (!bytes.ok()) return bytes.status();
-  auto task = DecodeSlotMoveTask(*bytes);
-  if (!task.ok()) return task.status();
-  BeginMove cmd;
-  cmd.operation_id_ = *id;
-  cmd.task_ = std::move(*task);
-  return cmd;
-}
-
-absl::Status WriteCommandBody(MetaWriter& w, const AbortMove& cmd) {
-  if (auto st = WriteCommandHeader(w, MetaCommandTag::kAbortMove,
-                                   cmd.request_id_, cmd.actor_);
-      !st.ok())
-    return st;
-  WriteFixedArray(w, cmd.operation_id_);
-  w.WriteU64(cmd.resize_seq_);
-  w.WriteU64(cmd.attempt_);
-  w.WriteU64(cmd.expected_revision_);
-  return absl::OkStatus();
-}
-
-absl::StatusOr<AbortMove> ReadAbortMoveBody(MetaReader& r) {
-  auto id = ReadFixedArray<16>(r);
-  if (!id.ok()) return id.status();
-  auto seq = r.ReadU64();
-  if (!seq.ok()) return seq.status();
-  auto attempt = r.ReadU64();
-  if (!attempt.ok()) return attempt.status();
-  auto revision = r.ReadU64();
-  if (!revision.ok()) return revision.status();
-  AbortMove cmd;
-  cmd.operation_id_ = *id;
-  cmd.resize_seq_ = *seq;
-  cmd.attempt_ = *attempt;
-  cmd.expected_revision_ = *revision;
-  return cmd;
-}
-
 absl::Status WriteCommandBody(MetaWriter& w, const PutPolicy& cmd) {
   if (auto st =
           CheckCap("policy_id", cmd.policy_id_.size(), kMaxMetaPolicyIdBytes);
@@ -1858,8 +1784,6 @@ absl::StatusOr<PutPolicy> ReadPutPolicyBody(MetaReader& r) {
 // ---------------------------------------------------------------------------
 
 absl::Status WriteCommandBody(MetaWriter& w, const SubmitOperation& cmd) {
-  if (cmd.kind_ == kSlotMoveOperationKind || cmd.legacy_move_name_)
-    return MetaDomainRejectError("slot moves require BeginMove");
   if (auto st = CheckCap("kind", cmd.kind_.size(), kMaxMetaOperationKindBytes);
       !st.ok()) {
     return st;
@@ -1895,7 +1819,6 @@ absl::StatusOr<SubmitOperation> ReadSubmitOperationBody(MetaReader& r) {
   SubmitOperation cmd;
   cmd.operation_id_ = *operation_id;
   cmd.kind_ = std::move(*kind);
-  cmd.legacy_move_name_ = cmd.kind_ == kSlotMoveOperationKind;
   cmd.intent_ = std::move(*intent);
   cmd.intent_hash_ = *intent_hash;
   cmd.replication_history_id_ = *replication_history;
@@ -2425,12 +2348,7 @@ absl::StatusOr<std::string> EncodeMetaCommand(const MetaCommand& command) {
 }
 
 MetaCommandTag MetaCommandTagOf(const MetaCommand& command) noexcept {
-  static_assert(std::variant_size_v<MetaCommand> == 37);
-  if (const auto* map = std::get_if<SetSlotMap>(&command))
-    return map->legacy_replay_ ? MetaCommandTag::kSetSlotMap
-                               : MetaCommandTag::kSetSlotMapV2;
-  if (const auto* begin = std::get_if<BeginUncontrolledFailover>(&command))
-    return UncontrolledBeginTag(*begin);
+  static_assert(std::variant_size_v<MetaCommand> == 35);
   const std::size_t index = command.index();
   if (index < 8) return static_cast<MetaCommandTag>(index + 1);
   if (index == 8) return MetaCommandTag::kActivateAuthority;
@@ -2464,12 +2382,7 @@ absl::StatusOr<MetaCommand> DecodeMetaCommand(std::string_view bytes) {
       return ReadCommand(r, ReadAssignNodeToGroupBody);
     case MetaCommandTag::kRemoveNodeFromGroup:
       return ReadCommand(r, ReadRemoveNodeFromGroupBody);
-    case MetaCommandTag::kSetSlotMap: {
-      auto command = ReadCommand(r, ReadSetSlotMapBody);
-      if (command.ok()) std::get<SetSlotMap>(*command).legacy_replay_ = true;
-      return command;
-    }
-    case MetaCommandTag::kSetSlotMapV2:
+    case MetaCommandTag::kSetSlotMap:
       return ReadCommand(r, ReadSetSlotMapBody);
     case MetaCommandTag::kBeginGroupTerm:
       return ReadCommand(r, ReadBeginGroupTermBody);
@@ -2512,9 +2425,7 @@ absl::StatusOr<MetaCommand> DecodeMetaCommand(std::string_view bytes) {
     case MetaCommandTag::kBeginControlledFailover:
       return ReadCommand(r, ReadBeginControlledFailoverBody);
     case MetaCommandTag::kBeginUncontrolledFailover:
-      return ReadCommand(r, ReadBeginUncontrolledFailoverBody<false>);
-    case MetaCommandTag::kBeginUncontrolledFailoverV2:
-      return ReadCommand(r, ReadBeginUncontrolledFailoverBody<true>);
+      return ReadCommand(r, ReadBeginUncontrolledFailoverBody);
     case MetaCommandTag::kSetUncontrolledCandidate:
       return ReadCommand(r, ReadSetUncontrolledCandidateBody);
     case MetaCommandTag::kAuthorizeFailoverPrepare:
@@ -2525,10 +2436,6 @@ absl::StatusOr<MetaCommand> DecodeMetaCommand(std::string_view bytes) {
       return ReadCommand(r, ReadDegradeControlledFailoverBody);
     case MetaCommandTag::kCommitControlledFailover:
       return ReadCommand(r, ReadCommitControlledFailoverBody);
-    case MetaCommandTag::kBeginMove:
-      return ReadCommand(r, ReadBeginMoveBody);
-    case MetaCommandTag::kAbortMove:
-      return ReadCommand(r, ReadAbortMoveBody);
     case MetaCommandTag::kStartCandidateRecovery:
       return ReadCommand(r, ReadStartCandidateRecoveryBody);
     case MetaCommandTag::kCommitUncontrolledFailover:
