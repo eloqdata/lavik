@@ -424,7 +424,7 @@ struct DiagnosticMetric {
   double divisor = 1;
 };
 
-constexpr std::array<DiagnosticMetric, 21> kDiagnostics{{
+constexpr std::array<DiagnosticMetric, 22> kDiagnostics{{
     {"tx_backlog_bytes", "tx_backlog_bytes_total"},
     {"tx_backlog_max_bytes", "tx_backlog_bytes_max"},
     {"tx_cleaner_rounds_total", "tx_cleaner_rounds", true},
@@ -445,6 +445,7 @@ constexpr std::array<DiagnosticMetric, 21> kDiagnostics{{
     {"dirty_staging_bytes", "storage_dirty_staging_bytes"},
     {"flushes_pending", "storage_flushes_pending"},
     {"tx_commits_pending", "storage_tx_commits_pending"},
+    {"oldest_device_write_ms", "storage_oldest_device_write_ms"},
     {"durability_failed", "storage_durability_failed"},
     {"durability_pending", "storage_durability_pending"},
     {"expiration_pause_count", "storage_expiration_pause_count"},

@@ -39,6 +39,7 @@
 #include "lavik/latency_diagnostics.h"
 #include "lavik/memory.h"
 #include "lavik/replication.h"
+#include "lavik/storage/device_writes.h"
 #include "lavik/storage/engine.h"
 
 namespace lavik {
@@ -715,7 +716,9 @@ std::array<CommandText, kCommandKindCount> g_command_text;
 std::array<WaitText, 2> g_wait_text;
 std::vector<std::string> g_worker_text;
 std::vector<std::string> g_worker_labels;
-std::array<std::string, 37> g_storage_diagnostic_text;
+// One entry for each family that AppendStorageDiagnostics lists. The startup
+// call adds them, so that a new family cannot be written past the end.
+std::vector<std::string> g_storage_diagnostic_text;
 void AppendStorageDiagnostics(
     const storage::StorageDiagnosticsSnapshot& diagnostics, MetricText* output);
 
@@ -775,6 +778,9 @@ void AppendStorageDiagnostics(
   const auto append = [output, &index](std::string_view suffix,
                                        std::string_view type,
                                        std::string_view help, auto value) {
+    if (output == nullptr && index == g_storage_diagnostic_text.size()) {
+      g_storage_diagnostic_text.emplace_back();
+    }
     assert(index < g_storage_diagnostic_text.size());
     auto& prefix = g_storage_diagnostic_text[index++];
     if (output == nullptr) {
@@ -918,6 +924,9 @@ void AppendStorageDiagnostics(
          "Unfinished transaction commit chains, including dequeued in-flight "
          "batches.",
          durability.tx_commits_pending_);
+  append("oldest_device_write_ms", "gauge",
+         "Age of the oldest device write or sync that has not completed.",
+         storage::OldestDeviceWriteMs());
   append("durability_failed", "gauge",
          "Terminal storage durability failure, latched until engine restart.",
          durability.failed_ ? 1 : 0);

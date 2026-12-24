@@ -493,6 +493,13 @@ TEST(RedisConfigTest, AutomaticShardsAndExclusiveMetaCpu) {
 
   ASSERT_TRUE(
       ApplyRedisConfigDirective({"meta-exclusive-cpu", "yes"}, &options).ok());
+  EXPECT_TRUE(
+      ApplyRedisConfigDirective({"storage-stall-unready-ms", "0"}, &options)
+          .ok());
+  EXPECT_TRUE(
+      ApplyRedisConfigDirective({"storage-stall-unready-ms", "9000"}, &options)
+          .ok());
+  EXPECT_EQ(options.storage_stall_unready_ms_, 9000);
   options.shard_count_ = 0;
   if (cpus.size() == 1) {
     EXPECT_FALSE(lavik::ResolveAutomaticShardCount(&options).ok());

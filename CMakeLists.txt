@@ -487,6 +487,7 @@ add_library(lavik_module
   src/storage/engine/list_api.cpp
   src/storage/engine/list_tree.cpp
   src/storage/engine/metrics.cpp
+  src/storage/device_writes.cpp
   src/storage/engine/read.cpp
   src/storage/engine/read_flight.cpp
   src/storage/engine/recovery/accounting.cpp
@@ -1641,6 +1642,8 @@ if (BUILD_TESTING)
         multi-group
         owner-kill
         owner-pause
+        owner-stall
+        owner-stall-alone
         one-way-partition
         two-way-partition
         leader-threshold
@@ -1977,6 +1980,7 @@ if (BUILD_TESTING)
     tests/cluster_command_test.cpp
     tests/cluster_topology_test.cpp
     tests/config_test.cpp
+    tests/device_writes_test.cpp
     tests/control_protocol_test.cpp
     tests/control_transport_test.cpp
     tests/data_bootstrap_test.cpp

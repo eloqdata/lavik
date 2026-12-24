@@ -614,8 +614,8 @@ Task<absl::Status> StorageEngine::Impl::WriteSystemStateRootOnDeviceLocal(
           "injected system-state root sync failure");
     }
   });
-  auto synced = co_await bycorf::Fdatasync(*store.worker_,
-                                           store.files_[device.file_index_]);
+  auto synced = co_await SyncStorageFile(*store.worker_,
+                                         store.files_[device.file_index_]);
   if (!synced.ok() || !options_.archive_) co_return synced;
   co_return co_await options_.archive_->WriteDevicePage(device.id_, offset,
                                                         archive_page);

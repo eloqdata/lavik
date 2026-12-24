@@ -667,12 +667,30 @@ std::string BuildClusterStatusReply(
                 committed_group->topology_.record_.partition_replication_epoch_;
         node.projection_current_ = node.projection_current_ && anchors_match;
       }
-      detail::ApplyClusterRuntimeObservation(
-          node, *runtime_node, view, status.capture_,
+      const std::int64_t now_unix_ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::system_clock::now().time_since_epoch())
-              .count(),
-          observation_ttl_ms);
+              .count();
+      detail::ApplyClusterRuntimeObservation(node, *runtime_node, view,
+                                             status.capture_, now_unix_ms,
+                                             observation_ttl_ms);
+      // The node still answers, so nothing else in this status shows that its
+      // writes do not finish.
+      if (runtime_node->health_.has_value() &&
+          now_unix_ms - runtime_node->health_received_unix_ms_ <=
+              observation_ttl_ms &&
+          runtime_node->health_->summary.starts_with(
+              cluster::control::kStorageStalledSummary)) {
+        const std::string& summary = runtime_node->health_->summary;
+        const std::size_t age = cluster::control::kStorageStalledSummary.size();
+        status.blockers_.push_back(
+            {.code_ = "node_storage_stalled",
+             .scope_ = "node:" + node.node_id_,
+             .detail_ =
+                 "oldest_device_write_ms=" +
+                 summary.substr(
+                     age, summary.find_first_not_of("0123456789", age) - age)});
+      }
     }
     status.data_nodes_.push_back(std::move(node));
   }
