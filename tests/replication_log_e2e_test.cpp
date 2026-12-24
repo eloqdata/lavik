@@ -2454,29 +2454,30 @@ class ReplicationLogService final : public bycorf::Service {
     for (const auto& item : *expiry_filler)
       storage_->AcknowledgeFullSyncPublishItem(kSession, item.id_);
     storage_->ResumeExpiration();
-    std::optional<lavik::storage::FullSyncPublishItem> expired_replacement;
+    std::optional<lavik::storage::FullSyncPublishItem> expired_delete;
     for (unsigned attempt = 0; attempt < 200; ++attempt) {
       auto batch = storage_->PeekFullSyncPublishItems(kSession, 1);
       if (!batch.ok()) co_return batch.status();
       if (!batch->empty()) {
-        expired_replacement.emplace(batch->front());
+        expired_delete.emplace(batch->front());
         break;
       }
       slept =
           co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(10));
       if (!slept.ok()) co_return slept;
     }
-    Check(expired_replacement.has_value() &&
-              expired_replacement->record_.has_value() &&
-              expired_replacement->record_->key_ == expiring_key &&
-              expired_replacement->record_->kind_ ==
-                  lavik::storage::SnapshotRecord::Kind::kDelete,
+    Check(expired_delete.has_value() && expired_delete->command_ != nullptr &&
+              expired_delete->command_->args_ ==
+                  std::vector<std::string>({"DEL", expiring_key}),
           "active expiration did not resume after full-sync credit was freed");
-    storage_->AcknowledgeFullSyncPublishItem(kSession,
-                                             expired_replacement->id_);
+    storage_->AcknowledgeFullSyncPublishItem(kSession, expired_delete->id_);
     queue_capacity =
         co_await storage_->SetReplicationPublishQueueCapacity(kMiB);
     if (!queue_capacity.ok()) co_return queue_capacity;
+    // The later tests count log entries. A DEL for an expired key of an earlier
+    // test must not appear among them.
+    quiesced = co_await storage_->QuiesceExpiration();
+    if (!quiesced.ok()) co_return quiesced;
 
     storage_->EndPartitionReplication(kSession, partition_id);
     storage_->EndFullSyncSession(kSession);
@@ -4423,6 +4424,7 @@ class ReplicationLogService final : public bycorf::Service {
     constexpr std::uint64_t kSession = 0x534852494e4b;
     constexpr std::size_t kKeys = 256;
     constexpr std::size_t kPermanent = 16;
+    storage_->ResumeExpiration();
     std::vector<std::string> keys;
     const auto expire_at =
         std::chrono::duration_cast<std::chrono::milliseconds>(

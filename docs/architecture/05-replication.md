@@ -776,9 +776,9 @@ the source publishes `DEL` as the first child of an envelope when an in-place
 mutation, or the first in-place child of a transaction, creates a key. That
 removes an expired value which the target may still hold. Commands that replace
 the value, such as `SET`, `MSET` and `RESTORE`, need no `DEL`. A mutation that
-gives a key an elapsed deadline publishes its deletion. The source does not
-publish active expiration, so a target can store an expired value until the
-source writes the key again; only trusted replay can observe it.
+gives a key an elapsed deadline publishes its deletion, and active expiration
+publishes a `DEL` for each key that it removes. Until that arrives, a target
+stores the expired value, which only trusted replay can observe.
 
 A target asks for this rule before the control hello with `REPLCONF
 explicit-expiry ?`, and a source that follows it answers `+explicit-expiry`.
@@ -794,6 +794,8 @@ next control handshake.
 A command of a transaction or script that changes nothing is not published. It
 could fail on an expired value of the target, and the leading `DEL` relies on
 the first published in-place command to be one that wrote.
+A transaction or script that deletes an expired key leaves it to active
+expiration.
 
 Canonical commands use the LRC1 command-body encoding: a four-byte magic,
 one-byte version, one-byte logical database, argument count, per-argument
@@ -1011,10 +1013,10 @@ A covered key whose first copy is not acknowledged yet enters the FIFO as an
 after-image instead of a command. The FIFO is served during the scan and can
 overtake the batch that holds the first copy, and a command needs the old value.
 
-Storage-origin mutations without a replayable command, including active
-expiration, enter that FIFO as after-images whenever the key is covered or
-its database is tailing. A covered key stays ordered even while other keys in
-the database are still scanning; it never returns to replacement capture.
+Storage-origin mutations without a replayable command enter that FIFO as
+after-images whenever the key is covered or its database is tailing. A covered
+key stays ordered even while other keys in the database are still scanning; it
+never returns to replacement capture.
 A replacement that a newer effect supersedes before its ACK also covers its key,
 and the newer effect joins the FIFO.
 
@@ -1453,6 +1455,10 @@ exclusive entry lease so different keys cannot interleave bytes, including
 across streamed collection pages. The queue holds bounded encoded fragments.
 After RDB EOF, another short gate and publisher fence fix the disk stream's end
 cursors.
+Active expiration publishes without passing the command gates. It is paused
+while the snapshot starts, so that the `DEL` of a key in the RDB follows the
+first cursors. At the end it keeps running: the disk stream can go past the end
+cursors, and the live stream continues from the cursors that it reached.
 A nonzero FULLRESYNC initial offset and an initial ACK after EOF separate the
 RDB from incremental bytes without depending on TCP packet boundaries. ACKs
 may include Redis's optional FACK durability offset; it is validated but does

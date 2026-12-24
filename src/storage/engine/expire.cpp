@@ -361,6 +361,12 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   // older live version for this record to hide, and recovery still observes
   // its own expiration timestamp. This is the full-disk escape valve that
   // lets expiration free blocks which can then accept durable tombstones.
+  // Replicas leave the deletion of expired keys to their primary.
+  ReplicationCommandAppend replication{
+      .db_id_ = candidate.db_id_,
+      .partition_id_ = candidate.partition_id_,
+      .args_ = {"DEL", candidate.key_},
+  };
   absl::Status durable;
 #if LAVIK_FAULTS_ENABLED
   std::optional<absl::Status> injected_durable;
@@ -375,7 +381,7 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     durable = co_await AppendLocked(
         store, partition, candidate.db_id_, candidate.key_, candidate.digest_,
         {}, RecordKind::kTombstone, ValueType::kNone, 0, nullptr, 0, nullptr,
-        nullptr, nullptr, true, nullptr, &expiration_precondition);
+        nullptr, &replication, true, nullptr, &expiration_precondition);
 #if LAVIK_FAULTS_ENABLED
   }
 #endif
@@ -438,6 +444,8 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   tx::CurrentTxShard().MarkWatched(candidate.db_id_,
                                    tx::FingerprintOf(candidate.digest_));
   const std::uint64_t sequence = ++partition.mutation_sequence_;
+  replication.partition_sequence_ = sequence;
+  (void)TryEnqueueReplicationCommand(std::move(replication));
   if (!partition.fullsync_subscribers_.empty()) [[unlikely]] {
     FullSyncOnCommit(store, partition,
                      SnapshotRecord{
@@ -655,29 +663,24 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
       if (processed == deletes || store->expired_candidates_.empty()) break;
       const WorkerStore::ExpireCandidate& front =
           store->expired_candidates_.front();
-      std::size_t replacement_bytes = kFullSyncReplacementMetadataBytes;
-      if (front.key_.size() >
-          (std::numeric_limits<std::size_t>::max() - replacement_bytes) / 2) {
-        co_return absl::ResourceExhaustedError(
-            "active-expiration replacement identity is too large");
-      }
-      replacement_bytes += front.key_.size() * 2;
-      auto admission = TryAcquireFullSyncReplacementAdmission(
-          replacement_bytes,
+      // For the DEL command or its full-sync replacement, whichever is larger.
+      const std::size_t publisher_bytes =
+          kFullSyncReplacementMetadataBytes + front.key_.size() * 2;
+      // Expiration is maintenance and expired records are already logically
+      // invisible. Leave the candidate queued and retry next cycle rather than
+      // waiting behind a slow replica or foreground writer.
+      if (store->replication_publisher_waiters_head_ != nullptr) break;
+      auto admission = TryGrantReplicationPublisherAdmission(
+          publisher_bytes,
           ReplicationPublisherTarget{.partition_id_ = front.partition_id_,
                                      .db_id_ = front.db_id_});
-      if (!admission.has_value()) {
-        // Expiration is maintenance and expired records are already logically
-        // invisible. Leave the candidate queued and retry next cycle rather
-        // than waiting behind a slow full-sync replica or foreground writer.
-        break;
-      }
+      if (!admission.ok() || !admission->has_value()) break;
       WorkerStore::ExpireCandidate candidate =
           std::move(store->expired_candidates_.front());
       store->expired_candidates_.pop_front();
       absl::Status expired =
           co_await ExpireCandidate(*store, std::move(candidate));
-      ReleaseReplicationPublisherAdmission(*admission, replacement_bytes);
+      ReleaseReplicationPublisherAdmission(**admission, publisher_bytes);
       if (!expired.ok()) {
         // Do not terminate this worker's lifetime expiration coroutine. The
         // key remains indexed as expired and a later map pass will enqueue it

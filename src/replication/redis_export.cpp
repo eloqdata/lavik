@@ -865,9 +865,15 @@ Task<absl::Status> CaptureRedisExportDiskBacklog(
     std::shared_ptr<RedisExportContext> context) {
   RedisExportDiskSink sink(storage, session_id);
   while (!state->abort_ && !context->cancelled_.load()) {
+    // Active expiration publishes while the command gates are closed, so a
+    // cursor can already be past its stop. The live stream continues from the
+    // cursors that this capture has reached.
     if (state->stop_cursors_.has_value() &&
         std::equal(state->cursors_.begin(), state->cursors_.end(),
-                   state->stop_cursors_->begin())) {
+                   state->stop_cursors_->begin(),
+                   [](const auto& cursor, const auto& stop) {
+                     return cursor.lsn_ >= stop.lsn_;
+                   })) {
       state->status_ = absl::OkStatus();
       state->done_ = true;
       co_return absl::OkStatus();
@@ -1048,6 +1054,18 @@ auto ReplicationManager::ReplicationGroup::RunRedisExportSession(
 
   if (!RedisExportValid(*context))
     co_return absl::CancelledError("Redis export admission revoked");
+  // A key that is alive in the snapshot must expire after the first cursor.
+  // Otherwise the consumer gets the key but not its DEL.
+  status = co_await storage_->QuiesceExpiration();
+  if (!status.ok()) co_return status;
+  struct ExpirationPause {
+    storage::StorageEngine* storage_;
+    ~ExpirationPause() { Release(); }
+    void Release() {
+      if (storage_ != nullptr) storage_->ResumeExpiration();
+      storage_ = nullptr;
+    }
+  } expiration_pause{storage_};
   const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                        std::chrono::system_clock::now().time_since_epoch())
                        .count();
@@ -1127,6 +1145,7 @@ auto ReplicationManager::ReplicationGroup::RunRedisExportSession(
       CaptureRedisExportDiskBacklog(storage_, session_id, capture, context));
   const std::vector<LuaFunctionLibrary> function_libraries =
       SnapshotLuaFunctionLibraries();
+  expiration_pause.Release();
   OpenAllCommandDbGates();
   gates_open = true;
 
@@ -1259,10 +1278,7 @@ auto ReplicationManager::ReplicationGroup::RunRedisExportSession(
         }
         end_cursors[worker] = {.lsn_ = *fenced, .fragment_index_ = 0};
       }
-      if (status.ok()) {
-        capture->stop_cursors_ = end_cursors;
-        cursors = std::move(end_cursors);
-      }
+      if (status.ok()) capture->stop_cursors_ = std::move(end_cursors);
     }
     if (!gates_open) {
       OpenAllCommandDbGates();
@@ -1331,7 +1347,7 @@ auto ReplicationManager::ReplicationGroup::RunRedisExportSession(
     spdlog::info("Redis PSYNC export {} completed diskless RDB cut",
                  session_id);
     auto backlog_state =
-        std::make_shared<RedisExportBacklogState>(std::move(cursors));
+        std::make_shared<RedisExportBacklogState>(capture->cursors_);
     backlog_state->context_ = context.get();
     backlog_state->selected_db_ = capture->selected_db_;
     context->progress_.phase_ = "online";
