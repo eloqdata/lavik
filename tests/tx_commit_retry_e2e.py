@@ -561,6 +561,43 @@ def backpressure_shutdown(binary, path):
             observer.close()
 
 
+def slow_shutdown(binary, path):
+    """A full queue on a slow disk keeps a normal stop waiting, not failing."""
+    path.mkdir()
+    with (path / "data").open("wb") as disk:
+        disk.truncate(512 * 1024 * 1024)
+    gate = path / "commit"
+    slow = Path(str(gate) + ".slow")
+    pause = Path(str(gate) + ".pause")
+    environment = {"LAVIK_TX_COMMIT_TEST_GATE": str(gate)}
+    count = 3000
+    with server(binary, path, checkpoint=False, environment=environment) as (
+        client,
+        process,
+    ):
+        # The stop releases the queue, so all of it is left for the slow disk.
+        slow.touch()
+        pause.touch()
+        replies = client.batch(
+            [
+                part
+                for i in range(count)
+                for part in ([b"MULTI"], [b"SET", b"k%d" % i, b"v"], [b"EXEC"])
+            ]
+        )
+        assert replies[2::3] == [[b"OK"]] * count
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        log = path / "server.log"
+        assert process.wait(timeout=60) == 0, log.read_text()
+        # Longer than the limit for a wait in which no commit finishes.
+        assert time.monotonic() - started > 5
+    slow.unlink()
+    pause.unlink()
+    with server(binary, path, checkpoint=False) as (client, _):
+        assert command(client, "DBSIZE") == b"%d" % count
+
+
 def dependent_batch(
     binary, path, *, rollover=False, crash=False, failure=None, shutdown=False
 ):
@@ -1029,6 +1066,8 @@ def main():
             print(f"PASS borrowed and direct workers={workers}", flush=True)
         backpressure_shutdown(args.binary, root / "backpressure-shutdown")
         print("PASS backpressure shutdown", flush=True)
+        slow_shutdown(args.binary, root / "slow-shutdown")
+        print("PASS slow shutdown", flush=True)
     # Keep logs for CI diagnostics without retaining successful test devices.
     for disk in root.glob("*/data"):
         disk.unlink()
