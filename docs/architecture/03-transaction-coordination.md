@@ -298,9 +298,9 @@ latched separately for the engine lifetime, so zero pending does not certify
 successful durability. Closing request admission also stops commit retries
 and releases reply-side capacity waits. Shutdown may discard failed work,
 reports failure and prohibits a clean certificate; it does not add a retry
-drain window. The existing bounded wait still limits unfinished normal commit
-work before the final storage flush. Recovery drops tagged records whose
-durable commit decision is absent.
+drain window. Before the final storage flush, shutdown waits for unfinished
+normal commits while they keep finishing and fails when none does for five
+seconds. Recovery drops tagged records whose durable commit decision is absent.
 
 ## WATCH integration
 
