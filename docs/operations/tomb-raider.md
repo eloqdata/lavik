@@ -45,7 +45,7 @@ not have to wait for the schedule. If the deleted values are spread over blocks
 that are more than half live, defrag does not compact these blocks and their
 tombstones must stay. A round also cannot remove the tombstones of keys that are
 deleted while it runs. After an early round that removes only few tombstones,
-all blocks up to 87.5% live are queued for defrag, and one more round follows
+all value blocks up to 87.5% live are queued for defrag, and one more round follows
 when defrag is done. This does not happen while defrag is paused.
 
 After these rounds the scheduler waits for nine times their duration, and for at

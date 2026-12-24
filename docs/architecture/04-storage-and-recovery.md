@@ -1263,7 +1263,10 @@ the reclaimed block. Before an allocation reports exhaustion it raises the live
 share up to which blocks are defrag candidates, in steps from 50 to 87.5
 percent, and queues the blocks that now qualify. It does this only when the
 transaction cleaner, which costs less, did not free a block in time. The share
-returns to 50 percent when the device has space again.
+returns to 50 percent when the device has space again. Blocks with the records of
+long keys always keep the limit of 50 percent. Each moved long key waits for its
+own flush and so starts a new page, and a fuller block could need as much space
+as it frees.
 
 A foreground writer that has released worker store state also waits for an
 already running transaction-cleaner round before treating exhaustion as final.
