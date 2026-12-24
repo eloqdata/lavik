@@ -2364,6 +2364,13 @@ endforeach()
     )
     set_tests_properties(lavik_paused_defrag_full_e2e PROPERTIES TIMEOUT 120)
     add_test(
+      NAME lavik_full_device_restart_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_restart_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_full_device_restart_e2e PROPERTIES TIMEOUT 600)
+    add_test(
       NAME lavik_legacy_header_recovery_e2e
       COMMAND lavik_flushdb_reclaim_e2e_test $<TARGET_FILE:lavik>
               --legacy-header-only

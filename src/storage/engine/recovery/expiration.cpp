@@ -58,7 +58,7 @@ Task<absl::Status> StorageEngine::Impl::PinRecoveryExpiryKeys(
   co_return absl::OkStatus();
 }
 
-Task<absl::Status> StorageEngine::Impl::RepairRecoveryExpirations(
+Task<absl::StatusOr<bool>> StorageEngine::Impl::RepairRecoveryExpirations(
     WorkerStore& store, std::span<RecoveryExpiredTombstone> batch,
     std::uint64_t recovery_now_ms) {
   for (auto& expired : batch) {
@@ -103,10 +103,14 @@ Task<absl::Status> StorageEngine::Impl::RepairRecoveryExpirations(
       deleted = result.status();
     }
     if (!deleted.ok()) {
+      const bool device_full =
+          deleted.GetPayload(kDiskSpaceExhaustionTypeUrl).has_value();
+      // An indexed winner that hides an older version can stay as it is: reads
+      // see its deadline, and active expiration tries again.
+      if (expired.shielding_ && !expired.detached_ && device_full)
+        co_return false;
       if (deleted.code() != absl::StatusCode::kResourceExhausted ||
-          expired.shielding_ ||
-          (expired.detached_ &&
-           !deleted.GetPayload(kDiskSpaceExhaustionTypeUrl).has_value())) {
+          expired.shielding_ || (expired.detached_ && !device_full)) {
         // A detached winner cannot retain a predecessor on append failure.
         // Only confirmed disk exhaustion permits the full-device exception;
         // index or memory admission failures must not silently skip repair.
@@ -137,6 +141,7 @@ Task<absl::Status> StorageEngine::Impl::RepairRecoveryExpirations(
           continue;
         }
         if (current->value_.shielding()) {
+          if (device_full) co_return false;
           co_return deleted;
         }
         const RecordLocation dropped = MaterializeIndexLocation(*current);
@@ -165,7 +170,7 @@ Task<absl::Status> StorageEngine::Impl::RepairRecoveryExpirations(
       }
     }
   }
-  co_return absl::OkStatus();
+  co_return true;
 }
 
 }  // namespace lavik::storage
