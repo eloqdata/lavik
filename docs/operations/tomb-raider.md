@@ -59,7 +59,9 @@ Cleanup resumes automatically only after that population change completes,
 including all native flow cuts or all sources in a Redis Cluster import.
 Failed or interrupted rebuilds remain blocked. These transitions never turn
 the user configuration OFF. Shutdown drains cleanup before freezing storage;
-a fatal storage error prevents further rounds.
+a fatal storage error prevents further rounds. A round that lacks memory, or
+whose read a busy device refuses (`EAGAIN`), ends early, and the next one starts
+as scheduled.
 
 `FLUSHDB` and `FLUSHALL` may overlap cleanup. Their epoch and index-generation
 changes invalidate the current round, which finishes any committed retirement
