@@ -1178,6 +1178,43 @@ TEST(MetaFailoverReconcilerPlannerTest,
 }
 
 TEST(MetaFailoverReconcilerPlannerTest,
+     AuthorizedActionSurvivesLateHeartbeatsUntilDisconnect) {
+  Fixture fixture;
+  BeginControlled(fixture, 0x80, /*deadline=*/1'000'000);
+  fixture.ReportSourcePaused(1'010);
+  std::uint8_t next_id = 0xb9;
+  // Leadership warmup is over in every call.
+  const auto plan = [&](std::int64_t now_unix_ms) {
+    IdSequence ids{next_id++};
+    return lavik::test::PlanFailoverFixture(
+        fixture.stores, fixture.next_index - 1, fixture.observations,
+        {.now_unix_ms_ = now_unix_ms,
+         .leadership_started_unix_ms_ = 900,
+         .observation_grace_ms_ = 100,
+         .next_id_ = [&] { return ids.Next(); }});
+  };
+  auto planned = plan(1'011);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  ASSERT_TRUE(planned->has_value());
+  ASSERT_NE(std::get_if<meta::AuthorizeFailoverPrepare>(&**planned), nullptr);
+  fixture.Accept(**planned);
+
+  // Every observation of the candidate has expired, but its session has not.
+  constexpr std::int64_t kLate = 60'000;
+  fixture.ReportSourcePaused(kLate);
+  planned = plan(kLate);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  EXPECT_FALSE(planned->has_value());
+
+  fixture.observations.InvalidateCandidateOnDisconnect(
+      {fixture.candidate, fixture.candidate_boot, 1}, kLate + 1);
+  planned = plan(kLate + 2);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  ASSERT_TRUE(planned->has_value());
+  EXPECT_NE(std::get_if<meta::AbortControlledFailover>(&**planned), nullptr);
+}
+
+TEST(MetaFailoverReconcilerPlannerTest,
      ControlledDeadlineWinsOverSimultaneousPreparedCommit) {
   Fixture fixture;
   BeginControlled(fixture, 0xb4, 1'014);
