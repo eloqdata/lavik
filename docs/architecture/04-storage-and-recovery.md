@@ -441,6 +441,11 @@ leases have the lock only. A filesystem without lock support logs a warning and
 leaves exclusive use to the operator. SPDK controllers are bound to one process
 instead.
 
+Startup then reads the label and the fixed metadata pages with ordinary file
+reads and drops each range from the page cache first. A direct write to a block
+device leaves a page alone that another program, such as udev, read while that
+write was in flight.
+
 Before labeling an uninitialized device, startup clears and persists its
 fixed metadata prefix. During expansion it also installs the epochs
 and common system-state root inherited from existing members before labeling
