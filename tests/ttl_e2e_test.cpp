@@ -981,9 +981,27 @@ int main(int argc, char** argv) {
     const std::uint16_t no_authority_port = FindFreePort();
     CreateDataFile(no_authority_data_path, 192ULL * 1024 * 1024);
     {
-      ServerProcess server(argv[1], no_authority_port, no_authority_data_path,
-                           no_authority_log_path);
+      // Startup options set the same values as CONFIG SET.
+      ServerProcess server(
+          argv[1], no_authority_port, no_authority_data_path,
+          no_authority_log_path,
+          {"--active-expiration-interval-ms=20",
+           "--active-expiration-map-steps-per-cycle=512",
+           "--active-expiration-deletes-per-cycle=8",
+           "--active-expiration-index-maintenance-steps-per-cycle=128",
+           "--active-expiration-max-backlog-factor=4"});
       RespClient client = Connect(no_authority_port);
+      std::string configured = "*10";
+      for (const auto& [name, value] :
+           {std::pair{"active-expiration-interval-ms", "20"},
+            {"active-expiration-map-steps-per-cycle", "512"},
+            {"active-expiration-deletes-per-cycle", "8"},
+            {"active-expiration-index-maintenance-steps-per-cycle", "128"},
+            {"active-expiration-max-backlog-factor", "4"}}) {
+        configured += ConfigPair(name, value).substr(2);
+      }
+      Expect(client.Command({"CONFIG", "GET", "active-expiration-*"}),
+             configured, "expiration startup options");
       Expect(
           client.Command({"SET", "authority-deferred", "value", "PX", "3000"}),
           "+OK", "no-authority recovery seed");

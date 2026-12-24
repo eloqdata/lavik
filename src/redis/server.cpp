@@ -2415,6 +2415,7 @@ int RunServer(ServerOptions options) {
   storage_options.expiration_authority_ = !options.meta_managed_ &&
                                           !options.replicaof_.has_value() &&
                                           !options.redis_replicaof_.has_value();
+  storage_options.active_expiration_ = options.active_expiration_;
   storage_options.tomb_raider_interval_ms_ = options.tomb_raider_interval_ms_;
   storage_options.tomb_raider_sleep_ms_ = options.tomb_raider_sleep_ms_;
   storage_options.defrag_max_active_per_device_ =

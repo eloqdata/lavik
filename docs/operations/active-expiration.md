@@ -35,6 +35,16 @@ CONFIG GET active-expiration-*
 Each parameter accepts an integer from 1 through 4,294,967,295. Zero, negative,
 non-integer, and overflowing values are rejected without changing the setting.
 
+Set the values for every start in the configuration file, or with command-line
+options of the same names such as `--active-expiration-interval-ms=50`:
+
+```text
+active-expiration-interval-ms 50
+active-expiration-deletes-per-cycle 128
+```
+
+`CONFIG SET` changes a running server:
+
 ```text
 CONFIG SET active-expiration-interval-ms 50
 CONFIG SET active-expiration-map-steps-per-cycle 512
@@ -62,7 +72,7 @@ These parameters only control pacing. Existing expiration authority and
 pause/drain rules still apply. They do not stop the coroutine when TTL counts
 reach zero, and they do not configure Tomb Raider's separate tombstone sweep.
 
-Changes last for the current process. These parameters have no startup-file or
-CLI options, and `CONFIG REWRITE` does not persist them. To restore defaults
-without restarting, set the five values to 10, 256, 64, 256, and 16
-respectively.
+A change with `CONFIG SET` lasts for the current process. As for the other
+tuning parameters, `CONFIG REWRITE` does not write it to the configuration file,
+so add it there to keep it. To restore defaults without restarting, set the five
+values to 10, 256, 64, 256, and 16 respectively.

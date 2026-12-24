@@ -371,6 +371,32 @@ int main(int argc, char** argv) {
       ->capture_default_str()
       ->check(CLI::Range(1u, static_cast<unsigned>(
                                  lavik::storage::kStorageBlockBytes / 1024)));
+  auto& expiration = options.active_expiration_;
+  app.add_option("--active-expiration-interval-ms", expiration.interval_ms_,
+                 "Sleep before each active-expiration cycle of a worker")
+      ->capture_default_str()
+      ->check(CLI::PositiveNumber);
+  app.add_option("--active-expiration-map-steps-per-cycle",
+                 expiration.map_steps_per_cycle_,
+                 "Maximum expiration scan steps per cycle")
+      ->capture_default_str()
+      ->check(CLI::PositiveNumber);
+  app.add_option("--active-expiration-deletes-per-cycle",
+                 expiration.deletes_per_cycle_,
+                 "Maximum expired keys deleted per cycle")
+      ->capture_default_str()
+      ->check(CLI::PositiveNumber);
+  app.add_option("--active-expiration-index-maintenance-steps-per-cycle",
+                 expiration.index_maintenance_steps_per_cycle_,
+                 "Maximum index-maintenance steps per cycle")
+      ->capture_default_str()
+      ->check(CLI::PositiveNumber);
+  app.add_option("--active-expiration-max-backlog-factor",
+                 expiration.max_backlog_factor_,
+                 "Highest multiple of the scan and deletion budgets while "
+                 "expired keys wait (1 keeps them fixed)")
+      ->capture_default_str()
+      ->check(CLI::PositiveNumber);
   app.add_option("--tomb-raider-interval-ms", options.tomb_raider_interval_ms_,
                  "Interval between tombstone-reclaim disk sweeps (0 disables)")
       ->capture_default_str()

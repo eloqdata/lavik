@@ -205,6 +205,22 @@ constexpr ConfigOption kScalarOptions[] = {
         "unflushed-write-max-ms", true),
     ScalarOption<&ServerOptions::storage_write_buffer_count_>(
         "storage-write-buffers-per-worker"),
+    ScalarOption<&ServerOptions::active_expiration_,
+                 &storage::ActiveExpirationOptions::interval_ms_>(
+        "active-expiration-interval-ms"),
+    ScalarOption<&ServerOptions::active_expiration_,
+                 &storage::ActiveExpirationOptions::map_steps_per_cycle_>(
+        "active-expiration-map-steps-per-cycle"),
+    ScalarOption<&ServerOptions::active_expiration_,
+                 &storage::ActiveExpirationOptions::deletes_per_cycle_>(
+        "active-expiration-deletes-per-cycle"),
+    ScalarOption<
+        &ServerOptions::active_expiration_,
+        &storage::ActiveExpirationOptions::index_maintenance_steps_per_cycle_>(
+        "active-expiration-index-maintenance-steps-per-cycle"),
+    ScalarOption<&ServerOptions::active_expiration_,
+                 &storage::ActiveExpirationOptions::max_backlog_factor_>(
+        "active-expiration-max-backlog-factor"),
     ScalarOption<&ServerOptions::lua_time_limit_ms_>("lua-time-limit", true),
     ScalarOption<&ServerOptions::lua_time_limit_ms_>("busy-reply-threshold",
                                                      true),
