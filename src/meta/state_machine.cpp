@@ -284,6 +284,13 @@ MetaCommittedStoresSnapshot MetaStateMachine::CaptureRecoveryStores() const {
            last_state_change_idx_.load(std::memory_order_relaxed)}};
 }
 
+SlotMoveView MetaStateMachine::CaptureSlotMoveView(
+    const SlotMoveRequest& request) const {
+  std::lock_guard lock(mutex_);
+  return ExtractSlotMoveView(
+      stores_, request, last_committed_idx_.load(std::memory_order_relaxed));
+}
+
 MetaDataPublicationView MetaStateMachine::CaptureDataPublication() const {
   MetaDataPublicationView::CaptureData data;
   {

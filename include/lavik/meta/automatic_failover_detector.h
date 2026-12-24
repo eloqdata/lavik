@@ -48,6 +48,8 @@ struct MetaAutomaticFailoverAnchor {
   std::uint64_t group_term_ = 0;
   std::uint64_t automatic_failover_policy_version_ = 0;
   std::uint64_t authority_lease_policy_version_ = 0;
+  // A complete reserve/release interval may fall between two leader polls.
+  std::uint64_t last_released_move_seq_ = 0;
 
   bool operator==(const MetaAutomaticFailoverAnchor&) const = default;
 };
@@ -59,9 +61,8 @@ enum class MetaAutomaticFailoverState : std::uint8_t {
   kTriggering = 5,
 };
 
-// Fixed detector diagnostics. The first four preserve explicit
-// Owner-Serviceability blockers; the final three classify Indeterminate input
-// without treating it as an exact failure.
+// Detector diagnostics distinguish serviceability evidence from a committed
+// slot reservation, which prevents a trigger regardless of Owner health.
 enum class MetaAutomaticFailoverBlocker : std::uint8_t {
   kNone = 0,
   kLeaderIneligible = 1,
@@ -71,6 +72,7 @@ enum class MetaAutomaticFailoverBlocker : std::uint8_t {
   kStaleOwnerAnchor = 5,
   kCausalLeasePending = 6,
   kIndeterminateEvidence = 7,
+  kSlotMoveReserved = 8,
 };
 
 struct MetaAutomaticFailoverStatus {
@@ -155,6 +157,7 @@ class MetaAutomaticFailoverStateMachine {
     bool leader_authority_eligible_ = false;
     std::uint64_t suspect_after_ms_ = 0;
     MetaOwnerServiceabilityDecision owner_serviceability_;
+    bool slot_move_reserved_ = false;
   };
 
   // Result of one Advance call. The edge is deliberately separate from the

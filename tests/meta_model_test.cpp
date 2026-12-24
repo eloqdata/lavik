@@ -331,11 +331,16 @@ void ExpectCommandEnvelope(MetaCommand command) {
   // This independent wire fixture covers every alternative through the valid
   // body examples below. Removed tags 9, 11 and 14 must remain holes even when
   // the encoder and decoder are refactored together.
-  constexpr std::array<std::uint16_t, 35> kWireTags = {
-      1,  2,  3,  4,  5,  6,  7,  8,  10, 12, 13, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38};
+  constexpr std::array<std::uint16_t, 37> kWireTags = {
+      1,  2,  3,  4,  5,  6,  41, 8,  10, 12, 13, 15, 16,
+      17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+      30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40};
   static_assert(kWireTags.size() == std::variant_size_v<MetaCommand>);
-  const auto tag = kWireTags[command.index()];
+  auto tag = kWireTags[command.index()];
+  if (const auto* begin =
+          std::get_if<lavik::meta::BeginUncontrolledFailover>(&command);
+      begin && begin->expected_last_released_move_seq_)
+    tag = 42;
   SCOPED_TRACE(::testing::Message() << "command tag=" << tag);
   std::visit(
       [](auto& value) {
@@ -597,6 +602,11 @@ TEST(MetaModelCommands, RemoveNodeFromGroupRoundTrip) {
   ExpectRoundTrip(cmd);
 }
 
+TEST(MetaModelCommands, SlotMoveEnvelopes) {
+  ExpectCommandEnvelope(lavik::meta::BeginMove{});
+  ExpectCommandEnvelope(lavik::meta::AbortMove{});
+}
+
 TEST(MetaModelCommands, SetSlotMapRoundTrip) {
   lavik::meta::SetSlotMap cmd;
   cmd.request_id_ = MakeRequestId(0x33);
@@ -777,6 +787,16 @@ TEST(MetaModelCommands, TypedFailoverCommandsRoundTrip) {
   ExpectFailoverCommandRoundTrip(
       uncontrolled, lavik::meta::MetaCommandTag::kBeginUncontrolledFailover);
 
+  auto released = uncontrolled;
+  released.expected_last_released_move_seq_ = 1;
+  ExpectFailoverCommandRoundTrip(
+      released, lavik::meta::MetaCommandTag::kBeginUncontrolledFailoverV2);
+  auto malformed = MustEncode(released);
+  malformed[malformed.size() - sizeof(std::uint64_t)] = 0;
+  EXPECT_FALSE(lavik::meta::DecodeMetaCommand(malformed).ok());
+  malformed.pop_back();
+  EXPECT_FALSE(lavik::meta::DecodeMetaCommand(malformed).ok());
+
   lavik::meta::BeginUncontrolledFailover manual_uncontrolled = uncontrolled;
   manual_uncontrolled.request_id_ = MakeRequestId(0x99);
   manual_uncontrolled.transition_id_.fill(0x59);
@@ -789,6 +809,8 @@ TEST(MetaModelCommands, TypedFailoverCommandsRoundTrip) {
   ExpectFailoverCommandRoundTrip(
       manual_uncontrolled,
       lavik::meta::MetaCommandTag::kBeginUncontrolledFailover);
+  manual_uncontrolled.expected_last_released_move_seq_ = 1;
+  EXPECT_FALSE(lavik::meta::EncodeMetaCommand(manual_uncontrolled).ok());
 
   lavik::meta::SetUncontrolledCandidate set_candidate;
   set_candidate.request_id_ = MakeRequestId(0x93);

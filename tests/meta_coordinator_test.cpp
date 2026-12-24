@@ -73,6 +73,7 @@
 #include "spdlog/sinks/ostream_sink.h"
 #include "spdlog/spdlog.h"
 #include "support/meta_raft.h"
+#include "support/meta_slot_move.h"
 #include "support/meta_stores.h"
 #include "support/test_data_path.h"
 
@@ -1512,6 +1513,66 @@ TEST_F(MetaCoordinatorServerTest, FailSafeWalGate) {
   EXPECT_FALSE(
       machine_->CaptureRecoveryStores().stores_.population_manifest_.Contains(
           put.manifest_digest_));
+}
+
+TEST_F(MetaCoordinatorServerTest,
+       SlotMoveReservationSurvivesSnapshotAndWalReplay) {
+  StartServer();
+  MakeCoordinator();
+  WaitLeader();
+  for (const auto& cmd : lavik::test::SlotMoveClusterCommands())
+    ASSERT_NO_FATAL_FAILURE(ProposeAccepted(cmd));
+  const auto request = lavik::test::SlotMoveExample();
+  const auto cut = machine_->CaptureSlotMoveView(request);
+  EXPECT_EQ(cut.applied_index_, machine_->last_commit_index());
+  const auto plan = lavik::meta::BuildMovePlan(cut, request);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const lavik::meta::BeginMove begin{
+      {}, {}, MakeOperationId(0xc1), plan->task_};
+  std::uint64_t submission = 0;
+  ProposeAccepted(begin, &submission);
+  const auto snapshot = server_->create_snapshot({});
+  ASSERT_GE(snapshot, submission);
+  ASSERT_TRUE(WaitFor([&] { return server_->FirstLogIndex() == snapshot + 1; },
+                      std::chrono::seconds(5)));
+  StopServer();
+
+  // Reopen the compacted directory. Simulate a failed snapshot writer to
+  // check that only a real cancellation can pass the durability gate.
+  StartServer();
+  MetaCoordinatorOptions gated;
+  gated.max_consecutive_snapshot_failures_ = 0;
+  MakeCoordinator(gated);
+  WaitLeader();
+  const auto reserved = machine_->CaptureOperationStatus(begin.operation_id_);
+  ASSERT_TRUE(reserved.operation_);
+  EXPECT_EQ(reserved.operation_->operation_seq_, submission);
+  EXPECT_EQ(reserved.operation_->kind_phase_blob_, "Reserved");
+  EXPECT_EQ(machine_->CaptureSlotMoveView(request).active_move_,
+            begin.operation_id_);
+  lavik::meta::AbortMove abort{{}, {}, begin.operation_id_, 1, 1, 0};
+  EXPECT_FALSE(ProposeSync(abort).ok());
+  abort.expected_revision_ = reserved.operation_->revision_;
+  ProposeAccepted(abort);
+  EXPECT_FALSE(ProposeSync(abort).ok());
+  StopServer();
+
+  // No second snapshot. Cancellation must be recovered from the WAL suffix.
+  StartServer();
+  MakeCoordinator();
+  WaitLeader();
+  ProposeAccepted(begin);
+  ProposeAccepted(abort);
+  const auto after = machine_->CaptureSlotMoveView(request);
+  EXPECT_FALSE(after.active_move_);
+  EXPECT_EQ(after.resize_high_water_, 1);
+  EXPECT_EQ(after.slots_, cut.slots_);
+  EXPECT_EQ(after.topology_epoch_, cut.topology_epoch_);
+  const auto result = machine_->CaptureOperationStatus(begin.operation_id_);
+  ASSERT_TRUE(result.operation_);
+  EXPECT_EQ(result.operation_->lifecycle_,
+            lavik::meta::MetaOperationLifecycle::kAborted);
+  EXPECT_EQ(result.operation_->revision_, 2);
 }
 
 TEST_F(MetaCoordinatorServerTest, FailSafeSnapshotFailureGate) {
