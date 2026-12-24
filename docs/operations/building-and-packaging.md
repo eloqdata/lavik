@@ -51,6 +51,16 @@ policy must allow `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
 CPU instruction-set and [glibc requirements](#runtime-library-requirements)
 remain separate constraints.
 
+### Coroutine frame memory
+
+`--coroutine-frame-pool-mib` sets the coroutine arena capacity for each
+Bycorf worker at startup. The default is 8 MiB per worker. The same setting
+is available as the `coroutine-frame-pool-mib` configuration directive.
+Budget another 12.5% for allocator metadata. For example, 16 workers using
+the default reserve about 144 MiB for these arenas and their metadata once
+all workers have allocated frames. Frames that do not fit can use the heap.
+This budget is separate from the registered storage buffers.
+
 ### io_uring storage buffers and memlock
 
 `--registered-buffer-mb-per-worker` sets each data worker's storage-buffer pool
