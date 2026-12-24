@@ -759,6 +759,8 @@ def authenticated_startup(lavik, redis, root):
 
 if __name__ == "__main__":
     fragmented_disconnect()
+    # The tests delete live keys with a TTL and wait for the tombstones to go.
+    os.environ["LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"] = "1"
     with tempfile.TemporaryDirectory(
         prefix="lavik-redis-follower-", dir=os.environ.get("LAVIK_TEST_DATA_DIR")
     ) as directory:

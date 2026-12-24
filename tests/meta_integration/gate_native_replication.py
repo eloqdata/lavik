@@ -222,7 +222,14 @@ def tomb_raider(root):
         finally:
             probe.close()
 
-    with pair(root, "tomb-raider") as (meta, source, target, writer):
+    # Without the grace period for clock errors, which lasts a day.
+    faults = {"LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS": "1"}
+    with pair(root, "tomb-raider", source_faults=faults, target_faults=faults) as (
+        meta,
+        source,
+        target,
+        writer,
+    ):
         ready(meta)
         H.wait_until(
             "complete native follower",

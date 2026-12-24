@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -582,7 +583,7 @@ class ReplicationLogService final : public bycorf::Service {
     // The item is older than the queued SET but stands for the deletion after
     // it. Its tombstone must cover that SET, or the target would revive the
     // key. The sequence cannot come from the index, which forgets the key here.
-    const auto reaped = storage_->TombRaiderStats().reaped_;
+    [[maybe_unused]] const auto reaped = storage_->TombRaiderStats().reaped_;
     while (std::chrono::system_clock::now() <= expire_at) {
       status =
           co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(20));
@@ -590,8 +591,10 @@ class ReplicationLogService final : public bycorf::Service {
     }
     status = co_await RunTombRaiderRounds();
     if (!status.ok()) co_return status;
+#if LAVIK_FAULTS_ENABLED
     Check(storage_->TombRaiderStats().reaped_ > reaped,
           "the tomb raider did not remove the deleted key");
+#endif
     auto read = co_await storage_->MaterializeFullSyncPublishRecord(
         kSession, partition_id, *(*queued)[0].record_);
     if (!read.ok()) co_return read.status();
@@ -5208,6 +5211,9 @@ int RunOnce(const std::string& path, bool exercise) {
 int main(int argc, char** argv) {
   try {
     CheckReplicationTransactionEnvelopeCodec();
+    // A tombstone goes soon after the deadline of the deleted value, not a day
+    // later. Only builds with test faults read this.
+    (void)::setenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS", "1", 1);
     if (argc == 3 && std::string_view(argv[1]) == "--recover") {
       return RunOnce(argv[2], false);
     }
