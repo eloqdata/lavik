@@ -93,6 +93,10 @@ class TombRaiderTestPeer {
     storage.impl_->tomb_raider_test_hook_ = std::move(hook);
   }
 
+  static bool StoppedServing(const StorageEngine& storage) {
+    return storage.impl_->RuntimeFailureLatched();
+  }
+
   static bycorf::Task<absl::Status> SealForSweep(StorageEngine& storage) {
     auto& store = storage.impl_->CurrentStore();
     storage.impl_->SealActiveBlocks(store);
@@ -950,6 +954,8 @@ class TombRaiderControllerService final : public bycorf::Service {
     if (!status.ok()) co_return status;
 
 #if LAVIK_FAULTS_ENABLED
+    status = co_await ExerciseRefusedRead();
+    if (!status.ok()) co_return status;
     status = co_await ExerciseFlushRaces();
     if (!status.ok()) co_return status;
 #endif
@@ -1057,6 +1063,39 @@ class TombRaiderControllerService final : public bycorf::Service {
     if (!status.ok()) co_return status;
     co_return co_await storage_->FlushDbReclaim(kind == FlushKind::kDbSync ||
                                                 kind == FlushKind::kAllSync);
+  }
+
+  // A busy device can refuse a read. Only that round is lost.
+  bycorf::Task<absl::Status> ExerciseRefusedRead() {
+    bool refused = false;
+    Peer::SetHook(*storage_, [&](Peer::Point) -> bycorf::Task<absl::Status> {
+      if (std::exchange(refused, true)) co_return absl::OkStatus();
+      co_return absl::UnavailableError("injected refused read");
+    });
+    const auto rounds = storage_->TombRaiderStats().rounds_;
+    auto status = co_await storage_->ConfigureTombRaider(
+        {.action_ = Action::kInterval, .value_ = 1});
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (status.ok() && storage_->TombRaiderStats().rounds_ == rounds) {
+      if (Peer::StoppedServing(*storage_)) {
+        status =
+            absl::FailedPreconditionError("a refused read stopped serving");
+      } else if (std::chrono::steady_clock::now() >= deadline) {
+        status = absl::DeadlineExceededError("no round after a refused read");
+      } else {
+        status = co_await bycorf::SleepFor(*worker_, 1ms);
+      }
+    }
+    auto off =
+        co_await storage_->ConfigureTombRaider({.action_ = Action::kOff});
+    while (off.ok() && storage_->TombRaiderStats().running_)
+      off = co_await bycorf::SleepFor(*worker_, 1ms);
+    Peer::SetHook(*storage_, {});
+    if (!status.ok()) co_return status;
+    if (!off.ok()) co_return off;
+    if (!refused)
+      co_return absl::FailedPreconditionError("no read was refused");
+    co_return absl::OkStatus();
   }
 
   bycorf::Task<absl::Status> ExerciseFlushRaces() {
