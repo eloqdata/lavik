@@ -258,12 +258,16 @@ constexpr std::size_t kOverrideRecordsPerBatch = 256;
 // A continuously written tailing partition can keep the session FIFO
 // permanently nonempty.  Snapshot scanning therefore consumes only a bounded
 // number of commands at each interleave point.  Queue admission supplies
-// backpressure when the target cannot keep up; the final cut closes admission
-// and drains the remaining finite prefix completely.
+// backpressure when the target cannot keep up. The final cut makes the queue
+// finite, and what is left of it is sent after the cut.
 constexpr std::size_t kFullSyncInterleaveCommands = kFullSyncSchedulingItems;
 // How much longer than the snapshot scan the publisher queue may run while it
 // is above its high watermark.
 constexpr int kFullSyncQueueShare = 3;
+// How many after-images the final cut may read while every client waits, for
+// each second that a flow has waited for the cut. Large collections are only
+// pinned, which takes about 15 microseconds each.
+constexpr std::size_t kFullSyncCutRecords = 1024;
 // Candidate epochs are independent of the source-side scan fence. Persist a
 // group in one target fdatasync, then scan one source partition at a time
 // while handoffs complete independently. This keeps the scan memory bound
@@ -1495,6 +1499,8 @@ struct ReplicaFlowProgress {
   std::atomic<std::uint64_t> partition_sequence_{0};
   std::atomic<std::uint64_t> activity_generation_{1};
   std::atomic<bool> waiting_for_peer_flows_{false};
+  // Used by the flow alone. The session counts the flows that set it.
+  bool snapshot_cut_ready_ = false;
   // Upper bound on what the peer could have consumed. The sender advances it
   // only after a complete socket write; unlike the ACK cursor, it remains a
   // safe reconnect bound when the final ACK was lost with the connection.
@@ -1622,8 +1628,9 @@ struct MasterSession {
     return all_flows_resume_possible_;
   }
 
-  // Only owner-local all-flow barriers inherit peer progress. Socket I/O and
-  // publisher drains stay active, retaining independent stall detection.
+  // Only waits for all flows inherit peer progress: the owner-local barriers,
+  // and the answer to a cut. Other socket I/O and publisher drains stay active,
+  // retaining independent stall detection.
   struct PeerFlowWait {
     explicit PeerFlowWait(ReplicaFlowProgress& progress) : progress_(progress) {
       progress_.waiting_for_peer_flows_.store(true, std::memory_order_release);
@@ -1637,6 +1644,11 @@ struct MasterSession {
     }
     ReplicaFlowProgress& progress_;
   };
+
+  // Marks a flow that can only go on when other flows have made progress.
+  PeerFlowWait WaitForPeerFlows(unsigned flow) {
+    return PeerFlowWait(flows_[flow]);
+  }
 
   bool WaitingForPeerFlows(unsigned flow) const {
     return flows_[flow].waiting_for_peer_flows_.load(std::memory_order_acquire);
@@ -1652,13 +1664,28 @@ struct MasterSession {
     return WaitSnapshotBarrier(flow, snapshot_ready_);
   }
 
-  void MarkSnapshotScanComplete() {
-    snapshot_scans_complete_.fetch_add(1, std::memory_order_acq_rel);
+  // Tells whether a flow has scanned everything and would hold up the cut only
+  // briefly. That can change until the cut begins. Returns true once all flows
+  // were ready at the same time.
+  bool SetSnapshotCutReady(unsigned flow, bool ready) {
+    if (std::exchange(flows_[flow].snapshot_cut_ready_, ready) != ready) {
+      if (!ready) {
+        snapshot_cut_ready_flows_.fetch_sub(1, std::memory_order_acq_rel);
+      } else if (snapshot_cut_ready_flows_.fetch_add(
+                     1, std::memory_order_acq_rel) +
+                     1 ==
+                 flows_.size()) {
+        snapshot_cut_ready_.store(true, std::memory_order_release);
+      }
+    }
+    return snapshot_cut_ready_.load(std::memory_order_acquire);
   }
 
-  bool AllSnapshotScansComplete() const {
-    return snapshot_scans_complete_.load(std::memory_order_acquire) ==
-           flows_.size();
+  // Pauses a ready flow until it looks again whether the others are ready too.
+  bycorf::Task<absl::Status> WaitSnapshotCutPoll(unsigned flow) {
+    PeerFlowWait waiting(flows_[flow]);
+    co_return co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
+                                        std::chrono::milliseconds(1));
   }
 
   bycorf::Task<absl::Status> WaitSnapshotGateClosed(unsigned flow) {
@@ -1971,7 +1998,8 @@ struct MasterSession {
   bycorf::CoroutineBarrier snapshot_gate_closed_;
   bycorf::CoroutineBarrier snapshot_fenced_;
   bycorf::CoroutineBarrier snapshot_capture_stopped_;
-  std::atomic<unsigned> snapshot_scans_complete_{0};
+  std::atomic<unsigned> snapshot_cut_ready_flows_{0};
+  std::atomic<bool> snapshot_cut_ready_{false};
   std::atomic<unsigned> connected_flows_{0};
   // Set only by the owning LVPSYNC coroutine after it has removed the session
   // from the registry. Revocation can therefore join a specific non-preserved

@@ -1105,8 +1105,8 @@ frontier, so its cut cannot strand an ephemeral publication on the old owner.
 Function libraries live outside the storage snapshot. Catalog mutations
 therefore remain in online history but are projected out of full-sync command
 FIFOs; a mixed EXEC retains its non-Function effects. At the final native cut,
-flow zero sends one exact, fragmentable `FUNCTION RESTORE ... FLUSH` catalog
-command after draining its command FIFO and before fencing the online backlog.
+flow zero dumps the exact catalog before fencing the online backlog. It sends the
+dump as one fragmentable `FUNCTION RESTORE ... FLUSH` command after its FIFO.
 
 Before any target partition reset or frame apply, every flow waits for one
 idempotent durable full-sync invalidation. It clears the old population token,
@@ -1193,21 +1193,28 @@ The handoff ledger is not durable and has no partition-level resend protocol.
 A failed FULL session follows the existing whole-attempt recovery rules.
 A flow cannot reach the final cut until every partition is acknowledged.
 After scanning, it continues draining live writes while awaiting
-handoff and peer-flow completion.
+handoff and peer-flow completion. The cut begins once no flow has more than 1,024
+after-images in its FIFO, because the cut has to read them. This limit grows by
+1,024 for each second that a flow waits, so writes that change keys faster than
+their values are sent cannot put off the cut forever.
 
 At the final cut, the source closes and drains snapshot-transaction admission,
 closes and drains command database gates, quiesces active expiration on every
-worker, drains replacement and session queues, fences each
-shared backlog, pins each returned stable cursor, stops capture on every flow,
-and reopens foreground admission before waiting for the network cut ACK.
+worker, drains replacement queues, stops capture on every flow, fences each
+shared backlog, pins each returned stable cursor, reads the after-images that
+the session FIFOs still refer to, and reopens foreground admission. The FIFOs are
+final now, and large values in them are only pinned. Each flow sends the rest of
+its FIFO and then its cut while clients write again, so a slow target does not
+hold them up. Those writes are in the retained backlog, which grows until the
+target has applied the cut.
 Expiration resumes after all source captures stop, and every abort path
 releases the expiration pause and foreground gates. The native stall watchdog
-uses session progress for flows waiting at these all-flow barriers; active
-transfers keep independent progress deadlines, and a wholly stalled session
-still times out. The target waits for every flow's cut, closes its own command
-gates, validates every partition, drains staged storage writes, persists the
-new database epochs, removes sync state, and only then becomes eligible to go
-online.
+uses session progress for flows that wait at these all-flow barriers or for the
+answer to their cut, which needs the cuts of all flows; active transfers keep
+independent progress deadlines, and a wholly stalled session still times out.
+The target waits for every flow's cut, closes its own command gates, validates
+every partition, drains staged storage writes, persists the new database epochs,
+removes sync state, and only then becomes eligible to go online.
 Each flow follows a local protocol phase machine: FULL rebuild frames
 are accepted only before its cut, the first online cursor must match the
 installed stable cut, and later reset/snapshot/cut frames are rejected;

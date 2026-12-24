@@ -736,6 +736,8 @@ struct FullSyncPublishItem {
 
 struct FullSyncPublishQueueInfo {
   std::size_t queued_items_ = 0;
+  // The part of `queued_items_` that has to be read before it can be sent.
+  std::size_t queued_records_ = 0;
   // Includes the credit of replacements that are still outside the queue.
   std::size_t queued_bytes_ = 0;
   std::size_t admitted_bytes_ = 0;
@@ -1670,6 +1672,15 @@ class StorageEngine {
       std::uint64_t session_id);
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
+  // Ends the capture of writes on the current worker. The queue stays, but
+  // nothing can join it any more. Call it while no write is admitted.
+  void SealFullSyncSession(std::uint64_t session_id);
+  // Reads the after-images that the queue of a sealed session refers to, and
+  // keeps them for MaterializeFullSyncPublishRecord. Commands carry their own
+  // data. Once this returns, writes can be admitted again although the queue
+  // has not been sent.
+  bycorf::Task<absl::Status> ReadSealedFullSyncRecords(
+      std::uint64_t session_id);
 
   // Source-side full-sync primitives. A partition scans one DB at a time;
   // only that DB owns a temporary ScanHashMap<KeyPhase>. Writes to an unseen
@@ -1700,12 +1711,20 @@ class StorageEngine {
   ReadPartitionFullSyncOverrides(
       std::uint64_t session_id, std::uint16_t partition_id, std::size_t count,
       std::size_t max_bytes = kReplicationTransferBytes);
+  // Reads the newest value of the record at the front of the queue, or returns
+  // the one that was read when the session was sealed. A value that has to be
+  // streamed is only pinned: call MeasureFullSyncValue before sending it.
   bycorf::Task<absl::StatusOr<SnapshotRecord>> MaterializeFullSyncPublishRecord(
       std::uint64_t session_id, std::uint16_t partition_id,
       const SnapshotRecord& requested);
   bycorf::Task<absl::StatusOr<std::string>> ReadFullSyncValueChunk(
       std::uint64_t session_id, std::uint16_t partition_id,
       std::uint64_t source_id, std::uint64_t offset, std::size_t max_bytes);
+  // Returns the wire length of a pinned value. The first call for a collection
+  // reads the whole value. Writes to its key may go on meanwhile.
+  bycorf::Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncValue(
+      std::uint64_t session_id, std::uint16_t partition_id,
+      std::uint64_t source_id);
   void ReleaseFullSyncValue(std::uint64_t session_id,
                             std::uint16_t partition_id,
                             std::uint64_t source_id);

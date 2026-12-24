@@ -2717,7 +2717,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
     std::shared_ptr<const ReplicationCommandAppend> command) {
   const auto active_session = store.fullsync_sessions_.find(session_id);
   if (active_session == store.fullsync_sessions_.end() ||
-      active_session->second.db_epoch_invalidated_) {
+      !active_session->second.Capturing()) {
     return;
   }
   const auto db_phase = capture.db_phases_[record.db_id_];
@@ -2810,7 +2810,7 @@ bool StorageEngine::Impl::TryEnqueueFullSyncCommand(
                 kReplicationPublisherItemMetadataBytes);
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_ || command == nullptr ||
+      !session->second.Capturing() || command == nullptr ||
       command->args_.empty()) {
     return false;
   }
@@ -2858,7 +2858,7 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
     const SnapshotRecord& record) {
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_) {
+      !session->second.Capturing()) {
     return false;
   }
   auto& state = session->second;
