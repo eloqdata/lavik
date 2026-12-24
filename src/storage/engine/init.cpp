@@ -1222,6 +1222,10 @@ void StorageEngine::Impl::ChangeReadIntent(void* context, const tx::KeyRef& key,
   } else {
     // Legacy/internal callers without a route are conservative. A full digest
     // collision merged from different slots also takes this bounded path.
+    LAVIK_FAULT_INJECT(
+        if (close && LAVIK_FAULT_MATCHES("LAVIK_LOG_UNROUTED_INTENTS", "1")) {
+          spdlog::warn("read intent closes every partition");
+        });
     for (auto& partition : store.partitions_)
       change(partition.indexes_[key.db_]);
   }

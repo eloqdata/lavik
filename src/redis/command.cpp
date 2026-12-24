@@ -9734,34 +9734,40 @@ Task<absl::Status> ExecRunShardCallback(void* context, const tx::ShardSlice&) {
 // The union lock set of an EXEC, deduplicated per fingerprint with
 // exclusive-if-any-writer, as TxShard::AcquireKeys requires.
 std::vector<tx::KeyRef> DedupExecLocks(
+    const std::vector<CommandRequest>& queued,
     const std::vector<std::vector<ExecKey>>& cmd_keys,
     const std::vector<ConnectionContext::WatchedKey>& watched_keys) {
   std::vector<tx::KeyRef> refs;
-  auto add = [&](std::uint8_t db, tx::LockFp fp, tx::LockMode mode) {
+  auto add = [&](std::uint8_t db, tx::LockFp fp, tx::LockMode mode,
+                 std::uint16_t slot) {
     bool merged = false;
     for (tx::KeyRef& ref : refs) {
       if (ref.fp_ == fp && ref.db_ == db) {
         if (mode == tx::LockMode::kExclusive) {
           ref.mode_ = tx::LockMode::kExclusive;
         }
+        // Keys of different slots that share a fingerprint gate every slot.
+        if (ref.slot_ != slot) ref.slot_ = storage::kLogicalStorageShards;
         merged = true;
         break;
       }
     }
     if (!merged) {
-      refs.push_back(tx::KeyRef{fp, mode, db});
+      refs.push_back(tx::KeyRef{fp, mode, db, slot});
     }
   };
-  for (const auto& keys : cmd_keys) {
-    for (const ExecKey& key : keys) {
-      add(key.db_, tx::FingerprintOf(key.digest_), key.mode_);
+  for (std::size_t i = 0; i < cmd_keys.size(); ++i) {
+    for (const ExecKey& key : cmd_keys[i]) {
+      add(key.db_, tx::FingerprintOf(key.digest_), key.mode_,
+          storage::RedisSlot(queued[i].args_[key.arg_]));
     }
   }
   // WATCH validation and the queued body share one lock fence. Without these
   // read holds a concurrent write can dirty a watched-only key between the
   // check and EXEC's linearization point.
   for (const auto& watched : watched_keys) {
-    add(watched.db_, watched.fp_, tx::LockMode::kShared);
+    add(watched.db_, watched.fp_, tx::LockMode::kShared,
+        storage::RedisSlot(watched.key_));
   }
   return refs;
 }
@@ -10973,7 +10979,7 @@ Task<CommandReply> ExecuteExecBody(
       // Whole transaction on one shard: hop once, take the fast-path guard
       // over the union lock set, run every command inline.
       const std::vector<tx::KeyRef> refs =
-          DedupExecLocks(cmd_keys, ctx.watched_);
+          DedupExecLocks(queued, cmd_keys, ctx.watched_);
       bool watch_aborted = false;
       absl::Status status =
           co_await SubmitTaskTo(owners.front(), [&]() -> Task<absl::Status> {
