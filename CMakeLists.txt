@@ -2559,6 +2559,13 @@ endforeach()
     )
     set_tests_properties(lavik_large_bulk_e2e PROPERTIES TIMEOUT 180)
 
+    add_test(NAME lavik_delete_at_memory_limit_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/delete_at_memory_limit_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_delete_at_memory_limit_e2e
+      PROPERTIES TIMEOUT 300)
+
     # Each case owns independent servers and scratch files. Register them
     # separately so new scenarios do not consume the retry matrix's timeout
     # and the CI planner can distribute them across isolated runners.
