@@ -333,6 +333,10 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     // The still-indexed key may be rediscovered under a later exact grant.
     co_return absl::OkStatus();
   }
+  // Entered directly from publisher admission. Snapshot its history before
+  // the first suspension, since a reset discards that history's reservations.
+  const auto admitted_epoch =
+      ReplicationLogActive() ? store.replication_log_.log_epoch_ : 0;
   auto& partition = PartitionFor(store, candidate.partition_id_);
   auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
       candidate.db_id_, tx::FingerprintOf(candidate.digest_),
@@ -354,12 +358,30 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   if (!matches_candidate(current)) {
     co_return absl::OkStatus();
   }
+  // FULL already captures the tombstone as an after-image. Live replicas
+  // hide expired values but need an ordered DEL to retire their index entry.
+  // Both deletion paths publish under the key hold, before any replacement.
+  const auto replicate_delete = [&](std::uint64_t sequence) {
+    // A replacement history starts from FULL, which captures this removal
+    // independently and drains expiration before its final cut.
+    if (admitted_epoch == 0 ||
+        store.replication_log_.log_epoch_ != admitted_epoch)
+      return;
+    (void)TryEnqueueReplicationCommand(ReplicationCommandAppend{
+        .db_id_ = candidate.db_id_,
+        .partition_id_ = candidate.partition_id_,
+        .partition_sequence_ = sequence,
+        .args_ = {"DEL", candidate.key_},
+    });
+  };
+
   // Prefer a durable delete so a later wall-clock rollback cannot expose the
   // expired value again. If the device has no foreground space left, an
   // unshielded record is nevertheless safe to retire in memory: there is no
   // older live version for this record to hide, and recovery still observes
   // its own expiration timestamp. This is the full-disk escape valve that
   // lets expiration free blocks which can then accept durable tombstones.
+  std::uint64_t committed_sequence = 0;
   absl::Status durable;
 #if LAVIK_FAULTS_ENABLED
   std::optional<absl::Status> injected_durable;
@@ -374,13 +396,16 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     durable = co_await AppendLocked(
         store, partition, candidate.db_id_, candidate.key_, candidate.digest_,
         {}, RecordKind::kTombstone, ValueType::kNone, 0, nullptr, 0, nullptr,
-        nullptr, nullptr, true, nullptr, &expiration_precondition);
+        &committed_sequence, nullptr, true, nullptr, &expiration_precondition);
 #if LAVIK_FAULTS_ENABLED
   }
 #endif
   if (IsExpirationAuthorityCancellation(durable)) co_return absl::OkStatus();
-  if (durable.ok() || durable.code() != absl::StatusCode::kResourceExhausted)
+  if (durable.ok()) {
+    replicate_delete(committed_sequence);
     co_return durable;
+  }
+  if (durable.code() != absl::StatusCode::kResourceExhausted) co_return durable;
 
   // Append may release store_state_mutex_ while acquiring space or pinning
   // transaction dependencies. The key hold excludes logical writes, but GC
@@ -471,6 +496,7 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   assert(erased);
   if (erased) {
     RemoveFullSyncCoverageEntry(partition, candidate.db_id_, logical_key_bytes);
+    replicate_delete(sequence);
   }
   if (dropped.external()) {
     SpawnExtentReclaim(store, dropped_extents);
@@ -633,8 +659,8 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
     bool warned_failure = false;
     while (processed < deletes && !store->expired_candidates_.empty()) {
       // A revoked, replaced, or elapsed grant can leave a queue prefix behind.
-      // Drop that prefix before asking full-sync consumers for replacement
-      // credit. Cancellation cleanup shares the configured per-cycle work
+      // Drop that prefix before reserving publisher capacity.
+      // Cancellation cleanup shares the configured per-cycle work
       // bound with actual and failed deletion attempts.
       processed +=
           DiscardStaleExpirationCandidates(*store, deletes - processed);
@@ -648,22 +674,25 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
             "active-expiration replacement identity is too large");
       }
       replacement_bytes += front.key_.size() * 2;
-      auto admission = TryAcquireFullSyncReplacementAdmission(
-          replacement_bytes,
+      // Reserve a live DEL and any FULL after-image before removing the
+      // candidate. Both queues share an admission size. Never bypass waiting
+      // foreground writers or block maintenance on a stalled publisher.
+      if (store->replication_publisher_waiters_head_ != nullptr) break;
+      const auto del_bytes = ReplicationCommandStagingBytes(
+          2, sizeof("DEL") - 1 + front.key_.size());
+      if (!del_bytes) break;
+      const auto admission_bytes = std::max(replacement_bytes, *del_bytes);
+      auto admission = TryGrantReplicationPublisherAdmission(
+          admission_bytes,
           ReplicationPublisherTarget{.partition_id_ = front.partition_id_,
                                      .db_id_ = front.db_id_});
-      if (!admission.has_value()) {
-        // Expiration is maintenance and expired records are already logically
-        // invisible. Leave the candidate queued and retry next cycle rather
-        // than waiting behind a slow full-sync replica or foreground writer.
-        break;
-      }
+      if (!admission.ok() || !admission->has_value()) break;
       WorkerStore::ExpireCandidate candidate =
           std::move(store->expired_candidates_.front());
       store->expired_candidates_.pop_front();
       absl::Status expired =
           co_await ExpireCandidate(*store, std::move(candidate));
-      ReleaseReplicationPublisherAdmission(*admission, replacement_bytes);
+      ReleaseReplicationPublisherAdmission(**admission, admission_bytes);
       if (!expired.ok()) {
         // Do not terminate this worker's lifetime expiration coroutine. The
         // key remains indexed as expired and a later map pass will enqueue it

@@ -304,9 +304,12 @@ restore an old proof.
 Client read checks consume the published generation; no second population
 registry, read lease or blocking cross-worker request lock is introduced.
 `replica-serve-stale-data no` additionally requires an online replication link.
-Expired values remain invisible on replicas without granting authority to delete
-them. Cluster preserves its existing READONLY and loading rules. Both managed
-modes share Recovery, Prepare, Activate and Follow Owner.
+Replicas hide expired values by deadline without local deletion authority.
+When the owner retires an expired key, it publishes a `DEL` at the removal's
+partition sequence under the key lock. Incremental replay retires the replica
+index entry even if the value is already invisible. Cluster preserves its
+existing READONLY and loading rules. Both managed modes share Recovery,
+Prepare, Activate and Follow Owner.
 
 The configured stable data-node identity is also the
 ReplicationManager's local node identity. Status, the boot-scoped
@@ -935,6 +938,21 @@ the manager assigns a new history ID, cancels downstream sessions, clears all
 worker logs, and requires full sync. An already-admitted head item may drain
 above the current waterline to preserve forward progress; new admissions remain
 blocked until occupancy falls below it.
+
+Active expiration reserves the live log slot and relevant FULL queue slots
+together before taking the key lock. The shared byte reservation covers the
+larger of the DEL command and the FULL after-image. If a foreground writer
+is waiting or capacity is unavailable, the candidate stays queued for a later
+cycle while reads continue to hide it by deadline. This also delays the
+owner's full-device fallback while backlog pressure persists. ACK progress
+or release of the pin restores admission under the configured backlog policy.
+A history reset discards the reservation. The replacement history captures
+the removal through FULL and drains expiration before its cut.
+
+A replica may need space for a tombstone even when its deadline already hides
+the value. If applying the DEL fails, the normal apply failure path invalidates
+continuation and requires a fresh FULL. The owner's in-memory fallback grants
+no independent deletion authority to the replica.
 
 ## RedisShake import into managed targets
 
