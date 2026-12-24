@@ -3070,6 +3070,14 @@ class StorageEngine::Impl {
       OnlineLatencyTrace* diagnostics = nullptr);
 
   static constexpr std::size_t kTxCommitQueueHighWatermark = 4096;
+  // The end of each transaction block that only commit records may use. It is
+  // enough for the records of a full commit queue. The rest is for the
+  // direct-I/O page that each flush pads.
+  static constexpr std::uint64_t kTxCommitRoomBytes = 512 * 1024;
+  static_assert(kTxCommitQueueHighWatermark *
+                    RecordHeaderBytes(0, /*key_indirect=*/false,
+                                      /*has_txid=*/true) <=
+                kTxCommitRoomBytes * 3 / 4);
 
   [[nodiscard]] bool EnqueueTxCommit(std::uint64_t txid,
                                      std::vector<TxShardWrites> writes,

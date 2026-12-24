@@ -2369,6 +2369,13 @@ endforeach()
               --legacy-header-only
     )
     set_tests_properties(lavik_legacy_header_recovery_e2e PROPERTIES TIMEOUT 60)
+    add_test(
+      NAME lavik_full_device_commit_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_commit_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_full_device_commit_e2e PROPERTIES TIMEOUT 120)
 
     add_executable(lavik_tomb_raider_e2e_test
       tests/tomb_raider_e2e_test.cpp
@@ -2563,7 +2570,7 @@ endforeach()
     # separately so new scenarios do not consume the retry matrix's timeout
     # and the CI planner can distribute them across isolated runners.
     foreach(retry_case natural shutdown injected superseded matrix dependent
-                       overwritten)
+                       overwritten joined)
       add_test(NAME lavik_tx_commit_retry_e2e.${retry_case}
         COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/tx_commit_retry_e2e.py

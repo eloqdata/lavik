@@ -3504,16 +3504,21 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
     if (request.indirect_key_record_) return store.active_indirect_key_block_;
     return transaction_append ? store.active_tx_block_ : store.active_block_;
   };
-  // A grouped String may commit a nested batch before its outer transaction.
-  // Their durability waits each finish a direct-I/O page, so keep two pages
-  // in the current block when a segment fits elsewhere. Larger records still
-  // use the full block rather than becoming unappendable.
-  const std::uint64_t append_limit =
-      transaction_append && request.group_ != nullptr &&
-              request.value_type_ == ValueType::kString
-          ? std::max<std::uint64_t>(kStorageBlockBytes - 2 * kDirectIoAlignment,
-                                    kBlockHeaderBytes + total_disk_bytes)
-          : kStorageBlockBytes;
+  // Keep room for the commit records of the transactions in this block. On a
+  // full device the stream cannot move on to another one, and until these
+  // records are durable the cleaner cannot free the blocks of the transactions,
+  // so neither writes nor a clean shutdown could finish. The room also covers a
+  // grouped String that commits a nested batch before its outer transaction.
+  // Larger records still use the full block rather than becoming unappendable.
+  // An ordinary write can still join a transaction below, so this is computed
+  // for each attempt.
+  const auto append_limit = [&]() -> std::uint64_t {
+    return transaction_append && request.kind_ != RecordKind::kTxCommit
+               ? std::max<std::uint64_t>(
+                     kStorageBlockBytes - kTxCommitRoomBytes,
+                     kBlockHeaderBytes + total_disk_bytes)
+               : kStorageBlockBytes;
+  };
   AsyncMutex* allocation_mutex = request.indirect_key_record_
                                      ? &store.indirect_key_allocation_mutex_
                                      : &store.active_block_allocation_mutex_;
@@ -3549,7 +3554,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
   std::unique_ptr<GroupedRetirementPins> grouped_dependency_pins;
   const auto fits = [&] {
     return active_stream() &&
-           active_stream()->committed_bytes_ + append_bytes <= append_limit;
+           active_stream()->committed_bytes_ + append_bytes <= append_limit();
   };
   const auto append_ready = [&] {
     return fits() && active_stream()->write_buffer_id_ != 0;
