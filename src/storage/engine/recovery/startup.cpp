@@ -985,11 +985,11 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   // detached winners first, then use the index itself as the pending work
   // list for ordinary winners, including complete grouped objects.
   bool repaired_expirations = !detached_tombstones.empty();
-  status = co_await RepairRecoveryExpirations(store, detached_tombstones,
-                                              recovery_now_ms);
-  if (!status.ok()) {
-    Fail(status);
-    co_return status;
+  auto repaired = co_await RepairRecoveryExpirations(store, detached_tombstones,
+                                                     recovery_now_ms);
+  if (!repaired.ok()) {
+    Fail(repaired.status());
+    co_return repaired.status();
   }
   std::vector<RecoveryExpiredTombstone>().swap(detached_tombstones);
   if (expire_recovered) {
@@ -1035,16 +1035,26 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
           }
           if (status.ok() && !batch.empty()) {
             repaired_expirations = true;
-            status = co_await RepairRecoveryExpirations(store, batch,
-                                                        recovery_now_ms);
+            repaired = co_await RepairRecoveryExpirations(store, batch,
+                                                          recovery_now_ms);
+            status = repaired.status();
           }
           if (!status.ok()) {
             Fail(status);
             co_return status;
           }
-        } while (repeat || cursor != 0);
+        } while (*repaired && (repeat || cursor != 0));
+        if (!*repaired) break;
       }
+      if (!*repaired) break;
     }
+    // A full device must not keep the server from starting: only a running
+    // server can expire or delete keys and so make room.
+    if (!*repaired)
+      spdlog::warn(
+          "worker[{}] the device is full, leaving expired keys to active "
+          "expiration",
+          worker.id());
   }
   if (repaired_expirations) {
     // Both repair paths append nontransactional tombstones to this worker's

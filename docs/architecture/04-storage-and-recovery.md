@@ -615,6 +615,8 @@ Recovery proceeds as follows:
    unshielded indexed winner [without a tombstone](#expiry-and-tombstones).
    The flush cannot persist that removal. After a crash, the same value can
    reappear if its record survives and the clock rolls back before its expiry.
+   An indexed winner that shields an older value stays in the index in this
+   case, with the remaining ones, and active expiration retries after startup.
    Only confirmed disk exhaustion permits skipping a detached root's repair.
 8. Recovered blocks remain sealed. Each worker's next physical LSN and the
    global transaction ID counter are seeded above all durable values before
