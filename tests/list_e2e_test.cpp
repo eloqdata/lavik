@@ -4030,10 +4030,10 @@ TEST(CollectionE2eTest, ExecStoreReplacementRollbackDurably) {
   ASSERT_EQ(::close(fd), 0);
 
   const std::uint16_t port = FindFreePort();
+  // The commands replace their destination in one write, and that one fails.
   const auto fault_environment =
       std::vector<std::pair<std::string, std::string>>{
-          {"LAVIK_FAIL_TX_WRITE", "exec-store-dst"},
-          {"LAVIK_FAIL_TX_WRITE_AFTER", "1"}};
+          {"LAVIK_FAIL_TX_WRITE", "exec-store-dst"}};
   {
     ServerProcess server(g_lavik_binary, port, data_path, log_path, 3, {}, {},
                          fault_environment);

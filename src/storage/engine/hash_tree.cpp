@@ -917,7 +917,8 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
       found != nullptr && found->value_.kind() == RecordKind::kValue;
   const std::uint64_t now_ms =
       operation.now_ms_ == 0 ? UnixTimeMillis() : operation.now_ms_;
-  const bool exists = stored_value && !IsExpired(*found, now_ms);
+  const bool exists = stored_value && !operation.replace_existing_ &&
+                      !IsExpired(*found, now_ms);
   if (retry_exclusive &&
       (!exists || !found->key_complete() || !found->value_.grouped() ||
        found->value_.value_type() != value_type ||
