@@ -665,7 +665,10 @@ std::string BuildClusterStatusReply(
     status.data_nodes_.push_back(std::move(node));
   }
 
-  status.topology_converged_ = true;
+  // A Group can serve before its creation has finished. A Node that is
+  // registered in between is not part of the creation intent, and creation
+  // stops for good.
+  status.topology_converged_ = !view.active_cluster_create_operation_;
   for (const MetaCommittedStatusGroup& source : view.groups_) {
     ClusterGroupWireV1 group;
     group.group_id_ = source.topology_.group_id_;
