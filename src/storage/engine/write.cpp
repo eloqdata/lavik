@@ -465,6 +465,10 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::DeleteLocked(
   }
   lookup.End();
   const bool expired = IsExpiredAt(*found, now_ms);
+  // A transaction publishes only the keys that existed for it. Leave an expired
+  // one to active expiration, which also deletes it on the replicas.
+  if (expired && tx != nullptr && CurrentExpirationAuthority(store) != nullptr)
+    co_return false;
   absl::Status status = co_await AppendLocked(
       store, partition, db_id, key, digest, {}, RecordKind::kTombstone,
       ValueType::kNone, 0, tx, 0, nullptr, nullptr, replication, true, nullptr,
