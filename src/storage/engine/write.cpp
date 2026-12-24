@@ -4085,8 +4085,13 @@ acquire_active_stream:
     // Capacity is admitted before the first staged byte. All later routing
     // consists only of moves/copies into these preallocated receipt vectors.
     if (request.tx_ != nullptr) {
-      request.tx_->retirements_.reserve(request.tx_->retirements_.size() +
-                                        grouped_retirements->size() + 1);
+      // The list spans every command of the transaction. Grow it in steps,
+      // because reserve() may allocate no more than it is asked for, and then
+      // each command would copy the receipts of all commands before it.
+      auto& receipts = request.tx_->retirements_;
+      const auto needed = receipts.size() + grouped_retirements->size() + 1;
+      if (needed > receipts.capacity())
+        receipts.reserve(std::max(needed, 2 * receipts.capacity()));
     } else {
       if (commit_retirements == nullptr)
         commit_retirements = std::make_unique<std::vector<RetiredRecord>>();
