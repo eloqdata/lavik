@@ -38,6 +38,9 @@ std::uint32_t StorageEngine::Impl::ActiveExpirationConfigValue(
     case ActiveExpirationConfigKey::kIndexMaintenanceStepsPerCycle:
       return active_expiration_index_maintenance_steps_per_cycle_.load(
           std::memory_order_relaxed);
+    case ActiveExpirationConfigKey::kMaxBacklogFactor:
+      return active_expiration_max_backlog_factor_.load(
+          std::memory_order_relaxed);
   }
   std::unreachable();
 }
@@ -66,6 +69,10 @@ absl::Status StorageEngine::Impl::ConfigureActiveExpiration(
     case ActiveExpirationConfigKey::kIndexMaintenanceStepsPerCycle:
       active_expiration_index_maintenance_steps_per_cycle_.store(
           bounded, std::memory_order_relaxed);
+      break;
+    case ActiveExpirationConfigKey::kMaxBacklogFactor:
+      active_expiration_max_backlog_factor_.store(bounded,
+                                                  std::memory_order_relaxed);
       break;
     default:
       return absl::InvalidArgumentError("unknown active expiration setting");
@@ -516,6 +523,11 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
 }
 
 Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
+  // Fixed budgets let expired keys pile up without bound when more of them
+  // arrive than the budgets allow. A cycle that uses up its deletions doubles
+  // the budgets of the next one, and a cycle that needs less than half of them
+  // goes back, so a worker without a backlog does no extra work.
+  std::size_t backlog_factor = 1;
   while (!store->worker_->stop_requested()) {
     const auto interval = std::chrono::milliseconds(
         ActiveExpirationConfigValue(ActiveExpirationConfigKey::kIntervalMs));
@@ -547,10 +559,15 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
 
     // Sample once after waking: CONFIG can run while this cycle yields, but
     // cannot extend an in-flight batch by repeatedly raising its budget.
-    const std::size_t map_steps = ActiveExpirationConfigValue(
+    backlog_factor = std::min<std::size_t>(
+        backlog_factor, ActiveExpirationConfigValue(
+                            ActiveExpirationConfigKey::kMaxBacklogFactor));
+    const std::size_t empty_map_batch = ActiveExpirationConfigValue(
         ActiveExpirationConfigKey::kMapStepsPerCycle);
-    const std::size_t deletes = ActiveExpirationConfigValue(
-        ActiveExpirationConfigKey::kDeletesPerCycle);
+    const std::size_t map_steps = backlog_factor * empty_map_batch;
+    const std::size_t deletes =
+        backlog_factor * ActiveExpirationConfigValue(
+                             ActiveExpirationConfigKey::kDeletesPerCycle);
     const std::size_t maintenance_steps = ActiveExpirationConfigValue(
         ActiveExpirationConfigKey::kIndexMaintenanceStepsPerCycle);
 
@@ -596,12 +613,16 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
     const std::uint64_t now_ms = UnixTimeMillis();
     for (std::size_t step = 0;
          step < map_steps && !store->partitions_.empty() &&
-         store->expired_candidates_.size() < kMaxQueuedExpiredCandidates;
+         store->expired_candidates_.size() < kMaxQueuedExpiredCandidates &&
+         expiration_pause_count_.load(std::memory_order_acquire) == 0;
          ++step) {
       auto& partition = store->partitions_[store->expiry_partition_cursor_];
       const std::uint8_t db_id = store->expiry_db_cursor_;
       if (partition.expiring_key_count_[db_id] == 0) {
         AdvanceExpiryMap(*store);
+        if ((step + 1) % empty_map_batch == 0) {
+          co_await bycorf::Yield(*store->worker_);
+        }
       } else {
         auto& index = partition.indexes_[db_id];
         struct ExternalExpired {
@@ -665,12 +686,14 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
     // Yielding once per map makes a complete pass depend on hundreds of
     // thousands of scheduler turns, so a key scanned just before its TTL can
     // remain uncollected for longer than a full-device reclaim can tolerate.
-    // The per-cycle empty-map bound limits this batch while one yield
-    // preserves fairness before candidate deletion begins.
+    // The configured map steps limit this batch while one yield preserves
+    // fairness before candidate deletion begins.
     co_await bycorf::Yield(*store->worker_);
 
     bool warned_failure = false;
-    while (processed < deletes && !store->expired_candidates_.empty()) {
+    // A pause waits for this cycle, which can be long while a backlog drains.
+    while (processed < deletes && !store->expired_candidates_.empty() &&
+           expiration_pause_count_.load(std::memory_order_acquire) == 0) {
       // A revoked, replaced, or elapsed grant can leave a queue prefix behind.
       // Drop that prefix before asking full-sync consumers for replacement
       // credit. Cancellation cleanup shares the configured per-cycle work
@@ -713,6 +736,11 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
       }
       ++processed;
       co_await bycorf::Yield(*store->worker_);
+    }
+    if (processed >= deletes) {
+      backlog_factor *= 2;
+    } else if (processed < deletes / 2) {
+      backlog_factor = std::max<std::size_t>(backlog_factor / 2, 1);
     }
   }
   co_return absl::OkStatus();
