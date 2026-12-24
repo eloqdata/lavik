@@ -797,7 +797,8 @@ otherwise fail for lack of space, the limit rises in steps up to 87.5% live
 before the write is refused, and returns to 50% when space is available again.
 `INFO stats` shows it as `defrag_live_limit_permille`. A value above 500 means
 that the device is nearly full and that each reclaimed block costs more
-relocation I/O. `DEL` and `UNLINK` can also use part of the protected reserve,
+relocation I/O. Blocks that hold keys longer than 2,048 bytes always keep the 50%
+limit. `DEL` and `UNLINK` can also use part of the protected reserve,
 so they keep working after other writes are refused.
 
 - `lavik_storage_defrag_runs_total{result}`: completed defrag attempts,
