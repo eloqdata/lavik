@@ -1149,13 +1149,17 @@ int main(int argc, char** argv) {
 
     TestCommandsBelowCFunctions(client);
 
+    // The key count of an unused database tells when the script has written.
     RespClient dirty_script = Connect(port);
+    Expect(dirty_script.Command({"SELECT", "7"}), "+OK", "dirty script db");
+    Expect(client.Command({"SELECT", "7"}), "+OK", "observer db");
+    Expect(client.Command({"DBSIZE"}), ":0", "no key before dirty script");
     dirty_script.SendCommand(
         {"EVAL",
          "redis.call('SET',KEYS[1],'written'); "
          "for i=1,100000 do redis.call('GET',KEYS[1]) end; return 'done'",
          "1", "lua:unkillable"});
-    std::this_thread::sleep_for(50ms);
+    WaitForCommandContains(client, {"DBSIZE"}, ":1", "dirty script write");
     ExpectContains(script_killer.Command({"SCRIPT", "KILL"}),
                    "-UNKILLABLE Sorry the script already executed write "
                    "commands against the dataset.",
@@ -1163,6 +1167,7 @@ int main(int argc, char** argv) {
     Expect(dirty_script.ReadPush(), Bulk("done"), "dirty script completion");
     Expect(client.Command({"GET", "lua:unkillable"}), Bulk("written"),
            "SCRIPT KILL preserves dirty script write");
+    Expect(client.Command({"SELECT", "0"}), "+OK", "observer back to db 0");
 
     // Lua scripts use a node-local SHA cache and execute their declared key
     // set under one transaction. EVALSHA reuses the cache populated by EVAL.
