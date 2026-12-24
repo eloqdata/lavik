@@ -258,6 +258,14 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     storage_.impl_->NotifyTxCleanerCapacityWaiters();
   }
 
+  void MarkUnreadableBlock() {
+    storage_.impl_->tx_cleaner_unreadable_.store(true);
+  }
+
+  void CountRetiredBlock() {
+    storage_.impl_->tx_cleaner_retired_blocks_.fetch_add(1);
+  }
+
   void PreparePromotion() {
     On(0);
     auto& engine = *storage_.impl_;
@@ -1356,6 +1364,61 @@ TEST_F(TxCleanerPipelineTestPeer,
   EXPECT_TRUE(capacity_lock_restored_[1]);
   EXPECT_EQ(CapacityWaiters(0) + CapacityWaiters(1), 0);
   EXPECT_NE(receipts_[0].transaction_lease_, nullptr);
+}
+
+TEST_F(TxCleanerPipelineTestPeer,
+       LosingAllocatorFollowsRoundsWhileTheyRetireBlocks) {
+  PrepareFullDevice();
+  AddLiveBacklog();
+  pause_round_ = true;
+  RequestCleaning(0);
+  ASSERT_TRUE(PumpUntil([&] { return rounds_ == 1; }));
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+
+  // The round frees a block, but another writer takes it first.
+  CountRetiredBlock();
+  ResumeRound(true);
+  ASSERT_TRUE(
+      PumpUntil([&] { return rounds_ == 2 && CapacityWaiters(1) == 1; }));
+  EXPECT_FALSE(CapacityDone(1));
+
+  ReleaseCapacityBlock();
+
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+  EXPECT_TRUE(CapacityResult(1).ok());
+
+  // The next writer sees rounds without progress and must not wait longer.
+  StartCapacity(1);
+  ResumeRound(true);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+  EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(1).status()));
+  EXPECT_EQ(CapacityWaiters(1), 0);
+}
+
+TEST_F(TxCleanerPipelineTestPeer,
+       WriterEndsThePauseThatAnUnreadableBlockCauses) {
+  PrepareFullDevice();
+  AddLiveBacklog();
+  round_ = [this] {
+    MarkUnreadableBlock();
+    // The second round finds a block that was sealed in the meantime.
+    if (rounds_ == 2) ReleaseCapacityBlock();
+    return absl::OkStatus();
+  };
+  RequestCleaning(0);
+  ASSERT_TRUE(
+      PumpUntil([&] { return rounds_ == 1 && !CleanerRoundRunning(); }));
+
+  const auto started = std::chrono::steady_clock::now();
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+
+  EXPECT_TRUE(CapacityResult(1).ok());
+  EXPECT_EQ(rounds_, 2);
+  // Without the wake-up the next round starts after one second.
+  EXPECT_LT(std::chrono::steady_clock::now() - started,
+            std::chrono::milliseconds(700));
 }
 
 TEST_F(TxCleanerPipelineTestPeer,

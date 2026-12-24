@@ -2060,7 +2060,7 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
     // and waiter registration still earns one final allocation attempt. These
     // loads occur only when acquiring a physical block, not on every append.
     const bool may_wait_for_cleaner = !for_defrag && unlock_writer;
-    const auto completed_before =
+    auto completed_before =
         may_wait_for_cleaner
             ? tx_cleaner_completed_rounds_.load(std::memory_order_acquire)
             : 0;
@@ -2072,23 +2072,34 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
         store, for_defrag ? AllocationPurpose::kDefrag
                           : AllocationPurpose::kForeground);
     if (may_wait_for_cleaner) {
+      const auto give_up = std::chrono::steady_clock::now() + kMaxCleanerWait;
       while (!allocated.ok() && allocated.status()
                                     .GetPayload(kDiskSpaceExhaustionTypeUrl)
                                     .has_value()) {
         const bool retry = co_await AwaitRunningTxCleanerForCapacity(
-            store, completed_before, space_before);
+            store, completed_before, space_before,
+            tx_cleaner_progressed_.load(std::memory_order_acquire) ||
+                    tx_cleaner_unreadable_.load(std::memory_order_acquire)
+                ? std::min(give_up,
+                           std::chrono::steady_clock::now() + kCleanerRoundGap)
+                : std::chrono::steady_clock::time_point{});
         if (!retry) break;
-        const bool finished =
-            tx_cleaner_completed_rounds_.load(std::memory_order_acquire) !=
-            completed_before;
+        const auto completed =
+            tx_cleaner_completed_rounds_.load(std::memory_order_acquire);
         space_before =
             space_reclaim_generation_.load(std::memory_order_acquire);
         allocated =
             co_await AllocateBlock(store, AllocationPurpose::kForeground);
         // Several owners can wake for one block. A loser can wait for further
-        // progress in this same round, but completion permits only this final
-        // retry: never follow the persistent driver's next no-progress round.
-        if (finished) break;
+        // progress in this same round, and for the next round if this one
+        // retired blocks. Never follow the persistent driver's no-progress
+        // rounds, and bound the wait, so that a full device still answers.
+        if (completed != completed_before) {
+          if (!tx_cleaner_progressed_.load(std::memory_order_acquire) ||
+              std::chrono::steady_clock::now() >= give_up)
+            break;
+          completed_before = completed;
+        }
       }
     }
   }
