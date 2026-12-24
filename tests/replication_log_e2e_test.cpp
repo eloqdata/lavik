@@ -2948,12 +2948,16 @@ class ReplicationLogService final : public bycorf::Service {
     if (!status.ok()) co_return status;
     auto held = co_await storage_->AcquireReplicationPublisherAdmission(kMiB);
     if (!held.ok()) co_return held.status();
+    status = co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(50));
+    if (!status.ok()) co_return status;
     storage_->ResumeExpiration();
+    // EXISTS queues this key immediately. Give maintenance several cycles
+    // to try admission without relying on the partition scan cursor.
+    Check(!co_await storage_->Exists(kDb, key),
+          "live admission test key did not expire");
     status =
         co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(100));
     if (!status.ok()) co_return status;
-    Check(!co_await storage_->Exists(kDb, key),
-          "live admission test key did not expire");
     Check(storage_->LocalSize(kDb) == before + 1 &&
               storage_->LocalReplicationLogInfo().tail_lsn_ == 1,
           "expiration bypassed live publisher admission");
