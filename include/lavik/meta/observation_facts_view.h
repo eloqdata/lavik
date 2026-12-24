@@ -27,6 +27,8 @@ class MetaObservationFactsView final : public MetaCommittedFacts {
     return cursor_.state_change_index();
   }
 
+  // Borrowed from this view; null when the Group does not exist.
+  const MetaObservationGroupFacts* FindGroup(std::string_view group_id) const;
   // Returns the committed assignment even if its identity is retired. Ingest
   // separately enforces active identity using this same facts cut.
   std::optional<MetaAssignmentId> AssignmentFor(std::string_view group_id,
@@ -42,6 +44,8 @@ class MetaObservationFactsView final : public MetaCommittedFacts {
   bool AssignmentMatches(std::string_view group_id, std::string_view node_id,
                          const MetaAssignmentId& assignment_id) const override;
   bool IsOwnerAssignment(std::string_view group_id, std::string_view node_id,
+                         const MetaAssignmentId& assignment_id) const override;
+  bool MissedOwnerWrites(std::string_view group_id, std::string_view node_id,
                          const MetaAssignmentId& assignment_id) const override;
   bool MayReportFencedOwnerCandidate(
       const MetaCandidateProgressObs& candidate) const override;
@@ -59,7 +63,6 @@ class MetaObservationFactsView final : public MetaCommittedFacts {
   MetaObservationFactsView(std::vector<std::string> active_nodes,
                            std::vector<MetaObservationGroupFacts> groups,
                            MetaCommittedCursor cursor);
-  const MetaObservationGroupFacts* FindGroup(std::string_view group_id) const;
   static bool AssignmentMatches(const MetaObservationGroupFacts& group,
                                 std::string_view node_id,
                                 const MetaAssignmentId& assignment_id);
