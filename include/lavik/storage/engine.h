@@ -717,6 +717,9 @@ struct ReplicationCommandAppend {
   // Set by in-place mutations that observed a live, persistent predecessor
   // under key admission. Retries must use the new incarnation's observation.
   bool persistent_predecessor_ = false;
+  // Set by the same mutations when they found no live key. A replica can still
+  // hold an expired one, so the event has to delete it first.
+  bool absent_predecessor_ = false;
   std::uint64_t partition_sequence_ = 0;
   // Lifetime-only ownership of already-admitted canonical storage. Shared
   // full-sync copies keep the same charge alive without re-admitting it;
@@ -2066,7 +2069,7 @@ class StorageEngine {
       ExpirationCondition condition,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<bool>> Delete(
       std::uint8_t db_id, std::string_view key,
       ReplicationCommandAppend* replication = nullptr,
@@ -2187,7 +2190,8 @@ class StorageEngine {
   bycorf::Task<absl::StatusOr<RestoreRawResult>> RestoreRawValue(
       std::uint8_t db_id, std::string_view key, const RawValue& value,
       bool replace, ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   // Atomically replaces a collection from bounded pages, accepting arbitrary
   // Sorted Set input order while rejecting duplicate fields/members. No
   // aggregate compact value is built. A busy result does not consume reader.
@@ -2198,7 +2202,8 @@ class StorageEngine {
       std::uint64_t expire_at_ms, bool replace,
       std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   // Borrows the caller's exclusive key lock and optional outer transaction.
   // Its independent command decision is committed only at complete EOF.
   bycorf::Task<absl::StatusOr<RestoreRawResult>> RestoreCollectionValueLocked(

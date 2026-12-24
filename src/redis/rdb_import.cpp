@@ -21,14 +21,15 @@ namespace lavik::rdb {
 
 bycorf::Task<absl::StatusOr<storage::RestoreRawResult>> RestoreFileEntry(
     storage::StorageEngine* storage, FileReader* reader, const FileEntry& entry,
-    bool replace) {
+    bool replace, std::uint64_t now_ms) {
   const unsigned owner = storage->OwnerForKey(entry.key_);
   auto apply =
-      [storage, reader, &entry,
-       replace]() -> bycorf::Task<absl::StatusOr<storage::RestoreRawResult>> {
+      [storage, reader, &entry, replace,
+       now_ms]() -> bycorf::Task<absl::StatusOr<storage::RestoreRawResult>> {
     if (!entry.collection_stream_)
-      co_return co_await storage->RestoreRawValue(
-          entry.db_id_, entry.key_, entry.value_, replace, nullptr);
+      co_return co_await storage->RestoreRawValue(entry.db_id_, entry.key_,
+                                                  entry.value_, replace,
+                                                  nullptr, nullptr, now_ms);
     storage::CollectionPageReader next =
         [reader]() -> bycorf::Task<absl::StatusOr<storage::CollectionPage>> {
       co_return reader->ReadCollectionPage();
@@ -36,7 +37,7 @@ bycorf::Task<absl::StatusOr<storage::RestoreRawResult>> RestoreFileEntry(
     auto result = co_await storage->RestoreCollectionValue(
         entry.db_id_, entry.key_, entry.value_.value_type_,
         entry.value_.expire_at_ms_, replace, entry.expected_items_,
-        std::move(next));
+        std::move(next), nullptr, nullptr, now_ms);
     // Expired values can be skipped by storage. Drain on the same owner so
     // decoder accounting stays local and the next file header is reachable.
     if (result.ok() && !result->busy_) {

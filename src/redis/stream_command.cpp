@@ -1726,7 +1726,7 @@ Task<absl::Status> ReadStreamsShard(void* opaque, const tx::ShardSlice& slice) {
 // The replies pin their own snapshots, so the locks end with the hop.
 Task<absl::Status> ReadStreams(ReadStreamsContext* context) {
   const CommandRequest& request = *context->request_;
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   for (std::size_t k = 0; k < context->results_.size(); ++k) {
     const std::size_t arg = context->first_key_ + k;
     const std::string_view key = request.args_[arg];

@@ -473,6 +473,10 @@ struct alignas(std::max_align_t) CommandRequest {
   void ClearRoutedPartition() noexcept { routed_key_argument_ = 0; }
   // Base of a relative TTL and of a TTL reply.
   std::uint64_t TimeMs() const noexcept {
+    return now_ms_ > kReplayTimeMs ? now_ms_ : RedisUnixTimeMillis();
+  }
+  // Time that decides which keys have expired.
+  std::uint64_t ExpiryTimeMs() const noexcept {
     return now_ms_ != 0 ? now_ms_ : RedisUnixTimeMillis();
   }
   void ClearClusterSlots() noexcept { cluster_slot_sample_count_ = 0; }
@@ -814,8 +818,11 @@ Task<absl::Status> ReplaceLuaFunctionCatalog(
 
 // Replays one trusted canonical command from the native replication stream.
 // Transaction envelopes rendezvous on every source flow before this primitive
-// applies their ordered effects atomically on the replica.
-Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command);
+// applies their ordered effects atomically on the replica. now_ms decides which
+// keys have expired: kReplayTimeMs if the primary sends an explicit delete
+// before it treats a key as expired, zero (the local clock) if it does not.
+Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command,
+                                          std::uint64_t now_ms);
 
 // Replays a FULL mutation after checking which effects are already covered by
 // newer/equal per-key snapshot versions. The caller owns the partition's
@@ -824,7 +831,8 @@ Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command);
 Task<absl::Status> ApplyFullSyncCommand(const ReplicatedCommand& command,
                                         std::uint64_t session_id,
                                         std::uint16_t partition_id,
-                                        std::uint64_t partition_sequence);
+                                        std::uint64_t partition_sequence,
+                                        std::uint64_t now_ms);
 
 // Replays Redis's ordinary single-connection replication stream. Redis emits
 // raw FLUSH commands and groups MULTI/EXEC commands without Lavik's native

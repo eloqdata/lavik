@@ -543,7 +543,7 @@ Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
                             absl::StrCat("ERR ", parsed.status().message())));
   }
   const MultiPopShape shape = std::move(*parsed);
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   for (std::size_t argument : shape.key_args_) {
     transaction.AddKey(
         g_storage->OwnerForKey(request.args_[argument]), request.db_id_,
@@ -2607,7 +2607,7 @@ Task<CommandReply> ExecuteZSetMultiKey(const CommandRequest& request,
     }
   }
 
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   if (context.store_) {
     const std::size_t destination = context.store_shape_->destination_arg_;
     transaction.AddKey(

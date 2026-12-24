@@ -171,9 +171,11 @@ Task<absl::Status> StorageEngine::Impl::ExecuteCompactLocked(
   };
   const RecordLocation location =
       exists ? MaterializeIndexLocation(*found) : RecordLocation{};
-  if (replication)
+  if (replication) {
     replication->persistent_predecessor_ =
         exists && location.expire_at_ms_ == 0;
+    replication->absent_predecessor_ = !exists;
+  }
   const ExtentManifest extents =
       exists ? ExtentsFor(store, found) : ExtentManifest{};
   // Only typed single-key ZADD/ZREM/ZINCRBY opt in. Arbitrary callbacks may

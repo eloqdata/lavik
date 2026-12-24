@@ -116,9 +116,10 @@ class DumpReader {
 
 // Applies a streamed or ordinary file entry on its key owner. The reader and
 // entry are borrowed until completion; a collection import is atomic at EOF.
+// A key that has expired at now_ms (zero: the current clock) is dropped.
 bycorf::Task<absl::StatusOr<storage::RestoreRawResult>> RestoreFileEntry(
     storage::StorageEngine* storage, FileReader* reader, const FileEntry& entry,
-    bool replace = false);
+    bool replace = false, std::uint64_t now_ms = 0);
 
 // Encodes and decodes the value-only payload used by Redis DUMP/RESTORE.
 // Expiration is deliberately supplied by RESTORE and is not part of payload.

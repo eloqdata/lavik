@@ -1171,6 +1171,9 @@ struct ReplicaSession {
   std::shared_ptr<detail::ReplicaAppliedFrontier> applied_frontier_;
   std::vector<std::shared_ptr<ReplicationHistory>> retained_histories_;
   std::string source_history_id_;
+  // Time for the source's commands, see ApplyReplicatedCommand(). Set before
+  // the flows start.
+  std::uint64_t replay_time_ms_ = 0;
   std::shared_ptr<detail::NativeReplay> replay_;
   bool allow_initial_cursor_ = false;
   const std::shared_ptr<std::atomic<std::size_t>> canonical_receive_bytes_ =
@@ -2520,6 +2523,12 @@ class ReplicationManager::ReplicationGroup {
  private:
   static void AssertStateOwner() noexcept;
 
+  // Time for replaying a command of this history outside a session.
+  std::uint64_t ReplayTimeMs(std::string_view source_history_id) const {
+    AssertStateOwner();
+    return explicit_expiry_history_id_ == source_history_id ? kReplayTimeMs : 0;
+  }
+
   void PublishUpstreamSnapshot();
 
   void SetDesiredUpstream(std::optional<ReplicaOfConfig> upstream);
@@ -3095,6 +3104,9 @@ class ReplicationManager::ReplicationGroup {
   std::shared_ptr<detail::ReplicaAppliedFrontier> applied_frontier_;
   std::optional<std::string> upstream_node_id_;
   std::optional<std::string> upstream_history_id_;
+  // The history whose source is known to send explicit deletes. Commands of
+  // another history replay with the local clock.
+  std::optional<std::string> explicit_expiry_history_id_;
   std::string failure_reason_;  // worker 0 only
 #if LAVIK_FAULTS_ENABLED
   // Fault-injection settings are process-startup inputs in fault-enabled

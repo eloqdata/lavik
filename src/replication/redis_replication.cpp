@@ -1453,7 +1453,9 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
               *bycorf::ThisWorker().self_, std::chrono::milliseconds(100));
           if (!paused.ok()) co_return paused;
         });
-    auto result = co_await rdb::RestoreFileEntry(storage_, &*reader, entry);
+    // The commands that follow can still use a key that has expired here.
+    auto result = co_await rdb::RestoreFileEntry(
+        storage_, &*reader, entry, /*replace=*/false, kReplayTimeMs);
     if (!result.ok() || result->busy_) {
       const absl::Status failure =
           result.ok() ? absl::AlreadyExistsError("duplicate key in Redis RDB")
