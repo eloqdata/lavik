@@ -18,6 +18,8 @@
 #include <netinet/in.h>
 #include <unistd.h>
 
+#include <array>
+#include <chrono>
 #include <fstream>
 #include <map>
 
@@ -185,6 +187,8 @@ Task<absl::Status> Put(StorageEngine& s, const std::string& key,
 
 enum class Action {
   kInit,
+  kPacedCancel,
+  kPacedRetry,
   kSend,
   kSendDense,
   kReceiveDense,
@@ -545,6 +549,110 @@ class TransferService final : public bycorf::Service {
   }
 #endif
 
+  Task<absl::Status> CancelPacedRetry(const SlotTransferSession& s) {
+    unsigned sent = 0;
+    Transfer::Exchange lose =
+        [&](std::string_view) -> Task<absl::StatusOr<std::string>> {
+      ++sent;
+      co_return absl::UnavailableError("lost SnapshotEnd ACK");
+    };
+    auto first = co_await Transfer::SendNext(storage_, s, 0, lose);
+    EXPECT_TRUE(absl::IsUnavailable(first.status()));
+
+    // At one byte/sec retrying even SnapshotEnd would take minutes.
+    // Cancel must drain the local wait before the transport is called again.
+    bool sending = false;
+    bool finished = false;
+    auto retry = [&]() -> Task<absl::Status> {
+      sending = true;
+      auto slow = co_await Transfer::SendNext(storage_, s, 0, lose);
+      EXPECT_TRUE(absl::IsCancelled(slow.status()));
+      finished = true;
+      co_return absl::OkStatus();
+    };
+    auto& worker = *bycorf::ThisWorker().self_;
+    worker.Spawn(retry());
+    while (!sending) co_await bycorf::Yield(worker);
+    auto concurrent = co_await Transfer::SendNext(storage_, s, 0, lose);
+    EXPECT_TRUE(absl::IsFailedPrecondition(concurrent.status()));
+    EXPECT_FALSE(finished);
+    auto status = co_await Source::Cancel(storage_, s.cut_.token_);
+    EXPECT_TRUE(finished);
+    EXPECT_EQ(sent, 1u);
+    co_return status;
+  }
+
+  Task<absl::Status> PacedSend() {
+    auto& e = storage_;
+    auto s = Offer();
+    s.source_storage_ = e.StorageSetId();
+    s.plan_.bytes_per_second_ = action_ == Action::kPacedCancel ? 1 : 2 * kMiB;
+    auto cut = co_await Source::Begin(e, s.plan_, View());
+    if (!cut.ok()) co_return cut.status();
+    s.cut_ = *cut;
+    if (action_ == Action::kPacedCancel) co_return co_await CancelPacedRetry(s);
+
+    Transfer::Exchange ack =
+        [](std::string_view packet) -> Task<absl::StatusOr<std::string>> {
+      co_return std::string(packet.substr(packet.size() - 32));
+    };
+    auto end = co_await Transfer::SendNext(e, s, 0, ack);
+    if (!end.ok()) co_return end.status();
+    EXPECT_TRUE(*end);
+    auto status = co_await Put(
+        e, Key(8000), std::string(5 * Transfer::kFragmentBytes / 2, 'v'));
+    if (!status.ok()) co_return status;
+    auto initial = Source::Progress(e, cut->token_, 0);
+    if (!initial.ok()) co_return initial.status();
+    EXPECT_TRUE(initial->snapshot_complete_);
+    EXPECT_EQ(initial->produced_position_, 1u);
+    EXPECT_GT(initial->retained_bytes_, 0u);
+
+    // Lose the final ACK, then the first, then the final ACK again. Even
+    // partial retries count. At each send only the current fragment may
+    // be ahead of the cumulative byte budget for this flow.
+    using Clock = std::chrono::steady_clock;
+    Writer wire;
+    std::array<std::string, 3> original;
+    const auto start = Clock::now();
+    for (unsigned drop : {3u, 1u, 3u, 0u}) {
+      unsigned fragment = 0;
+      Transfer::Exchange send =
+          [&](std::string_view packet) -> Task<absl::StatusOr<std::string>> {
+        const auto minimum = std::chrono::duration<double>(
+            static_cast<double>(wire.bytes.size()) * cut->flows_ /
+            s.plan_.bytes_per_second_);
+        EXPECT_GE(Clock::now() - start, minimum);
+        wire.Blob(packet);
+        if (fragment >= original.size())
+          co_return absl::DataLossError("unexpected extra fragment");
+        auto& first = original[fragment++];
+        if (first.empty()) first = packet;
+        EXPECT_TRUE(first == packet);
+        if (fragment == drop)
+          co_return absl::UnavailableError("lost delta ACK");
+        co_return co_await ack(packet);
+      };
+      auto next = co_await Transfer::SendNext(e, s, 0, send);
+      EXPECT_EQ(fragment, drop ? drop : original.size());
+      auto progress = Source::Progress(e, cut->token_, 0);
+      if (!progress.ok()) co_return progress.status();
+      if (drop) {
+        EXPECT_TRUE(absl::IsUnavailable(next.status()));
+        EXPECT_EQ(progress->acknowledged_frame_, 1u);
+        EXPECT_EQ(progress->acknowledged_position_, 0u);
+        EXPECT_EQ(progress->retained_bytes_, initial->retained_bytes_);
+      } else {
+        if (!next.ok()) co_return next.status();
+        EXPECT_TRUE(*next);
+        EXPECT_EQ(progress->acknowledged_frame_, 2u);
+        EXPECT_EQ(progress->acknowledged_position_, 1u);
+        EXPECT_EQ(progress->retained_bytes_, 0u);
+      }
+    }
+    co_return co_await Source::Cancel(e, cut->token_);
+  }
+
   Task<absl::Status> Send() {
     auto& e = storage_;
     auto s = Offer();
@@ -750,6 +858,8 @@ class TransferService final : public bycorf::Service {
   Task<absl::Status> Exercise() {
     auto& e = storage_;
     auto active = Key(9000);
+    if (action_ == Action::kPacedCancel || action_ == Action::kPacedRetry)
+      co_return co_await PacedSend();
     if (action_ == Action::kCrashSourceStop || action_ == Action::kInit ||
         action_ == Action::kSend || action_ == Action::kSendDense) {
       auto cat = co_await e.CommitFunctionCatalog("catalog");
@@ -1043,12 +1153,14 @@ class SlotTransferTest : public testing::Test {
     // Each cold start needs its own Bycorf workers and TxRuntime.
     ASSERT_EXIT(
         {
-          auto off = (action == Action::kCrashSourceStop ||
-                      action == Action::kRestartSourceStop ||
-                      action == Action::kSend || action == Action::kSendDense ||
-                      action == Action::kRestartA)
-                         ? 2
-                         : 0;
+          auto off =
+              (action == Action::kCrashSourceStop ||
+               action == Action::kRestartSourceStop ||
+               action == Action::kSend || action == Action::kSendDense ||
+               action == Action::kPacedCancel ||
+               action == Action::kPacedRetry || action == Action::kRestartA)
+                  ? 2
+                  : 0;
           RunChild({files_[off], files_[off + 1]}, action, files_[0]);
           std::_Exit(testing::Test::HasFailure() ? 1 : 0);
         },
@@ -1070,6 +1182,14 @@ TEST_F(SlotTransferTest, SealAndReplayAreIndependentOfSlotCardinality) {
   Boot(Action::kReceiveDense);
   Boot(Action::kRestartB);
   Boot(Action::kRestartA);
+}
+TEST_F(SlotTransferTest, LostAcksChargeEveryRetransmittedFragment) {
+  Boot(Action::kInit);
+  Boot(Action::kPacedRetry);
+}
+TEST_F(SlotTransferTest, CancellationDrainsAPacedRetry) {
+  Boot(Action::kInit);
+  Boot(Action::kPacedCancel);
 }
 TEST_F(SlotTransferTest, CorruptPayloadRequiresAbort) {
   Boot(Action::kInit);

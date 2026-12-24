@@ -85,6 +85,7 @@ struct SlotCaptureFlow {
   SlotCaptureProgress progress_;
   bool reading_ = false;
   bool sending_ = false;
+  bool pacing_ = false;
   std::optional<std::uint64_t> final_position_;
   SlotDigest session_{};
   SlotTransferProgress sent_;

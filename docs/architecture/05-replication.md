@@ -1005,10 +1005,13 @@ partition owner before acknowledging its final fragment. The two sides
 may have different worker counts.
 
 The capture and receiver bound queued changes, reassembly and snapshot
-volume. A complete event must fit the approved staging limit. The sender
-paces each flow independently. Losing an unsealed process requires a fresh
-Claim and baseline. A grant or installed identity change requires the
-controller to cancel the session.
+volume. A complete event must fit the approved staging limit. Source flows
+share the approved send rate equally. Each flow can send one fragment
+immediately and charges its full length-prefixed size before each attempt,
+including retransmissions. Only a complete frame ACK advances the source
+position. Losing an unsealed process requires a fresh Claim and baseline.
+A grant or installed identity change requires the controller to cancel the
+session.
 
 Native replication and migration use the same publisher capacity rule.
 Migration accounts for in-flight write estimates and retained effects

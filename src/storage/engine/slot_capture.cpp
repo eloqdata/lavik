@@ -621,9 +621,10 @@ Task<absl::Status> SlotCaptureSource::Drain(StorageEngine& engine) {
       auto status =
           co_await e.EndRdbSnapshot(flow->state_->cut_.token_.generation_);
       if (!status.ok()) co_return status;
-      // A reader outside the RDB call can be pacing or yielding after an
-      // empty batch. It observes revocation before touching another cursor.
-      while (flow->reading_) {
+      // Drain yielding snapshot readers and local pacing waits. An in-flight
+      // exchange can wait on a peer indefinitely, so it keeps its own flow
+      // reference and must pass the revocation check before sending again.
+      while (flow->reading_ || flow->pacing_) {
         auto wait = co_await bycorf::SleepFor(*store.worker_,
                                               std::chrono::milliseconds(1));
         if (!wait.ok()) co_return wait;
@@ -704,19 +705,6 @@ Task<absl::StatusOr<SlotCaptureSource::Frame>> SlotCaptureSource::Peek(
   }
   local->reading_ = true;
   absl::Cleanup reading = [&local] { local->reading_ = false; };
-
-  // Transport pacing is independent of publisher admission. A bounded
-  // sleep lets cancellation drain even a flow configured for one byte/sec.
-  using Clock = std::chrono::steady_clock;
-  for (;;) {
-    if (auto status = state.Status(); !status.ok()) co_return status;
-    const auto now = Clock::now();
-    if (local->next_send_ <= now) break;
-    auto status = co_await bycorf::SleepFor(
-        *store.worker_, std::min(Clock::duration(std::chrono::milliseconds(5)),
-                                 local->next_send_ - now));
-    if (!status.ok()) co_return status;
-  }
 
   std::shared_ptr<SlotCaptureFlow::Buffered> item;
   if (!progress.snapshot_complete_) {
@@ -807,18 +795,6 @@ Task<absl::StatusOr<SlotCaptureSource::Frame>> SlotCaptureSource::Peek(
     co_return status.status();
   item->flow_ = flow;
   item->number_ = progress.acknowledged_frame_ + 1;
-  // Divide the approved aggregate byte rate between source owners. The
-  // initial burst is at most one frame per owner.
-  const auto now = Clock::now();
-  const double seconds =
-      static_cast<double>(sizeof(SlotCaptureFrame) + item->charge_.bytes()) *
-      state.cut_.flows_ / state.plan_.bytes_per_second_;
-  const auto remaining = Clock::time_point::max() - now;
-  local->next_send_ =
-      seconds >= std::chrono::duration<double>(remaining).count()
-          ? Clock::time_point::max()
-          : now + std::chrono::duration_cast<Clock::duration>(
-                      std::chrono::duration<double>(seconds));
   local->outstanding_ = item;
   co_return Frame(std::move(item));
 }

@@ -19,6 +19,7 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "absl/cleanup/cleanup.h"
@@ -37,6 +38,20 @@ using slot_wire::Writer;
 constexpr std::uint64_t kMagic = 0x31544f4c534cULL;
 constexpr std::size_t kHeaderBytes = 5 * 8 + 64;
 constexpr std::size_t kFragment = SlotTransfer::kFragmentBytes;
+constexpr std::size_t kLengthBytes = sizeof(std::uint64_t);
+
+using Clock = std::chrono::steady_clock;
+
+Clock::duration FragmentDelay(const SlotTransferSession& s,
+                              std::size_t packet_bytes) {
+  // Split the approved rate equally across source flows. ExchangePacket
+  // adds a length prefix to the complete packet (header, data and digest).
+  // At most 64 KiB of data and 16384 flows fit even at one byte per second.
+  const auto scaled =
+      (packet_bytes + kLengthBytes) * s.cut_.flows_ * 1'000'000'000ULL;
+  const auto ns = 1 + (scaled - 1) / s.plan_.bytes_per_second_;
+  return std::chrono::ceil<Clock::duration>(std::chrono::nanoseconds(ns));
+}
 
 absl::Status Stale() {
   return absl::FailedPreconditionError("stale slot transfer session");
@@ -338,6 +353,30 @@ Task<absl::StatusOr<bool>> SlotTransfer::SendNext(StorageEngine& engine,
     packet.bytes.append(bytes, offset, kFragment);
     const auto fingerprint = SlotHash(packet.bytes);
     packet.Fixed(fingerprint);
+
+    // Charge every attempt before handing it to the transport. A missing
+    // ACK leaves the frame outstanding and the flow's deadline intact.
+    // Never bank idle time for a burst of fragments on reconnect.
+    auto now = Clock::now();
+    if (now < local->next_send_) {
+      local->pacing_ = true;
+      absl::Cleanup paced = [&] { local->pacing_ = false; };
+      do {
+        // Bound cancellation latency even at one byte per second.
+        auto wait = co_await bycorf::SleepFor(
+            *bycorf::ThisWorker().self_,
+            std::min<Clock::duration>(std::chrono::milliseconds(5),
+                                      local->next_send_ - now));
+        if (!wait.ok()) co_return wait;
+        if (auto status = local->state_->Status(); !status.ok())
+          co_return status;
+        now = Clock::now();
+      } while (now < local->next_send_);
+    }
+    const auto delay = FragmentDelay(s, packet.bytes.size());
+    local->next_send_ = now > Clock::time_point::max() - delay
+                            ? Clock::time_point::max()
+                            : now + delay;
     auto ack = co_await exchange(packet.bytes);
     if (!ack.ok()) co_return ack.status();
     if (*ack != AckBytes(fingerprint)) co_return BadPacket();
@@ -492,7 +531,7 @@ Task<absl::StatusOr<std::string>> SlotTransfer::ExchangePacket(
 
 Task<absl::Status> SlotTransfer::ReceivePacket(StorageEngine& engine,
                                                bycorf::TcpStream& stream) {
-  std::string prefix(8, 0);
+  std::string prefix(kLengthBytes, 0);
   auto status = co_await ReadPacketBytes(stream, prefix);
   if (!status.ok()) co_return status;
   std::uint64_t bytes;

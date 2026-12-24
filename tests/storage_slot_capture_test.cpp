@@ -160,7 +160,6 @@ enum class Action {
   kConflict,
   kOverflow,
   kShadowOverflow,
-  kPacedCancel,
   kExpiry,
   kDiskFull,
   kCancel,
@@ -815,7 +814,6 @@ class CaptureService final : public bycorf::Service {
     }
     if (action_ == Action::kOverflow) plan.log_bytes_ = 32;
     if (action_ == Action::kShadowOverflow) plan.staging_bytes_ = 32;
-    if (action_ == Action::kPacedCancel) plan.bytes_per_second_ = 1;
     if (action_ == Action::kRestart) view.boot_[0]++;
     auto started = co_await Source::Begin(s, plan, view);
     if (!started.ok()) co_return started.status();
@@ -979,31 +977,6 @@ class CaptureService final : public bycorf::Service {
       if (!tomb.ok()) co_return tomb.status();
       EXPECT_EQ((*tomb)->records_.at(0).kind_, SnapshotRecord::Kind::kDelete);
       EXPECT_EQ((*tomb)->records_.at(0).key_, key);
-    } else if (action_ == Action::kPacedCancel) {
-      auto end = co_await Take(s, token, Kind::kSnapshotEnd);
-      if (!end.ok()) co_return end.status();
-      status = co_await Put(s, key, "queued");
-      if (!status.ok()) co_return status;
-      // One byte/sec would make the next read take minutes. Revocation
-      // must wake the reader without consuming or returning the event.
-      bool reading = false;
-      bool finished = false;
-      auto read = [&]() -> Task<absl::Status> {
-        reading = true;
-        auto slow = co_await Source::Peek(s, token, 0);
-        EXPECT_TRUE(absl::IsCancelled(slow.status()));
-        finished = true;
-        co_return absl::OkStatus();
-      };
-      auto& worker = *bycorf::ThisWorker().self_;
-      worker.Spawn(read());
-      while (!reading) co_await bycorf::Yield(worker);
-      auto concurrent = co_await Source::Peek(s, token, 0);
-      EXPECT_TRUE(absl::IsFailedPrecondition(concurrent.status()));
-      EXPECT_FALSE(finished);
-      status = co_await Source::Cancel(s, token);
-      EXPECT_TRUE(finished);
-      co_return status;
     } else if (action_ == Action::kCancel) {
       auto held = co_await Source::Peek(s, token, 0);
       if (!held.ok()) co_return held.status();
@@ -1192,9 +1165,6 @@ TEST_F(SlotCaptureTest, DiskFullExpiryStillPreservesTheBeforeImage) {
 #endif
 TEST_F(SlotCaptureTest, ShadowBudgetCannotBlockAClientWrite) {
   Boot(Action::kShadowOverflow);
-}
-TEST_F(SlotCaptureTest, CancellationDrainsAPacedReader) {
-  Boot(Action::kPacedCancel);
 }
 TEST_F(SlotCaptureTest, OldAcksCannotConsumeANewCut) { Boot(Action::kCancel); }
 TEST_F(SlotCaptureTest, RestartRequiresFreshBaseline) {

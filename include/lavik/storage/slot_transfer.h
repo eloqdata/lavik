@@ -88,6 +88,8 @@ class SlotTransfer {
 
   // Source owner. True means a complete frame is acknowledged. A false
   // result is a temporary idle point until StopSource has frozen the cut.
+  // Every length-prefixed fragment attempt consumes the flow's share of
+  // the plan's byte rate, including retries of an unacknowledged frame.
   static bycorf::Task<absl::StatusOr<bool>> SendNext(
       StorageEngine& engine, const SlotTransferSession& session, unsigned flow,
       const Exchange& exchange);
