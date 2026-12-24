@@ -220,6 +220,7 @@ void StorageEngine::Impl::NoteTxBlockSealedLocal(WorkerStore& store,
   store.tx_backlog_bytes_.fetch_add(found->second.backlog_bytes_,
                                     std::memory_order_release);
   tx_cleaner_dirty_.store(true, std::memory_order_release);
+  tx_cleaner_wanted_.store(true, std::memory_order_release);
   RequestTxCleaner(true);
 }
 
@@ -276,12 +277,13 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
   (void)request;
   auto* worker = bycorf::ThisWorker().self_;
   constexpr std::uint64_t kRetryMs = 50;
-  // An unreadable block keeps its backlog for as long as it stays damaged, and
-  // so do the blocks that hold its commit decisions. Polling them at kRetryMs
-  // would cost CPU for no progress. A writer that needs space ends this pause,
-  // because blocks sealed since the last round can still be freed.
-  constexpr std::uint64_t kUnreadableRetryMs = 1000;
+  // A round costs CPU for each transaction in the blocks, so rounds that free
+  // nothing become rarer. An unreadable block keeps its backlog for as long as
+  // it stays damaged, and so do the blocks that hold its commit decisions. A
+  // newly sealed block or a writer that needs space ends the pause.
+  constexpr std::uint64_t kMaxIdleRetryMs = 1000;
   std::uint64_t failure_delay_ms = kRetryMs;
+  std::uint64_t idle_delay_ms = kRetryMs;
   for (;;) {
     if (shutdown_flush_requested_.load(std::memory_order_acquire) ||
         worker->stop_requested() || RuntimeFailureLatched() ||
@@ -309,6 +311,7 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
                            std::memory_order_relaxed) != retired_before) {
       // Retirement can remove decision dependencies for another pass. Keep
       // draining without imposing an idle cooldown, but let ready work run.
+      idle_delay_ms = kRetryMs;
       co_await bycorf::Yield(*worker);
     } else {
       // Leases and read pins need frequent progress checks, but a persistent
@@ -324,8 +327,19 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
       }
       const std::uint64_t progress_delay_ms =
           tx_cleaner_unreadable_.load(std::memory_order_acquire)
-              ? kUnreadableRetryMs
-              : kRetryMs;
+              ? kMaxIdleRetryMs
+              : idle_delay_ms;
+      idle_delay_ms =
+          status.ok() ? std::min(2 * idle_delay_ms, kMaxIdleRetryMs) : kRetryMs;
+      // A writer that finds the device full need not wait out a short pause.
+      struct LongPause {
+        std::atomic<bool>& flag_;
+        LongPause(std::atomic<bool>& flag, bool value) : flag_(flag) {
+          flag_.store(value, std::memory_order_release);
+        }
+        ~LongPause() { flag_.store(false, std::memory_order_release); }
+      } long_pause{tx_cleaner_long_pause_,
+                   status.ok() && progress_delay_ms > kRetryMs};
       const auto wait_started = MonotonicMillis();
 #if LAVIK_FAULTS_ENABLED
       std::optional<std::uint64_t> observed_delay;
@@ -353,8 +367,10 @@ Task<absl::Status> StorageEngine::Impl::RunRequestedTxCleaner(
             static_cast<std::uint64_t>(MonotonicMillis() - wait_started);
         if (elapsed_ms >= delay_ms) break;
         if (status.ok() &&
-            tx_cleaner_wanted_.exchange(false, std::memory_order_acq_rel))
+            tx_cleaner_wanted_.exchange(false, std::memory_order_acq_rel)) {
+          idle_delay_ms = kRetryMs;
           break;
+        }
         // Keep configuration and shutdown responsive even when persistent
         // errors have reached a long cooldown. Lowered cooldowns also shorten
         // an already pending retry; these timer wakes do not run a new round.
@@ -425,11 +441,10 @@ Task<bool> StorageEngine::Impl::AwaitRunningTxCleanerForCapacity(
           completed_before)
         co_return true;
       // The driver pauses between rounds. Nothing announces the next one.
-      if (!HasSealedTxBacklog() ||
-          std::chrono::steady_clock::now() >= next_round_deadline)
+      if (!HasSealedTxBacklog()) co_return false;
+      tx_cleaner_wanted_.store(true, std::memory_order_release);
+      if (std::chrono::steady_clock::now() >= next_round_deadline)
         co_return false;
-      if (tx_cleaner_unreadable_.load(std::memory_order_acquire))
-        tx_cleaner_wanted_.store(true, std::memory_order_release);
       const auto waited = co_await bycorf::SleepFor(
           *store.worker_, std::chrono::milliseconds(1));
       if (!waited.ok()) co_return false;

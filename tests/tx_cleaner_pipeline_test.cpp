@@ -265,6 +265,10 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     storage_.impl_->tx_cleaner_unreadable_.store(true);
   }
 
+  void WantCleanerRound() { storage_.impl_->tx_cleaner_wanted_.store(true); }
+
+  void ChangeTxBlocks() { storage_.impl_->tx_cleaner_dirty_.store(true); }
+
   void CountRetiredBlock() {
     storage_.impl_->tx_cleaner_retired_blocks_.fetch_add(1);
   }
@@ -1447,6 +1451,30 @@ TEST_F(TxCleanerPipelineTestPeer,
             std::chrono::milliseconds(700));
 }
 
+TEST_F(TxCleanerPipelineTestPeer, WriterEndsALongPauseOnlyAfterAChange) {
+  PrepareFullDevice();
+  AddLiveBacklog();
+  round_ = [this] {
+    if (rounds_ == 3) ReleaseCapacityBlock();
+    return absl::OkStatus();
+  };
+  RequestCleaning(0);
+  ASSERT_TRUE(
+      PumpUntil([&] { return rounds_ == 2 && !CleanerRoundRunning(); }));
+
+  // Another round would find what the last one found.
+  StartCapacity(0);
+  ASSERT_TRUE(CapacityDone(0));
+  EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(0).status()));
+
+  ChangeTxBlocks();
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+
+  EXPECT_TRUE(CapacityResult(1).ok());
+  EXPECT_EQ(rounds_, 3);
+}
+
 TEST_F(TxCleanerPipelineTestPeer,
        NoProgressRoundReturnsFullWithoutWaitingForOwnLease) {
   PrepareFullDevice();
@@ -1787,6 +1815,20 @@ TEST_F(TxCleanerPipelineTestPeer, UnreadableBacklogIsPolledSlowly) {
   ASSERT_TRUE(PumpUntil([&] { return !retry_delays_.empty(); }));
   EXPECT_EQ(retry_delays_.front(), 1000);
   EXPECT_EQ(promotion_scans_, 1);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, RoundsThatFreeNothingBecomeRarer) {
+  AddLiveBacklog();
+  round_ = [this] {
+    if (rounds_ == 4) WantCleanerRound();
+    if (rounds_ == 6) CompleteBacklog();
+    return absl::OkStatus();
+  };
+  RequestCleaning();
+
+  ASSERT_TRUE(PumpUntil([&] { return DriverIdle(); }));
+  // The request made during the fourth round ends the pause behind it.
+  EXPECT_EQ(retry_delays_, (std::vector<std::uint64_t>{50, 100, 200, 400, 50}));
 }
 
 TEST_F(TxCleanerPipelineTestPeer, RollbackInvalidatesCompletedPromotion) {

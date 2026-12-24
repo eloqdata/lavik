@@ -5709,8 +5709,10 @@ class StorageEngine::Impl {
   std::atomic<std::uint64_t> tx_cleaner_completed_rounds_{0};
   // Whether the last completed round retired a block.
   std::atomic<bool> tx_cleaner_progressed_{false};
-  // A writer waits for space while the driver pauses for an unreadable block.
+  // A writer needs space or a block was sealed while the driver pauses.
   std::atomic<bool> tx_cleaner_wanted_{false};
+  // The driver pauses longer than after a round that freed something.
+  std::atomic<bool> tx_cleaner_long_pause_{false};
   std::atomic<std::uint64_t> tx_cleaner_capacity_generation_{0};
   std::atomic<bool> tx_cleaner_scheduled_{false};
   std::atomic<std::uint64_t> tx_cleaner_rounds_{0};

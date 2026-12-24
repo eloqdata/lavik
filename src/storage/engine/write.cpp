@@ -2079,11 +2079,18 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
                                       .GetPayload(kDiskSpaceExhaustionTypeUrl)
                                       .has_value();
       };
+      // A long pause hides what changed since the last round, such as the end
+      // of the lease that kept a block.
+      const auto next_round_helps = [&] {
+        return tx_cleaner_progressed_.load(std::memory_order_acquire) ||
+               tx_cleaner_unreadable_.load(std::memory_order_acquire) ||
+               (tx_cleaner_long_pause_.load(std::memory_order_acquire) &&
+                tx_cleaner_dirty_.load(std::memory_order_acquire));
+      };
       while (device_full()) {
         const bool retry = co_await AwaitRunningTxCleanerForCapacity(
             store, completed_before, space_before,
-            tx_cleaner_progressed_.load(std::memory_order_acquire) ||
-                    tx_cleaner_unreadable_.load(std::memory_order_acquire)
+            next_round_helps()
                 ? std::min(give_up,
                            std::chrono::steady_clock::now() + kCleanerRoundGap)
                 : std::chrono::steady_clock::time_point{});

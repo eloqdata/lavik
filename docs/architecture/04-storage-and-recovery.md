@@ -1259,12 +1259,12 @@ already running transaction-cleaner round before treating exhaustion as final.
 Returning a block wakes capacity waiters immediately; round completion wakes
 them even if leases or pins prevented reclamation. Other writers can take every
 block that a round returns, so an allocation also waits for the next round if
-the last one retired a block, for up to one second in total. An unreadable block
-makes the cleaner pause longer between rounds; a writer that needs space ends
-this pause and waits for the round. A round without progress ends the wait, so
-the cleaner's persistent retry loop cannot make a writer wait for its own live
-transaction. Relocation uses the protected reserve and does not join this
-foreground wait.
+the last one retired a block, for up to one second in total. A writer that needs
+space ends the pause between two rounds. If that is a long pause and something
+changed since the last round, the writer waits for the round too. A round
+without progress ends the wait, so the cleaner's persistent retry loop cannot
+make a writer wait for its own live transaction. Relocation uses the protected
+reserve and does not join this foreground wait.
 
 Current reclaimed-block lifecycle is:
 
@@ -1546,11 +1546,13 @@ block; the buffer pool and allocator enforce their actual capacity limits.
 
 Sealing a block and releasing a transaction's final writer lease request one
 coalesced background cleaner. It continues while sealed work remains, backing
-off when leases, pins, or retryable failures prevent progress. Periodic flush
-also starts pending cleaning, including progress originating outside a worker.
-Standalone grouped writes request this work without joining its completion;
-serious cleaner errors remain observable by subsequent standalone grouped
-writes. Online cleaning can be disabled through its runtime configuration.
+off when leases, pins, or retryable failures prevent progress. The pause grows
+from 50 ms to one second while rounds free nothing, and is one second while a
+block is unreadable. A newly sealed block ends it. Periodic flush also starts
+pending cleaning, including progress originating outside a worker. Standalone
+grouped writes request this work without joining its completion; serious cleaner
+errors remain observable by subsequent standalone grouped writes. Online
+cleaning can be disabled through its runtime configuration.
 
 Transaction receipts hold a shared lease until the transaction can no longer
 append. The cleaner first observes released leases, then takes a second
