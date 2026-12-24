@@ -917,10 +917,13 @@ Task<absl::Status> StorageEngine::CommitTxWrites(
 
 absl::Status StorageEngine::ValidateTxCommit(
     std::span<const TxShardWrites> writes) {
+  const auto failed = [](const auto& decision) {
+    return decision != nullptr &&
+           decision->state_.load(std::memory_order_acquire) ==
+               GroupedCommitDecision::State::kFailed;
+  };
   for (const auto& shard : writes) {
-    if (shard.grouped_decision_ != nullptr &&
-        shard.grouped_decision_->state_.load(std::memory_order_acquire) ==
-            GroupedCommitDecision::State::kFailed) {
+    if (failed(shard.grouped_decision_) || failed(shard.grouped_batch_)) {
       return absl::FailedPreconditionError("grouped transaction was abandoned");
     }
   }

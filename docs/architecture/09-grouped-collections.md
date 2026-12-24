@@ -495,9 +495,14 @@ only one half of the update.
 A standalone grouped command uses one transaction decision. A command inside
 EXEC/Lua additionally tags its auxiliaries with a command-local batch decision;
 recovery requires both decisions. Failure before root publication leaves that
-batch uncommitted, even if later commands commit the outer transaction. The
-batch decision is durable before the successful command returns to its outer
-coordinator. Failure after root staging fail-stops the writer and poisons the
+batch uncommitted, even if later commands commit the outer transaction. A
+successful command hands its batch to the owner's commit queue and returns
+without waiting for the disk. Each batch of a transaction depends on the owner's
+previous one, and the outer decision depends on the newest batch of every
+participant, so an outer decision that recovery finds implies all of them. A
+queue takes a receipt only when its predecessors are durable or in the same
+batch and lets later ones pass, so a queue never waits for one of another owner.
+Failure after root staging fail-stops the writer and poisons the
 shared outer decision, including when its coordinator runs on another worker.
 That protection extends through post-root fence construction and commit-queue
 handoff, not just record staging. A rejected queue handoff does not create a

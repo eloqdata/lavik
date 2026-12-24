@@ -1591,6 +1591,8 @@ class StorageEngine::Impl {
       std::vector<TxShardWrites> writes_;
       // Worker that counts this receipt as active until it is finished.
       unsigned origin_ = 0;
+      // One command of a transaction whose own commit is counted.
+      bool command_batch_ = false;
     };
 
     struct ReplicationLogBlock : ::lavik::detail::ReplicationLogBlock {
@@ -3003,7 +3005,8 @@ class StorageEngine::Impl {
   static constexpr std::size_t kTxCommitQueueHighWatermark = 4096;
 
   [[nodiscard]] bool EnqueueTxCommit(std::uint64_t txid,
-                                     std::vector<TxShardWrites> writes);
+                                     std::vector<TxShardWrites> writes,
+                                     bool command_batch = false);
   Task<absl::Status> WaitForTxCommitCapacity(
       OnlineLatencyTrace* diagnostics = nullptr);
   Task<absl::Status> DrainTxCommitQueue(WorkerStore* store);
@@ -4753,6 +4756,16 @@ class StorageEngine::Impl {
   Task<absl::Status> AwaitGroupedDependencyLocked(
       WorkerStore& store, const GroupedObject::Handle& object,
       std::uint64_t successor_txid);
+
+  // Hands the staged command batch of an EXEC or script to this owner's commit
+  // queue, and makes `outer` depend on its decision. The command does not wait
+  // for the disk. Called with the store lock held, which it may release while
+  // the queue is full.
+  Task<absl::Status> QueueCommandBatchLocked(WorkerStore& store,
+                                             std::string_view key,
+                                             TxShardWrites& outer,
+                                             TxShardWrites batch,
+                                             OnlineLatencyTrace* diagnostics);
 
   // Shared inline/extent publication for prefix and ordered groups. Wrappers
   // return the task directly; the snapshot/encoder lifetime contract below
