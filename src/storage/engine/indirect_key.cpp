@@ -365,7 +365,11 @@ Task<absl::Status> StorageEngine::Impl::RelocateIndirectKey(
   }
   // Extent payloads are immutable and shared by every physical KeyRecord
   // copy. Relocation rewrites only their manifest, not a multi-megabyte key.
-  auto written = co_await WriteIndirectKey(store, handle, key, true, true);
+  // Like every relocation, this one must not wait for the allocation gate. The
+  // writer that holds the gate can wait for the block that this pass frees.
+  auto written =
+      co_await WriteIndirectKey(store, handle, key, /*for_defrag=*/true,
+                                /*unlock_writer_while_waiting=*/false);
   if (!written.ok()) co_return written;
   // The UUID never changes and all source-block references already share the
   // same handle. Updating this one location also updates snapshots and stale
