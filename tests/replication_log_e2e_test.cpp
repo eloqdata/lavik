@@ -2622,6 +2622,10 @@ class ReplicationLogService final : public bycorf::Service {
     queue_capacity =
         co_await storage_->SetReplicationPublishQueueCapacity(kMiB);
     if (!queue_capacity.ok()) co_return queue_capacity;
+    // The later tests count log entries. A DEL for an expired key of an earlier
+    // test must not appear among them.
+    quiesced = co_await storage_->QuiesceExpiration();
+    if (!quiesced.ok()) co_return quiesced;
 
     storage_->EndPartitionReplication(kSession, partition_id);
     storage_->EndFullSyncSession(kSession);
@@ -4622,6 +4626,7 @@ class ReplicationLogService final : public bycorf::Service {
     if (!paused.ok()) co_return paused;
     const auto live_before = storage_->LocalSize(kDb);
     TombRaiderTestPeer::SealRecords(*storage_);
+    storage_->ResumeExpiration();
     std::vector<std::string> keys;
     const auto expire_at =
         std::chrono::duration_cast<std::chrono::milliseconds>(
