@@ -52,6 +52,8 @@ struct TxKey {
 // argument order, duplicates included (locking is deduplicated separately).
 struct ShardSlice {
   std::span<const TxKey> keys_;
+  // Transaction::NowMs, for the expiry decisions of this callback.
+  std::uint64_t now_ms_ = 0;
 };
 
 // Shard callbacks are plain function pointers with a caller-owned context so
@@ -140,6 +142,11 @@ class Transaction {
 
   bool releasing() const { return releasing_; }
 
+  // One Unix time in milliseconds for every expiry decision of this
+  // transaction, so that all its shards and hops agree on which keys exist.
+  // The first shard that holds its keys reads the clock.
+  std::uint64_t NowMs() noexcept;
+
   // Shard-side entry points (shard thread only).
   bycorf::Task<absl::Status> InvokeCallback(std::uint16_t shard_slot);
   void CompleteShardRound();
@@ -191,7 +198,7 @@ class Transaction {
   static void ScheduleInShard(ShardData* sd);
   static void CancelInShard(ShardData* sd);
   static void ArmInShard(ShardData* sd);
-  ShardSlice Slice(const ShardData& sd) const;
+  std::span<const TxKey> Keys(const ShardData& sd) const;
   bycorf::Task<absl::Status> ExecuteSingleShard(bool release);
 
   OnlineLatencyTrace* diagnostics_ = nullptr;
@@ -213,6 +220,7 @@ class Transaction {
 
   // The only cross-thread words on the hop path.
   std::atomic<std::uint32_t> barrier_{0};
+  std::atomic<std::uint64_t> now_ms_{0};
   std::coroutine_handle<> coord_handle_;
   bycorf::WorkerId coord_worker_ = 0;
 };

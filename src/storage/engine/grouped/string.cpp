@@ -162,7 +162,7 @@ StorageEngine::Impl::ExecuteStringSegmentLocked(
     grouped = std::move(*object);
   }
   const bool exists = found && found->value_.kind() == RecordKind::kValue &&
-                      !IsExpiredNow(*found);
+                      !IsExpiredAt(*found, operation.now_ms_);
   if (exists && found->value_.value_type() != ValueType::kString)
     co_return WrongTypeError();
   if (!exists) grouped.reset();

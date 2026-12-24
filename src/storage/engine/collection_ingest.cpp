@@ -83,10 +83,10 @@ StorageEngine::RestoreCollectionValueLocked(
     ValueType type, std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   return impl_->RestoreCollectionValueLocked(
       db_id, key, digest, type, expire_at_ms, replace, expected_items,
-      std::move(reader), tx, replication, mutation_precondition);
+      std::move(reader), tx, replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -111,7 +111,7 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     ValueType type, std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     TxShardWrites* outer, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   if (db_id >= options_.database_count_ || digest != ComputeDigest(key) ||
       !reader ||
       (type != ValueType::kHash && type != ValueType::kSet &&
@@ -121,14 +121,17 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       (expected_items &&
        *expected_items > std::numeric_limits<std::uint32_t>::max()))
     co_return absl::InvalidArgumentError("invalid collection restore input");
-  const auto metadata = co_await ReadKeyMetadataLocked(db_id, key, digest);
+  if (now_ms == 0) now_ms = UnixTimeMillis();
+  const auto metadata =
+      co_await ReadKeyMetadataLocked(db_id, key, digest, nullptr, now_ms);
   if (!metadata.ok()) co_return metadata.status();
   const bool exists = metadata->exists_;
   if (exists && !replace) co_return RestoreRawResult{.busy_ = true};
-  if (expire_at_ms != 0 && expire_at_ms <= UnixTimeMillis()) {
+  if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
-    auto deleted = co_await DeleteLocked(db_id, key, digest, outer, replication,
-                                         mutation_precondition);
+    auto deleted =
+        co_await DeleteLocked(db_id, key, digest, outer, replication,
+                              mutation_precondition, nullptr, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     co_return RestoreRawResult{.changed_ = *deleted, .deleted_ = *deleted};
   }

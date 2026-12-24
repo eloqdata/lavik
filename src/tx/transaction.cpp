@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include "bycorf/runtime/worker.h"
+#include "lavik/expiration.h"
 #include "lavik/tx/lock_set.h"
 #include "lavik/tx/tx_shard.h"
 
@@ -77,7 +78,7 @@ void Transaction::Seal() {
   for (ShardData& sd : shards_) {
     sd.lock_begin_ = static_cast<std::uint32_t>(lock_refs_.size());
     LockSetBuilder locks(lock_refs_, sd.key_count_);
-    for (const TxKey& key : Slice(sd).keys_) {
+    for (const TxKey& key : Keys(sd)) {
       locks.Add(KeyRef{key.fp_, key.mode_, key.db_, key.slot_});
     }
     sd.lock_count_ =
@@ -93,11 +94,18 @@ void Transaction::Seal() {
   }
 }
 
-ShardSlice Transaction::Slice(const ShardData& sd) const {
-  return ShardSlice{
-      .keys_ =
-          std::span<const TxKey>(keys_.data() + sd.key_begin_, sd.key_count_),
-  };
+std::span<const TxKey> Transaction::Keys(const ShardData& sd) const {
+  return {keys_.data() + sd.key_begin_, sd.key_count_};
+}
+
+std::uint64_t Transaction::NowMs() noexcept {
+  std::uint64_t now_ms = now_ms_.load(std::memory_order_relaxed);
+  if (now_ms != 0) return now_ms;
+  const std::uint64_t clock_ms = RedisUnixTimeMillis();
+  return now_ms_.compare_exchange_strong(now_ms, clock_ms,
+                                         std::memory_order_relaxed)
+             ? clock_ms
+             : now_ms;
 }
 
 std::uint32_t Transaction::RoundTargets(Phase phase) const {
@@ -214,7 +222,8 @@ Task<absl::Status> Transaction::InvokeCallback(std::uint16_t shard_slot) {
     absl::Status valid = validator_(validator_ctx_, shard.shard_id_);
     if (!valid.ok()) co_return valid;
   }
-  co_return co_await cb_(cb_ctx_, Slice(shard));
+  co_return co_await cb_(cb_ctx_,
+                         ShardSlice{.keys_ = Keys(shard), .now_ms_ = NowMs()});
 }
 
 std::vector<unsigned> Transaction::shard_ids() const {
@@ -298,7 +307,8 @@ Task<absl::Status> Transaction::ExecuteSingleShard(bool release) {
             co_return valid;
           }
         }
-        absl::Status status = co_await cb_(cb_ctx_, Slice(sd));
+        absl::Status status = co_await cb_(
+            cb_ctx_, ShardSlice{.keys_ = Keys(sd), .now_ms_ = NowMs()});
         if (release) single_shard_guard_.reset();
         co_return status;
       });

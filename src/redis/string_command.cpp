@@ -75,9 +75,10 @@ absl::Status WrongType() { return WrongTypeError(); }
 bycorf::Task<absl::StatusOr<std::optional<storage::RawValue>>>
 ReadOptionalStringLocked(std::uint8_t db_id, std::string_view key,
                          const storage::Digest& digest,
-                         OnlineLatencyTrace* diagnostics = nullptr) {
-  auto value =
-      co_await g_storage->ReadRawValueLocked(db_id, key, digest, diagnostics);
+                         OnlineLatencyTrace* diagnostics,
+                         std::uint64_t now_ms) {
+  auto value = co_await g_storage->ReadRawValueLocked(db_id, key, digest,
+                                                      diagnostics, now_ms);
   if (!value.ok()) {
     if (value.status().code() == absl::StatusCode::kNotFound) {
       co_return std::optional<storage::RawValue>{};
@@ -90,9 +91,11 @@ ReadOptionalStringLocked(std::uint8_t db_id, std::string_view key,
 
 absl::StatusOr<std::uint64_t> ParseExpireAt(std::string_view text, bool seconds,
                                             bool absolute,
-                                            std::string_view command) {
+                                            std::string_view command,
+                                            std::uint64_t now_ms) {
   return ParseRedisExpirationDeadline(text, seconds, absolute, command,
-                                      PastExpirationPolicy::kRejectNonPositive);
+                                      PastExpirationPolicy::kRejectNonPositive,
+                                      now_ms);
 }
 
 constexpr std::uint64_t kMaximumBitmapOffset = storage::kMaxStringBytes * 8 - 1;
@@ -503,6 +506,7 @@ bycorf::Task<std::string_view> RunBitmapLocked(
                        : storage::StringSegmentOperation::Kind::kGetBit,
         .start_ = static_cast<std::int64_t>(bit_offset),
         .value_ = {},
+        .now_ms_ = request.now_ms_,
         .bit_ = bit_value != 0};
     auto result = co_await g_storage->ExecuteStringSegmentLocked(
         db, key, digest, operation, tx, replication ? &*replication : nullptr,
@@ -663,9 +667,9 @@ bycorf::Task<std::string_view> RunBitmapLocked(
   };
 
   const absl::Status status = co_await g_storage->ExecuteCompactLocked(
-      db, key, digest, storage::ValueType::kString, read_only, callback, tx, 0,
-      replication ? &*replication : nullptr, mutation_precondition,
-      {.diagnostics_ = request.latency_trace_});
+      db, key, digest, storage::ValueType::kString, read_only, callback, tx,
+      request.now_ms_, replication ? &*replication : nullptr,
+      mutation_precondition, {.diagnostics_ = request.latency_trace_});
   if (status.ok()) co_return builder.View();
   // Discard any provisional callback result before reporting a storage error.
   builder.ResetReply();
@@ -733,7 +737,8 @@ bycorf::Task<std::string_view> RunStringLocked(
       request.kind_ == CommandKind::kPSetEx) {
     const bool seconds = request.kind_ == CommandKind::kSetEx;
     auto expire_at =
-        ParseExpireAt(args[2], seconds, false, seconds ? "setex" : "psetex");
+        ParseExpireAt(args[2], seconds, false, seconds ? "setex" : "psetex",
+                      request.TimeMs());
     if (!expire_at.ok()) {
       co_return builder.AppendError(
           CommandErrorReasonForStatus(expire_at.status()), "ERR ",
@@ -757,6 +762,7 @@ bycorf::Task<std::string_view> RunStringLocked(
   if (request.kind_ == CommandKind::kSetNx) {
     storage::SetOptions options;
     options.condition_ = storage::SetCondition::kIfAbsent;
+    options.now_ms_ = request.now_ms_;
     auto result =
         co_await g_storage->SetLocked(db, key, digest, args[2], options, tx,
                                       replication ? &*replication : nullptr,
@@ -772,6 +778,7 @@ bycorf::Task<std::string_view> RunStringLocked(
   if (request.kind_ == CommandKind::kGetSet) {
     storage::SetOptions options;
     options.return_old_value_ = true;
+    options.now_ms_ = request.now_ms_;
     auto result =
         co_await g_storage->SetLocked(db, key, digest, args[2], options, tx,
                                       replication ? &*replication : nullptr,
@@ -806,7 +813,8 @@ bycorf::Task<std::string_view> RunStringLocked(
         .kind_ = append ? storage::StringSegmentOperation::Kind::kAppend
                         : storage::StringSegmentOperation::Kind::kWriteRange,
         .start_ = first_integer,
-        .value_ = args[append ? 2 : 3]};
+        .value_ = args[append ? 2 : 3],
+        .now_ms_ = request.now_ms_};
     auto result = co_await g_storage->ExecuteStringSegmentLocked(
         db, key, digest, operation, tx, replication ? &*replication : nullptr,
         mutation_precondition);
@@ -906,7 +914,9 @@ bycorf::Task<std::string_view> RunStringLocked(
       const bool ex = RedisEqualsIgnoreCase(args[2], "ex");
       const bool exat = RedisEqualsIgnoreCase(args[2], "exat");
       const bool pxat = RedisEqualsIgnoreCase(args[2], "pxat");
-      auto parsed = ParseExpireAt(args[3], ex || exat, exat || pxat, "getex");
+      const std::uint64_t now_ms = request.TimeMs();
+      auto parsed =
+          ParseExpireAt(args[3], ex || exat, exat || pxat, "getex", now_ms);
       if (!parsed.ok()) {
         return parsed.status();
       }
@@ -918,7 +928,7 @@ bycorf::Task<std::string_view> RunStringLocked(
             {"PEXPIREAT", args[1], std::to_string(*getex_deadline)});
         if (replication.has_value()) replication->args_ = captured_args;
       }
-      if (*getex_deadline <= RedisUnixTimeMillis()) {
+      if (*getex_deadline <= now_ms) {
         return storage::CompactValueUpdate{
             .changed_ = true,
             .erase_ = true,
@@ -1010,9 +1020,9 @@ bycorf::Task<std::string_view> RunStringLocked(
   };
 
   const absl::Status status = co_await g_storage->ExecuteCompactLocked(
-      db, key, digest, storage::ValueType::kString, false, callback, tx, 0,
-      replication ? &*replication : nullptr, mutation_precondition,
-      {.diagnostics_ = request.latency_trace_});
+      db, key, digest, storage::ValueType::kString, false, callback, tx,
+      request.now_ms_, replication ? &*replication : nullptr,
+      mutation_precondition, {.diagnostics_ = request.latency_trace_});
   if (status.ok() && !captured_args.empty()) {
     CaptureReplicationCommand(request, std::move(captured_args));
   }
@@ -1198,7 +1208,7 @@ bycorf::Task<absl::Status> LcsReadCallback(void* opaque,
   for (const tx::TxKey& key : slice.keys_) {
     auto value = co_await ReadOptionalStringLocked(
         context->request_->db_id_, context->request_->args_[key.arg_index_],
-        key.digest_, context->request_->latency_trace_);
+        key.digest_, context->request_->latency_trace_, slice.now_ms_);
     if (!value.ok()) {
       if (value.status().message().starts_with("WRONGTYPE ")) {
         co_return absl::InvalidArgumentError(
@@ -1339,7 +1349,7 @@ bycorf::Task<absl::Status> ReadBitOpSources(BitOpContext* context,
     if (key.arg_index_ < 3) continue;
     auto value = co_await ReadOptionalStringLocked(
         context->request_->db_id_, context->request_->args_[key.arg_index_],
-        key.digest_, context->request_->latency_trace_);
+        key.digest_, context->request_->latency_trace_, slice.now_ms_);
     if (!value.ok()) co_return value.status();
     context->inputs_[key.arg_index_] =
         value->has_value() ? std::move((**value).encoded_) : std::string{};
@@ -1445,7 +1455,8 @@ bycorf::Task<CommandReply> ExecuteStringCommandLocked(
          .kind_ = storage::StringSegmentOperation::Kind::kReadRange,
          .start_ = start,
          .stop_ = stop,
-         .value_ = {}});
+         .value_ = {},
+         .now_ms_ = request.now_ms_});
     if (!result.ok()) {
       co_return Built(StorageError(reply_builder, result.status()));
     }
@@ -1593,7 +1604,8 @@ bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
       co_return EncodeCommandError("ERR BITOP source key is missing");
     auto read = [&request, key, argument]() {
       return ReadOptionalStringLocked(request.db_id_, request.args_[argument],
-                                      key->digest_, request.latency_trace_);
+                                      key->digest_, request.latency_trace_,
+                                      request.now_ms_);
     };
     absl::StatusOr<std::optional<storage::RawValue>> value{
         absl::UnknownError("BITOP source read was not dispatched")};
@@ -1680,7 +1692,8 @@ bycorf::Task<EncodedCommandReply> ExecuteLcsLocked(
     if (key == nullptr) co_return EncodeCommandError("ERR LCS key is missing");
     auto read = [&request, key, argument]() {
       return ReadOptionalStringLocked(request.db_id_, request.args_[argument],
-                                      key->digest_, request.latency_trace_);
+                                      key->digest_, request.latency_trace_,
+                                      request.now_ms_);
     };
     absl::StatusOr<std::optional<storage::RawValue>> value{
         absl::UnknownError("LCS source read was not dispatched")};

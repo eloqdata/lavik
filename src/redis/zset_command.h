@@ -44,7 +44,7 @@ Task<absl::StatusOr<storage::HashResult>> ZSetRandomSnapshotLocked(
 // this for BY nosort while already holding the key's transaction lock.
 Task<absl::StatusOr<std::vector<std::string>>> ZSetMembersSnapshotLocked(
     std::uint8_t db_id, std::string_view key, const storage::Digest& digest,
-    OnlineLatencyTrace* diagnostics = nullptr);
+    std::uint64_t now_ms, OnlineLatencyTrace* diagnostics = nullptr);
 
 // A supplied compact snapshot bypasses storage only for standalone read-only
 // commands. Its payload lease must outlive the returned task; replies own any

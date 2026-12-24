@@ -210,6 +210,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   auto guard = co_await tx::CurrentTxShard().AcquireKeys(locks);
   key_wait.End();
   if (replication != nullptr) replication->EnterCurrentShard();
+  const std::uint64_t now_ms = RedisUnixTimeMillis();
 
   if (!move) {
     for (const std::string& key : keys) {
@@ -219,6 +220,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
                            : storage::ListOperationKind::kPopRight;
       pop.count_ = pop_count;
       pop.count_provided_ = true;
+      pop.now_ms_ = now_ms;
       auto result = co_await g_storage->ExecuteListLocked(
           db_id, key, storage::ComputeDigest(key), pop, nullptr, nullptr,
           &mutation_precondition);
@@ -246,6 +248,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
     operation.kind_ = storage::ListOperationKind::kMoveWithin;
     operation.first_ = source_left ? 1 : 0;
     operation.second_ = destination_left ? 1 : 0;
+    operation.now_ms_ = now_ms;
     auto result = co_await g_storage->ExecuteListLocked(
         db_id, source, storage::ComputeDigest(source), operation, &writes);
     if (!result.ok()) {
@@ -285,6 +288,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   pop.kind_ = source_left ? storage::ListOperationKind::kPopLeft
                           : storage::ListOperationKind::kPopRight;
   pop.count_ = 1;
+  pop.now_ms_ = now_ms;
   auto popped = co_await g_storage->ExecuteListLocked(
       db_id, source, storage::ComputeDigest(source), pop, &writes);
   if (!popped.ok()) {
@@ -299,6 +303,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   push.kind_ = destination_left ? storage::ListOperationKind::kPushLeft
                                 : storage::ListOperationKind::kPushRight;
   push.values_.push_back(popped->values_.front());
+  push.now_ms_ = now_ms;
   auto pushed = co_await g_storage->ExecuteListLocked(
       db_id, destination, storage::ComputeDigest(destination), push, &writes);
   if (!pushed.ok()) {
@@ -342,6 +347,7 @@ Task<CommandReply> ExecuteSingleListCommandImpl(
   const auto& args = request.args_;
   storage::ListOperation op;
   op.diagnostics_ = request.latency_trace_;
+  op.now_ms_ = request.now_ms_;
   switch (request.kind_) {
     case CommandKind::kLPush:
     case CommandKind::kLPushX:
@@ -774,6 +780,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
                           : storage::ListOperationKind::kPopRight;
       op.count_ = pop_count;
       op.count_provided_ = true;
+      op.now_ms_ = txn.NowMs();
       const storage::Digest digest = storage::ComputeDigest(args[arg]);
       auto popped = co_await bycorf::SubmitTaskTo(
           ShardForKey(args[arg]),
@@ -820,6 +827,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     op.kind_ = storage::ListOperationKind::kMoveWithin;
     op.first_ = source_left ? 1 : 0;
     op.second_ = destination_left ? 1 : 0;
+    op.now_ms_ = txn.NowMs();
     const storage::Digest digest = storage::ComputeDigest(source_key);
     auto moved = co_await bycorf::SubmitTaskTo(
         ShardForKey(source_key),
@@ -853,6 +861,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
   pop.kind_ = source_left ? storage::ListOperationKind::kPopLeft
                           : storage::ListOperationKind::kPopRight;
   pop.count_ = 1;
+  pop.now_ms_ = txn.NowMs();
   const storage::Digest source_digest = storage::ComputeDigest(source_key);
   const unsigned source_owner = ShardForKey(source_key);
   auto popped = co_await bycorf::SubmitTaskTo(
@@ -874,6 +883,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
   push.kind_ = destination_left ? storage::ListOperationKind::kPushLeft
                                 : storage::ListOperationKind::kPushRight;
   push.values_.push_back(popped->values_.front());
+  push.now_ms_ = txn.NowMs();
   const storage::Digest destination_digest =
       storage::ComputeDigest(destination_key);
   const unsigned destination_owner = ShardForKey(destination_key);
