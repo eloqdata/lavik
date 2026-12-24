@@ -354,6 +354,8 @@ def exercise(primary, replica, replica_log):
     seed(deadline)
     synchronized(primary, replica, "seeded")
     os.kill(stopped, signal.SIGSTOP)
+    # The threads stop only when they return from the kernel.
+    os.waitid(os.P_PID, stopped, os.WSTOPPED)
     try:
         write()
         assert time.time() * 1000 < deadline, "the primary was too slow"
