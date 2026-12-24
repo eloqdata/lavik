@@ -85,7 +85,25 @@ when using several files or raw devices.
 
 The server and generated plan both default to `--flush-max-ms=100`. This bounds
 the age of a partially filled write block before periodic flushing requests
-submission; size-triggered writes can flush sooner. `--flush-size-kb` sets the
+submission; size-triggered writes can flush sooner. It does not bound how much
+a crash can lose. When clients write faster than the device, the requested
+flush waits for the one before it, and acknowledged writes stay in memory until
+the write buffers of the worker are full. That is up to
+`--storage-write-buffers-per-worker` times 8 MiB per worker, which a device
+with 5 MB/s needs 8 seconds to write. Watch
+`lavik_storage_oldest_unflushed_seconds` or `storage_oldest_unflushed_ms` in
+`INFO stats` for the real age.
+
+`--unflushed-write-max-ms=N` lets the writes of a worker wait while its oldest
+unflushed write is older than N milliseconds, similar to what Redis does with
+`appendfsync everysec`. The default 0 never waits for age. The limit stops new
+writes, so what was accepted before still has to reach the device. If clients
+write four times as fast as the device, the age can reach about five times N.
+Fewer write buffers bound the same window by size. A value near
+`--flush-max-ms` makes writes wait on a healthy device too; start with 1000 or
+more.
+
+`--flush-size-kb` sets the
 dirty-byte trigger threshold, which defaults to 128 KiB. The independent
 `--max-flush-write-kb` option limits each block or payload extent data write
 to 1024 KiB by default. Choose a positive size up to 8192 KiB aligned to every

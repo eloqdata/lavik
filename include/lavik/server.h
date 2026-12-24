@@ -112,6 +112,8 @@ struct ServerOptions {
   std::size_t client_query_buffer_limit_bytes_ = kDefaultClientQueryBufferLimit;
   // Bound partial-block age without waiting for size-triggered submission.
   std::uint32_t flush_max_ms_ = 100;
+  // Let client writes wait when the device falls behind by this much; 0 is off.
+  std::uint32_t unflushed_write_max_ms_ = 0;
   // Dirty-byte trigger and defrag record-read chunk size, independent of the
   // maximum physical write size.
   std::size_t flush_size_bytes_ = 128ULL * 1024;

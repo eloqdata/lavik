@@ -91,6 +91,9 @@ struct StorageEngineOptions {
   bool shutdown_checkpoint_ = false;
   // Maximum partial-block age before periodic flushing requests submission.
   std::uint32_t flush_max_ms_ = 100;
+  // Client writes wait while the worker's oldest unflushed record is older
+  // than this. Zero never waits for age, only for write buffers.
+  std::uint32_t unflushed_write_max_ms_ = 0;
   // Delay between idle transaction-cleaner checks. Sealed work keeps draining
   // independently, with bounded retries when pins or leases prevent progress.
   // Zero disables online cleaning; runtime CONFIG can change this setting.
@@ -193,6 +196,8 @@ struct DefragTotals {
 // observations rather than a per-command durability barrier.
 struct StorageDurabilityStats {
   std::uint64_t dirty_staging_bytes_ = 0;
+  // Age of the oldest record counted in dirty_staging_bytes_, over all workers.
+  std::uint64_t oldest_unflushed_ms_ = 0;
   // Active per-worker flush runners, not queued blocks or individual I/Os.
   unsigned flushes_pending_ = 0;
   std::uint64_t tx_commits_pending_ = 0;
