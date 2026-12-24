@@ -888,7 +888,8 @@ void MergeRelocationFences(std::vector<RelocationDurabilityFence>* into,
 }  // namespace
 
 Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
-    WorkerStore& store, std::uint64_t block_id) {
+    WorkerStore& store, std::uint64_t block_id, MaintenanceReadKind reader,
+    bool stop_on_shutdown) {
   BlockState* source_ptr = FindBlockState(store, block_id);
   if (source_ptr == nullptr) {
     co_return absl::OkStatus();
@@ -932,7 +933,8 @@ Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
     else
       salvaged = co_await SalvageBlockRecords(
           store, block_id, source, source_file_id, source_block_offset,
-          store.buffers_.maintenance_read_buffer(MaintenanceReadKind::kDefrag));
+          store.buffers_.maintenance_read_buffer(reader), nullptr,
+          stop_on_shutdown);
     if (!salvaged.ok()) {
       source.defragging_ = false;
       co_return salvaged;

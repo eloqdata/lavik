@@ -301,6 +301,8 @@ struct TombRaiderTotals {
   std::uint64_t rounds_ = 0;
   // Rounds started outside the schedule because memory was nearly full.
   std::uint64_t memory_rounds_ = 0;
+  // Rounds started outside the schedule because the device was full.
+  std::uint64_t space_rounds_ = 0;
   std::uint64_t reaped_ = 0;
   std::uint64_t refreshed_ = 0;
   std::uint64_t interval_ms_ = 0;
