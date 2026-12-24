@@ -72,7 +72,8 @@ bool ValidSlotImportManifest(const SlotImportManifest& m) {
              m.abort_index_ <= m.claim_.id_.claim_index_) {
     return false;
   }
-  if (m.reserved_epochs_.empty()) return m.phase_ == Phase::kRetired;
+  if (m.reserved_epochs_.empty())
+    return m.phase_ == Phase::kRetired && !m.receiver_used_;
   return m.claim_.slots_.size() == m.reserved_epochs_.size() &&
          std::all_of(
              m.reserved_epochs_.begin(), m.reserved_epochs_.end(),
@@ -93,6 +94,7 @@ Task<absl::Status> StorageEngine::Impl::CommitImport(
     const SlotImportManifest& m) {
   auto next = system_state_;
   next.slot_import_ = std::make_shared<const SlotImportManifest>(m);
+  next.clean_shutdown_proof_.clear();
   // Use the bounded metadata allocation path, including at a full target.
   return CommitSystemState(std::move(next), {}, false, true);
 }
@@ -349,8 +351,7 @@ Task<absl::Status> StorageEngine::AbortImportPartitions(
   UnlockGuard guard(&e.system_state_mutex_, bycorf::ThisWorker().self_);
   if (!e.system_state_.generation_ || e.RuntimeFailureLatched())
     co_return Conflict();
-  if (e.system_state_.slot_seal_ || e.slot_receiver_attached_.load())
-    co_return Conflict();
+  if (e.slot_seal_ || e.slot_receiver_attached_.load()) co_return Conflict();
   const auto prev = e.system_state_.slot_import_;
   if (!prev || Supersedes(claim.id_, *prev)) {
     // A delayed Claim must lose even after this process is restarted.
@@ -389,23 +390,6 @@ Task<absl::Status> StorageEngine::AbortImportPartitions(
 
 absl::Status StorageEngine::Impl::PrepareImportRecovery() {
   const auto& m = system_state_.slot_import_;
-  if (const auto& seal = system_state_.slot_seal_) {
-    if (seal->storage_set_id_ != storage_set_id_ ||
-        seal->db_epoch_ != epoch_values_[0] ||
-        seal->target_ != (m && m->phase_ == Phase::kImporting) ||
-        (seal->target_ && (seal->claim_index_ != m->claim_.id_.claim_index_ ||
-                           seal->slots_ != m->claim_.slots_)) ||
-        (seal->phase_ != SlotSealPhase::kReceiving &&
-         (seal->catalog_ != system_state_.catalog_token_ ||
-          seal->epochs_ != SlotEpochDigest(epoch_values_))))
-      return absl::DataLossError(
-          "slot seal conflicts with recovered population");
-    if (seal->phase_ != SlotSealPhase::kReceiving) {
-      slot_gate_.Close(seal->slots_);
-      slot_paused_.store(true);
-    }
-    slot_receiver_attached_.store(seal->target_);
-  }
   if (!m) return absl::OkStatus();
   if (m->claim_.id_.storage_set_id_ != storage_set_id_)
     return absl::DataLossError("slot import belongs to another storage set");
@@ -436,6 +420,10 @@ absl::Status StorageEngine::Impl::PrepareImportRecovery() {
     }
     epoch_values_[index] = target;
   }
+  // An attached receiver lost its duplicate window. Keep direct writes
+  // excluded until Meta retires the old Claim, even if no key survived.
+  slot_receiver_attached_.store(m->phase_ == Phase::kImporting &&
+                                m->receiver_used_);
   import_active_.store(true);
   return absl::OkStatus();
 }

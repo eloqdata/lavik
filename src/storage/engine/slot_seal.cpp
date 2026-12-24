@@ -28,7 +28,6 @@
 namespace lavik::storage {
 namespace {
 using Phase = SlotSealPhase;
-using slot_wire::Reader;
 using slot_wire::Writer;
 
 absl::Status Conflict() {
@@ -48,10 +47,6 @@ void PutFrontier(Writer& w, const DurabilityFrontier& f) {
   w.Positions(f.flow_cursors_);
 }
 
-bool ReadFrontier(Reader& r, DurabilityFrontier& f) {
-  return r.Blob(f.history_context_) && r.Positions(f.flow_cursors_);
-}
-
 // SnapshotEnd and EndCut both consume a frame number even on an empty
 // flow. A matching tail position alone cannot prove either boundary.
 bool AtCut(const SlotTransferProgress& flow, std::uint64_t position) {
@@ -67,7 +62,8 @@ SlotDigest SlotEpochDigest(const std::vector<std::uint64_t>& epochs) {
   return SlotHash(w.bytes);
 }
 
-std::string EncodeSlotSeal(const SlotSeal& s) {
+SlotDigest SlotTransfer::Receipt(const SlotSeal& s) {
+  // Keep the version and field order stable for receipts recorded by Meta.
   Writer w;
   w.U(1);
   w.U(static_cast<unsigned>(s.phase_));
@@ -88,58 +84,7 @@ std::string EncodeSlotSeal(const SlotSeal& s) {
   w.Fixed(s.transcript_);
   w.Fixed(s.epochs_);
   w.Fixed(s.source_receipt_);
-  return std::move(w.bytes);
-}
-
-absl::StatusOr<SlotSeal> DecodeSlotSeal(std::string_view bytes) {
-  Reader r{bytes};
-  SlotSeal s;
-  std::uint64_t version, count;
-  if (!r.U(version) || version != 1 || !r.U(s.phase_) ||
-      s.phase_ < Phase::kReceiving || s.phase_ > Phase::kSealed ||
-      !r.U(s.target_) || !r.Fixed(s.session_) || s.session_ == SlotDigest{} ||
-      !r.U(s.storage_set_id_) || !s.storage_set_id_ || !r.U(s.db_epoch_) ||
-      !s.db_epoch_ || !r.U(s.claim_index_) || !s.claim_index_ || !r.U(count) ||
-      !count || count >= kLogicalStorageShards)
-    return absl::DataLossError("malformed slot barrier identity");
-  s.slots_.resize(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    auto& slot = s.slots_[i];
-    if (!r.U(slot) || slot >= kLogicalStorageShards ||
-        (i && slot <= s.slots_[i - 1]))
-      return absl::DataLossError("invalid slot barrier coverage");
-  }
-  if (!r.U(s.stop_index_) || !r.U(s.time_ms_) ||
-      !r.U(s.catalog_.catalog_generation_) || !r.U(s.catalog_.dump_crc64_) ||
-      !ReadFrontier(r, s.source_) || !ReadFrontier(r, s.target_frontier_) ||
-      !r.Positions(s.positions_) || !r.Fixed(s.transcript_) ||
-      !r.Fixed(s.epochs_) || !r.Fixed(s.source_receipt_) || !r.bytes.empty())
-    return absl::DataLossError("malformed slot barrier");
-  if (s.phase_ == Phase::kReceiving) {
-    if (!s.target_ || s.stop_index_ || s.time_ms_ || !s.positions_.empty() ||
-        s.epochs_ != SlotDigest{} || s.source_receipt_ != SlotDigest{} ||
-        s.transcript_ != SlotDigest{} ||
-        s.catalog_ != CatalogDurabilityToken{} ||
-        s.source_ != DurabilityFrontier{} ||
-        s.target_frontier_ != DurabilityFrontier{})
-      return absl::DataLossError("invalid receiving marker");
-  } else if (s.stop_index_ <= s.claim_index_ || !s.time_ms_ ||
-             !ValidFrontier(s.source_) || s.epochs_ == SlotDigest{} ||
-             s.target_ != (s.source_receipt_ != SlotDigest{}) ||
-             s.positions_.size() != s.source_.flow_cursors_.size() ||
-             (s.target_ ? !ValidFrontier(s.target_frontier_)
-                        : s.target_frontier_ != DurabilityFrontier{}) ||
-             // A stops before sending EndCut. B can only stop after it
-             // has matched the complete transcript in A's sealed receipt.
-             ((s.phase_ == Phase::kSealed || s.target_) !=
-              (s.transcript_ != SlotDigest{}))) {
-    return absl::DataLossError("invalid stopped or sealed frontier");
-  }
-  return s;
-}
-
-SlotDigest SlotTransfer::Receipt(const SlotSeal& seal) {
-  return SlotHash(EncodeSlotSeal(seal));
+  return SlotHash(w.bytes);
 }
 
 absl::StatusOr<SlotBarrier> SlotTransfer::Evidence(const SlotTransferSession& s,
@@ -149,22 +94,31 @@ absl::StatusOr<SlotBarrier> SlotTransfer::Evidence(const SlotTransferSession& s,
   SlotBarrier out{.source_storage_ = s.source_storage_,
                   .session_ = Identity(s)};
   if (!a) return out;
+  // The validated offer already fixes slot order, coverage and flow counts.
+  // A live report must also prove that its stop followed the Claim.
   auto matches = [&](const SlotSeal& proof) {
     return proof.phase_ == Phase::kSealed && proof.session_ == out.session_ &&
+           proof.session_ != SlotDigest{} && proof.db_epoch_ &&
            proof.claim_index_ == s.plan_.claim_.id_.claim_index_ &&
+           proof.stop_index_ > proof.claim_index_ && proof.time_ms_ &&
            proof.slots_ == s.plan_.claim_.slots_ &&
-           proof.source_.history_context_ == s.source_context_ &&
-           proof.positions_.size() == s.cut_.flows_ &&
-           DecodeSlotSeal(EncodeSlotSeal(proof)).ok();
+           proof.epochs_ != SlotDigest{} && proof.transcript_ != SlotDigest{} &&
+           proof.positions_.size() == s.cut_.flows_;
   };
   if (!matches(*a) || a->target_ || a->storage_set_id_ != s.source_storage_ ||
-      a->db_epoch_ != s.cut_.db_epoch_)
+      a->db_epoch_ != s.cut_.db_epoch_ || a->source_receipt_ != SlotDigest{} ||
+      a->target_frontier_ != DurabilityFrontier{} ||
+      !ValidFrontier(a->source_) ||
+      a->source_.history_context_ != s.source_context_ ||
+      a->source_.flow_cursors_.size() != s.cut_.flows_)
     return Conflict();
   out.source_stop_index_ = a->stop_index_;
   out.source_receipt_ = Receipt(*a);
   if (!b) return out;
   if (!matches(*b) || !b->target_ ||
       b->storage_set_id_ != s.plan_.claim_.id_.storage_set_id_ ||
+      !ValidFrontier(b->target_frontier_) ||
+      b->source_receipt_ == SlotDigest{} ||
       b->target_frontier_.flow_cursors_.size() != s.target_flows_ ||
       b->target_frontier_.history_context_ != s.target_context_ ||
       b->stop_index_ <= a->stop_index_ ||
@@ -273,23 +227,8 @@ Task<absl::Status> StorageEngine::Impl::FlushSlotCut(
 
 std::optional<SlotSeal> SlotTransfer::Inspect(StorageEngine& engine) {
   assert(bycorf::ThisWorker().id_ == 0);
-  if (auto& seal = engine.impl_->system_state_.slot_seal_) return *seal;
+  if (auto& seal = engine.impl_->slot_seal_) return *seal;
   return std::nullopt;
-}
-
-// Caller holds the worker-zero system lock. The same common root commit
-// used by Claim prevents a partially written device set from proving Seal.
-Task<absl::Status> SlotTransfer::Persist(StorageEngine& engine,
-                                         std::shared_ptr<const SlotSeal> seal) {
-  auto& e = *engine.impl_;
-  if (seal) {
-    auto check = DecodeSlotSeal(EncodeSlotSeal(*seal));
-    if (!check.ok()) co_return check.status();
-  }
-  auto next = e.system_state_;
-  next.slot_seal_ = std::move(seal);
-  next.clean_shutdown_proof_.clear();
-  co_return co_await e.CommitSystemState(std::move(next), {}, false, true);
 }
 
 Task<absl::Status> SlotTransfer::StopSource(StorageEngine& engine,
@@ -316,7 +255,7 @@ Task<absl::Status> SlotTransfer::Pause(StorageEngine& engine,
   const bool target = source != nullptr;
   if (source && (source->stop_index_ >= index || !Evidence(s, source).ok()))
     co_return Conflict();
-  if (auto old = Inspect(engine); old && old->phase_ != Phase::kReceiving) {
+  if (const auto& old = e.slot_seal_) {
     if (old->session_ != identity || old->stop_index_ != index ||
         old->target_ != target || old->slots_ != s.plan_.claim_.slots_ ||
         (target && old->source_receipt_ != Receipt(*source)))
@@ -359,7 +298,6 @@ Task<absl::Status> SlotTransfer::Pause(StorageEngine& engine,
   marker->slots_ = s.plan_.claim_.slots_;
   marker->stop_index_ = index;
   marker->db_epoch_ = e.DbEpoch(0);
-  marker->phase_ = Phase::kStopping;
   marker->catalog_ = e.system_state_.catalog_token_;
   marker->epochs_ = SlotEpochDigest(e.epoch_values_);
   // From here, reject new publication on the selected partitions. Drain
@@ -445,27 +383,22 @@ Task<absl::Status> SlotTransfer::Pause(StorageEngine& engine,
                  s.plan_.max_write_pause_ms_))
     co_return absl::DeadlineExceededError(
         "slot source pause or clock skew exceeds plan");
-  // Waiting publishers own no DB gate and are absent from the drained
-  // command count. Race their timeout here, before any durable side effect.
-  if (!target && !e.slot_capture_state_->admission_open_.exchange(false))
+  // Only B must make the imported data durable before reporting success.
+  // A keeps ordinary write durability. Its cursor is a transfer boundary,
+  // not a promise that its local history can be replayed after a crash.
+  if (target) {
+    status = co_await e.FlushSlotCut(deadline);
+    if (!status.ok()) co_return status;
+    if (expired())
+      co_return absl::DeadlineExceededError("slot durable drain timed out");
+  } else if (!frozen->admission_open_.exchange(false)) {
+    // A waiting publisher may have timed out while admission drained.
     co_return Conflict();
-  // The stop is a recovery point even if no EndCut or seal reply ever
-  // arrives. Flush both the native population and accepted hidden writes
-  // before making the stop observable on any device.
-  status = co_await e.FlushSlotCut(deadline);
-  if (status.ok() && expired())
-    status = absl::DeadlineExceededError("slot durable drain timed out");
-  if (status.ok()) status = co_await Persist(engine, marker);
-  if (!status.ok() && !e.RuntimeFailureLatched()) {
-    if (frozen) frozen->admission_open_.store(true);
-    co_return status;
   }
-  // An uncertain common-root write is also fail-closed. Recovery will
-  // decide which root won before any slot can be admitted again.
+  e.slot_seal_ = marker;
   std::move(release).Cancel();
   std::move(gate).Cancel();
-  if (!status.ok()) co_return status;
-  LAVIK_MAYBE_CRASH_AT("slot-stop-durable");
+  LAVIK_MAYBE_CRASH_AT("slot-stop");
   for (unsigned i = 0; i < e.worker_count_; ++i) {
     auto freeze = [&] {
       if (!target) {
@@ -517,7 +450,7 @@ Task<absl::StatusOr<SlotSeal>> SlotTransfer::Finish(
   auto& e = *engine.impl_;
   co_await e.system_state_mutex_.Lock();
   UnlockGuard lock(&e.system_state_mutex_, bycorf::ThisWorker().self_);
-  auto marker = e.system_state_.slot_seal_;
+  auto marker = e.slot_seal_;
   if (!marker || !e.slot_paused_.load() || marker->target_ != bool(source) ||
       marker->session_ != Identity(s) || e.RuntimeFailureLatched() ||
       marker->storage_set_id_ != e.storage_set_id_ ||
@@ -529,10 +462,8 @@ Task<absl::StatusOr<SlotSeal>> SlotTransfer::Finish(
       marker->db_epoch_ != e.DbEpoch(0))
     co_return Conflict();
 
-  // The durability barrier precedes the marker. With selected writes and
-  // expiration fenced, the cut and transcript suffice for a retry.
-  // Recovery validates the storage epochs and the common system root.
-  // A partial stop cannot reconstruct the live ACK window after restart.
+  // Retry only in this process. The sealed report outlives a lost reply,
+  // but no receipt or ACK window can be reconstructed after a restart.
   const auto validate = [&](const SlotSeal* seal) {
     return source ? Evidence(s, source, seal) : Evidence(s, seal);
   };
@@ -540,8 +471,7 @@ Task<absl::StatusOr<SlotSeal>> SlotTransfer::Finish(
     if (!validate(marker.get()).ok()) co_return Conflict();
     co_return *marker;
   }
-  if (marker->phase_ != Phase::kStopping ||
-      (source ? !e.slot_transfer_ : !e.slot_capture_active_.load()))
+  if (source ? !e.slot_transfer_ : !e.slot_capture_active_.load())
     co_return Conflict();
   auto proof = std::make_shared<SlotSeal>(*marker);
   absl::Status status;
@@ -575,9 +505,8 @@ Task<absl::StatusOr<SlotSeal>> SlotTransfer::Finish(
     proof->transcript_ = chain;
   }
 
-  // Both peers extend the transcript during transfer. Closing a durable
-  // cut only joins flow metadata, independent of the number of keys in
-  // either population or the size of an individual value.
+  // Both peers extend the transcript during transfer. Sealing joins only
+  // flow metadata, independent of key count and value size.
   proof->phase_ = Phase::kSealed;
   auto evidence = validate(proof.get());
   if (!evidence.ok()) co_return evidence.status();
@@ -586,10 +515,8 @@ Task<absl::StatusOr<SlotSeal>> SlotTransfer::Finish(
   const auto now = UnixTimeMillis();
   if (now > since && now - since >= s.plan_.max_write_pause_ms_)
     co_return absl::DeadlineExceededError("slot seal exceeded pause budget");
-  LAVIK_MAYBE_CRASH_AT("slot-seal-after-data");
-  status = co_await Persist(engine, proof);
-  if (!status.ok()) co_return status;
-  LAVIK_MAYBE_CRASH_AT("slot-seal-durable");
+  e.slot_seal_ = proof;
+  LAVIK_MAYBE_CRASH_AT("slot-sealed");
   co_return *proof;
 }
 
@@ -615,22 +542,32 @@ Task<absl::Status> SlotTransfer::Abort(StorageEngine& engine,
       co_return Conflict();
     token = e.slot_capture_state_->cut_.token_;
   }
-  auto marker = e.system_state_.slot_seal_;
-  if (!marker) {
+  auto marker = e.slot_seal_;
+  if (marker &&
+      (marker->target_ != target ||
+       marker->claim_index_ != claim.id_.claim_index_ ||
+       marker->slots_ != claim.slots_ || marker->session_ != barrier.session_ ||
+       marker->stop_index_ !=
+           (target ? barrier.target_stop_index_ : barrier.source_stop_index_)))
+    co_return Conflict();
+  if (!target) {
+    // Meta's committed Abort also covers a source that lost its capture.
+    if (!token) co_return marker ? Conflict() : absl::OkStatus();
+    e.slot_capture_state_->Fail(SlotCaptureState::Failure::kCancelled);
+    e.slot_seal_.reset();
+    if (marker) {
+      e.slot_paused_.store(false, std::memory_order_release);
+      e.slot_gate_.Open();
+    }
     lock.Unlock();
-    if (target) co_return co_await engine.AbortImportPartitions(claim, index);
-    if (!token) co_return absl::OkStatus();
     co_return co_await SlotCaptureSource::Cancel(engine, *token);
   }
-  // A receiving marker may predate the first Meta stop. Once either side
-  // is stopped, match the exact session and that side's committed index.
-  if (marker->target_ != target ||
-      marker->claim_index_ != claim.id_.claim_index_ ||
-      marker->slots_ != claim.slots_ ||
-      (marker->stop_index_ &&
-       (marker->session_ != barrier.session_ ||
-        marker->stop_index_ != (target ? barrier.target_stop_index_
-                                       : barrier.source_stop_index_))))
+  if (!e.slot_receiver_attached_.load()) {
+    lock.Unlock();
+    co_return co_await engine.AbortImportPartitions(claim, index);
+  }
+  const auto& manifest = e.system_state_.slot_import_;
+  if (!manifest || manifest->claim_ != claim || !manifest->receiver_used_)
     co_return Conflict();
   if (auto& state = e.slot_transfer_) {
     state->closing_ = true;
@@ -642,34 +579,23 @@ Task<absl::Status> SlotTransfer::Abort(StorageEngine& engine,
       }
     }
   }
-  auto next = e.system_state_;
-  next.slot_seal_.reset();
-  if (marker->target_) {
-    // Removing the barrier and revoking this import are a single durable
-    // decision. A crash cannot reopen the old receiving capability.
-    if (!next.slot_import_ || next.slot_import_->claim_ != claim)
-      co_return Conflict();
-    auto m = std::make_shared<SlotImportManifest>(*next.slot_import_);
-    m->phase_ = SlotImportPhase::kRetiring;
-    m->abort_index_ = index;
-    next.slot_import_ = m;
-    e.import_retiring_.store(true);
-  } else if (e.slot_capture_state_) {
-    e.slot_capture_state_->Fail(SlotCaptureState::Failure::kCancelled);
-  }
-  auto status = co_await e.CommitSystemState(std::move(next), {}, false, true);
+  // Revoke the used Claim durably before releasing the receiver. This
+  // also handles a restart with no live session or stop information.
+  auto retiring = *manifest;
+  retiring.phase_ = SlotImportPhase::kRetiring;
+  retiring.abort_index_ = index;
+  e.import_retiring_.store(true);
+  auto status = co_await e.CommitImport(retiring);
   if (!status.ok()) co_return status;
-  if (marker->phase_ != Phase::kReceiving) {
+  e.slot_seal_.reset();
+  if (marker) {
     e.slot_paused_.store(false, std::memory_order_release);
     e.slot_gate_.Open();
   }
   e.slot_receiver_attached_.store(false);
   e.slot_transfer_.reset();
   lock.Unlock();
-  if (marker->target_)
-    co_return co_await engine.AbortImportPartitions(claim, index);
-  if (!token) co_return absl::OkStatus();
-  co_return co_await SlotCaptureSource::Cancel(engine, *token);
+  co_return co_await engine.AbortImportPartitions(claim, index);
 }
 
 }  // namespace lavik::storage

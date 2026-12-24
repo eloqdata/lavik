@@ -44,20 +44,19 @@ struct SlotTransferSession {
   bool operator==(const SlotTransferSession&) const = default;
 };
 
-enum class SlotSealPhase : std::uint8_t { kReceiving = 1, kStopping, kSealed };
+enum class SlotSealPhase : std::uint8_t { kStopping = 2, kSealed };
 
-// Proof for one storage set. Both native frontiers are sampled by their
-// replication coordinators under closed admission. The transfer cut uses
+// Boot-local report for one storage set. Both native frontiers are sampled by
+// their replication coordinators under closed admission. The transfer cut uses
 // source flow order even when the destination has a different worker count.
 struct SlotSeal {
-  SlotSealPhase phase_ = SlotSealPhase::kReceiving;
+  SlotSealPhase phase_ = SlotSealPhase::kStopping;
   bool target_ = false;
   SlotDigest session_{};
   std::uint64_t storage_set_id_ = 0;
   std::uint64_t db_epoch_ = 0;
   std::uint64_t claim_index_ = 0;
-  // Sorted Claim slots. A source has no import manifest from which to
-  // reconstruct its admission fence after a crash.
+  // Sorted Claim slots covered by the live admission fence.
   std::vector<std::uint16_t> slots_;
   std::uint64_t stop_index_ = 0;
   std::uint64_t time_ms_ = 0;
@@ -84,7 +83,7 @@ class SlotTransfer {
   using Sample = std::function<absl::StatusOr<DurabilityFrontier>()>;
   static constexpr std::size_t kFragmentBytes = 64 * 1024;
 
-  // Worker zero on B. Persist the session before accepting its first byte.
+  // Worker zero on B. Durably consume the Claim before receiving data.
   static bycorf::Task<absl::Status> Attach(StorageEngine& engine,
                                            const SlotTransferSession& session);
 
@@ -123,18 +122,18 @@ class SlotTransfer {
   static bycorf::Task<absl::Status> StopSource(
       StorageEngine& engine, const SlotTransferSession& session,
       const SlotBarrier& committed, const Sample& sample);
-  // Require every EndCut ACK and a durable local data frontier. A retry
-  // after recovery uses the sealed cut without reading business values.
+  // Require every EndCut ACK. The source cursor records the frozen cut
+  // without forcing ordinary writes to disk. Retries require the same boot.
   static bycorf::Task<absl::StatusOr<SlotSeal>> SealSource(
       StorageEngine& engine, const SlotTransferSession& session);
-  // Match A's cut against B's applied flows and persist both histories
-  // after B's durability fence. B continues serving its incumbent slots.
+  // Match A's cut against B's applied flows and flush accepted data before
+  // returning B's in-memory report. B keeps serving its incumbent slots.
   static bycorf::Task<absl::StatusOr<SlotSeal>> SealTarget(
       StorageEngine& engine, const SlotTransferSession& session,
       const SlotBarrier& committed, const SlotSeal& source,
       const Sample& sample);
-  // On worker zero, including after recovery. Receiving/stopping evidence
-  // cannot substitute for a sealed proof.
+  // Worker zero only. A restart discards both stops and completed reports.
+  // The controller must reconcile with Meta before granting access.
   static std::optional<SlotSeal> Inspect(StorageEngine& engine);
   // Abort takes only durable Meta fields. It remains possible after both
   // peers lose the offer and ACK window. Before StoppingA, the barrier is
@@ -146,7 +145,7 @@ class SlotTransfer {
   // Canonical reference for the out-of-band offer and the Meta receipt.
   static SlotDigest Identity(const SlotTransferSession& session);
   static SlotDigest Receipt(const SlotSeal& seal);
-  // Build the next Meta proposal only from matching, sealed root reports.
+  // Build the next Meta proposal only from matching live reports.
   // Without receipts this binds StoppingA to the live offer. The caller
   // must compare the offer with the active committed plan first.
   static absl::StatusOr<SlotBarrier> Evidence(
@@ -164,8 +163,6 @@ class SlotTransfer {
                                           const Sample&);
   static bycorf::Task<absl::StatusOr<SlotSeal>> Finish(
       StorageEngine&, const SlotTransferSession&, const SlotSeal*);
-  static bycorf::Task<absl::Status> Persist(StorageEngine&,
-                                            std::shared_ptr<const SlotSeal>);
 };
 
 }  // namespace lavik::storage

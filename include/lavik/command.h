@@ -627,7 +627,7 @@ class SlotCommandGuard {
   static thread_local SlotCommandGuard* head_;
 };
 
-// On the key owner, wake dormant consumers for a durable migration stop.
+// Wake dormant consumers on the key owner when migration freezes a slot.
 // Their next attempt must recheck admission even if no new value arrives.
 void WakeStoppedSlotWaiters(const storage::StorageEngine& engine);
 

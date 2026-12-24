@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "lavik/meta/data_publication_view.h"
 #include "lavik/meta/failover.h"
 #include "lavik/meta/hash.h"
 #include "lavik/meta/slot_move.h"
@@ -605,10 +606,18 @@ TEST_F(SlotMoveTest, StopRequiresExactPredecessorReceiptsAcrossSnapshots) {
     Accept(c);
     EXPECT_EQ(state, BusinessState());
   };
+  const auto bootstrap = [&] {
+    return MetaDataPublicationView::FromStores(stores_, {index_, index_});
+  };
+  EXPECT_FALSE(bootstrap().SlotAbortForBootstrap(kOwnerA));
   const auto stop_a = index_ + 1;
   ASSERT_NO_FATAL_FAILURE(advance(cmd));
   EXPECT_FALSE(ProjectSlotCapture(stores_, a).ok());
   EXPECT_FALSE(ProjectSlotBarrier(stores_, b).ok());
+  auto interrupted = bootstrap().SlotAbortForBootstrap(kOwnerA);
+  ASSERT_TRUE(interrupted);
+  EXPECT_EQ(interrupted->expected_revision_, 4u);
+  EXPECT_FALSE(bootstrap().SlotAbortForBootstrap(std::string(40, 'c')));
   auto first = ProjectSlotBarrier(stores_, a);
   ASSERT_TRUE(first.ok()) << first.status();
   EXPECT_EQ(first->source_stop_index_, stop_a);
@@ -625,6 +634,7 @@ TEST_F(SlotMoveTest, StopRequiresExactPredecessorReceiptsAcrossSnapshots) {
   Reject(wrong);
   const auto stop_b = index_ + 1;
   ASSERT_NO_FATAL_FAILURE(advance(cmd));
+  Reject(*interrupted);
   auto second = ProjectSlotBarrier(stores_, b);
   ASSERT_TRUE(second.ok());
   EXPECT_EQ(second->target_stop_index_, stop_b);
@@ -649,7 +659,11 @@ TEST_F(SlotMoveTest, StopRequiresExactPredecessorReceiptsAcrossSnapshots) {
   EXPECT_EQ(stores_.topology_.Serialize(), before);
   auto abort = Abort();
   abort.expected_revision_ = 6;
+  EXPECT_EQ(bootstrap().SlotAbortForBootstrap(kOwnerA), abort);
+  EXPECT_EQ(bootstrap().SlotAbortForBootstrap(kOwnerB), abort);
   Accept(abort);
+  EXPECT_FALSE(bootstrap().SlotAbortForBootstrap(kOwnerA));
+  EXPECT_FALSE(bootstrap().SlotAbortForBootstrap(kOwnerB));
   const auto aborted = index_;
   Restore();
   EXPECT_FALSE(ProjectSlotBarrier(stores_, a).ok());

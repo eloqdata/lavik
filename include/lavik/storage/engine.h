@@ -1537,8 +1537,8 @@ class StorageEngine {
   std::uint64_t StorageSetId() const noexcept;
   std::optional<SlotImportManifest> GetImportState() const;
   // The aggregate indicates a cut that conflicts with whole-DB operations.
-  // Keyed requests must check their own slots. A durable stop retains exactly
-  // the claimed set across restart until a matching committed decision.
+  // Keyed requests must check their own slots. This gate is boot-local. After
+  // restart, only fresh Meta authority may reopen cluster service.
   bool SlotTransferPaused() const noexcept;
   bool SlotTransferPaused(std::uint16_t slot) const noexcept;
   bycorf::Task<absl::Status> ClaimImportPartitions(const SlotImportClaim& claim,

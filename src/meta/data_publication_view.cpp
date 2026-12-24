@@ -43,7 +43,22 @@ MetaDataPublicationView::CaptureData MetaDataPublicationView::Extract(
   }
   // Inspect borrowed headers/directives before copying. Capacity must grow
   // with selected records, never the size of the unrelated live journal.
+  const auto& move = stores.operation_.ActiveMove();
   for (const auto& operation : stores.operation_.LiveOperationsView()) {
+    // Carry just the participants and CAS, without copying the move plan.
+    if (move && move->operation_id_ == operation.operation_id_ &&
+        operation.claim_.barrier_.source_stop_index_ &&
+        !operation.claim_.abort_index_) {
+      const auto& task = move->task_;
+      AbortMove abort{{},
+                      {},
+                      operation.operation_id_,
+                      task.resize_seq_,
+                      task.attempt_,
+                      operation.revision_};
+      data.stopped_move_ = Data::StoppedMove{
+          task.source_.before_.owner_, task.target_.before_.owner_, abort};
+    }
     const bool creation_root =
         data.lifecycle_.state_ == MetaClusterLifecycle::kCreating &&
         operation.operation_id_ == data.lifecycle_.root_operation_id_;
@@ -78,6 +93,14 @@ MetaDataPublicationView::MetaDataPublicationView(CaptureData capture)
 MetaDataPublicationView MetaDataPublicationView::FromStores(
     const MetaStores& stores, MetaCommittedCursor cursor) {
   return MetaDataPublicationView(Extract(stores, cursor));
+}
+
+std::optional<AbortMove> MetaDataPublicationView::SlotAbortForBootstrap(
+    std::string_view node_id) const {
+  const auto& move = data_.stopped_move_;
+  if (!move || (node_id != move->source_ && node_id != move->target_))
+    return std::nullopt;
+  return move->abort_;
 }
 
 const MetaNodeRecord* MetaDataPublicationView::FindNode(

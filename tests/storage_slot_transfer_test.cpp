@@ -45,6 +45,10 @@ namespace lavik::storage {
 // Only tests may read the hidden index while the target is stopped.
 class SlotImportTestPeer {
  public:
+  static std::uint64_t SystemGeneration(StorageEngine& engine) {
+    return engine.impl_->system_state_.generation_;
+  }
+
   static Task<absl::StatusOr<RawValue>> ReadHidden(StorageEngine& engine,
                                                    std::string key) {
     auto& e = *engine.impl_;
@@ -198,10 +202,11 @@ enum class Action {
   kSendDense,
   kSendRolling,
   kAbortCollection,
+  kAbortSource,
+  kAbortTarget,
   kReceiveDense,
   kReceive,
   kCrashStop,
-  kCrashData,
   kCrashSeal,
   kBadPacket,
   kLateSnapshot,
@@ -218,9 +223,8 @@ enum class Action {
 };
 
 bool Crashes(Action a) {
-  return a == Action::kCrashSourceStop || a == Action::kCrashData ||
-         a == Action::kCrashStop || a == Action::kCrashSeal ||
-         a == Action::kCrashReceiving;
+  return a == Action::kCrashSourceStop || a == Action::kCrashStop ||
+         a == Action::kCrashSeal || a == Action::kCrashReceiving;
 }
 
 std::string Load(const std::string& path) {
@@ -301,7 +305,10 @@ class TransferService final : public bycorf::Service {
     s.target_history_ = {11};
     return s;
   }
-  void SaveOffer(const SlotTransferSession& s) {
+  // The controller fixture crosses process boundaries. Pass only the
+  // variable report fields alongside the offer and check the original
+  // receipt when rebuilding the source report in the target fixture.
+  void SaveOffer(const SlotTransferSession& s, const SlotSeal& source) {
     Writer w;
     w.U(s.plan_.rolling_snapshot_);
     w.U(s.plan_.staging_bytes_);
@@ -310,9 +317,17 @@ class TransferService final : public bycorf::Service {
     w.U(s.cut_.time_ms_);
     w.U(s.cut_.db_epoch_);
     w.Positions(s.cut_.baseline_);
+    w.U(source.stop_index_);
+    w.U(source.time_ms_);
+    w.U(source.catalog_.catalog_generation_);
+    w.U(source.catalog_.dump_crc64_);
+    w.Positions(source.positions_);
+    w.Fixed(source.transcript_);
+    w.Fixed(source.epochs_);
+    w.Fixed(Transfer::Receipt(source));
     Save(path_ + ".offer", w.bytes);
   }
-  SlotTransferSession ReadOffer() {
+  SlotTransferSession ReadOffer(SlotSeal& source) {
     auto s = Offer();
     auto data = Load(path_ + ".offer");
     Reader r{data};
@@ -327,8 +342,21 @@ class TransferService final : public bycorf::Service {
     s.plan_.rolling_snapshot_ = rolling;
     EXPECT_TRUE(r.U(s.plan_.staging_bytes_) && r.U(s.source_storage_) &&
                 r.U(cut.token_.generation_) && r.U(cut.time_ms_) &&
-                r.U(cut.db_epoch_) && r.Positions(cut.baseline_) &&
-                r.bytes.empty());
+                r.U(cut.db_epoch_) && r.Positions(cut.baseline_));
+    source.phase_ = SlotSealPhase::kSealed;
+    source.session_ = Transfer::Identity(s);
+    source.storage_set_id_ = s.source_storage_;
+    source.db_epoch_ = cut.db_epoch_;
+    source.claim_index_ = cut.token_.id_.claim_index_;
+    source.slots_ = s.plan_.claim_.slots_;
+    source.source_ = *SampleA();
+    SlotDigest receipt{};
+    EXPECT_TRUE(r.U(source.stop_index_) && r.U(source.time_ms_) &&
+                r.U(source.catalog_.catalog_generation_) &&
+                r.U(source.catalog_.dump_crc64_) &&
+                r.Positions(source.positions_) && r.Fixed(source.transcript_) &&
+                r.Fixed(source.epochs_) && r.Fixed(receipt) && r.bytes.empty());
+    EXPECT_EQ(Transfer::Receipt(source), receipt);
     return s;
   }
   static absl::StatusOr<DurabilityFrontier> SampleA() {
@@ -886,7 +914,6 @@ class TransferService final : public bycorf::Service {
     auto cut = co_await Source::Begin(e, s.plan_, View());
     if (!cut.ok()) co_return cut.status();
     s.cut_ = *cut;
-    SaveOffer(s);
     // Queue a later partition first. The whole two-key transaction on
     // 8000 should cross as soon as that partition's baseline is complete.
     status = co_await Put(e, recreated, "intermediate");
@@ -1070,6 +1097,7 @@ class TransferService final : public bycorf::Service {
     EXPECT_FALSE(woke);
     Source::WriteAdmission pending;
     EXPECT_TRUE(pending.Select(e, s.plan_.claim_.slots_.front()));
+    const auto generation = SlotImportTestPeer::SystemGeneration(e);
 #if LAVIK_FAULTS_ENABLED
     if (dense)
       status = co_await StopWithRead(s, *stop);
@@ -1126,7 +1154,32 @@ class TransferService final : public bycorf::Service {
     EXPECT_NE(seal->transcript_, SlotDigest{});
     EXPECT_EQ(seal->source_, *SampleA());
     EXPECT_EQ(seal->phase_, SlotSealPhase::kSealed);
-    Save(path_ + ".seal", EncodeSlotSeal(*seal));
+    auto invalid = *seal;
+    invalid.stop_index_ = invalid.claim_index_;
+    EXPECT_FALSE(Transfer::Evidence(s, &invalid).ok());
+    invalid = *seal;
+    invalid.source_.flow_cursors_.pop_back();
+    EXPECT_FALSE(Transfer::Evidence(s, &invalid).ok());
+    invalid = *seal;
+    invalid.transcript_ = {};
+    EXPECT_FALSE(Transfer::Evidence(s, &invalid).ok());
+    auto replay = co_await Transfer::SealSource(e, s);
+    if (!replay.ok()) co_return replay.status();
+    EXPECT_EQ(*replay, *seal);
+    EXPECT_EQ(SlotImportTestPeer::SystemGeneration(e), generation);
+    auto wrong = *stop;
+    wrong.session_[0] ^= 1;
+    EXPECT_FALSE((co_await Transfer::Abort(e, s.plan_.claim_, wrong, 50)).ok());
+    EXPECT_TRUE(e.SlotTransferPaused());
+    if (action_ == Action::kAbortSource) {
+      status = co_await Transfer::Abort(e, s.plan_.claim_, *stop, 50);
+      if (!status.ok()) co_return status;
+      EXPECT_FALSE(e.SlotTransferPaused());
+      EXPECT_FALSE(Transfer::Inspect(e));
+      EXPECT_EQ(SlotImportTestPeer::SystemGeneration(e), generation);
+      co_return co_await Put(e, Key(8000), "resumed");
+    }
+    SaveOffer(s, *seal);
     Save(path_ + ".packets", w.bytes);
     co_return absl::OkStatus();
   }
@@ -1159,8 +1212,8 @@ class TransferService final : public bycorf::Service {
         action_ == Action::kAckTimeout || action_ == Action::kAckCancel)
       co_return co_await PacedSend();
     if (action_ == Action::kCrashSourceStop || action_ == Action::kInit ||
-        action_ == Action::kSend || action_ == Action::kSendRolling ||
-        action_ == Action::kSendDense) {
+        action_ == Action::kAbortSource || action_ == Action::kSend ||
+        action_ == Action::kSendRolling || action_ == Action::kSendDense) {
       auto cat = co_await e.CommitFunctionCatalog("catalog");
       if (!cat.ok()) co_return cat.status();
       if (action_ != Action::kInit) co_return co_await Send();
@@ -1174,94 +1227,78 @@ class TransferService final : public bycorf::Service {
       co_return co_await e.MakeDurable(init, {});
     }
     if (action_ == Action::kRestartSourceStop) {
-      // There is no offer or sender window after this crash. Meta retains
-      // the Claim, storage id, session digest, stop index and Abort index.
+      // A restart loses the offer, ACK window and selected-slot stop.
+      // The fixture supplies the committed Abort before readmission.
       const auto claim = Offer().plan_.claim_;
-      auto marker = Transfer::Inspect(e);
-      if (!marker || marker->phase_ != SlotSealPhase::kStopping)
-        co_return absl::NotFoundError("source stop not recovered");
-      EXPECT_TRUE(e.SlotTransferPaused());
-      auto serving = co_await CheckServing(false);
-      if (!serving.ok()) co_return serving;
-      auto rebuilt = co_await e.Get(0, Key(8004));
-      if (!rebuilt.ok()) co_return rebuilt.status();
-      EXPECT_EQ(AsText(rebuilt->value_bytes()), "new");
-      auto removed = co_await e.Get(0, Key(8002));
-      EXPECT_TRUE(absl::IsNotFound(removed.status()));
-      auto last = co_await e.Get(0, Key(7998));
-      if (!last.ok()) co_return last.status();
-      EXPECT_EQ(AsText(last->value_bytes()), "outside");
-      EXPECT_FALSE((co_await Source::Begin(e, Offer().plan_, View())).ok());
-      EXPECT_FALSE((co_await Put(e, Key(8000), "late")).ok());
+      EXPECT_FALSE(Transfer::Inspect(e));
+      EXPECT_FALSE(e.SlotTransferPaused());
       SlotBarrier b{.source_storage_ = e.StorageSetId(),
                     .source_stop_index_ = 30,
-                    .session_ = marker->session_};
-      auto wrong = b;
-      wrong.session_[0] ^= 1;
-      EXPECT_FALSE((co_await Transfer::Abort(e, claim, wrong, 50)).ok());
+                    .session_ = {1}};
       auto status = co_await Transfer::Abort(e, claim, b, 50);
       if (!status.ok()) co_return status;
       EXPECT_TRUE((co_await Transfer::Abort(e, claim, b, 50)).ok());
       co_return co_await Put(e, Key(8000), "resumed");
     }
-    const auto s = ReadOffer();
-    auto sealed = DecodeSlotSeal(Load(path_ + ".seal"));
-    if (!sealed.ok()) co_return sealed.status();
-    EXPECT_EQ(sealed->session_, Transfer::Identity(s));
-    auto stop = Transfer::Evidence(s, &*sealed);
+    SlotSeal sealed;
+    const auto s = ReadOffer(sealed);
+    auto stop = Transfer::Evidence(s, &sealed);
     if (!stop.ok()) co_return stop.status();
     stop->target_stop_index_ = 40;
     if (action_ == Action::kRestartA || action_ == Action::kRestartB ||
         action_ == Action::kRestartLostSeal ||
         action_ == Action::kRestartPartial ||
         action_ == Action::kRestartReceiving) {
-      auto state = Transfer::Inspect(e);
-      if (!state) co_return absl::NotFoundError("missing durable slot barrier");
-      EXPECT_EQ(e.SlotTransferPaused(), action_ != Action::kRestartReceiving);
-      if (action_ != Action::kRestartReceiving) {
-        auto serving = co_await CheckServing(action_ != Action::kRestartA);
-        if (!serving.ok()) co_return serving;
-      }
+      EXPECT_FALSE(Transfer::Inspect(e));
+      EXPECT_FALSE(e.SlotTransferPaused());
       if (action_ == Action::kRestartA) {
-        auto replay = co_await Transfer::SealSource(e, s);
-        if (!replay.ok()) co_return replay.status();
-        EXPECT_EQ(*replay, *sealed);
+        EXPECT_FALSE((co_await Transfer::SealSource(e, s)).ok());
+        EXPECT_FALSE(
+            (co_await Transfer::StopSource(e, s, *stop, SampleA)).ok());
       } else {
         EXPECT_FALSE((co_await Transfer::Attach(e, s)).ok());
-        auto replay =
-            co_await Transfer::SealTarget(e, s, *stop, *sealed, SampleB);
+        EXPECT_FALSE(
+            (co_await Transfer::SealTarget(e, s, *stop, sealed, SampleB)).ok());
+        auto import = e.GetImportState();
+        if (!import || !import->receiver_used_)
+          co_return absl::DataLossError("lost consumed Claim");
+        EXPECT_EQ(import->phase_, SlotImportPhase::kImporting);
         if (action_ != Action::kRestartReceiving) {
           auto value = co_await e.Get(0, active);
           if (!value.ok()) co_return value.status();
           EXPECT_EQ(AsText(value->value_bytes()),
                     action_ == Action::kRestartB ? "300" : "200");
-        }
-        if (action_ == Action::kRestartB ||
-            action_ == Action::kRestartLostSeal) {
-          if (!replay.ok()) co_return replay.status();
-          EXPECT_EQ(*replay, *state);
-          EXPECT_EQ(state->transcript_, sealed->transcript_);
-          EXPECT_EQ(state->positions_, sealed->positions_);
-          EXPECT_EQ(state->source_receipt_, Transfer::Receipt(*sealed));
           auto checked = co_await CheckImportedValues(s.plan_.staging_bytes_ ==
                                                       kDenseBudget);
           if (!checked.ok()) co_return checked;
-        } else {
-          EXPECT_FALSE(replay.ok());
-          EXPECT_NE(state->phase_, SlotSealPhase::kSealed);
         }
       }
       auto barrier =
-          state->phase_ == SlotSealPhase::kReceiving ? SlotBarrier{} : *stop;
+          action_ == Action::kRestartReceiving ? SlotBarrier{} : *stop;
       EXPECT_FALSE((co_await Transfer::Abort(e, s.plan_.claim_, barrier,
-                                             state->stop_index_))
+                                             barrier.target_stop_index_))
                        .ok());
       auto status = co_await Transfer::Abort(e, s.plan_.claim_, barrier, 50);
       if (!status.ok()) co_return status;
-      EXPECT_FALSE(Transfer::Inspect(e));
-      EXPECT_FALSE(e.SlotTransferPaused());
-      co_return co_await Put(
-          e, action_ == Action::kRestartA ? Key(8000) : active, "resumed");
+      EXPECT_TRUE(
+          (co_await Transfer::Abort(e, s.plan_.claim_, barrier, 50)).ok());
+      if (action_ != Action::kRestartA) {
+        EXPECT_FALSE((co_await Transfer::Attach(e, s)).ok());
+        auto fresh = s;
+        auto& id = fresh.plan_.claim_.id_;
+        ++id.resize_seq_;
+        ++id.operation_id_[0];
+        id.claim_index_ = 60;
+        fresh.cut_.token_.id_ = id;
+        ++fresh.target_boot_[0];
+        status =
+            co_await e.ClaimImportPartitions(fresh.plan_.claim_, TargetView());
+        if (!status.ok()) co_return status;
+        status = co_await Transfer::Attach(e, fresh);
+        if (!status.ok()) co_return status;
+        co_return co_await Transfer::Abort(e, fresh.plan_.claim_, {}, 70);
+      }
+      co_return co_await Put(e, Key(8000), "resumed");
     }
     auto attach = co_await Transfer::Attach(e, s);
     if (!attach.ok()) co_return attach;
@@ -1270,7 +1307,7 @@ class TransferService final : public bycorf::Service {
     stale.target_boot_[0]++;
     EXPECT_FALSE((co_await Transfer::Attach(e, stale)).ok());
     EXPECT_FALSE(
-        (co_await Transfer::SealTarget(e, s, *stop, *sealed, SampleB)).ok());
+        (co_await Transfer::SealTarget(e, s, *stop, sealed, SampleB)).ok());
     EXPECT_FALSE(e.SlotTransferPaused());
     const bool dense = action_ == Action::kReceiveDense;
     if (dense) {
@@ -1414,7 +1451,7 @@ class TransferService final : public bycorf::Service {
     auto absent = co_await e.Get(0, "{" + Key(8000) + "}str");
     EXPECT_TRUE(absl::IsNotFound(absent.status()));
     EXPECT_EQ(e.LocalSize(0), dense ? kDenseKeys + 1 : 1u);
-    auto wrong = *sealed;
+    auto wrong = sealed;
     wrong.transcript_[0] ^= 1;
     EXPECT_FALSE(
         (co_await Transfer::SealTarget(e, s, *stop, wrong, SampleB)).ok());
@@ -1426,21 +1463,39 @@ class TransferService final : public bycorf::Service {
     EXPECT_FALSE(
         (co_await Transfer::SealTarget(e, s, mismatch, wrong, SampleB)).ok());
     EXPECT_FALSE(e.SlotTransferPaused());
-    wrong = *sealed;
+    wrong = sealed;
     ++wrong.positions_[1];
     mismatch.source_receipt_ = Transfer::Receipt(wrong);
     EXPECT_FALSE(
         (co_await Transfer::SealTarget(e, s, mismatch, wrong, SampleB)).ok());
     EXPECT_FALSE(e.SlotTransferPaused());
-    auto target = co_await Transfer::SealTarget(e, s, *stop, *sealed, SampleB);
+    const auto generation = SlotImportTestPeer::SystemGeneration(e);
+    auto target = co_await Transfer::SealTarget(e, s, *stop, sealed, SampleB);
     if (!target.ok()) co_return target.status();
     EXPECT_TRUE(e.SlotTransferPaused());
+    auto replay = co_await Transfer::SealTarget(e, s, *stop, sealed, SampleB);
+    if (!replay.ok()) co_return replay.status();
+    EXPECT_EQ(*target, *replay);
+    EXPECT_EQ(SlotImportTestPeer::SystemGeneration(e), generation);
     auto serving = co_await CheckServing(true);
     if (!serving.ok()) co_return serving;
+    if (action_ == Action::kAbortTarget) {
+      auto wrong_stop = *stop;
+      ++wrong_stop.target_stop_index_;
+      EXPECT_FALSE(
+          (co_await Transfer::Abort(e, s.plan_.claim_, wrong_stop, 50)).ok());
+      EXPECT_TRUE(e.SlotTransferPaused());
+      auto status = co_await Transfer::Abort(e, s.plan_.claim_, *stop, 50);
+      if (!status.ok()) co_return status;
+      EXPECT_FALSE(e.SlotTransferPaused());
+      EXPECT_FALSE(Transfer::Inspect(e));
+      EXPECT_EQ(e.GetImportState()->phase_, SlotImportPhase::kRetired);
+      co_return absl::OkStatus();
+    }
     auto late = co_await Put(e, active, "300");
     if (!late.ok()) co_return late;
     // A later durable write to B's incumbent slot must not invalidate the
-    // stored migration receipt or get rolled back by recovery.
+    // live migration receipt or get rolled back by recovery.
     auto durable = co_await e.MakeDurable(*SampleB(), {});
     if (!durable.ok()) co_return durable;
     if (s.plan_.rolling_snapshot_) {
@@ -1469,24 +1524,30 @@ class TransferService final : public bycorf::Service {
     }
     auto checked = co_await CheckImportedValues(dense);
     if (!checked.ok()) co_return checked;
-    EXPECT_EQ(target->source_, sealed->source_);
-    EXPECT_EQ(target->positions_, sealed->positions_);
-    EXPECT_EQ(target->transcript_, sealed->transcript_);
-    EXPECT_EQ(target->source_receipt_, Transfer::Receipt(*sealed));
+    EXPECT_EQ(target->source_, sealed.source_);
+    EXPECT_EQ(target->positions_, sealed.positions_);
+    EXPECT_EQ(target->transcript_, sealed.transcript_);
+    EXPECT_EQ(target->source_receipt_, Transfer::Receipt(sealed));
     EXPECT_EQ(target->target_frontier_, *SampleB());
-    auto pair = Transfer::Evidence(s, &*sealed, &*target);
+    auto pair = Transfer::Evidence(s, &sealed, &*target);
     if (!pair.ok()) co_return pair.status();
     EXPECT_EQ(pair->target_receipt_, Transfer::Receipt(*target));
     auto coverage = *target;
     coverage.slots_.pop_back();
-    EXPECT_FALSE(Transfer::Evidence(s, &*sealed, &coverage).ok());
+    EXPECT_FALSE(Transfer::Evidence(s, &sealed, &coverage).ok());
     coverage.slots_.push_back(coverage.slots_.back());
-    EXPECT_FALSE(DecodeSlotSeal(EncodeSlotSeal(coverage)).ok());
+    EXPECT_FALSE(Transfer::Evidence(s, &sealed, &coverage).ok());
+    auto invalid = *target;
+    invalid.target_frontier_.flow_cursors_[0] = 0;
+    EXPECT_FALSE(Transfer::Evidence(s, &sealed, &invalid).ok());
+    invalid = *target;
+    invalid.epochs_ = {};
+    EXPECT_FALSE(Transfer::Evidence(s, &sealed, &invalid).ok());
     auto tampered = *target;
     ++tampered.positions_[0];
-    EXPECT_FALSE(Transfer::Evidence(s, &*sealed, &tampered).ok());
+    EXPECT_FALSE(Transfer::Evidence(s, &sealed, &tampered).ok());
     target->transcript_[0] ^= 1;
-    EXPECT_FALSE(Transfer::Evidence(s, &*sealed, &*target).ok());
+    EXPECT_FALSE(Transfer::Evidence(s, &sealed, &*target).ok());
     co_return absl::OkStatus();
   }
   std::uint64_t abort_at_ = 0;
@@ -1504,11 +1565,9 @@ void RunChild(const std::vector<std::string>& files, Action action,
               const std::string& path) {
   unsetenv("LAVIK_CRASH_POINT");
   if (action == Action::kCrashSourceStop || action == Action::kCrashStop)
-    setenv("LAVIK_CRASH_POINT", "slot-stop-durable", 1);
-  if (action == Action::kCrashData)
-    setenv("LAVIK_CRASH_POINT", "slot-seal-after-data", 1);
+    setenv("LAVIK_CRASH_POINT", "slot-stop", 1);
   if (action == Action::kCrashSeal)
-    setenv("LAVIK_CRASH_POINT", "slot-seal-durable", 1);
+    setenv("LAVIK_CRASH_POINT", "slot-sealed", 1);
 
   if (action == Action::kSendDense) {
     setenv("LAVIK_DB_OPERATION_HOLD_KEY", Key(8004).c_str(), 1);
@@ -1560,7 +1619,7 @@ class SlotTransferTest : public testing::Test {
   }
   void TearDown() override {
     for (const auto& path : files_) unlink(path.c_str());
-    for (const char* suffix : {".id", ".offer", ".seal", ".packets", ".hold"})
+    for (const char* suffix : {".id", ".offer", ".packets", ".hold"})
       unlink((files_[0] + suffix).c_str());
   }
 
@@ -1571,6 +1630,7 @@ class SlotTransferTest : public testing::Test {
         {
           auto off =
               (action == Action::kCrashSourceStop ||
+               action == Action::kAbortSource ||
                action == Action::kRestartSourceStop ||
                action == Action::kSend || action == Action::kSendRolling ||
                action == Action::kSendDense || action == Action::kPacedCancel ||
@@ -1648,6 +1708,15 @@ TEST_F(SlotTransferTest, GapRequiresAbort) {
   Boot(Action::kSend);
   Boot(Action::kGap);
 }
+TEST_F(SlotTransferTest, AbortReleasesLiveSourceWithoutRootWrite) {
+  Boot(Action::kInit);
+  Boot(Action::kAbortSource);
+}
+TEST_F(SlotTransferTest, AbortRetiresSealedTarget) {
+  Boot(Action::kInit);
+  Boot(Action::kSend);
+  Boot(Action::kAbortTarget);
+}
 TEST_F(SlotTransferTest, CannotResumeAfterLosingReceiverWindow) {
   Boot(Action::kInit);
   Boot(Action::kSend);
@@ -1655,25 +1724,19 @@ TEST_F(SlotTransferTest, CannotResumeAfterLosingReceiverWindow) {
   Boot(Action::kRestartReceiving);
 }
 #if LAVIK_FAULTS_ENABLED
-TEST_F(SlotTransferTest, SourceCrashWithoutAcknowledgedEndCutStaysPaused) {
+TEST_F(SlotTransferTest, SourceCrashBeforeEndCutDiscardsStop) {
   Boot(Action::kInit);
   Boot(Action::kCrashSourceStop);
-  ASSERT_EQ(unlink((files_[0] + ".offer").c_str()), 0);
+  ASSERT_NE(access((files_[0] + ".offer").c_str(), F_OK), 0);
   Boot(Action::kRestartSourceStop);
 }
-TEST_F(SlotTransferTest, RestartAfterStopRemainsClosed) {
+TEST_F(SlotTransferTest, TargetCrashAfterFlushRequiresFreshClaim) {
   Boot(Action::kInit);
   Boot(Action::kSend);
   Boot(Action::kCrashStop);
   Boot(Action::kRestartPartial);
 }
-TEST_F(SlotTransferTest, DataWithoutSealIsInsufficient) {
-  Boot(Action::kInit);
-  Boot(Action::kSend);
-  Boot(Action::kCrashData);
-  Boot(Action::kRestartPartial);
-}
-TEST_F(SlotTransferTest, LostSealReplyReplaysPersistedProof) {
+TEST_F(SlotTransferTest, LostSealReplyCannotBeReplayedAfterRestart) {
   Boot(Action::kInit);
   Boot(Action::kSend);
   Boot(Action::kCrashSeal);

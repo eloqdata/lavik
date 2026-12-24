@@ -325,7 +325,7 @@ access across owner hops. Once the set is published, each worker drains
 intersecting operations before the cut. A request already queued for
 publisher capacity must pass this check when it starts execution.
 `EXEC` includes its queued commands and watched keys. Lua uses its
-declared keys. Each blocking attempt enters separately. A durable stop
+declared keys. Each blocking attempt enters separately. A final stop
 wakes waiters registered on affected keys so an indefinite wait can finish
 with `TRYAGAIN`.
 

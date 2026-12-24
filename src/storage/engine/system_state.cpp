@@ -25,7 +25,6 @@
 #include "lavik/fault_pause.h"
 #include "lavik/object_store/database_archive.h"
 #include "slot_import.h"
-#include "slot_transfer.h"
 
 namespace lavik::storage {
 namespace {
@@ -42,7 +41,6 @@ enum SystemStateFlag : std::uint32_t {
   kFullSyncInProgress = 1U << 2,
   kCatalogReady = 1U << 3,
   kSlotImport = 1U << 4,
-  kSlotSeal = 1U << 5,
 };
 
 void PutU32(std::string* output, std::uint32_t value) {
@@ -128,6 +126,7 @@ absl::Status EncodeImport(std::string* out, const SlotImportManifest& m) {
   PutU64(out, id.claim_index_);
   PutU64(out, m.db_epoch_);
   PutU64(out, m.abort_index_);
+  PutU32(out, m.receiver_used_);
   PutU32(out, static_cast<std::uint32_t>(m.claim_.slots_.size()));
   for (auto slot : m.claim_.slots_) PutU32(out, slot);
   // Distinguish an overtaking Abort from a truncated retired epoch list.
@@ -145,7 +144,7 @@ bool DecodeImport(std::string_view in, SlotImportManifest& m) {
     return true;
   };
   auto& id = m.claim_.id_;
-  std::uint32_t version, phase, count;
+  std::uint32_t version, phase, count, receiver_used;
   if (!GetU32(in, &pos, &version) || version != 1 ||
       !GetU32(in, &pos, &phase) || !fixed(id.cluster_root_) ||
       !GetU64(in, &pos, &id.genesis_commit_index_) ||
@@ -156,10 +155,12 @@ bool DecodeImport(std::string_view in, SlotImportManifest& m) {
       !fixed(id.target_assignment_) || !fixed(id.plan_digest_) ||
       !GetU64(in, &pos, &id.storage_set_id_) ||
       !GetU64(in, &pos, &id.claim_index_) || !GetU64(in, &pos, &m.db_epoch_) ||
-      !GetU64(in, &pos, &m.abort_index_) || !GetU32(in, &pos, &count) ||
-      !count || count > kLogicalStorageShards)
+      !GetU64(in, &pos, &m.abort_index_) || !GetU32(in, &pos, &receiver_used) ||
+      receiver_used > 1 || !GetU32(in, &pos, &count) || !count ||
+      count > kLogicalStorageShards)
     return false;
   m.phase_ = static_cast<SlotImportPhase>(phase);
+  m.receiver_used_ = receiver_used;
   m.claim_.slots_.resize(count);
   for (auto& slot : m.claim_.slots_) {
     std::uint32_t value;
@@ -295,7 +296,6 @@ absl::StatusOr<std::string> StorageEngine::Impl::EncodeSystemStateManifest(
   if (state.full_sync_session_id_ != 0) flags |= kFullSyncInProgress;
   if (state.catalog_ready_) flags |= kCatalogReady;
   if (state.slot_import_) flags |= kSlotImport;
-  if (state.slot_seal_) flags |= kSlotSeal;
 
   std::string output;
   output.reserve(kSystemStateManifestHeaderBytes + ref_count * 24 +
@@ -328,12 +328,6 @@ absl::StatusOr<std::string> StorageEngine::Impl::EncodeSystemStateManifest(
   output.append(promotion);
   output.append(state.population_identity_);
   output.append(state.clean_shutdown_proof_);
-  // The existing import suffix extends to EOF. Prepend a length-bounded
-  // seal only when flagged so roots predating migration stay byte-compatible.
-  if (state.slot_seal_) {
-    auto status = PutString(&output, EncodeSlotSeal(*state.slot_seal_));
-    if (!status.ok()) return status;
-  }
   if (state.slot_import_) {
     auto st = EncodeImport(&output, *state.slot_import_);
     if (!st.ok()) return st;
@@ -363,7 +357,7 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
       !GetU32(encoded, &offset, &version) || version != kCommonFormatVersion ||
       !GetU32(encoded, &offset, &flags) ||
       (flags & ~(kCatalogPresent | kPromotionPresent | kFullSyncInProgress |
-                 kCatalogReady | kSlotImport | kSlotSeal)) != 0 ||
+                 kCatalogReady | kSlotImport)) != 0 ||
       !GetU64(encoded, &offset, &state.generation_) ||
       !GetU64(encoded, &offset, &state.catalog_token_.catalog_generation_) ||
       !GetU64(encoded, &offset, &state.catalog_token_.dump_crc64_) ||
@@ -421,14 +415,6 @@ StorageEngine::Impl::DecodeSystemStateManifest(std::string_view encoded) {
   offset += identity_bytes;
   state.clean_shutdown_proof_ = encoded.substr(offset, proof_bytes);
   offset += proof_bytes;
-  if (flags & kSlotSeal) {
-    std::string bytes;
-    if (state.full_sync_session_id_ || !GetString(encoded, &offset, &bytes))
-      return absl::DataLossError("invalid slot seal suffix");
-    auto seal = DecodeSlotSeal(bytes);
-    if (!seal.ok()) return seal.status();
-    state.slot_seal_ = std::make_shared<const SlotSeal>(std::move(*seal));
-  }
   if (flags & kSlotImport) {
     auto import = std::make_shared<SlotImportManifest>();
     if (!DecodeImport(encoded.substr(offset), *import) ||

@@ -74,6 +74,9 @@ struct SlotImportManifest {
   std::uint64_t db_epoch_ = 0;
   std::uint64_t abort_index_ = 0;
   std::vector<std::uint64_t> reserved_epochs_;
+  // Set before accepting the first transfer fragment. A new process has
+  // no duplicate window and must retire this Claim even for an empty slot.
+  bool receiver_used_ = false;
   bool operator==(const SlotImportManifest&) const = default;
 };
 

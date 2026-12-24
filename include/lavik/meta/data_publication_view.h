@@ -51,6 +51,10 @@ class MetaDataPublicationView final : public MetaCommittedFacts {
   const std::optional<MetaAuthorityLeasePolicy>& authority_lease() const {
     return authority_lease_;
   }
+  // A replacement Owner session cannot prove continuity of a boot-local
+  // stop. Return the revision-bound cancellation to commit before bootstrap.
+  std::optional<AbortMove> SlotAbortForBootstrap(
+      std::string_view node_id) const;
   const MetaNodeRecord* FindNode(std::string_view id) const;
   const MetaMemberRecord* FindMetaMember(std::uint32_t id) const;
   const MetaTopologyGroupView* FindGroup(std::string_view id) const;
@@ -100,6 +104,12 @@ class MetaDataPublicationView final : public MetaCommittedFacts {
     std::vector<MetaGroupAuthorityView> authorities_;
     std::vector<MetaSlotAssignment> slots_;
     std::vector<MetaOperationRecord> operations_;
+    struct StoppedMove {
+      std::string source_;
+      std::string target_;
+      AbortMove abort_;
+    };
+    std::optional<StoppedMove> stopped_move_;
     // Digest-ordered captured dependencies; no second index needs building
     // while the state lock is held.
     std::vector<std::pair<MetaHash256, MetaPopulationManifestDocument>>

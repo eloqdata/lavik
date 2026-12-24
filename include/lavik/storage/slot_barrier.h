@@ -26,7 +26,8 @@ using SlotDigest = std::array<std::uint8_t, 32>;
 // Small Raft-facing projection of the two immutable storage proofs. The
 // session commits to the claim and both installations. Each subsequent
 // transition echoes every predecessor field, including its Raft stop index.
-// Full frontiers remain in the common device roots, referenced by digest.
+// The full reports live only in the originating Data boots. A retained
+// digest cannot authorize resuming an interrupted transfer.
 struct SlotBarrier {
   std::uint64_t source_storage_ = 0;
   std::uint64_t source_stop_index_ = 0;

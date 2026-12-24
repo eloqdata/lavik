@@ -73,7 +73,5 @@ struct SlotTransferState {
 SlotDigest SlotHash(std::string_view bytes);
 SlotDigest SlotEpochDigest(const std::vector<std::uint64_t>& epochs);
 bool ValidSlotSession(const SlotTransferSession& s);
-std::string EncodeSlotSeal(const SlotSeal& seal);
-absl::StatusOr<SlotSeal> DecodeSlotSeal(std::string_view bytes);
 
 }  // namespace lavik::storage

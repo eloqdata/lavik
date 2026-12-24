@@ -1420,8 +1420,8 @@ explicit fixed-cut capture instead owns a filtered RDB before-image map.
 Physical relocation and transaction compensation generate no tail events.
 Expiration, including disk-full retirement, follows the same coverage rules
 as a foreground delete. Capture excludes target imports, public RDB snapshots,
-native FULL, DB and partition resets and catalog replacement. The source
-system root remains unchanged until a durable stop.
+native FULL, DB and partition resets and catalog replacement. Neither capture
+nor the final stop updates the source system root.
 
 Cancellation revokes the token under the system state lock, releases the
 lock and then drains readers and pins on each owner. An EXEC that owns a
@@ -1476,32 +1476,27 @@ the scan and finishes the retirement root once allocators are available.
 
 ### Slot transfer barriers
 
-The common system manifest can contain a length-delimited slot barrier
-before its optional import suffix. The flag is absent on older roots. A
-receiving marker binds one target Claim to a transfer session. Losing the
-volatile duplicate window requires retiring that Claim. Each marker
-carries the Claim's strictly increasing slot list. A stopping marker
-binds that list to the storage set, DB and partition epochs, catalog, stop
-decision, native history and final positions. The target also checks the
-import manifest and pins the source receipt.
+The import suffix in the common system manifest records whether the
+receiver has consumed the Claim. Worker zero sets this flag before accepting
+transfer data. After restart the duplicate window is gone, so a consumed
+Claim stays hidden and rejects both reattachment and direct import writes.
+Even an empty transfer requires retirement and a fresh Claim.
 
-Before persisting the stop, storage waits for the accepted prefix of
-each transaction commit queue, then for the accepted bytes of all dirty
-staging blocks, including rolled-over blocks. This covers both imported
-and incumbent writes through the sampled native frontier. Further work
-on unrelated slots can continue while these prefixes become durable.
-The seal binds the [acknowledged transfer cut](05-replication.md#slot-transfer-and-final-cut)
-and transcript to this durable state. Sealing and replaying a receipt
-require no index traversal or value reads.
+The selected-slot gate, stop positions and seal reports live only in the
+participating processes. The source drains intersecting commands, mutations
+and expiration, then freezes the [transfer cut](05-replication.md#slot-transfer-and-final-cut)
+under ordinary write durability. The target matches the applied positions
+and transcript against the source report. Before reporting success it
+waits for each transaction queue's accepted prefix and the accepted bytes of
+all dirty staging blocks, including rolled-over blocks. This covers imported
+and incumbent data through the sampled target frontier. Unrelated writes
+can continue. Neither peer commits a system root for a stop or seal.
 
-Recovery checks the common root, storage identity, epochs and catalog.
-Both stopping and sealed markers restore the exact admission, mutation
-and expiration fence, including on a source with no live capture. Other
-slots retain normal service eligibility. A retry can return a complete
-persisted seal for the same session. A stopping marker alone cannot
-reconstruct acknowledgements, so the claimed slots stay fenced. A matching
-Abort clears the target barrier and records retirement in one common-root
-decision. Sealing alone leaves the target indexes hidden.
+A lost reply can be retried while the same process holds the report.
+Recovery restores import isolation only. Cluster admission depends on
+[Meta's committed decision](08-meta-control-plane.md#boundary-and-state-model)
+after a restart. A matching Abort releases a live source gate and durably
+retires the target Claim even if both processes lost the transfer session.
 
 Epoch invalidation is durable, but cluster readiness is not a storage property.
 After restart, storage may recover records from the latest local epochs while

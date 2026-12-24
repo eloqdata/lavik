@@ -355,8 +355,11 @@ seal receipt for that session and the committed A stop index. `Prepared`
 requires the target receipt for those exact predecessors and the B stop
 index. The trusted coordinator derives the receipt digests from matched
 [storage seals](04-storage-and-recovery.md#slot-transfer-barriers).
-Raft records the decisions and digests with the Claim. A retry cannot change
-a stop index, substitute another session or skip an intermediate phase.
+Raft records the decisions and digests with the Claim. Only the original
+Data processes retain the stop and the full seal reports. The source reports
+a frozen cursor and the target flushes its data before reporting.
+A retry cannot change a stop index, substitute another session or skip an
+intermediate phase.
 The two-owner protocol requires one approved copy per Group. Larger copy
 requirements block the stop until member proofs are supported. Both Groups
 remain reserved and all original grants must still match to advance.
@@ -368,7 +371,16 @@ free to fail over even if the target never replied. The target stays
 reserved until a retirement receipt matches the assignment, storage set,
 Claim, Abort indexes and committed barrier. Each side can project the
 cancellation from that journal even if the volatile transfer offer was lost.
-Each Group's released resize sequence advances once. The journal retains it across archival and pruning.
+Each Group's released resize sequence advances once. The journal retains
+it across archival and pruning.
+
+From `StoppingA` through `Prepared`, the Data publication view carries
+both Owner identities and the current Abort CAS. A replacement control
+session cannot prove that a local stop survived. After binding the node,
+the leader proposes `AbortMove` and closes that handshake. A retry reads
+the committed result before bootstrap. A stop racing the initial state
+installation also forces a retry before authority issuance. Existing
+sessions can renew leases without releasing their local gates.
 
 Generic operations cannot advance a move. These internal commands leave
 slot ownership, manifests and grants unchanged. The control transport does

@@ -543,11 +543,13 @@ cannot authorize a replacement. A Meta slot move reservation leaves slot
 ownership, population manifests and Data grants unchanged. A locally
 installed [slot stop](04-storage-and-recovery.md#slot-transfer-barriers)
 returns `TRYAGAIN` for locally routed requests that intersect the batch,
-including after lease renewal or restart. Other slots continue under their
-existing grants. The target keeps returning the original route for incoming
-slots while their indexes remain hidden. A transfer seal leaves the original
-routes in place. The internal transfer has no operator command or automatic
-cutover directive.
+including after lease renewal in the same process. Other slots continue
+under their existing grants. A fresh control session for either Owner
+during a committed stop requires Meta to resolve the move before bootstrap.
+Data does not reconstruct the gate from disk. The target keeps returning
+the original route for incoming slots while their indexes remain hidden.
+A transfer seal leaves the original routes in place. The internal transfer
+has no operator command or automatic cutover directive.
 
 The authority guard publishes session, lease identities, and revocation
 generation as one immutable snapshot, independently of committed topology.

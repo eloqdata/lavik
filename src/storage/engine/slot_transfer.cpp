@@ -304,20 +304,12 @@ Task<absl::Status> SlotTransfer::Attach(StorageEngine& engine,
       co_return absl::OkStatus();
     co_return Stale();
   }
-  // Process loss discards the duplicate window. A recovered receiving
-  // marker or even one unaccounted candidate forces Abort and a fresh Claim.
-  if (e.system_state_.slot_seal_) co_return Stale();
+  // Only an existing live receiver can retry a consumed Claim.
+  if (m->receiver_used_) co_return Stale();
   auto state = std::make_shared<SlotTransferState>();
   state->session_ = s;
   state->identity_ = Identity(s);
   state->flows_.resize(s.cut_.flows_);
-  auto seal = std::make_shared<SlotSeal>();
-  seal->target_ = true;
-  seal->slots_ = m->claim_.slots_;
-  seal->storage_set_id_ = e.storage_set_id_;
-  seal->session_ = state->identity_;
-  seal->claim_index_ = m->claim_.id_.claim_index_;
-  seal->db_epoch_ = m->db_epoch_;
   e.slot_receiver_attached_.store(true);
   // Exclude the single-record API first, then drain a possible in-flight
   // writer on every owner. Its older candidate has no transport transcript.
@@ -349,7 +341,9 @@ Task<absl::Status> SlotTransfer::Attach(StorageEngine& engine,
       co_return checked;
     }
   }
-  auto status = co_await Persist(engine, seal);
+  auto attached = *m;
+  attached.receiver_used_ = true;
+  auto status = co_await e.CommitImport(attached);
   if (!status.ok()) {
     e.slot_receiver_attached_.store(false);
     co_return status;

@@ -3641,7 +3641,6 @@ class StorageEngine::Impl {
     std::string population_identity_;
     std::string clean_shutdown_proof_;
     std::shared_ptr<const SlotImportManifest> slot_import_;
-    std::shared_ptr<const SlotSeal> slot_seal_;
     PopulationToken population_token_{};
     std::uint64_t full_sync_session_id_ = 0;
     bool catalog_ready_ = false;
@@ -5280,6 +5279,9 @@ class StorageEngine::Impl {
   std::shared_ptr<SlotCaptureState> slot_capture_state_;
   std::atomic<bool> slot_capture_active_{false};
   std::shared_ptr<SlotTransferState> slot_transfer_;
+  // Worker zero owns the stop and its eventual receipt for this boot only.
+  // The Meta journal decides cancellation if either participant restarts.
+  std::shared_ptr<const SlotSeal> slot_seal_;
   // Worker zero publishes the selected words before the admission flag.
   // The words remain atomic because an old reader can outlive a failed
   // attempt and overlap installation of another mask. Each new cut must
@@ -5304,7 +5306,7 @@ class StorageEngine::Impl {
       std::chrono::steady_clock::time_point deadline);
   // Publish the storage fence only after admitted commands have finished,
   // including transaction compensation. Administrative changes still
-  // conflict with any durable slot stop.
+  // conflict with a live slot stop.
   std::atomic<bool> slot_paused_{false};
   std::atomic<bool> slot_receiver_attached_{false};
   std::atomic<bool> import_active_{false};

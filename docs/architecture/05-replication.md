@@ -1035,12 +1035,13 @@ source flows. Every length-prefixed attempt, including a retry, is charged.
 After a disconnect the same live process can resend the unconfirmed window.
 The target retains bounded fragment fingerprints and returns the original
 ACK on an exact retry without reapplying data, charging logical volume or
-advancing its digest twice. Losing an unsealed process requires a fresh Claim
-and baseline. Cancellation interrupts an active TCP stream and joins its
-reader before releasing the window. The progress deadline excludes local
-pacing only when no transmitted fragment awaits an ACK. A durable source stop
-also bounds the remaining transfer wait and stays fenced on timeout. A grant
-or installed identity change requires the controller to cancel the session.
+advancing its digest twice. Losing either process before cutover requires
+Abort, a fresh Claim and a new baseline. Cancellation interrupts an active
+TCP stream and joins its reader before releasing the window. The progress
+deadline excludes local pacing only when no transmitted fragment awaits an
+ACK. A source stop also bounds the remaining transfer wait and stays fenced
+on timeout. A grant or installed identity change requires the controller
+to cancel the session.
 
 A rolling scan frames pinned values with FULL's Begin, Chunk and Commit
 records. A single stream stays contiguous until Commit. The source pin
@@ -1058,8 +1059,8 @@ releases retained bytes. Other slots can proceed on the same worker.
 If the wait exceeds the plan's pause budget or the actual after-image
 exceeds remaining capacity, the capture fails and client writes continue
 under ordinary admission rules. Final stop closes migration admission
-before persisting its frontier so a waiting writer cannot invalidate a
-frozen cut.
+before publishing its frozen frontier so a waiting writer cannot
+invalidate the cut.
 
 Each flow accumulates an ordered digest of its complete frames, including
 the baseline, skips and end markers. The target advances on successful
@@ -1074,6 +1075,8 @@ replication without adding Skip frames. Each flow must acknowledge its
 EndCut at the frozen position, including flows with an empty tail. The
 source joins the flow digests in source order into the transcript bound by
 its [storage seal](04-storage-and-recovery.md#slot-transfer-barriers).
+The source cursor identifies the transfer boundary without forcing a flush.
+Both reports are valid only for the original boots.
 
 The target continues serving its original slots throughout its own stop
 and seal. It matches the source vector and transcript against its applied
