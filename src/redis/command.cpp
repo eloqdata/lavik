@@ -13551,6 +13551,168 @@ Task<absl::Status> ReleaseConnectionWatches(ConnectionContext& ctx) {
   return DropWatches(ctx);
 }
 
+namespace {
+
+// Select a handler without suspending. A separate co_await per case makes
+// GCC reserve space for mutually exclusive awaiters in every command frame,
+// including ordinary GET and SET. An empty task selects the synchronous path.
+template <class Builder>
+Task<CommandReply> SelectCommandHandler(
+    const CommandRequest& request, Builder& reply_builder,
+    std::uint64_t client_id, ConnectionContext* connection,
+    ReplicationTransactionOrderGuard* replication_order) {
+  switch (request.kind_) {
+    case CommandKind::kEval:
+    case CommandKind::kEvalSha:
+    case CommandKind::kEvalRo:
+    case CommandKind::kEvalShaRo:
+    case CommandKind::kFCall:
+    case CommandKind::kFCallRo:
+      return ExecuteEval(request, reply_builder, connection);
+
+    case CommandKind::kScript:
+      return ExecuteScript(request, reply_builder);
+
+    case CommandKind::kFunction:
+      return ExecuteFunction(request, reply_builder);
+
+    case CommandKind::kReplicaOf:
+      return ExecuteReplicaOf(request, reply_builder);
+
+    case CommandKind::kLavikReplicaOf:
+      return ExecuteReplicaOf(request, reply_builder, true);
+
+    case CommandKind::kAddReplicaOf:
+      return ExecuteAddReplicaOf(request, reply_builder);
+
+    case CommandKind::kConfig:
+      return ExecuteConfig(request, reply_builder);
+
+    case CommandKind::kLatency:
+      return ExecuteLatency(request, reply_builder);
+
+    case CommandKind::kSlowLog:
+      return ExecuteSlowLog(request, reply_builder);
+
+    case CommandKind::kInfo:
+      return ExecuteInfo(request, reply_builder);
+
+    case CommandKind::kRole:
+      return ExecuteRole(reply_builder);
+
+    case CommandKind::kCluster:
+      return ExecuteCluster(request, reply_builder);
+
+    case CommandKind::kCommand:
+      return ExecuteCommandIntrospection(request, reply_builder);
+
+    case CommandKind::kKeys:
+      return ExecuteKeys(request, reply_builder);
+
+    case CommandKind::kSave:
+    case CommandKind::kBgSave:
+    case CommandKind::kLastSave:
+      return ExecuteRdbBackupCommand(request, reply_builder);
+
+    case CommandKind::kDbSize:
+      return ExecuteDbSize(request, reply_builder);
+
+    case CommandKind::kRandomKey:
+      return ExecuteRandomKey(request, reply_builder);
+
+    case CommandKind::kScan:
+      return ExecuteScan(request, reply_builder);
+
+    case CommandKind::kTombRaider:
+      return ExecuteTombRaider(request, reply_builder);
+
+    case CommandKind::kDefrag:
+      return ExecuteDefrag(request, reply_builder);
+
+    case CommandKind::kRename:
+    case CommandKind::kRenameNx:
+      return ExecuteRename(request, reply_builder);
+
+    case CommandKind::kCopy:
+      return ExecuteCopy(request, reply_builder);
+
+    case CommandKind::kSort:
+    case CommandKind::kSortRo:
+      return ExecuteSortCommand(request, reply_builder);
+
+    case CommandKind::kMSetNx:
+      return ExecuteMSetNx(request, reply_builder);
+
+    case CommandKind::kLcs:
+      return ExecuteLcsCommand(request, reply_builder);
+
+    case CommandKind::kBitOp:
+      return ExecuteBitOpCommand(request, reply_builder);
+
+    case CommandKind::kDel:
+    case CommandKind::kUnlink:
+    case CommandKind::kExists:
+    case CommandKind::kTouch:
+    case CommandKind::kMGet:
+      return ExecuteMultiKey(request, reply_builder);
+
+    case CommandKind::kMSet:
+      return ExecuteMultiKey(request, reply_builder, replication_order);
+
+    case CommandKind::kSDiff:
+    case CommandKind::kSDiffStore:
+    case CommandKind::kSInter:
+    case CommandKind::kSInterCard:
+    case CommandKind::kSInterStore:
+    case CommandKind::kSMove:
+    case CommandKind::kSUnion:
+    case CommandKind::kSUnionStore:
+      return ExecuteSetMultiKey(request, reply_builder);
+
+    case CommandKind::kZDiff:
+    case CommandKind::kZDiffStore:
+    case CommandKind::kZInter:
+    case CommandKind::kZInterCard:
+    case CommandKind::kZInterStore:
+    case CommandKind::kZUnion:
+    case CommandKind::kZUnionStore:
+    case CommandKind::kZRangeStore:
+    case CommandKind::kGeoRadius:
+    case CommandKind::kGeoRadiusByMember:
+    case CommandKind::kGeoSearchStore:
+    case CommandKind::kZMPop:
+      return ExecuteZSetMultiKey(request, reply_builder);
+
+    case CommandKind::kLMove:
+    case CommandKind::kRPopLPush:
+    case CommandKind::kLMPop:
+      return ExecuteListMultiKey(request, reply_builder);
+
+    case CommandKind::kBLPop:
+    case CommandKind::kBRPop:
+    case CommandKind::kBLMove:
+    case CommandKind::kBRPopLPush:
+    case CommandKind::kBLMPop:
+      return ExecuteBlockingListCommand(request, reply_builder, client_id);
+
+    case CommandKind::kBZMPop:
+    case CommandKind::kBZPopMax:
+    case CommandKind::kBZPopMin:
+      return ExecuteBlockingZSetCommand(request, reply_builder, client_id);
+
+    case CommandKind::kXRead:
+    case CommandKind::kXReadGroup:
+      // The Stream handler parses the movable key list and dispatches each
+      // key to its owner; args[1] is an option (or GROUP), not a key.
+      return ExecuteStreamCommand(request, reply_builder, client_id);
+
+    default:
+      return {};
+  }
+}
+
+}  // namespace
+
 template <class Builder>
 Task<CommandReply> ExecuteCommandBody(
     const CommandRequest& request, Builder& reply_builder,
@@ -13712,154 +13874,6 @@ Task<CommandReply> ExecuteCommandBody(
   }
 
   switch (request.kind_) {
-    case CommandKind::kEval:
-    case CommandKind::kEvalSha:
-    case CommandKind::kEvalRo:
-    case CommandKind::kEvalShaRo:
-    case CommandKind::kFCall:
-    case CommandKind::kFCallRo:
-      co_return co_await ExecuteEval(request, reply_builder, connection);
-
-    case CommandKind::kScript:
-      co_return co_await ExecuteScript(request, reply_builder);
-
-    case CommandKind::kFunction:
-      co_return co_await ExecuteFunction(request, reply_builder);
-
-    case CommandKind::kReplicaOf:
-      co_return co_await ExecuteReplicaOf(request, reply_builder);
-
-    case CommandKind::kLavikReplicaOf:
-      co_return co_await ExecuteReplicaOf(request, reply_builder, true);
-
-    case CommandKind::kAddReplicaOf:
-      co_return co_await ExecuteAddReplicaOf(request, reply_builder);
-
-    case CommandKind::kConfig:
-      co_return co_await ExecuteConfig(request, reply_builder);
-
-    case CommandKind::kLatency:
-      co_return co_await ExecuteLatency(request, reply_builder);
-
-    case CommandKind::kSlowLog:
-      co_return co_await ExecuteSlowLog(request, reply_builder);
-
-    case CommandKind::kInfo:
-      co_return co_await ExecuteInfo(request, reply_builder);
-
-    case CommandKind::kRole:
-      co_return co_await ExecuteRole(reply_builder);
-
-    case CommandKind::kCluster:
-      co_return co_await ExecuteCluster(request, reply_builder);
-
-    case CommandKind::kCommand:
-      co_return co_await ExecuteCommandIntrospection(request, reply_builder);
-
-    case CommandKind::kKeys:
-      co_return co_await ExecuteKeys(request, reply_builder);
-
-    case CommandKind::kSave:
-    case CommandKind::kBgSave:
-    case CommandKind::kLastSave:
-      co_return co_await ExecuteRdbBackupCommand(request, reply_builder);
-
-    case CommandKind::kDbSize:
-      co_return co_await ExecuteDbSize(request, reply_builder);
-
-    case CommandKind::kRandomKey:
-      co_return co_await ExecuteRandomKey(request, reply_builder);
-
-    case CommandKind::kScan:
-      co_return co_await ExecuteScan(request, reply_builder);
-
-    case CommandKind::kTombRaider:
-      co_return co_await ExecuteTombRaider(request, reply_builder);
-
-    case CommandKind::kDefrag:
-      co_return co_await ExecuteDefrag(request, reply_builder);
-
-    case CommandKind::kRename:
-    case CommandKind::kRenameNx:
-      co_return co_await ExecuteRename(request, reply_builder);
-
-    case CommandKind::kCopy:
-      co_return co_await ExecuteCopy(request, reply_builder);
-
-    case CommandKind::kSort:
-    case CommandKind::kSortRo:
-      co_return co_await ExecuteSortCommand(request, reply_builder);
-
-    case CommandKind::kMSetNx:
-      co_return co_await ExecuteMSetNx(request, reply_builder);
-
-    case CommandKind::kLcs:
-      co_return co_await ExecuteLcsCommand(request, reply_builder);
-
-    case CommandKind::kBitOp:
-      co_return co_await ExecuteBitOpCommand(request, reply_builder);
-
-    case CommandKind::kDel:
-    case CommandKind::kUnlink:
-    case CommandKind::kExists:
-    case CommandKind::kTouch:
-    case CommandKind::kMGet:
-      co_return co_await ExecuteMultiKey(request, reply_builder);
-
-    case CommandKind::kMSet:
-      co_return co_await ExecuteMultiKey(request, reply_builder,
-                                         replication_order);
-
-    case CommandKind::kSDiff:
-    case CommandKind::kSDiffStore:
-    case CommandKind::kSInter:
-    case CommandKind::kSInterCard:
-    case CommandKind::kSInterStore:
-    case CommandKind::kSMove:
-    case CommandKind::kSUnion:
-    case CommandKind::kSUnionStore:
-      co_return co_await ExecuteSetMultiKey(request, reply_builder);
-
-    case CommandKind::kZDiff:
-    case CommandKind::kZDiffStore:
-    case CommandKind::kZInter:
-    case CommandKind::kZInterCard:
-    case CommandKind::kZInterStore:
-    case CommandKind::kZUnion:
-    case CommandKind::kZUnionStore:
-    case CommandKind::kZRangeStore:
-    case CommandKind::kGeoRadius:
-    case CommandKind::kGeoRadiusByMember:
-    case CommandKind::kGeoSearchStore:
-    case CommandKind::kZMPop:
-      co_return co_await ExecuteZSetMultiKey(request, reply_builder);
-
-    case CommandKind::kLMove:
-    case CommandKind::kRPopLPush:
-    case CommandKind::kLMPop:
-      co_return co_await ExecuteListMultiKey(request, reply_builder);
-
-    case CommandKind::kBLPop:
-    case CommandKind::kBRPop:
-    case CommandKind::kBLMove:
-    case CommandKind::kBRPopLPush:
-    case CommandKind::kBLMPop:
-      co_return co_await ExecuteBlockingListCommand(request, reply_builder,
-                                                    client_id);
-
-    case CommandKind::kBZMPop:
-    case CommandKind::kBZPopMax:
-    case CommandKind::kBZPopMin:
-      co_return co_await ExecuteBlockingZSetCommand(request, reply_builder,
-                                                    client_id);
-
-    case CommandKind::kXRead:
-    case CommandKind::kXReadGroup:
-      // The Stream handler parses the movable key list and dispatches each
-      // key to its owner; args[1] is an option (or GROUP), not a key.
-      co_return co_await ExecuteStreamCommand(request, reply_builder,
-                                              client_id);
-
     case CommandKind::kXGroup:
     case CommandKind::kXInfo:
     case CommandKind::kGet:
@@ -14077,6 +14091,9 @@ Task<CommandReply> ExecuteCommandBody(
           reply_builder.AppendError("ERR internal flush routing error"));
 
     default:
+      auto handler = SelectCommandHandler(request, reply_builder, client_id,
+                                          connection, replication_order);
+      if (handler.valid()) co_return co_await std::move(handler);
       co_return ExecuteSimpleLocalCommand(request, reply_builder);
   }
 }
