@@ -1787,6 +1787,13 @@ class StorageEngine::Impl {
         std::shared_ptr<const ReplicationCommandAppend> command_;
         std::optional<SnapshotRecord> record_;
       };
+      struct QueuedRecord {
+        std::uint64_t id_ = 0;
+        // Latest effect that the item stands for. A deleted key has no other
+        // source for the sequence of its tombstone.
+        std::uint64_t mutation_sequence_ = 0;
+      };
+      using QueuedRecordMap = absl::flat_hash_map<std::string, QueuedRecord>;
 
       std::array<std::uint64_t, kLogicalDatabaseCount> db_epochs_{};
       std::size_t reserved_memory_bytes_ = 0;
@@ -1795,8 +1802,14 @@ class StorageEngine::Impl {
           publish_queue_{RetainedAllocator<PendingCommand>(
               RetainedAllocationDomain{.externally_admitted_ = true,
                                        .externally_accounted_ = true})};
-      // One fixed owner-local budget covers this session's FIFO, shared
-      // command references, and retained ring high-water capacity.
+      // The after-image of each key that waits in the FIFO and has not been
+      // read yet. The read returns the value of that moment, so a later effect
+      // on the key needs no item of its own. Without this, a collection that is
+      // written faster than it is sent would cross the wire once per write.
+      std::array<QueuedRecordMap, kLogicalDatabaseCount> queued_records_;
+      // One fixed owner-local budget covers this session's FIFO, its key
+      // lookup, shared command references, and retained ring high-water
+      // capacity.
       RetainedMemoryCharge publisher_staging_charge_;
       std::size_t publish_queue_bytes_ = 0;
       std::size_t publisher_admitted_bytes_ = 0;
@@ -4629,6 +4642,11 @@ class StorageEngine::Impl {
   bool TryEnqueueFullSyncCommand(
       WorkerStore& store, std::uint64_t session_id,
       std::shared_ptr<const ReplicationCommandAppend> command);
+  static void EraseQueuedFullSyncRecord(
+      WorkerStore::FullSyncSessionState& session, std::uint8_t db_id,
+      WorkerStore::FullSyncSessionState::QueuedRecordMap::iterator queued);
+  // Queues the after-image of one key, or lets the item that already waits for
+  // this key stand for the new effect too.
   bool TryEnqueueFullSyncRecord(WorkerStore& store, std::uint64_t session_id,
                                 const SnapshotRecord& record);
   bool TryConsumeFullSyncCoverageCredit(WorkerStore& store,

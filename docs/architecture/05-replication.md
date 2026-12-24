@@ -986,6 +986,12 @@ Storage-origin mutations without a replayable command, including active
 expiration, enter that FIFO as after-images whenever the key is covered or
 its database is tailing. A covered key stays ordered even while other keys in
 the database are still scanning; it never returns to replacement capture.
+A replacement that a newer effect supersedes before its ACK also covers its key,
+and the newer effect joins the FIFO.
+
+An after-image is read when the FIFO reaches it, so it holds the latest value.
+Further effects on its key need no FIFO item until then.
+
 Publisher admission is independent of the reusable coverage reservation owned
 by the database currently being scanned.
 
