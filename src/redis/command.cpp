@@ -5277,6 +5277,9 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
     info += "total_commands_processed:" +
             std::to_string(runtime_metrics->TotalCalls()) + "\r\n";
     info += "tomb_raider_rounds:" + std::to_string(raider.rounds_) + "\r\n";
+    info +=
+        "tomb_raider_memory_rounds:" + std::to_string(raider.memory_rounds_) +
+        "\r\n";
     info += "tomb_raider_reaped:" + std::to_string(raider.reaped_) + "\r\n";
     info +=
         "tomb_raider_refreshed:" + std::to_string(raider.refreshed_) + "\r\n";

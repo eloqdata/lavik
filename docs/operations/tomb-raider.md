@@ -38,6 +38,21 @@ timezone, whether a round is running, and its current eligibility and blocking
 reason. Disabled or unavailable schedulers continue checking at most once per
 second; they do not start cleanup work.
 
+In both scheduled modes, a round also starts early when a worker has less than
+5% of its online memory share left and at least one tombstone for every 4 KiB of
+that share. Clients that delete keys to get below `--max-memory` therefore do
+not have to wait for the schedule. If the deleted values are spread over blocks
+that are more than half live, defrag does not compact these blocks and their
+tombstones must stay. A round also cannot remove the tombstones of keys that are
+deleted while it runs. After an early round that removes only few tombstones,
+all blocks up to 87.5% live are queued for defrag, and one more round follows
+when defrag is done. This does not happen while defrag is paused.
+
+After these rounds the scheduler waits for nine times their duration, and for at
+least ten seconds, before memory can start the next one. The wait doubles, up to
+one hour, while the rounds do not help. The interval restarts after every round.
+`OFF` disables these rounds too.
+
 Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero
 starts in off mode.
@@ -86,6 +101,7 @@ after OFF while the round finishes. `INFO stats` exposes the same distinction:
 | `tomb_raider_eligible` | A round may start when its schedule is due |
 | `tomb_raider_blocked_reason` | The current reason a new round cannot start |
 | `tomb_raider_rounds` | Successfully completed rounds; cancelled rounds do not count |
+| `tomb_raider_memory_rounds` | Rounds started ahead of the schedule because memory was nearly full, including cancelled ones |
 | `tomb_raider_reaped` | Tombstones actually removed, including progress before a round is cancelled |
 | `tomb_raider_refreshed` | Shielding state actually cleared |
 
