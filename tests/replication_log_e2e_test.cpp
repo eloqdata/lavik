@@ -3740,6 +3740,40 @@ class ReplicationLogService final : public bycorf::Service {
     co_return absl::OkStatus();
   }
 
+  // Rotating a List with one element changes nothing. A pop and a push would
+  // remove the key on the replica, and its TTL with it.
+  bycorf::Task<absl::Status> ExerciseRotationOfSingleElement() {
+    constexpr std::uint8_t kDb = 4;
+    const std::string key = "journal-rotation";
+    const std::string script =
+        "return redis.call('LMOVE', KEYS[1], KEYS[1], 'RIGHT', 'LEFT')";
+    std::vector<std::vector<std::string>> rotations;
+    rotations.push_back({"LMOVE", key, key, "RIGHT", "LEFT"});
+    rotations.push_back({"RPOPLPUSH", key, key});
+    rotations.push_back({"EVAL", script, "1", key});
+
+    std::vector<std::string> push{"RPUSH", key, "x"};
+    auto status = co_await ExecuteClientCommand(kDb, std::move(push), ":1\r\n");
+    if (!status.ok()) co_return status;
+    std::vector<std::string> expire{"PEXPIRE", key, "600000"};
+    status = co_await ExecuteClientCommand(kDb, std::move(expire), ":1\r\n");
+    if (!status.ok()) co_return status;
+    status = co_await storage_->EnableReplicationLog(39, 8 * kMiB);
+    if (!status.ok()) co_return status;
+    for (auto& rotation : rotations) {
+      status = co_await ExecuteClientCommand(kDb, std::move(rotation),
+                                             "$1\r\nx\r\n");
+      if (!status.ok()) co_return status;
+    }
+    std::vector<std::string> next{"PERSIST", key};
+    status = co_await ExecuteClientCommand(kDb, next, ":1\r\n");
+    if (!status.ok()) co_return status;
+    auto command = co_await ReadSinglePublishedCommand(1);
+    if (!command.ok()) co_return command.status();
+    Check(command->args_ == next, "rotation of one element was published");
+    co_return co_await storage_->DisableReplicationLog();
+  }
+
   bycorf::Task<absl::Status> ExerciseCanonicalArgumentsWithoutCapture() {
     auto status = co_await storage_->DisableReplicationLog();
     if (!status.ok()) co_return status;
@@ -5120,6 +5154,10 @@ class ReplicationLogService final : public bycorf::Service {
 
     current_stage_ = "canonical arguments without capture";
     status = co_await ExerciseCanonicalArgumentsWithoutCapture();
+    if (!status.ok()) co_return status;
+
+    current_stage_ = "rotation of a single List element";
+    status = co_await ExerciseRotationOfSingleElement();
     if (!status.ok()) co_return status;
 
     current_stage_ = "published String commands";

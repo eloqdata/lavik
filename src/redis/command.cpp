@@ -7961,10 +7961,15 @@ Task<EncodedCommandReply> ExecuteExecSequentialListMove(
       co_return EncodeSemanticNull(command.resp_version_);
     const std::string& value = moved->values_.front();
     if (command.replication_capture_ != nullptr) {
-      CaptureReplicationCommand(command,
-                                {source_left ? "LPOP" : "RPOP", args[1]});
-      CaptureReplicationCommand(
-          command, {destination_left ? "LPUSH" : "RPUSH", args[2], value});
+      // Moving the only element changes nothing. A pop and a push would remove
+      // the key and its TTL on the replica.
+      MarkReplicationCommandHandled(command);
+      if (moved->changed_) {
+        CaptureReplicationCommand(command,
+                                  {source_left ? "LPOP" : "RPOP", args[1]});
+        CaptureReplicationCommand(
+            command, {destination_left ? "LPUSH" : "RPUSH", args[2], value});
+      }
     }
     NotifyListBlockingKey(command, args[1]);
     co_return EncodeBulkString(value);
