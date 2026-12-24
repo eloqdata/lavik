@@ -1176,10 +1176,19 @@ Task<CommandReply> ExecuteCommandIntrospection(const CommandRequest& request,
       co_return BuiltReply(reply_builder.AppendError(
           "ERR Invalid arguments specified for command"));
     }
-    reply_builder.AppendArrayHeader(keys->count());
+    // Redis lists all keys in the order of the arguments.
+    const std::optional<std::uint32_t> destination =
+        SeparateDestinationArg(*command, command_args);
+    reply_builder.AppendArrayHeader(keys->count() + destination.has_value());
+    if (destination.has_value() && *destination < keys->first_) {
+      reply_builder.AppendBulkString(command_args[*destination]);
+    }
     for (std::size_t index = keys->first_;
          !keys->empty() && index <= keys->last_; index += keys->step_) {
       reply_builder.AppendBulkString(command_args[index]);
+    }
+    if (destination.has_value() && *destination > keys->last_) {
+      reply_builder.AppendBulkString(command_args[*destination]);
     }
     co_return BuiltReply(reply_builder.View());
   }
@@ -7074,22 +7083,6 @@ bool IsExecSequentialStringMulti(CommandKind kind) {
          kind == CommandKind::kLcs || kind == CommandKind::kBitOp;
 }
 
-std::optional<std::uint32_t> GeoStoreDestinationArg(
-    const CommandRequest& command) {
-  if (command.kind_ != CommandKind::kGeoRadius &&
-      command.kind_ != CommandKind::kGeoRadiusByMember) {
-    return std::nullopt;
-  }
-  const std::size_t begin = command.kind_ == CommandKind::kGeoRadius ? 6 : 5;
-  for (std::size_t i = begin; i + 1 < command.args_.size(); ++i) {
-    if (CmpCaseInsensitive(command.args_[i], "store") ||
-        CmpCaseInsensitive(command.args_[i], "storedist")) {
-      return static_cast<std::uint32_t>(i + 1);
-    }
-  }
-  return std::nullopt;
-}
-
 bool IsExecSequentialStreamRead(CommandKind kind) {
   return kind == CommandKind::kXRead || kind == CommandKind::kXReadGroup;
 }
@@ -10531,15 +10524,13 @@ Task<CommandReply> ExecuteExecBody(
       }
       continue;
     }
-    const bool zset_store = cmd.kind_ == CommandKind::kZDiffStore ||
-                            cmd.kind_ == CommandKind::kZInterStore ||
-                            cmd.kind_ == CommandKind::kZUnionStore ||
-                            cmd.kind_ == CommandKind::kZRangeStore ||
+    const std::optional<std::uint32_t> separate_destination =
+        SeparateDestinationArg(*cmd.spec_, cmd.args_);
+    const bool zset_store = cmd.kind_ == CommandKind::kZRangeStore ||
                             cmd.kind_ == CommandKind::kGeoSearchStore ||
-                            GeoStoreDestinationArg(cmd).has_value();
+                            separate_destination.has_value();
     const bool bitop_store = cmd.kind_ == CommandKind::kBitOp;
-    const std::uint32_t zset_destination =
-        GeoStoreDestinationArg(cmd).value_or(1);
+    const std::uint32_t zset_destination = separate_destination.value_or(1);
     if (zset_store) {
       cmd_keys[i].push_back(ExecKey{
           .digest_ = storage::ComputeDigest(cmd.args_[zset_destination]),

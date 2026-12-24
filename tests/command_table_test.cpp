@@ -1061,6 +1061,32 @@ TEST(CommandTableTest, ResolvesSortedSetAndGeoStoreKeys) {
   EXPECT_EQ(keys->last_, 1);
 }
 
+TEST(CommandTableTest, FindsDestinationsOutsideTheKeyView) {
+  const auto destination = [](const std::vector<std::string>& args) {
+    const CommandSpec* spec = FindCommand(args.front());
+    EXPECT_NE(spec, nullptr) << args.front();
+    EXPECT_TRUE(DetermineKeys(*spec, args).ok()) << args.front();
+    return SeparateDestinationArg(*spec, args);
+  };
+  for (const char* name : {"ZDIFFSTORE", "zinterstore", "ZUNIONSTORE"}) {
+    EXPECT_EQ(destination({name, "out", "1", "store"}), 1u) << name;
+  }
+  EXPECT_EQ(destination({"GEORADIUS", "source", "0", "0", "1", "km", "ASC",
+                         "store", "out"}),
+            8u);
+  EXPECT_EQ(destination({"GEORADIUSBYMEMBER", "source", "store", "1", "km",
+                         "STOREDIST", "out"}),
+            6u);
+  EXPECT_EQ(destination({"GEORADIUSBYMEMBER", "store", "store", "1", "km"}),
+            std::nullopt);
+  EXPECT_EQ(destination({"GEORADIUS", "source", "0", "0", "1", "km", "STORE"}),
+            std::nullopt);
+  // The key views of these commands already have the destination.
+  EXPECT_EQ(destination({"SORT", "source", "STORE", "out"}), std::nullopt);
+  EXPECT_EQ(destination({"ZRANGESTORE", "out", "source", "0", "-1"}),
+            std::nullopt);
+}
+
 TEST(CommandTableTest, ResolvesMovableListPopKeys) {
   const CommandSpec* lmpop = FindCommand("lmpop");
   ASSERT_NE(lmpop, nullptr);

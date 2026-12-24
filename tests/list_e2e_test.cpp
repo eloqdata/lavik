@@ -4373,6 +4373,23 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
           ":100");
     }
     EXPECT_EQ(client.Command({"ZUNIONSTORE", "zout", "2", "z", "z2"}), ":4");
+    // Like Redis, with the destination and in the order of the arguments.
+    using Args = std::vector<std::string_view>;
+    for (const auto& [command, keys] : std::vector<std::pair<Args, Args>>{
+             {{"ZUNIONSTORE", "out", "2", "a", "b", "WEIGHTS", "1", "2"},
+              {"out", "a", "b"}},
+             {{"ZINTERSTORE", "out", "1", "a"}, {"out", "a"}},
+             {{"ZDIFFSTORE", "out", "2", "a", "b"}, {"out", "a", "b"}},
+             {{"ZUNION", "2", "a", "b"}, {"a", "b"}},
+             {{"GEORADIUS", "a", "1", "1", "1", "km"}, {"a"}},
+             {{"GEORADIUS", "a", "1", "1", "1", "km", "STORE", "out"},
+              {"a", "out"}},
+             {{"GEORADIUSBYMEMBER", "a", "m", "1", "km", "STOREDIST", "out"},
+              {"a", "out"}}}) {
+      Args getkeys{"COMMAND", "GETKEYS"};
+      getkeys.insert(getkeys.end(), command.begin(), command.end());
+      EXPECT_EQ(client.Command(getkeys), BulkArray(keys)) << command.front();
+    }
     EXPECT_TRUE(
         client.Command({"ZINTERCARD", "2", "z", "z2", "AGGREGATE", "MAX"})
             .starts_with("-ERR syntax error"));
