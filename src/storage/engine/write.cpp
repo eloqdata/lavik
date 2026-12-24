@@ -1181,6 +1181,14 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
               *store->worker_, std::chrono::milliseconds(1));
           if (!waited.ok()) break;
         });
+    LAVIK_FAULT_INJECT({
+      // Stands for a disk that needs this long for the flushes of one batch.
+      if (TxCommitTestGate(".slow")) {
+        const auto waited = co_await bycorf::SleepFor(
+            *store->worker_, std::chrono::milliseconds(700));
+        (void)waited;
+      }
+    });
     std::vector<WorkerStore::PendingTxCommit> batch =
         TakeReadyTxCommits(*store);
     const std::size_t count = batch.size();

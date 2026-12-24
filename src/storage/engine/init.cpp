@@ -1312,17 +1312,22 @@ absl::Status StorageEngine::Impl::FlushForShutdown() {
         "storage durability failure forbids a clean-shutdown checkpoint");
   }
   // Shutdown must not certify a population while acknowledged transactions
-  // still lack durable decisions. A bounded wait fails closed on timeout.
-  const auto commit_deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (ActiveTxCommits() != 0 &&
-         std::chrono::steady_clock::now() < commit_deadline) {
+  // still lack durable decisions. A full queue can need many flushes on a slow
+  // disk, so the wait fails closed only when no commit finishes for a while.
+  constexpr auto kCommitStallLimit = std::chrono::seconds(5);
+  auto active = ActiveTxCommits();
+  auto stall_deadline = std::chrono::steady_clock::now() + kCommitStallLimit;
+  while (active != 0 && std::chrono::steady_clock::now() < stall_deadline) {
     if (DurabilityFailed())
       return absl::FailedPreconditionError(
           "transaction durability failed during shutdown");
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto remaining = ActiveTxCommits();
+    if (remaining < active)
+      stall_deadline = std::chrono::steady_clock::now() + kCommitStallLimit;
+    active = remaining;
   }
-  if (ActiveTxCommits() != 0) {
+  if (active != 0) {
     return absl::DeadlineExceededError(
         "transaction commits did not drain for shutdown");
   }
