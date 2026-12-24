@@ -248,11 +248,13 @@ absl::Status AdmitSortWorking(RetainedMemoryCharge* charge, std::size_t extra) {
 }
 
 Task<absl::StatusOr<SortSource>> ReadSortSourceLocked(
-    std::uint8_t db_id, const LockedKey& key, OnlineLatencyTrace* diagnostics) {
+    std::uint8_t db_id, const LockedKey& key, std::uint64_t now_ms,
+    OnlineLatencyTrace* diagnostics) {
   auto read = [&]() -> Task<absl::StatusOr<SortSource>> {
     TraceSpanScope lookup(diagnostics, TraceStage::kLookup);
     const storage::ExpirationInfo info =
-        co_await g_storage->GetExpirationLocked(db_id, key.name_, key.digest_);
+        co_await g_storage->GetExpirationLocked(db_id, key.name_, key.digest_,
+                                                now_ms);
     lookup.End();
     SortSource source;
     if (!info.exists_) co_return source;
@@ -260,6 +262,7 @@ Task<absl::StatusOr<SortSource>> ReadSortSourceLocked(
     if (info.value_type_ == storage::ValueType::kList) {
       storage::ListOperation operation;
       operation.diagnostics_ = diagnostics;
+      operation.now_ms_ = now_ms;
       operation.kind_ = storage::ListOperationKind::kRange;
       operation.first_ = 0;
       operation.second_ = -1;
@@ -273,6 +276,7 @@ Task<absl::StatusOr<SortSource>> ReadSortSourceLocked(
     if (info.value_type_ == storage::ValueType::kSet) {
       storage::HashOperation operation;
       operation.diagnostics_ = diagnostics;
+      operation.now_ms_ = now_ms;
       operation.kind_ = storage::HashOperationKind::kKeys;
       auto result = co_await g_storage->ExecuteSetLocked(
           db_id, key.name_, key.digest_, operation);
@@ -299,7 +303,7 @@ Task<absl::StatusOr<SortSource>> ReadSortSourceLocked(
     }
     if (info.value_type_ == storage::ValueType::kSortedSet) {
       auto members = co_await ZSetMembersSnapshotLocked(
-          db_id, key.name_, key.digest_, diagnostics);
+          db_id, key.name_, key.digest_, now_ms, diagnostics);
       if (!members.ok()) co_return members.status();
       source.elements_ = std::move(*members);
       co_return source;
@@ -349,7 +353,8 @@ std::vector<std::string> CollectPatternKeys(
 
 Task<absl::StatusOr<std::optional<std::string>>> ReadPatternReferenceLocked(
     std::uint8_t db_id, const PatternReference& reference,
-    const LockedKeys& keys, OnlineLatencyTrace* diagnostics) {
+    const LockedKeys& keys, std::uint64_t now_ms,
+    OnlineLatencyTrace* diagnostics) {
   const LockedKey* key = FindLockedKey(keys, reference.key_);
   if (key == nullptr) {
     co_return absl::FailedPreconditionError(
@@ -359,6 +364,7 @@ Task<absl::StatusOr<std::optional<std::string>>> ReadPatternReferenceLocked(
     if (reference.field_.has_value()) {
       storage::HashOperation operation;
       operation.diagnostics_ = diagnostics;
+      operation.now_ms_ = now_ms;
       operation.kind_ = storage::HashOperationKind::kGet;
       operation.fields_.push_back(*reference.field_);
       auto result = co_await g_storage->ExecuteHashLocked(
@@ -375,7 +381,7 @@ Task<absl::StatusOr<std::optional<std::string>>> ReadPatternReferenceLocked(
       co_return std::optional<std::string>{std::move(*result->values_.front())};
     }
     auto raw = co_await g_storage->ReadRawValueLocked(
-        db_id, key->name_, key->digest_, diagnostics);
+        db_id, key->name_, key->digest_, diagnostics, now_ms);
     if (!raw.ok()) {
       if (raw.status().code() == absl::StatusCode::kNotFound) {
         co_return std::optional<std::string>{};
@@ -396,14 +402,14 @@ Task<absl::StatusOr<std::optional<std::string>>> ReadPatternReferenceLocked(
 Task<absl::StatusOr<const std::string*>> LookupPatternValue(
     std::uint8_t db_id, std::string_view pattern, std::string_view substitute,
     const LockedKeys& keys, PatternCache* cache, RetainedMemoryCharge* charge,
-    OnlineLatencyTrace* diagnostics) {
+    std::uint64_t now_ms, OnlineLatencyTrace* diagnostics) {
   auto reference = ResolvePattern(pattern, substitute);
   if (!reference.has_value()) co_return nullptr;
   auto cache_key = std::make_pair(reference->key_, reference->field_);
   auto cached = cache->find(cache_key);
   if (cached == cache->end()) {
     auto value = co_await ReadPatternReferenceLocked(db_id, *reference, keys,
-                                                     diagnostics);
+                                                     now_ms, diagnostics);
     if (!value.ok()) co_return value.status();
     std::size_t bytes = 256;
     if (!AddSetWorkingBytes(&bytes, cache_key.first.capacity() + 1) ||
@@ -422,7 +428,8 @@ Task<absl::StatusOr<const std::string*>> LookupPatternValue(
 
 Task<absl::StatusOr<SortProduct>> BuildSortProduct(
     const CommandRequest& request, const SortOptions& options,
-    SortSource source, const LockedKeys& keys, bool deterministic_set_order) {
+    SortSource source, const LockedKeys& keys, std::uint64_t now_ms,
+    bool deterministic_set_order) {
   SortProduct product;
   PatternCache cache;
   bool dont_sort = options.dont_sort_;
@@ -477,7 +484,7 @@ Task<absl::StatusOr<SortProduct>> BuildSortProduct(
       if (!compare_members) {
         auto comparison = co_await LookupPatternValue(
             request.db_id_, *options.by_, element, keys, &cache,
-            &product.working_charge_, request.latency_trace_);
+            &product.working_charge_, now_ms, request.latency_trace_);
         if (!comparison.ok()) co_return comparison.status();
         item.comparison_ = *comparison;
       }
@@ -576,7 +583,7 @@ Task<absl::StatusOr<SortProduct>> BuildSortProduct(
       if (pattern != "#") {
         auto value = co_await LookupPatternValue(
             request.db_id_, pattern, *items[i].value_, keys, &cache,
-            &product.working_charge_, request.latency_trace_);
+            &product.working_charge_, now_ms, request.latency_trace_);
         if (!value.ok()) co_return value.status();
         selected = *value;
       }
@@ -589,7 +596,8 @@ Task<absl::StatusOr<SortProduct>> BuildSortProduct(
 
 Task<absl::StatusOr<bool>> ReplaceDestinationLocked(
     const CommandRequest& request, const LockedKey& destination,
-    std::span<const std::string> values, storage::TxShardWrites* writes) {
+    std::span<const std::string> values, std::uint64_t now_ms,
+    storage::TxShardWrites* writes) {
   auto replace = [&]() -> Task<absl::StatusOr<bool>> {
     // Reject obviously stale work before decoding/rebuilding the destination.
     // The storage precondition inherited through `writes` performs the
@@ -597,12 +605,14 @@ Task<absl::StatusOr<bool>> ReplaceDestinationLocked(
     const absl::Status authority = RecheckClusterRequestAuthority(request);
     if (!authority.ok()) co_return authority;
     auto deleted = co_await g_storage->DeleteLocked(
-        request.db_id_, destination.name_, destination.digest_, writes);
+        request.db_id_, destination.name_, destination.digest_, writes, nullptr,
+        nullptr, nullptr, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     if (values.empty()) co_return *deleted;
     storage::ListOperation push;
     push.diagnostics_ = request.latency_trace_;
     push.kind_ = storage::ListOperationKind::kPushRight;
+    push.now_ms_ = now_ms;
     push.values_.reserve(values.size());
     for (const std::string& value : values) push.values_.push_back(value);
     auto pushed = co_await g_storage->ExecuteListLocked(
@@ -690,9 +700,10 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
       co_return Built(AppendSortError(reply_builder, status));
     }
 
+    const std::uint64_t now_ms = transaction.NowMs();
     const LockedKey* source_key = FindLockedKey(keys, request.args_[1]);
     auto source = co_await ReadSortSourceLocked(request.db_id_, *source_key,
-                                                request.latency_trace_);
+                                                now_ms, request.latency_trace_);
     if (!source.ok()) {
       (void)co_await ReleaseSortTransaction(&transaction);
       co_return Built(AppendSortError(reply_builder, source.status()));
@@ -715,7 +726,7 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
 
     auto product =
         co_await BuildSortProduct(request, *options, std::move(*source), keys,
-                                  /*deterministic_set_order=*/false);
+                                  now_ms, /*deterministic_set_order=*/false);
     if (!product.ok()) {
       (void)co_await ReleaseSortTransaction(&transaction);
       co_return Built(AppendSortError(reply_builder, product.status()));
@@ -743,7 +754,7 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
                                   request.latency_trace_);
     writes[destination->owner_].collect_undo_ = true;
     auto replaced = co_await ReplaceDestinationLocked(
-        request, *destination, product->stored_values_,
+        request, *destination, product->stored_values_, now_ms,
         &writes[destination->owner_]);
     if (!replaced.ok()) {
       (void)co_await SubmitTaskTo(
@@ -834,8 +845,8 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
   const LockedKey* source_key = FindLockedKey(keys, request.args_[1]);
   if (source_key == nullptr)
     co_return EncodeCommandError("ERR SORT source is missing");
-  auto source = co_await ReadSortSourceLocked(request.db_id_, *source_key,
-                                              request.latency_trace_);
+  auto source = co_await ReadSortSourceLocked(
+      request.db_id_, *source_key, request.now_ms_, request.latency_trace_);
   if (!source.ok()) co_return EncodeSortError(source.status());
   for (const std::string& pattern_key :
        CollectPatternKeys(*options, source->elements_)) {
@@ -849,8 +860,9 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
       }
     }
   }
-  auto product = co_await BuildSortProduct(
-      request, *options, std::move(*source), keys, deterministic_set_order);
+  auto product =
+      co_await BuildSortProduct(request, *options, std::move(*source), keys,
+                                request.now_ms_, deterministic_set_order);
   if (!product.ok()) co_return EncodeSortError(product.status());
   if (!options->store_arg_.has_value()) {
     ReplyBuilder builder(request.resp_version_);
@@ -867,14 +879,16 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
   auto prior = co_await SubmitTaskTo(
       destination->owner_,
       [db = request.db_id_, name = destination->name_,
-       digest = destination->digest_, diagnostics = request.latency_trace_]() {
-        return g_storage->ReadRawValueLocked(db, name, digest, diagnostics);
+       digest = destination->digest_, diagnostics = request.latency_trace_,
+       now_ms = request.now_ms_]() {
+        return g_storage->ReadRawValueLocked(db, name, digest, diagnostics,
+                                             now_ms);
       });
   const bool prior_missing =
       !prior.ok() && prior.status().code() == absl::StatusCode::kNotFound;
   if (!prior.ok() && !prior_missing) co_return EncodeSortError(prior.status());
   auto replaced = co_await ReplaceDestinationLocked(
-      request, *destination, product->stored_values_,
+      request, *destination, product->stored_values_, request.now_ms_,
       &tx_writes[destination->owner_]);
   if (!replaced.ok()) {
     // Command-local compensation must restore the value even when the
@@ -883,12 +897,13 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
     absl::Status restored;
     if (prior_missing) {
       auto deleted = co_await SubmitTaskTo(
-          destination->owner_, [db = request.db_id_, name = destination->name_,
-                                digest = destination->digest_,
-                                writes = &tx_writes[destination->owner_],
-                                bypass = &bypass_mutation_precondition] {
+          destination->owner_,
+          [db = request.db_id_, name = destination->name_,
+           digest = destination->digest_,
+           writes = &tx_writes[destination->owner_],
+           bypass = &bypass_mutation_precondition, now_ms = request.now_ms_] {
             return g_storage->DeleteLocked(db, name, digest, writes, nullptr,
-                                           bypass);
+                                           bypass, nullptr, now_ms);
           });
       restored = deleted.ok() ? absl::OkStatus() : deleted.status();
     } else {

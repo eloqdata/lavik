@@ -350,6 +350,39 @@ std::string ConfigPair(std::string_view name, std::string_view value,
          std::to_string(value.size()) + "\r\n" + std::string(value);
 }
 
+// A key that a script or transaction has seen does not expire before its end.
+void VerifyOneTimePerTransaction(RespClient& client) {
+  constexpr std::string_view kSpin =
+      "local n = 0 for i = 1, tonumber(ARGV[1]) do n = n + 1 end";
+  std::string rounds = "100000";
+  for (;;) {
+    const auto started = std::chrono::steady_clock::now();
+    Expect(client.Command({"EVAL", kSpin, "0", rounds}), "$-1", "spin EVAL");
+    if (std::chrono::steady_clock::now() - started >= 100ms) break;
+    rounds = std::to_string(std::stoull(rounds) * 2);
+  }
+
+  const std::string script =
+      "redis.call('SET', KEYS[1], 'v', 'PX', 20) " + std::string(kSpin) +
+      " redis.call('APPEND', KEYS[1], 'w') return redis.call('GET', KEYS[1])";
+  Expect(client.Command({"EVAL", script, "1", "script-time", rounds}),
+         "$2\r\nvw", "script outlives its key's TTL");
+  Expect(client.Command({"GET", "script-time"}), "$-1",
+         "script key keeps its deadline");
+
+  Expect(client.Command({"MULTI"}), "+OK", "MULTI");
+  Expect(client.Command({"SET", "exec-time", "v", "PX", "20"}), "+QUEUED",
+         "queued SET");
+  Expect(client.Command({"EVAL", kSpin, "0", rounds}), "+QUEUED",
+         "queued EVAL");
+  Expect(client.Command({"APPEND", "exec-time", "w"}), "+QUEUED",
+         "queued APPEND");
+  Expect(client.Command({"EXEC"}), "*3\r\n+OK\r\n$-1\r\n:2",
+         "transaction outlives its key's TTL");
+  Expect(client.Command({"GET", "exec-time"}), "$-1",
+         "transaction key keeps its deadline");
+}
+
 void VerifySetPayloads(RespClient& client, bool write) {
   // Exercise empty payloads, copy/CRC tails, and external-key prefixes. Read
   // again after restart so the decoder checks the persisted CRC independently
@@ -750,6 +783,7 @@ int main(int argc, char** argv) {
       std::this_thread::sleep_for(50ms);
       Expect(client.Command({"GET", "race"}), "$3\r\nnew",
              "stale expiration candidate");
+      VerifyOneTimePerTransaction(client);
 
       Expect(client.Command({"SET", "bad", "v", "NX", "XX"}),
              "-ERR syntax error", "conflicting SET conditions");
