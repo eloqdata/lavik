@@ -676,7 +676,7 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
   }
 
   for (;;) {
-    tx::Transaction transaction(request.latency_trace_);
+    tx::Transaction transaction(request.latency_trace_, request.now_ms_);
     std::uint32_t index = 0;
     for (const LockedKey& key : keys) {
       transaction.AddKey(key.owner_, request.db_id_, key.digest_, index++,

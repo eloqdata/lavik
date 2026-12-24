@@ -95,8 +95,10 @@ class Transaction {
  public:
   // The caller joins every round before destruction; the trace is a borrowed
   // foreground context and is never retained by a queue after that join.
-  explicit Transaction(OnlineLatencyTrace* diagnostics = nullptr)
-      : diagnostics_(diagnostics) {}
+  // A nonzero now_ms is the time of the caller's command.
+  explicit Transaction(OnlineLatencyTrace* diagnostics = nullptr,
+                       std::uint64_t now_ms = 0)
+      : diagnostics_(diagnostics), now_ms_(now_ms) {}
   Transaction(const Transaction&) = delete;
   Transaction& operator=(const Transaction&) = delete;
 

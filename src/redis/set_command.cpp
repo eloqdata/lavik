@@ -664,7 +664,7 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
     context.add_.values_.push_back({});
   }
 
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   for (std::size_t i = key_view->first_; i <= key_view->last_;
        i += key_view->step_) {
     const tx::LockMode lock_mode = move || (store && i == 1)

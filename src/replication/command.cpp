@@ -483,25 +483,51 @@ bool VisitExplicitExpiration(std::span<const std::string> args, Visit visit) {
   return true;
 }
 
+// Counts more children, turning a single command into an envelope first.
+// Returns false for a malformed envelope.
+bool AddEnvelopeChildren(std::vector<std::string>* args,
+                         std::uint8_t command_db_id, std::uint64_t children) {
+  if ((*args)[0] == kReplicatedExecCommand) {
+    if (args->size() < 2) return false;
+    std::uint64_t count = 0;
+    if (!ParseUnsigned((*args)[1], count)) return false;
+    (*args)[1] = std::to_string(count + children);
+    return true;
+  }
+  std::vector<std::string> command = std::move(*args);
+  args->clear();
+  args->reserve(command.size() + 8);
+  args->emplace_back(kReplicatedExecCommand);
+  args->push_back(std::to_string(1 + children));
+  args->push_back(std::to_string(command_db_id));
+  args->push_back(std::to_string(command.size()));
+  args->insert(args->end(), std::make_move_iterator(command.begin()),
+               std::make_move_iterator(command.end()));
+  return true;
+}
+
+void AppendDelete(std::vector<std::string>* children, std::uint8_t db_id,
+                  std::string_view key) {
+  children->push_back(std::to_string(db_id));
+  children->emplace_back("2");
+  children->emplace_back("DEL");
+  children->emplace_back(key);
+}
+
+// `deletes` holds children made by AppendDelete().
+void PrependDeletes(std::vector<std::string>* args, std::uint8_t command_db_id,
+                    std::vector<std::string> deletes) {
+  if (deletes.empty() ||
+      !AddEnvelopeChildren(args, command_db_id, deletes.size() / 4))
+    return;
+  args->insert(args->begin() + 2, std::make_move_iterator(deletes.begin()),
+               std::make_move_iterator(deletes.end()));
+}
+
 void AppendFinalDeadline(std::vector<std::string>* args,
                          std::uint8_t command_db_id, std::uint8_t effect_db_id,
                          std::string_view key, std::uint64_t expire_at_ms) {
-  if ((*args)[0] == kReplicatedExecCommand) {
-    if (args->size() < 2) return;
-    std::uint64_t count = 0;
-    if (!ParseUnsigned((*args)[1], count)) return;
-    (*args)[1] = std::to_string(count + 1);
-  } else {
-    std::vector<std::string> command = std::move(*args);
-    args->clear();
-    args->reserve(command.size() + 8);
-    args->emplace_back(kReplicatedExecCommand);
-    args->emplace_back("2");
-    args->push_back(std::to_string(command_db_id));
-    args->push_back(std::to_string(command.size()));
-    args->insert(args->end(), std::make_move_iterator(command.begin()),
-                 std::make_move_iterator(command.end()));
-  }
+  if (!AddEnvelopeChildren(args, command_db_id, 1)) return;
   args->push_back(std::to_string(effect_db_id));
   if (expire_at_ms == 0) {
     args->emplace_back("2");
@@ -548,6 +574,7 @@ bool PreservesPersistence(std::span<const std::string> args) {
                                                "SREM",
                                                "ZADD",
                                                "ZINCRBY",
+                                               "GEOADD",
                                                "ZREM",
                                                "ZREMRANGEBYRANK",
                                                "ZREMRANGEBYSCORE",
@@ -577,6 +604,18 @@ bool IsPublishOnlyReplicationCommand(
       command.db_id_, command.args_, [](std::uint8_t, auto child) {
         return child.size() == 3 && absl::EqualsIgnoreCase(child[0], "PUBLISH");
       });
+}
+
+bool PrependReplicationDelete(std::vector<std::string>* args,
+                              std::uint8_t db_id, std::string_view key) {
+  // These replace the key, whatever the replica holds.
+  if (absl::EqualsIgnoreCase((*args)[0], "SET") ||
+      VisitExplicitExpiration(*args, [](std::string_view, std::uint64_t) {}))
+    return false;
+  std::vector<std::string> deletes;
+  AppendDelete(&deletes, db_id, key);
+  PrependDeletes(args, db_id, std::move(deletes));
+  return true;
 }
 
 void AppendReplicationExpirationEffect(std::vector<std::string>* args,
@@ -617,6 +656,12 @@ void AppendTransactionExpirationEffects(
     const storage::TxShardWrites::ExpirationEffect* last = nullptr;
     std::optional<std::uint64_t> replay_deadline;
     std::size_t generation = 0;
+    // Whether the first value written for the key follows no live, persistent
+    // value and has no deadline itself. An in-place command as the first child
+    // then created the key: it would have kept the deadline of a live one.
+    std::optional<bool> may_create;
+    bool visited = false;
+    bool delete_first = false;
   };
   const RetainedAllocationDomain admitted{.externally_admitted_ = true};
   using Entry = std::pair<const Key, State>;
@@ -632,6 +677,10 @@ void AppendTransactionExpirationEffects(
         order.push_back(&state);
         if (effect.persistent_predecessor_) state.replay_deadline = 0;
       }
+      if (effect.exists_ && !state.may_create.has_value()) {
+        state.may_create =
+            !effect.persistent_predecessor_ && effect.expire_at_ms_ == 0;
+      }
       if (effect.fullsync_capture_) state.replay_deadline.reset();
       state.last = &effect;
     }
@@ -646,6 +695,7 @@ void AppendTransactionExpirationEffects(
       if (it != keys.end()) {
         it->second.replay_deadline = deadline;
         it->second.generation = generation;
+        it->second.visited = true;
       }
     };
     if (VisitExplicitExpiration(child, set) ||
@@ -657,24 +707,43 @@ void AppendTransactionExpirationEffects(
     }
     if (!PreservesPersistence(child)) {
       ++generation;
+      // COPY can name a key of another database.
+      for (const auto& argument : child.subspan(1)) {
+        for (std::uint8_t other = 0; other < storage::kLogicalDatabaseCount;
+             ++other) {
+          auto it = keys.find(Key{other, argument});
+          if (it != keys.end()) it->second.visited = true;
+        }
+      }
       return true;
     }
     const unsigned key_index =
         absl::EqualsIgnoreCase(child[0], "XGROUP") ? 2 : 1;
     if (child.size() <= key_index) return false;
     auto it = keys.find(Key{db, child[key_index]});
-    if (it != keys.end() && it->second.replay_deadline != 0)
-      it->second.replay_deadline.reset();
+    if (it == keys.end()) return true;
+    State& state = it->second;
+    if (state.may_create.value_or(false) && !state.visited) {
+      state.delete_first = true;
+      state.replay_deadline = 0;
+      state.generation = generation;
+    } else if (state.replay_deadline != 0) {
+      state.replay_deadline.reset();
+    }
+    state.visited = true;
     return true;
   };
   const bool understood = VisitCanonicalCommands(db_id, args, observe);
+  std::vector<std::string> deletes;
   for (const auto* state : order) {
     const auto& effect = *state->last;
+    if (state->delete_first) AppendDelete(&deletes, effect.db_id_, effect.key_);
     if (effect.exists_ && (!understood || state->generation != generation ||
                            state->replay_deadline != effect.expire_at_ms_))
       AppendFinalDeadline(&args, db_id, effect.db_id_, effect.key_,
                           effect.expire_at_ms_);
   }
+  PrependDeletes(&args, db_id, std::move(deletes));
 }
 
 }  // namespace lavik

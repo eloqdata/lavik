@@ -185,7 +185,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
     std::uint8_t db_id, std::vector<std::string> keys, bool move,
     bool source_left, bool destination_left, bool pop_left,
     std::uint64_t pop_count, ReplicationTransactionGuard* replication,
-    storage::MutationPrecondition mutation_precondition,
+    storage::MutationPrecondition mutation_precondition, std::uint64_t now_ms,
     OnlineLatencyTrace* diagnostics) {
   std::vector<tx::KeyRef> locks;
   locks.reserve(keys.size());
@@ -210,7 +210,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   auto guard = co_await tx::CurrentTxShard().AcquireKeys(locks);
   key_wait.End();
   if (replication != nullptr) replication->EnterCurrentShard();
-  const std::uint64_t now_ms = RedisUnixTimeMillis();
+  if (now_ms == 0) now_ms = RedisUnixTimeMillis();
 
   if (!move) {
     for (const std::string& key : keys) {
@@ -698,7 +698,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
           co_return co_await ExecuteSingleShardListMulti(
               db_id, std::move(keys), move, source_left, destination_left,
               pop_left, pop_count, replication, mutation_precondition,
-              request.latency_trace_);
+              request.now_ms_, request.latency_trace_);
         });
     if (!outcome.status_.ok()) {
       if (IsClusterAuthorityChanged(outcome.status_)) {
@@ -732,7 +732,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     }));
   }
 
-  tx::Transaction txn(request.latency_trace_);
+  tx::Transaction txn(request.latency_trace_, request.now_ms_);
   for (std::size_t arg : key_args) {
     txn.AddKey(ShardForKey(args[arg]), request.db_id_,
                storage::ComputeDigest(args[arg]),

@@ -95,7 +95,7 @@ absl::StatusOr<std::uint64_t> ParseExpireAt(std::string_view text, bool seconds,
                                             std::uint64_t now_ms) {
   return ParseRedisExpirationDeadline(text, seconds, absolute, command,
                                       PastExpirationPolicy::kRejectNonPositive,
-                                      now_ms);
+                                      now_ms, now_ms);
 }
 
 constexpr std::uint64_t kMaximumBitmapOffset = storage::kMaxStringBytes * 8 - 1;
@@ -924,8 +924,11 @@ bycorf::Task<std::string_view> RunStringLocked(
       // Standalone journaling also needs the absolute deadline, even without
       // an EXEC/Lua capture.
       if (replication || request.replication_capture_ != nullptr) {
-        captured_args = CopyCommandArgs(
-            {"PEXPIREAT", args[1], std::to_string(*getex_deadline)});
+        captured_args =
+            *getex_deadline <= now_ms
+                ? CopyCommandArgs({"DEL", args[1]})
+                : CopyCommandArgs(
+                      {"PEXPIREAT", args[1], std::to_string(*getex_deadline)});
         if (replication.has_value()) replication->args_ = captured_args;
       }
       if (*getex_deadline <= now_ms) {
@@ -1502,7 +1505,7 @@ bycorf::Task<CommandReply> ExecuteBitOpCommand(const CommandRequest& request,
         CommandErrorReasonForStatus(operation.status()),
         absl::StrCat("ERR ", operation.status().message())));
   }
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   transaction.AddKey(g_storage->OwnerForKey(request.args_[2]), request.db_id_,
                      storage::ComputeDigest(request.args_[2]), 2,
                      tx::LockMode::kExclusive,
@@ -1646,7 +1649,7 @@ bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
 template <class Builder>
 bycorf::Task<CommandReply> ExecuteLcsCommand(const CommandRequest& request,
                                              Builder& reply_builder) {
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   for (std::size_t argument = 1; argument <= 2; ++argument) {
     transaction.AddKey(
         g_storage->OwnerForKey(request.args_[argument]), request.db_id_,

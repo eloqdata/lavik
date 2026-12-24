@@ -257,13 +257,79 @@ TEST(ReplicationCommandTest, TransactionNeedsPersistenceFromFirstPredecessor) {
                                .fullsync_capture_ = fullsync});
       auto args = original;
       lavik::AppendTransactionExpirationEffects(args, 2, shards);
-      if (first_persistent && !fullsync) {
+      if (!first_persistent) {
+        // The delete makes the replayed key persistent.
+        EXPECT_EQ(args, lavik::EncodeReplicationCommandEffects(
+                            {{2, {"DEL", "k"}},
+                             {2, {"HSET", "k", "a", "1"}},
+                             {2, {"HSET", "k", "b", "2"}}}));
+      } else if (!fullsync) {
         EXPECT_EQ(args, original);
       } else {
         EXPECT_EQ(args[1], "3");
         EXPECT_EQ(args[args.size() - 2], "PERSIST");
       }
     }
+  }
+}
+
+TEST(ReplicationCommandTest, CreatedKeyIsDeletedFirst) {
+  std::vector<std::string> args{"HSET", "k", "a", "1"};
+  EXPECT_TRUE(lavik::PrependReplicationDelete(&args, 2, "k"));
+  EXPECT_EQ(args, lavik::EncodeReplicationCommandEffects(
+                      {{2, {"DEL", "k"}}, {2, {"HSET", "k", "a", "1"}}}));
+
+  EXPECT_TRUE(lavik::PrependReplicationDelete(&args, 2, "other"));
+  EXPECT_EQ(args, lavik::EncodeReplicationCommandEffects(
+                      {{2, {"DEL", "other"}},
+                       {2, {"DEL", "k"}},
+                       {2, {"HSET", "k", "a", "1"}}}));
+
+  for (const auto& replacement : std::vector<std::vector<std::string>>{
+           {"SET", "k", "v"},
+           {"set", "k", "v", "PXAT", "100"},
+           {"MSET", "k", "v"},
+           {"RESTORE", "k", "100", "payload", "REPLACE", "ABSTTL"}}) {
+    args = replacement;
+    EXPECT_FALSE(lavik::PrependReplicationDelete(&args, 2, "k"));
+    EXPECT_EQ(args, replacement);
+  }
+}
+
+TEST(ReplicationCommandTest, TransactionDeletesOnlyKeysThatItCreatesInPlace) {
+  using Effect = lavik::storage::TxShardWrites::ExpirationEffect;
+  const std::vector<std::string> write{"HSET", "k", "a", "1"};
+  const auto publish = [](lavik::CapturedReplicationCommands commands,
+                          const std::vector<Effect>& effects) {
+    std::array<lavik::storage::TxShardWrites, 1> shards;
+    for (const Effect& effect : effects)
+      shards.front().expiration_effects_.push_back(effect);
+    auto args = lavik::EncodeReplicationCommandEffects(std::move(commands));
+    lavik::AppendTransactionExpirationEffects(args, 2, shards);
+    return args;
+  };
+  const Effect absent{.key_ = "k", .db_id_ = 2, .exists_ = true};
+  const Effect removed{.key_ = "k", .db_id_ = 2, .exists_ = false};
+  const Effect timed{
+      .key_ = "k", .expire_at_ms_ = 100, .db_id_ = 2, .exists_ = true};
+
+  EXPECT_EQ(
+      publish({{2, write}, {2, {"PEXPIREAT", "k", "100"}}}, {absent, timed}),
+      lavik::EncodeReplicationCommandEffects(
+          {{2, {"DEL", "k"}}, {2, write}, {2, {"PEXPIREAT", "k", "100"}}}));
+  // An expired key was removed without a command of its own.
+  EXPECT_EQ(
+      publish({{2, write}}, {removed, absent}),
+      lavik::EncodeReplicationCommandEffects({{2, {"DEL", "k"}}, {2, write}}));
+  // The write kept the deadline of a live key.
+  EXPECT_EQ(publish({{2, write}}, {timed}),
+            lavik::EncodeReplicationCommandEffects(
+                {{2, write}, {2, {"PEXPIREAT", "k", "100"}}}));
+  // The replica holds the value that an earlier command stored.
+  for (const auto& earlier : std::vector<std::vector<std::string>>{
+           {"SET", "k", "v"}, {"DEL", "k"}, {"RENAME", "source", "k"}}) {
+    const auto args = publish({{2, earlier}, {2, write}}, {absent, absent});
+    EXPECT_EQ(args[4], earlier[0]);
   }
 }
 
