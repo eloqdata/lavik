@@ -441,7 +441,8 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     // retirement records. Their source blocks retain UUID dependencies
     // until physical retirement.
     // Admission failure leaves the expired key indexed for a later retry.
-    auto retired = CollectGroupedRetirements(grouped, nullptr);
+    auto retired = CollectGroupedRetirements(grouped, nullptr, std::nullopt,
+                                             MemoryAdmission::kReclaim);
     if (!retired.ok()) co_return retired.status();
     grouped_retirements = std::move(*retired);
   }

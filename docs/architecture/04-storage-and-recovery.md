@@ -800,7 +800,11 @@ process budget and each worker's full share. Exceeding either stops startup.
 Usage above the online limit alone triggers a warning. The 90-percent policy
 resumes before startup import and serving. An over-budget worker rejects new
 retained growth while reads and reclamation that need no such growth can
-proceed. Admission resumes as soon as the requested allocation fits.
+proceed. Admission resumes as soon as the requested allocation fits. A deletion
+needs some memory before it can release any: for the list of the records that it
+retires, and sometimes for an index entry of another size. It may reserve up to
+95 percent of the share for this, so it also works when the online share is
+used up.
 
 Retained memory includes fixed read/write pools and maintenance, device-metadata,
 zero-header, and export workspaces. These are allocated at startup and retained

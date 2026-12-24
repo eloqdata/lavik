@@ -81,7 +81,8 @@ absl::StatusOr<std::vector<RetiredRecord>>
 StorageEngine::Impl::CollectGroupedRetirements(
     const GroupedObject::Handle& previous,
     const GroupedObject::Handle& replacement,
-    std::optional<std::span<const GroupedRecordId>> touched) {
+    std::optional<std::span<const GroupedRecordId>> touched,
+    MemoryAdmission admission) {
   std::vector<RetiredRecord> result;
   if (previous == nullptr || previous == replacement) return result;
   const auto records = touched ? touched->size() : previous->record_count();
@@ -97,7 +98,8 @@ StorageEngine::Impl::CollectGroupedRetirements(
     return absl::ResourceExhaustedError(
         "grouped retirement batch is too large");
   }
-  auto reservation = TryReserveMemory(owner_bytes + records * record_bytes);
+  auto reservation =
+      TryReserveMemory(owner_bytes + records * record_bytes, admission);
   if (!reservation) {
     RecordMemoryRejection();
     return MemoryLimitError("OOM grouped retirement batch admission failed");
@@ -199,9 +201,10 @@ bool StorageEngine::Impl::GroupedRetirementPins::Take(
 Task<absl::Status> StorageEngine::Impl::PrepinGroupedRetirementsLocked(
     WorkerStore& store, const GroupedObject::Handle& previous,
     std::optional<std::span<const GroupedRecordId>> touched, bool include_root,
-    std::unique_ptr<GroupedRetirementPins>* pins) {
+    MemoryAdmission admission, std::unique_ptr<GroupedRetirementPins>* pins) {
   if (previous == nullptr) co_return absl::OkStatus();
-  auto records = CollectGroupedRetirements(previous, nullptr, touched);
+  auto records =
+      CollectGroupedRetirements(previous, nullptr, touched, admission);
   if (!records.ok()) co_return records.status();
   if (include_root && previous->version().root_.tx_tagged()) {
     // TTL-only writes have an empty child set, but still supersede a tagged
@@ -210,7 +213,7 @@ Task<absl::Status> StorageEngine::Impl::PrepinGroupedRetirementsLocked(
     // for children; a key-owner-local post-publication lookup can miss it.
     constexpr std::size_t bytes = sizeof(GroupedRetirementCharge) +
                                   4 * sizeof(void*) + 4 * sizeof(RetiredRecord);
-    auto reservation = TryReserveMemory(bytes);
+    auto reservation = TryReserveMemory(bytes, admission);
     if (!reservation) {
       RecordMemoryRejection();
       co_return MemoryLimitError(
@@ -226,7 +229,8 @@ Task<absl::Status> StorageEngine::Impl::PrepinGroupedRetirementsLocked(
                    [](const auto& record) { return record.tx_tagged_; }))
     co_return absl::OkStatus();
   if (*pins == nullptr) {
-    auto reservation = TryReserveMemory(sizeof(GroupedRetirementPins) + 32);
+    auto reservation =
+        TryReserveMemory(sizeof(GroupedRetirementPins) + 32, admission);
     if (!reservation) {
       RecordMemoryRejection();
       co_return MemoryLimitError("OOM group dependency guard admission failed");

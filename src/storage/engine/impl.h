@@ -4588,7 +4588,8 @@ class StorageEngine::Impl {
   absl::StatusOr<std::vector<RetiredRecord>> CollectGroupedRetirements(
       const GroupedObject::Handle& previous,
       const GroupedObject::Handle& replacement,
-      std::optional<std::span<const GroupedRecordId>> touched = std::nullopt);
+      std::optional<std::span<const GroupedRecordId>> touched,
+      MemoryAdmission admission);
   Task<absl::Status> ClearGroupedUndoSlots(WorkerStore& store,
                                            const TxUndoLog& undo);
   struct GroupedRetirementPins {
@@ -4609,7 +4610,8 @@ class StorageEngine::Impl {
   Task<absl::Status> PrepinGroupedRetirementsLocked(
       WorkerStore& store, const GroupedObject::Handle& previous,
       std::optional<std::span<const GroupedRecordId>> touched,
-      bool include_root, std::unique_ptr<GroupedRetirementPins>* pins);
+      bool include_root, MemoryAdmission admission,
+      std::unique_ptr<GroupedRetirementPins>* pins);
   Task<absl::Status> ReleaseGroupedRetirementPins(
       WorkerStore* store, std::vector<RetiredRecord> pins);
 
@@ -4871,7 +4873,8 @@ class StorageEngine::Impl {
   // local_completion requires commit/failure to finish on this worker. Only
   // standalone grouped receipts have that guarantee, not borrowed EXEC/Lua.
   absl::StatusOr<std::shared_ptr<GroupedCommitDecision>> PrepareGroupedDecision(
-      TxShardWrites& tx, bool local_completion = false);
+      TxShardWrites& tx, bool local_completion = false,
+      MemoryAdmission admission = MemoryAdmission::kGrowth);
   // Retains the existing store mutex contract: releases it only while
   // awaiting a prior independent transaction's durable commit, then restores
   // ownership on every return. Caller revalidates key/population afterward.
