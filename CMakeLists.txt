@@ -2069,6 +2069,10 @@ endforeach()
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fullsync_first_copy_e2e.py
               $<TARGET_FILE:lavik>)
     set_tests_properties(lavik_fullsync_first_copy_e2e PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+    add_test(NAME lavik_fullsync_hot_key_e2e
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fullsync_hot_key_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_fullsync_hot_key_e2e PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
     add_test(NAME lavik_native_ack_e2e
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_ack_e2e.py
               $<TARGET_FILE:lavik>)
