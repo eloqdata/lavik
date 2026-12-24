@@ -534,6 +534,7 @@ add_library(lavik_module
   src/redis/lua_eval.cpp
   src/redis/monitor.cpp
   src/redis/pubsub.cpp
+  src/redis/script_stack.cpp
   src/redis/set_command.cpp
   src/redis/slowlog.cpp
   src/redis/sort_command.cpp
@@ -603,6 +604,10 @@ target_link_libraries(lavik_module PUBLIC
 # std::pair<double, double> return. It does not describe a Lavik ABI mismatch.
 set_source_files_properties(src/redis/zset_command.cpp PROPERTIES
   COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-psabi>"
+)
+# This source turns _FORTIFY_SOURCE off before its first system header.
+set_source_files_properties(src/redis/script_stack.cpp PROPERTIES
+  SKIP_PRECOMPILE_HEADERS ON
 )
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")

@@ -21,9 +21,13 @@ COMMANDS = {
 SCRIPTS = {
     # The error raised by the instruction hook is caught over and over.
     "read-script": "while true do pcall(function() while true do end end) end",
+    "command-script": "while true do pcall(redis.call, 'GET', KEYS[1]) end",
     # Runs past the deadline. Its writes must be saved together or not at all.
     "write-script": "redis.call('SET', KEYS[1], 'v') "
     "for i = 1, tonumber(ARGV[1]) do end redis.call('SET', KEYS[2], 'v')",
+    "nested-write-script": "pcall(function() redis.call('SET', KEYS[1], 'v') "
+    "coroutine.wrap(function() for i = 1, tonumber(ARGV[1]) do end "
+    "redis.call('SET', KEYS[2], 'v') end)() end)",
 }
 DRAIN_LIMIT = 5
 
@@ -64,7 +68,7 @@ def check(binary, path, case):
             busy.close()
     with server(binary, path, checkpoint=True, workers=2) as (client, _):
         assert command(client, "GET", "big") == BIG
-        written = b"v" if case == "write-script" else None
+        written = b"v" if case.endswith("write-script") else None
         for key in ("{w}first", "{w}last"):
             assert command(client, "GET", key) == written
 
