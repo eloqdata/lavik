@@ -819,9 +819,10 @@ so they keep working after other writes are refused.
 - `lavik_storage_defrag_pending`: workers waiting to start a defrag job.
 - `lavik_storage_capacity_bytes{device,path}`: usable data capacity.
 - `lavik_storage_available_bytes{device,path}`: space available to normal
-  writes after preserving the protected reserve, which is eight blocks of 8 MiB
-  or 1/128 of the device if that is more. This is the capacity metric to
-  alert on when Lavik is close to rejecting writes.
+  writes after preserving the protected reserve. This is eight blocks of 8 MiB,
+  1/128 of the device, or two blocks for each worker of the device but at most a
+  quarter of it, whichever is the most. This is the capacity metric to alert on
+  when Lavik is close to rejecting writes.
 - `lavik_storage_quarantined_blocks{device,path}`: free 8 MiB blocks that stay
   unused until a restart because a read of them failed, at most 1% of the
   device. Any value above zero is a reason to check the device. `INFO STATS`

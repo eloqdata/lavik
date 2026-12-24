@@ -6368,14 +6368,8 @@ Task<absl::Status> RenameSingleShardCallback(void* opaque,
     }
   }
   writes.collect_undo_ = false;
-  // Keep each await in its own statement. GCC 13 can reuse the coroutine-frame
-  // slot incorrectly when both arms of a conditional expression suspend.
-  absl::Status finished;
-  if (written.ok()) {
-    finished = co_await g_storage->FinishTxLocal(writes);
-  } else {
-    finished = co_await g_storage->RollbackTxLocal(writes.txid_, &writes);
-  }
+  const absl::Status finished =
+      co_await g_storage->FinishTxLocal(writes, /*rollback=*/!written.ok());
   co_return written.ok() ? finished : (finished.ok() ? written : finished);
 }
 
@@ -6608,12 +6602,8 @@ Task<absl::Status> CopySingleShardCallback(void* opaque,
   }
   storage::TxShardWrites& writes = context->writes_[bycorf::ThisWorker().id_];
   writes.collect_undo_ = false;
-  absl::Status finished;
-  if (status.ok()) {
-    finished = co_await g_storage->FinishTxLocal(writes);
-  } else {
-    finished = co_await g_storage->RollbackTxLocal(writes.txid_, &writes);
-  }
+  const absl::Status finished =
+      co_await g_storage->FinishTxLocal(writes, /*rollback=*/!status.ok());
   co_return status.ok() ? finished : (finished.ok() ? status : finished);
 }
 
@@ -6764,12 +6754,8 @@ Task<absl::Status> MSetNxSingleShardCallback(void* opaque,
   absl::Status written = co_await MSetNxWriteLocal(context);
   storage::TxShardWrites& writes = context->writes_[bycorf::ThisWorker().id_];
   writes.collect_undo_ = false;
-  absl::Status finished;
-  if (written.ok()) {
-    finished = co_await g_storage->FinishTxLocal(writes);
-  } else {
-    finished = co_await g_storage->RollbackTxLocal(writes.txid_, &writes);
-  }
+  const absl::Status finished =
+      co_await g_storage->FinishTxLocal(writes, /*rollback=*/!written.ok());
   co_return written.ok() ? finished : (finished.ok() ? written : finished);
 }
 
@@ -6885,8 +6871,8 @@ Task<absl::Status> MultiKeyShardCallback(void* context,
             &ctx->mutation_precondition_);
         if (!result.ok()) {
           if (!ctx->tx_writes_.empty()) {
-            (void)co_await g_storage->RollbackTxLocal(
-                ctx->tx_writes_.front().txid_);
+            (void)co_await g_storage->FinishTxLocal(
+                ctx->tx_writes_[ThisWorker().id_], /*rollback=*/true);
           }
           co_return result.status();
         }
@@ -6908,8 +6894,8 @@ Task<absl::Status> MultiKeyShardCallback(void* context,
             ctx->request_->latency_trace_, slice.now_ms_);
         if (!deleted.ok()) {
           if (!ctx->tx_writes_.empty()) {
-            (void)co_await g_storage->RollbackTxLocal(
-                ctx->tx_writes_.front().txid_);
+            (void)co_await g_storage->FinishTxLocal(
+                ctx->tx_writes_[ThisWorker().id_], /*rollback=*/true);
           }
           co_return deleted.status();
         }

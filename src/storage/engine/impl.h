@@ -1122,15 +1122,21 @@ struct ReservedBlock {
 
 enum class AllocationPurpose : std::uint8_t {
   kForeground,
-  // Deletions free more space than their records need, so they may use the
-  // upper part of the protected reserve. A full device then still accepts them.
+  // Deletions free more space than their records need, so they may use most of
+  // the protected reserve. A full device then still accepts them.
   kDelete,
   // A commit record is small and completes data that is already stored. Until
   // it is written, the cleaner cannot free the blocks of its transaction, so it
-  // may use all of the reserve but the last block, which keeps defrag going.
-  // The records of a rollback may do the same.
+  // may use all of the reserve but the blocks that relocations still need.
   kCommit,
+  // A rollback that finds no space stops the server, so it may use any block.
+  kRollback,
+  // Copies that free their source as soon as they are durable.
   kDefrag,
+  // The cleaner frees the sources of its copies only at the end of a round.
+  // Several copies at the same time leave the last block: if all of the sources
+  // have to wait for commit records, the cleaner needs it to move these.
+  kPromotion,
   // Export-only history may fail without stalling foreground writes or taking
   // blocks protected for defragmentation.
   kRedisExportBacklog,
@@ -1139,6 +1145,8 @@ enum class AllocationPurpose : std::uint8_t {
   // reserve that guarantees defrag can make progress.
   kShutdownMetadata,
 };
+inline constexpr std::size_t kAllocationPurposes =
+    static_cast<std::size_t>(AllocationPurpose::kShutdownMetadata) + 1;
 
 // Whether an allocation that finds no space may have fuller blocks compacted.
 enum class CompactFullerBlocks : std::uint8_t {
@@ -2117,6 +2125,8 @@ class StorageEngine::Impl {
     // after taking both locks. This prevents one rollover from fanning out
     // into many physical allocations without serializing ordinary appends.
     AsyncMutex active_block_allocation_mutex_;
+    // Allocations that waited for space and were refused, by purpose.
+    std::array<std::uint64_t, kAllocationPurposes> refused_allocations_{};
     // One Tx append stream per worker. Transaction leases stay with the
     // receipts and block records, so sealing this stream never ends a writer.
     std::optional<ActiveBlock> active_tx_block_;
@@ -2205,6 +2215,8 @@ class StorageEngine::Impl {
     std::deque<std::uint64_t> archive_marker_deletes_;
     AsyncNotification archive_marker_deleted_;
     std::deque<std::uint64_t> defrag_queue_;
+    // Counts the calls of NoteRevivedBlocksLocal.
+    std::uint64_t block_revivals_ = 0;
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
     unsigned flush_running_ = 0;
@@ -3093,14 +3105,17 @@ class StorageEngine::Impl {
       OnlineLatencyTrace* diagnostics = nullptr);
 
   static constexpr std::size_t kTxCommitQueueHighWatermark = 4096;
-  // The end of each transaction block that only commit records may use. It is
-  // enough for the records of a full commit queue. The rest is for the
-  // direct-I/O page that each flush pads.
+  // The end of each transaction block that values may not use. Most of it is
+  // only for new commit records and holds those of a full commit queue. The
+  // rest is for the direct-I/O page that each flush pads, for deletions and for
+  // the commit records that the cleaner moves.
   static constexpr std::uint64_t kTxCommitRoomBytes = 512 * 1024;
+  static constexpr std::uint64_t kTxCommitQueueRoomBytes =
+      kTxCommitRoomBytes * 3 / 4;
   static_assert(kTxCommitQueueHighWatermark *
                     RecordHeaderBytes(0, /*key_indirect=*/false,
                                       /*has_txid=*/true) <=
-                kTxCommitRoomBytes * 3 / 4);
+                kTxCommitQueueRoomBytes);
 
   [[nodiscard]] bool EnqueueTxCommit(std::uint64_t txid,
                                      std::vector<TxShardWrites> writes,
@@ -3112,6 +3127,11 @@ class StorageEngine::Impl {
   // worker's.
   unsigned TxCommitQueueFor(std::span<const TxShardWrites> writes) const;
   void PushTxCommit(WorkerStore& store, WorkerStore::PendingTxCommit pending);
+  // Appends the commit record of `pending` to the open transaction block of
+  // another worker. Returns false if none has room.
+  Task<absl::StatusOr<bool>> CommitTxElsewhere(
+      WorkerStore::PendingTxCommit& pending);
+  static bool HasTxCommitRoom(const WorkerStore& store) noexcept;
   Task<absl::Status> ForwardTxCommit(unsigned target,
                                      WorkerStore::PendingTxCommit pending);
   // A predecessor that is neither durable nor selected, or zero.
@@ -3127,11 +3147,17 @@ class StorageEngine::Impl {
   std::uint64_t ActiveTxCommits() const noexcept;
   TxCommitBatchTotals TxCommitBatchStats() const;
 
+  // Without `compensation`, the transaction never commits. Recovery then drops
+  // its records, so the rollback only restores the index and needs no space.
   Task<absl::Status> RollbackTxLocal(std::uint64_t txid,
                                      TxShardWrites* compensation = nullptr,
-                                     bool discard_uncommitted_absent = false,
                                      TxUndoLog* retained_prefix = nullptr,
                                      bool grouped_root_only = false);
+  // Rolls back a transaction that never commits and frees its records.
+  Task<absl::Status> AbortTxLocal(TxShardWrites& writes);
+  // Frees the auxiliary records of failed commands in a transaction that never
+  // commits. No index entry names them, so only `writes` can find them.
+  Task<absl::Status> DiscardAbortedAuxiliaries(TxShardWrites& writes);
 
   Task<absl::Status> DiscardTxUndoLocal(std::uint64_t txid);
 
@@ -4169,10 +4195,12 @@ class StorageEngine::Impl {
   // Moving the live records out of a block takes up to one new block, and the
   // old one becomes free only at the end. Waits until the device has a block
   // for each such copy in progress and for this one, so that none of them stops
-  // half-way with nothing left to free. The caller decrements
-  // `active_relocations_` when its copy ends.
+  // half-way with nothing left to free. ReservedBlocks keeps these blocks from
+  // other writes. The caller decrements `active_relocations_` when its copy
+  // ends.
   Task<absl::Status> AdmitRelocation(WorkerStore& store,
-                                     std::size_t device_index);
+                                     std::size_t device_index,
+                                     AllocationPurpose purpose);
   // Whether the device of `block_id` still has all of them.
   Task<bool> ReserveIsWhole(std::uint64_t block_id, AllocationPurpose purpose);
 
@@ -4548,22 +4576,30 @@ class StorageEngine::Impl {
     return data_blocks > reserve ? data_blocks - reserve : 0;
   }
 
-  void ConfigureDefragReserves() {
+  void ConfigureDefragReserves(unsigned worker_count) {
     defrag_reserve_blocks_.clear();
+    const std::size_t open_blocks =
+        (2 * std::size_t{worker_count} + devices_.size() - 1) / devices_.size();
     for (const StorageDevice& device : devices_) {
-      // Deletions can use all but kDefragOnlyBlocksPerDevice of the reserve. A
-      // share of the capacity lets them free enough of a large full device for
-      // defrag to find blocks worth compacting.
-      defrag_reserve_blocks_.push_back(std::max<std::size_t>(
-          kDefragReserveBlocksPerDevice, device.data_block_count_ / 128));
+      // Deletions can use most of the reserve. A share of the capacity lets
+      // them free enough of a large full device for defrag to find blocks worth
+      // compacting. Each worker may also have to open two blocks of its own
+      // when the device is full: one for transactions and one for relocated
+      // records. This matters on small devices.
+      const std::size_t blocks = device.data_block_count_;
+      defrag_reserve_blocks_.push_back(
+          std::max({kDefragReserveBlocksPerDevice, blocks / 128,
+                    std::min(open_blocks, blocks / 4)}));
     }
   }
 
   absl::Status ConfigureWorkerDeviceAffinity();
 
+  // Without `wait`, a device that has no block at the moment refuses at once.
   Task<absl::StatusOr<ReservedBlock>> AllocateBlock(
       WorkerStore& store, AllocationPurpose purpose,
-      CompactFullerBlocks compact = CompactFullerBlocks::kAfterCleaner);
+      CompactFullerBlocks compact = CompactFullerBlocks::kAfterCleaner,
+      bool wait = true);
 
   std::size_t DefragReserveForDevice(std::size_t device_index) const noexcept {
     assert(device_index < defrag_reserve_blocks_.size());
@@ -4788,9 +4824,19 @@ class StorageEngine::Impl {
   // admission failures without depending on a human-readable error message.
   static constexpr absl::string_view kDiskSpaceExhaustionTypeUrl =
       "type.googleapis.com/lavik.storage.DiskSpaceExhaustion";
+  static absl::Status DiskSpaceExhausted();
 
   Task<absl::StatusOr<ReservedBlock>> AcquireWriteBlock(
-      WorkerStore& store, AllocationPurpose purpose, bool unlock_writer);
+      WorkerStore& store, AllocationPurpose purpose, bool unlock_writer,
+      bool wait = true);
+
+  // Locks the allocation gate of an append stream. Returns whether the caller
+  // may wait for space. If another allocator of this worker was refused in the
+  // meantime, it may not: otherwise all writers in the queue would wait for
+  // the full time, one after the other. Deletions always may, because they are
+  // what frees space.
+  static Task<bool> LockAllocationGate(WorkerStore& store, AsyncMutex& gate,
+                                       AllocationPurpose purpose);
 
   Task<absl::Status> ReturnReservedBlock(ReservedBlock block);
 
@@ -5104,6 +5150,8 @@ class StorageEngine::Impl {
     // Expiration of a key that shields no older value has a fallback that needs
     // no space, so it leaves the reserve to deletions.
     bool expiration_ : 1 = false;
+    // With for_defrag_: a copy out of a transaction block.
+    bool promotion_ : 1 = false;
   };
   static_assert(sizeof(RecordWriteRequest) == 144);
 
@@ -5294,6 +5342,12 @@ class StorageEngine::Impl {
       WorkerStore& store, std::uint64_t completed_before,
       std::uint64_t space_before,
       std::chrono::steady_clock::time_point next_round_deadline = {});
+  // Whether no transaction can still append to the open transaction block.
+  bool ActiveTxBlockIdle(WorkerStore& store);
+  // Closes the open transaction block with the fewest live records, if one is
+  // almost empty and idle, so that the cleaner can free it for another worker.
+  Task<bool> SealSparseTxBlock();
+  static constexpr std::uint64_t kSparseTxBlockBytes = kStorageBlockBytes / 8;
   // Longer than the pause of the driver after a round without progress.
   static constexpr std::chrono::milliseconds kCleanerRoundGap{100};
   static constexpr std::chrono::milliseconds kMaxCleanerWait{1000};
@@ -5309,6 +5363,16 @@ class StorageEngine::Impl {
   void SealIdleTxBlocksLocal(WorkerStore& store);
   void NoteTxBlockSealedLocal(WorkerStore& store, std::uint64_t block_id);
   Task<absl::Status> RunTxCleaner(bool shutdown_drain = false);
+  // Moves the commit records `txids`, which other blocks still need, out of
+  // `block`. Its own records are all gone, so it can be freed after that.
+  Task<absl::Status> MoveTxCommits(unsigned owner, const TxCleanerBlock& block,
+                                   std::span<const std::uint64_t> txids);
+  // Appends commit records to the open transaction block of this worker and
+  // waits until they are durable. Without `may_allocate`, it stops when that
+  // block has no room. Returns how many it wrote.
+  Task<absl::StatusOr<std::size_t>> CopyTxCommitsLocal(
+      WorkerStore& store, std::span<const std::uint64_t> txids,
+      bool may_allocate);
 
   // Shutdown has stopped new transaction admission and drained commit chains.
   // Force Tx-block promotion regardless of the online cooldown so a
@@ -5361,6 +5425,12 @@ class StorageEngine::Impl {
   bool IsActiveBlock(const WorkerStore& store,
                      std::uint64_t block_id) const noexcept;
 
+  // Queues blocks whose records a rollback made current again. Meanwhile a
+  // defrag pass may have skipped these records as replaced, and nothing else
+  // would queue their blocks once more.
+  void NoteRevivedBlocksLocal(WorkerStore& store,
+                              const absl::flat_hash_set<std::uint64_t>& blocks);
+
   // A sealed block qualifies up to this share of live bytes, in permille.
   static constexpr std::uint64_t kDefragMaxLivePermille = 500;
   void MaybeQueueDefrag(
@@ -5384,7 +5454,9 @@ class StorageEngine::Impl {
 
   void RequestDefrag(WorkerStore& store);
 
-  void FinishDefragPass(WorkerStore& store);
+  // `starved`: the pass found no free block for its output.
+  void FinishDefragPass(WorkerStore& store, bool starved = false);
+  bool DefragStarved() const noexcept;
 
   Task<absl::Status> DefragOne(WorkerStore* store);
 
@@ -5653,7 +5725,6 @@ class StorageEngine::Impl {
   std::atomic<bool> checkpoint_load_fell_back_{false};
   std::int64_t recovery_started_ms_ = 0;
   static constexpr std::size_t kDefragReserveBlocksPerDevice = 8;
-  static constexpr std::size_t kDefragOnlyBlocksPerDevice = 4;
   std::array<std::atomic<std::uint64_t>, kLogicalDatabaseCount> db_epochs_{};
   std::array<std::atomic<std::uint64_t>, kLogicalStorageShards>
       remote_replication_epochs_{};
@@ -5673,6 +5744,9 @@ class StorageEngine::Impl {
   std::array<AsyncMutex, kLogicalDatabaseCount> replica_db_epoch_mutexes_;
   std::atomic<unsigned> active_defrags_{0};
   std::atomic<unsigned> pending_defrags_{0};
+  // Since when defrag passes find no free block, or zero. Any returned block
+  // resets it.
+  std::atomic<std::chrono::steady_clock::rep> defrag_starved_since_{0};
 #if LAVIK_FAULTS_ENABLED
   // Synchronous owner-side injection after a staging-release pin snapshot.
   // Models a remote unpin without OS scheduling; absent in production builds.
@@ -5714,6 +5788,8 @@ class StorageEngine::Impl {
   std::atomic<bool> tx_cleaner_wanted_{false};
   // The driver pauses longer than after a round that freed something.
   std::atomic<bool> tx_cleaner_long_pause_{false};
+  // A deletion waits for the block that SealSparseTxBlock has closed.
+  std::atomic<bool> tx_block_handover_{false};
   std::atomic<std::uint64_t> tx_cleaner_capacity_generation_{0};
   std::atomic<bool> tx_cleaner_scheduled_{false};
   std::atomic<std::uint64_t> tx_cleaner_rounds_{0};
