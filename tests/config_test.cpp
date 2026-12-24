@@ -715,6 +715,44 @@ TEST(RedisConfigTest, AcceptsPositiveFlushDepths) {
   EXPECT_FALSE(ValidateServerOptions(options).ok());
 }
 
+TEST(RedisConfigTest, LoadsActiveExpirationPacing) {
+  ServerOptions options;
+  EXPECT_EQ(options.active_expiration_.interval_ms_, 10u);
+  EXPECT_EQ(options.active_expiration_.map_steps_per_cycle_, 256u);
+  EXPECT_EQ(options.active_expiration_.deletes_per_cycle_, 64u);
+  EXPECT_EQ(options.active_expiration_.index_maintenance_steps_per_cycle_,
+            256u);
+  EXPECT_EQ(options.active_expiration_.max_backlog_factor_, 16u);
+
+  TempConfigFile config(
+      "active-expiration-interval-ms 50\n"
+      "active-expiration-map-steps-per-cycle 512\n"
+      "active-expiration-deletes-per-cycle 128\n"
+      "active-expiration-index-maintenance-steps-per-cycle 32\n"
+      "active-expiration-max-backlog-factor 4294967295\n");
+  const absl::Status loaded =
+      LoadRedisConfigFile(config.path().string(), &options);
+  ASSERT_TRUE(loaded.ok()) << loaded;
+  EXPECT_EQ(options.active_expiration_.interval_ms_, 50u);
+  EXPECT_EQ(options.active_expiration_.map_steps_per_cycle_, 512u);
+  EXPECT_EQ(options.active_expiration_.deletes_per_cycle_, 128u);
+  EXPECT_EQ(options.active_expiration_.index_maintenance_steps_per_cycle_, 32u);
+  EXPECT_EQ(options.active_expiration_.max_backlog_factor_, 4294967295u);
+
+  // The same range as CONFIG SET.
+  for (const std::string name :
+       {"active-expiration-interval-ms",
+        "active-expiration-map-steps-per-cycle",
+        "active-expiration-deletes-per-cycle",
+        "active-expiration-index-maintenance-steps-per-cycle",
+        "active-expiration-max-backlog-factor"}) {
+    for (const std::string value : {"0", "-1", "1.5", "4294967296"}) {
+      EXPECT_FALSE(ApplyRedisConfigDirective({name, value}, &options).ok())
+          << name << " " << value;
+    }
+  }
+}
+
 TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
   TempConfigFile valid(
       "# lavik test\nport 6381\nio-threads 2\n"

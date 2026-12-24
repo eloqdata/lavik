@@ -1563,6 +1563,18 @@ class StorageEngine::Impl {
               std::chrono::nanoseconds::max()),
           std::memory_order_relaxed);
     }
+    const ActiveExpirationOptions& expiration = options_.active_expiration_;
+    active_expiration_interval_ms_.store(expiration.interval_ms_,
+                                         std::memory_order_relaxed);
+    active_expiration_map_steps_per_cycle_.store(
+        expiration.map_steps_per_cycle_, std::memory_order_relaxed);
+    active_expiration_deletes_per_cycle_.store(expiration.deletes_per_cycle_,
+                                               std::memory_order_relaxed);
+    active_expiration_index_maintenance_steps_per_cycle_.store(
+        expiration.index_maintenance_steps_per_cycle_,
+        std::memory_order_relaxed);
+    active_expiration_max_backlog_factor_.store(expiration.max_backlog_factor_,
+                                                std::memory_order_relaxed);
     const TombRaiderMode mode = options_.tomb_raider_interval_ms_ != 0
                                     ? TombRaiderMode::kInterval
                                     : TombRaiderMode::kOff;
@@ -5522,12 +5534,13 @@ class StorageEngine::Impl {
   std::atomic<std::uint32_t> expiration_pause_count_{0};
   // Independent process-wide knobs; no worker cursor or candidate queue is
   // mutated by CONFIG. A cycle keeps its sampled budgets across suspensions.
-  std::atomic<std::uint32_t> active_expiration_interval_ms_{10};
-  std::atomic<std::uint32_t> active_expiration_map_steps_per_cycle_{256};
-  std::atomic<std::uint32_t> active_expiration_deletes_per_cycle_{64};
+  // The constructor takes the initial values from options_.
+  std::atomic<std::uint32_t> active_expiration_interval_ms_;
+  std::atomic<std::uint32_t> active_expiration_map_steps_per_cycle_;
+  std::atomic<std::uint32_t> active_expiration_deletes_per_cycle_;
   std::atomic<std::uint32_t>
-      active_expiration_index_maintenance_steps_per_cycle_{256};
-  std::atomic<std::uint32_t> active_expiration_max_backlog_factor_{16};
+      active_expiration_index_maintenance_steps_per_cycle_;
+  std::atomic<std::uint32_t> active_expiration_max_backlog_factor_;
   // Background tasks that settle accounting through cross-worker hops
   // (retired-record settlement, detached-index reclaim, a tomb raider
   // round). A frame parked on such a hop is registered with the remote
