@@ -3601,14 +3601,16 @@ acquire_active_stream:
     logical_size = batch->logical_size_;
     mutation_sequence = batch->sequence_;
   }
-  // Keep the non-suspending publication work on the native stack. In
-  // particular, GCC otherwise reserves space for staging and grouped write
-  // temporaries in every suspended writer. Keep both index guards and the
-  // failure guard in the coroutine through any remote retirement below.
+  // Invoke the synchronous publication step immediately. GCC puts a named
+  // closure's captured pointers in the coroutine frame even when it inlines
+  // the call. Immediate invocation and inlining keep both those captures and
+  // the publication temporaries out of the suspended writer. The index and
+  // failure guards must still span remote retirement below.
   enum class Publication { kRetry, kPublished };
   RecordLocation location;
   std::optional<RecordLocation> previous;
-  const auto publish = [&]() -> absl::StatusOr<Publication> {
+  auto publication =
+      [&] [[gnu::always_inline]] () -> absl::StatusOr<Publication> {
     const bool has_index_extra = request.expire_at_ms_ != 0;
     const unsigned index_logical_bytes = RecordIndexPrefix::LogicalBytesFor(
         static_cast<std::uint32_t>(logical_size));
@@ -4438,10 +4440,9 @@ acquire_active_stream:
       RequestFlush(store, updated.block_id_);
     }
     return Publication::kPublished;
-  };
-  auto published = publish();
-  if (!published.ok()) co_return published.status();
-  if (*published == Publication::kRetry) goto acquire_active_stream;
+  }();
+  if (!publication.ok()) co_return publication.status();
+  if (*publication == Publication::kRetry) goto acquire_active_stream;
 
   // A superseded record stays in its block's live_bytes until this record's
   // flush completes (the staged batch above carries it there): the old copy
