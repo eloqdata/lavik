@@ -1440,6 +1440,21 @@ tombstone retains its slot, while erasing the entry enables incremental bucket
 shrinking. When a worker is close to its memory limit and tombstones hold a
 relevant part of its share, the scheduler therefore starts a round ahead of the
 configured time and limits such rounds to a fraction of the elapsed time.
+
+On a device full of small values, the tombstones themselves use up the space.
+Each needs almost as much as its value freed, and it must stay as long as the
+old value is on disk. Deletions at random leave the same small share of garbage
+in every block, so the limit up to which defrag compacts a block is not reached
+before the deletion reserve is empty. After a refused allocation, the scheduler
+therefore starts a round ahead of its time, and then one that also compacts. In
+that round, each sweep relocates the live records of a block with garbage right
+before it would read the block. The block is durably retired before the sweep
+goes on, so its dead values claim no tombstones, and the same round can remove
+them. The relocated records need no sweep: they were current in the index, so no
+tombstone of the round guards them. A block that cannot be compacted, for
+example because a reader pins it, is swept as usual. The compaction uses the
+sweep's own read buffer and no defrag permit, and it stops when shutdown begins.
+
 Worker-local maintenance completes pending rehashes even without
 foreground requests or expiring keys, including on replicas. It shares the
 expiration pause/drain boundary used by stable scans and shutdown checkpoints.

@@ -2542,6 +2542,13 @@ endforeach()
     set_tests_properties(lavik_full_device_long_keys_e2e
       PROPERTIES TIMEOUT 300)
 
+    add_test(NAME lavik_full_device_small_values_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_small_values_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_full_device_small_values_e2e
+      PROPERTIES TIMEOUT 600)
+
     add_test(
       NAME lavik_defrag_payload_e2e
       COMMAND ${Python3_EXECUTABLE}

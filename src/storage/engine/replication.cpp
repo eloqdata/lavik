@@ -582,6 +582,16 @@ std::uint64_t StorageEngine::Impl::FullSyncCoverageEntryBytes(
   return kFullSyncReplacementMetadataBytes + retained_key_bytes * 2;
 }
 
+std::size_t StorageEngine::Impl::AverageKeyBytes(
+    const WorkerStore::PartitionStore& partition,
+    std::uint8_t db_id) const noexcept {
+  const std::uint64_t entry_bytes = partition.fullsync_coverage_bytes_[db_id] /
+                                    partition.indexes_.Get(db_id)->size();
+  return (entry_bytes - std::min<std::uint64_t>(
+                            entry_bytes, kFullSyncReplacementMetadataBytes)) /
+         2;
+}
+
 void StorageEngine::Impl::AddFullSyncCoverageEntry(
     WorkerStore::PartitionStore& partition, std::uint8_t db_id,
     std::size_t logical_key_bytes) noexcept {

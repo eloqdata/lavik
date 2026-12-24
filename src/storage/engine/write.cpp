@@ -2223,8 +2223,10 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AcquireWriteBlock(
           allocated = co_await AllocateBlock(store, purpose, compact);
         }
       }
-      if (device_full())
+      if (device_full()) {
         ++store.refused_allocations_[static_cast<std::size_t>(purpose)];
+        refused_writes_.fetch_add(1, std::memory_order_relaxed);
+      }
     }
   }
   if (unlock_writer) {

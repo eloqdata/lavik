@@ -53,6 +53,20 @@ least ten seconds, before memory can start the next one. The wait doubles, up to
 one hour, while the rounds do not help. The interval restarts after every round.
 `OFF` disables these rounds too.
 
+The scheduled modes also start a round early when a write or a deletion was
+refused with `out of disk space` and the tombstones use at least a quarter of
+the space that defrag keeps free. The tombstone of a small value is almost as
+large as the value, so deletions of small values can use up the space that is
+kept for them before any block has enough garbage for defrag. If the round
+leaves at least half of the tombstones, a second round follows. It rewrites
+every block that has at least 0.5% garbage and at least half of the average
+share, which frees the deleted values together with their tombstones. This can
+rewrite most of a full device. Deletions succeed again after these rounds, or
+already while they run. While defrag is paused, the second round does not start,
+and a running one rewrites no more blocks.
+If the rounds removed at least an eighth of the tombstones, the next ones wait
+as long as they took, otherwise nine times as long, and at least ten seconds.
+
 Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero
 starts in off mode.
@@ -75,8 +89,8 @@ including all native flow cuts or all sources in a Redis Cluster import.
 Failed or interrupted rebuilds remain blocked. These transitions never turn
 the user configuration OFF. Shutdown drains cleanup before freezing storage;
 a fatal storage error prevents further rounds. A round that lacks memory, or
-whose read a busy device refuses (`EAGAIN`), ends early, and the next one starts
-as scheduled.
+whose read a busy device refuses (`EAGAIN`) again and again for more than a
+second, ends early, and the next one starts as scheduled.
 
 `FLUSHDB` and `FLUSHALL` may overlap cleanup. Their epoch and index-generation
 changes invalidate the current round, which finishes any committed retirement
@@ -102,6 +116,7 @@ after OFF while the round finishes. `INFO stats` exposes the same distinction:
 | `tomb_raider_blocked_reason` | The current reason a new round cannot start |
 | `tomb_raider_rounds` | Successfully completed rounds; cancelled rounds do not count |
 | `tomb_raider_memory_rounds` | Rounds started ahead of the schedule because memory was nearly full, including cancelled ones |
+| `tomb_raider_space_rounds` | Rounds started ahead of the schedule because the device was full, including cancelled ones |
 | `tomb_raider_reaped` | Tombstones actually removed, including progress before a round is cancelled |
 | `tomb_raider_refreshed` | Shielding state actually cleared |
 
