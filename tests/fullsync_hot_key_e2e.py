@@ -171,6 +171,14 @@ def transaction(client, i):
     execute(client)
 
 
+def many_keys(client, i):
+    """Changes more keys than the source can send as values in the same time."""
+    start = i * 200 % SPREAD_KEYS
+    client.call(
+        "MSET", *(a for j in range(200) for a in (f"spread:{start + j}", f"{i}:{j}"))
+    )
+
+
 def hash_field(client, i):
     client.call("HSET", "hot:HSET", f"f{i % FIELDS}", i)
 
@@ -220,6 +228,7 @@ CASES = {
     + [other_types] * 2
     + [recreate, transaction, transaction, other_database],
     "commands for small values": [counter, counter, spread, spread],
+    "many keys at once": [many_keys] * 4,
 }
 
 

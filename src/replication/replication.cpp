@@ -554,6 +554,17 @@ std::chrono::milliseconds PeerSilenceTimeout() {
   return kPeerSilenceTimeout;
 }
 
+std::chrono::milliseconds FullSyncStallTimeout() {
+  LAVIK_FAULT_INJECT(
+      if (const char* configured = std::getenv("LAVIK_REPLICATION_STALL_MS");
+          configured != nullptr) {
+        unsigned milliseconds = 0;
+        if (ParseUnsigned(configured, &milliseconds) && milliseconds != 0)
+          return std::chrono::milliseconds(milliseconds);
+      });
+  return kFullSyncStallTimeout;
+}
+
 bool PeerHostVanished(int fd, detail::PeerSilenceMonitor* silence) {
   tcp_info info{};
   socklen_t size = sizeof(info);
@@ -10454,6 +10465,12 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
         auto materialized = co_await storage_->MaterializeFullSyncPublishRecord(
             session->id_, partition_id, *item.record_);
         if (!materialized.ok()) co_return materialized.status();
+        if (materialized->source_id_ != 0) {
+          auto value_bytes = co_await storage_->MeasureFullSyncValue(
+              session->id_, partition_id, materialized->source_id_);
+          if (!value_bytes.ok()) co_return value_bytes.status();
+          materialized->source_value_bytes_ = *value_bytes;
+        }
         absl::Status sent =
             co_await send_records(partition_id, std::span(&*materialized, 1));
         if (!sent.ok()) co_return sent;
@@ -10629,12 +10646,13 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
     co_return drained_items;
   };
 
-  // Function libraries live outside the storage snapshot. Send one
-  // synthesized, fragmented mutation on flow zero after command admission
-  // is closed. RESTORE FLUSH makes the catalog at the native full-sync cut
-  // exact even when earlier FUNCTION mutations were also captured while the
-  // key snapshot was being scanned.
-  auto send_function_catalog = [&]() -> Task<absl::Status> {
+  // Function libraries live outside the storage snapshot. Read them on flow
+  // zero after command admission is closed, and send them as one synthesized,
+  // fragmented mutation. RESTORE FLUSH makes the catalog at the native
+  // full-sync cut exact even when earlier FUNCTION mutations were also captured
+  // while the key snapshot was being scanned.
+  std::string function_catalog;
+  auto read_function_catalog = [&]() -> Task<absl::Status> {
     LAVIK_FAULT_INJECT(
         if (const char* configured = std::getenv(
                 "LAVIK_REPLICATION_PAUSE_FULLSYNC_BEFORE_CATALOG_ACK_MS");
@@ -10665,12 +10683,13 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
           }
         });
     auto catalog_operation = co_await AcquireFunctionCatalogOperation();
-    std::vector<std::string> args{
-        "FUNCTION", "RESTORE", GlobalFunctionCatalog().SnapshotDump(), "FLUSH"};
-    std::vector<std::string_view> views;
-    views.reserve(args.size());
-    for (const std::string& arg : args) views.push_back(arg);
-    auto source = ReplicationCommandPayloadSource::Create(0, views);
+    function_catalog = GlobalFunctionCatalog().SnapshotDump();
+    co_return absl::OkStatus();
+  };
+  auto send_function_catalog = [&]() -> Task<absl::Status> {
+    const std::array<std::string_view, 4> args{"FUNCTION", "RESTORE",
+                                               function_catalog, "FLUSH"};
+    auto source = ReplicationCommandPayloadSource::Create(0, args);
     if (!source.ok()) co_return source.status();
     if (source->size() > std::numeric_limits<std::size_t>::max()) {
       co_return absl::ResourceExhaustedError(
@@ -11219,9 +11238,7 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
   // Flows do not finish scanning at exactly the same time.  Waiting on the
   // cut barrier immediately would stop an early flow's publisher while
   // writes to its already-tailing partitions continue to enqueue.  Keep
-  // that FIFO moving until the last flow has finished its scan, then do one
-  // final bounded pass so the gate-closed cut has only a small race tail to
-  // drain.
+  // that FIFO moving until the last flow has finished its scan.
   // Keep the live publisher moving while ACKs are outstanding. Merely
   // sending every partition must not release the all-flow cut barrier.
   while (ack_state->handoffs_.unfinished() != 0) {
@@ -11247,28 +11264,46 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
       }
     }
   }
-  session->MarkSnapshotScanComplete();
-  do {
-    auto published = co_await drain_queued_items(
-        session->AllSnapshotScansComplete() ? kFullSyncInterleaveCommands
-                                            : kFullSyncReadyWaitCommands);
-    if (!published.ok()) {
-      cleanup();
-      co_return published.status();
-    }
+  // Commands in the queue can be sent after the cut, but the cut has to read
+  // every queued after-image while all clients wait. So it begins when no flow
+  // has many of them left. Writes can change keys faster than their values are
+  // sent, and then the queue never gets that short. The limit therefore grows
+  // while a flow waits, until it covers any queue. After the cut, the target
+  // gets commands instead of values and can follow.
+  const auto waiting_since = std::chrono::steady_clock::now();
+  for (;;) {
     if (session->cancelled()) {
       cleanup();
       co_return absl::CancelledError(
           "replication session ended while waiting for snapshot scans");
     }
-    if (session->AllSnapshotScansComplete()) break;
-    absl::Status waited = co_await bycorf::SleepFor(
-        *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
+    auto info = storage_->GetFullSyncPublishQueueInfo(session->id_);
+    if (!info.ok()) {
+      cleanup();
+      co_return info.status();
+    }
+    const auto waited_seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - waiting_since)
+            .count();
+    const bool ready =
+        info->queued_records_ <=
+        kFullSyncCutRecords * (1 + static_cast<std::size_t>(waited_seconds));
+    if (session->SetSnapshotCutReady(flow_id, ready)) break;
+    auto published = co_await drain_fullsync_publish_queue(
+        std::min(ready ? kFullSyncReadyWaitCommands : kFullSyncCutRecords,
+                 info->queued_items_));
+    if (!published.ok()) {
+      cleanup();
+      co_return published.status();
+    }
+    if (!ready) continue;
+    absl::Status waited = co_await session->WaitSnapshotCutPoll(flow_id);
     if (!waited.ok()) {
       cleanup();
       co_return waited;
     }
-  } while (true);
+  }
 
   ack_state->observation_->Phase(FullSyncPhase::kCut, SteadyNanos());
   absl::Status cut_ready = co_await session->WaitSnapshotReady(flow_id);
@@ -11314,8 +11349,8 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
       }
     }
     // Command gates do not cover storage-origin TTL deletion. Join those
-    // cycles too, or each ACK can admit another expiration record and the
-    // final FIFO drain can keep foreground admission closed indefinitely.
+    // cycles too: a deletion between the end of the capture and the fence below
+    // would be neither in the queue nor in the backlog after the cursor.
     absl::Status quiesced = co_await storage_->QuiesceExpiration();
     if (!quiesced.ok()) {
       cleanup();
@@ -11350,17 +11385,15 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
     cleanup();
     co_return drained;
   }
-  auto queue_drained = co_await drain_fullsync_publish_queue(
-      std::numeric_limits<std::size_t>::max());
-  if (!queue_drained.ok()) {
-    cleanup();
-    co_return queue_drained.status();
-  }
+  // The queue may still hold items, and the target may take long to apply them.
+  // Do not make every client wait for that: the queue is final from here on, so
+  // it is sent after the gates are open again.
+  storage_->SealFullSyncSession(session->id_);
   if (flow_id == 0) {
-    absl::Status functions_sent = co_await send_function_catalog();
-    if (!functions_sent.ok()) {
+    absl::Status functions_read = co_await read_function_catalog();
+    if (!functions_read.ok()) {
       cleanup();
-      co_return functions_sent;
+      co_return functions_read;
     }
   }
 
@@ -11384,20 +11417,34 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
     cleanup();
     co_return fenced;
   }
-  // The cursor is pinned and the full-sync prefix is finite. Stop this
-  // worker's capture before reopening source admission, then use only an
+  // The cursor is pinned and the full-sync prefix is finite. Read what the
+  // queue still refers to while no write can change it, then use only an
   // owner-local barrier (no network round trip) to prove every flow has
   // done the same. Post-reopen writes now enter the retained backlog only.
-  cleanup();
+  absl::Status read =
+      co_await storage_->ReadSealedFullSyncRecords(session->id_);
+  if (!read.ok()) {
+    cleanup();
+    co_return read;
+  }
   absl::Status capture_stopped =
       co_await session->WaitSnapshotCaptureStopped(flow_id);
   if (!capture_stopped.ok()) {
+    cleanup();
     co_return capture_stopped;
   }
   if (flow_id == 0) {
     expiration_resume.Resume();
     gate_reopen.Open();
     command_gate_reopen.Open();
+  }
+  auto queue_drained = co_await drain_fullsync_publish_queue(
+      std::numeric_limits<std::size_t>::max());
+  cleanup();
+  if (!queue_drained.ok()) co_return queue_drained.status();
+  if (flow_id == 0) {
+    absl::Status functions_sent = co_await send_function_catalog();
+    if (!functions_sent.ok()) co_return functions_sent;
     LAVIK_FAULT_INJECT(
         if (const char* configured =
                 std::getenv("LAVIK_REPLICATION_PAUSE_FULLSYNC_BEFORE_CUT_MS");
@@ -11420,9 +11467,15 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
   // backlog pressure accounts for post-fence writes normally.
   std::string cut_body;
   PutU64(cut_body, *backlog_cursor);
-  absl::Status cut_sent = co_await SendFullSyncRequest(
-      stream, ack_state, DataFrameKind::kFullSyncCut, cut_body,
-      kResetBatchAckPartition, fullsync_sequence);
+  absl::Status cut_sent;
+  {
+    // The target acknowledges no cut before it has the cuts of all flows, and
+    // another flow may still have a lot of its queue to send.
+    const auto waiting = session->WaitForPeerFlows(flow_id);
+    cut_sent = co_await SendFullSyncRequest(
+        stream, ack_state, DataFrameKind::kFullSyncCut, cut_body,
+        kResetBatchAckPartition, fullsync_sequence);
+  }
   if (!cut_sent.ok()) {
     co_return cut_sent;
   }
@@ -12235,7 +12288,7 @@ auto ReplicationManager::ReplicationGroup::ServeMasterControl(
 
   const auto started = std::chrono::steady_clock::now();
   detail::FullSyncStallWatchdog watchdog(session->worker_count(), started,
-                                         kFullSyncStallTimeout);
+                                         FullSyncStallTimeout());
   session->control_reader_started_ = true;
   bycorf::ThisWorker().self_->Spawn(WatchMasterControl(stream, session));
   auto next_progress_log = started + std::chrono::seconds(30);

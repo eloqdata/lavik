@@ -1822,6 +1822,18 @@ class StorageEngine::Impl {
       absl::flat_hash_map<std::uint32_t, std::uint32_t> unstarted_admissions_;
       AsyncNotification publisher_capacity_ready_;
       bool db_epoch_invalidated_ = false;
+      // The queue is final. Later writes belong to the backlog alone.
+      bool sealed_ = false;
+      struct SealedRecord {
+        RetainedMemoryCharge charge_;
+        SnapshotRecord record_;
+      };
+      // The after-images of a sealed queue, in its order.
+      std::deque<SealedRecord> sealed_records_;
+
+      bool Capturing() const noexcept {
+        return !db_epoch_invalidated_ && !sealed_;
+      }
     };
 
     struct PartitionStore {
@@ -3356,6 +3368,11 @@ class StorageEngine::Impl {
       std::uint64_t session_id);
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
+  void SealFullSyncSession(std::uint64_t session_id);
+  Task<absl::Status> ReadSealedFullSyncRecords(std::uint64_t session_id);
+  Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncValue(
+      std::uint64_t session_id, std::uint16_t partition_id,
+      std::uint64_t source_id);
 
   absl::StatusOr<PartitionReplicationStart> BeginPartitionReplication(
       std::uint64_t session_id, std::uint16_t partition_id,
@@ -3678,6 +3695,9 @@ class StorageEngine::Impl {
       RecordIndex& index, std::uint8_t db_id, const std::string* key,
       std::uint64_t session_id, std::uint64_t baseline_version,
       std::optional<SnapshotRecord>* output, SnapshotReadJoin* join);
+  // Reads what an item of the publish queue stands for at this moment.
+  Task<absl::StatusOr<SnapshotRecord>> ReadQueuedFullSyncRecord(
+      std::uint64_t session_id, const SnapshotRecord& requested);
   Task<absl::StatusOr<SnapshotRecord>> ReadFullSyncOverrideRecord(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       std::uint64_t session_id, const SnapshotRecord& requested);
@@ -4674,7 +4694,12 @@ class StorageEngine::Impl {
       WorkerStore& store, std::uint64_t session_id,
       WorkerStore::PartitionStore& partition, std::uint8_t db_id,
       std::string_view key, const Digest& digest, RecordLocation location,
-      ExtentManifest root_extents, std::uint64_t* encoded_bytes);
+      ExtentManifest root_extents);
+  // Reads a pinned collection once to learn its wire length, which has to be
+  // known before the first chunk. The pins keep the value, so writes to the key
+  // may go on meanwhile.
+  Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncCollection(
+      std::shared_ptr<FullSyncCollection> collection);
   Task<absl::StatusOr<std::string>> ReadFullSyncCollectionChunk(
       std::shared_ptr<FullSyncCollection> collection, std::uint64_t offset,
       std::size_t max_bytes);
