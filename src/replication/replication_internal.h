@@ -261,6 +261,9 @@ constexpr std::size_t kOverrideRecordsPerBatch = 256;
 // backpressure when the target cannot keep up; the final cut closes admission
 // and drains the remaining finite prefix completely.
 constexpr std::size_t kFullSyncInterleaveCommands = kFullSyncSchedulingItems;
+// How much longer than the snapshot scan the publisher queue may run while it
+// is above its high watermark.
+constexpr int kFullSyncQueueShare = 3;
 // Candidate epochs are independent of the source-side scan fence. Persist a
 // group in one target fdatasync, then scan one source partition at a time
 // while handoffs complete independently. This keeps the scan memory bound

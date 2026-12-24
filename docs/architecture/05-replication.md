@@ -1010,6 +1010,13 @@ and the newer effect joins the FIFO.
 An after-image is read when the FIFO reaches it, so it holds the latest value.
 Further effects on its key need no FIFO item until then.
 
+The scan of a flow and its FIFO take turns of equal length. A turn of the FIFO
+sends only what was queued when it began, so a key that is written all the time
+cannot hold the scan. Above the high watermark the FIFO gets up to three times as
+long as the scan, until it reaches the low watermark. The scan never stops: when
+writes arrive faster than the target applies them, writers wait for room in the
+FIFO.
+
 Publisher admission is independent of the reusable coverage reservation owned
 by the database currently being scanned.
 
