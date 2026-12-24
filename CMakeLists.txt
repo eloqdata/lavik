@@ -2412,6 +2412,11 @@ endforeach()
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data_file_lock_e2e.py
               $<TARGET_FILE:lavik>)
     set_tests_properties(lavik_data_file_lock_e2e PROPERTIES TIMEOUT 120)
+    add_test(NAME lavik_recovery_damage_e2e
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/recovery_damage_e2e.py
+        $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_recovery_damage_e2e PROPERTIES TIMEOUT 300)
     add_test(NAME lavik_string_pin_e2e
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/string_pin_e2e.py

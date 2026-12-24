@@ -21,6 +21,20 @@
 #include "lavik/storage/detail/stream_records.h"
 
 namespace lavik::storage {
+namespace {
+
+// A header slot that was written once but fails its checks. Later damage and a
+// header write cut short by a crash look the same. A zero slot is normal: the
+// first flush of a block and a restored block use only one slot.
+bool HeaderSlotDamaged(std::span<const std::byte, kBlockHeaderBytes> slots,
+                       std::size_t slot) noexcept {
+  const auto bytes = slots.subspan(slot * kBlockHeaderSlotBytes)
+                         .first<kBlockHeaderSlotBytes>();
+  BlockHeader header;
+  return !IsZero(bytes) && !DecodeBlockHeader(bytes, &header);
+}
+
+}  // namespace
 
 std::uint16_t StorageEngine::Impl::RecoveredBlockOwner(
     const BlockHeader& block, std::uint64_t block_id) const noexcept {
@@ -246,6 +260,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
       std::span<const std::byte, kBlockHeaderBytes> block_bytes(
           header_buffer.data_, kBlockHeaderBytes);
       BlockHeader block{};
+      std::uint8_t header_slot = 0;
       if (replay) {
         const auto& expected = group_blocks[next_group_block++];
         if (!DecodeBlockHeaderPages(block_bytes, &block) ||
@@ -255,10 +270,19 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
              block.kind_ != BlockKind::kTransaction))
           co_return absl::DataLossError("group block changed during recovery");
       } else if (IsZero(block_bytes) ||
-                 !DecodeBlockHeaderPages(block_bytes, &block)) {
+                 !DecodeBlockHeaderPages(block_bytes, &block, &header_slot)) {
         // Activation can precede the first flush. A slot with no valid header
         // is reusable.
-        if (!prerequisite_pass) zero_blocks->push_back(block_id);
+        if (!prerequisite_pass) {
+          if (HeaderSlotDamaged(block_bytes, 0) ||
+              HeaderSlotDamaged(block_bytes, 1))
+            spdlog::warn(
+                "recovery: the block at offset {} of {} has no valid header; "
+                "its header is damaged or a crash cut its first write short; "
+                "records in this block are ignored",
+                block_offset, device.path_);
+          zero_blocks->push_back(block_id);
+        }
         if (!prerequisite_pass) ReportRecoveryProgress(0, /*allocated=*/true);
         continue;
       }
@@ -322,6 +346,28 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
           ReportRecoveryProgress(0, /*allocated=*/true);
         }
         continue;
+      }
+
+      if (const auto end = AlignDirect(block.committed_bytes_);
+          !prerequisite_pass && !replay &&
+          block.kind_ != BlockKind::kPayloadExtent &&
+          end < kStorageBlockBytes &&
+          HeaderSlotDamaged(block_bytes, 1 - header_slot)) {
+        // The valid slot can be the older one. Records of this allocation
+        // behind its end were flushed after it was written.
+        auto tail = co_await ReadRecoveryHeaders(store, block_id, end,
+                                                 kDirectIoAlignment);
+        if (!tail.ok()) co_return tail.status();
+        RecordHeader next{};
+        std::string_view next_key;
+        if (DecodeRecordHeader(*tail, &next, &next_key) &&
+            next.allocation_epoch_ == block.allocation_epoch_)
+          spdlog::warn(
+              "recovery: the newest header of the block at offset {} of {} is "
+              "damaged or a crash cut its write short; records behind byte {} "
+              "of the block are ignored: writes can be missing, and older "
+              "values or deleted keys can be back",
+              block_offset, device.path_, end);
       }
 
       const bool key_or_extent = block.kind_ == BlockKind::kIndirectKeys ||
