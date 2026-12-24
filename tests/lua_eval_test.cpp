@@ -336,7 +336,7 @@ TEST(LuaEvalTest, RedisCallWorksAtAnyDepth) {
 
 TEST(LuaEvalTest, CommandErrorsCanBeCaughtAtAnyDepth) {
   EXPECT_EQ(RunWithHost("local ok, e = pcall(redis.call, 'GET', 'k') "
-                        "return {tostring(ok), e.err, redis.call('ECHO', 'x')}")
+                        "return {tostring(ok), e, redis.call('ECHO', 'x')}")
                 .reply_,
             "*3\r\n$5\r\nfalse\r\n$20\r\nWRONGTYPE wrong kind\r\n"
             "$1\r\nx\r\n");
@@ -350,6 +350,35 @@ TEST(LuaEvalTest, CommandErrorsCanBeCaughtAtAnyDepth) {
                         "return redis.call('GET', 'k')")
                 .reply_,
             "-WRONGTYPE wrong kind\r\n");
+}
+
+TEST(LuaEvalTest, PcallReturnsTheTextOfAnErrorTable) {
+  EXPECT_EQ(RunWithHost("local ok, e = pcall(redis.call, 'GET', 'k') "
+                        "return {type(e), e:sub(1, 9), "
+                        "redis.error_reply(e).err}")
+                .reply_,
+            "*3\r\n$6\r\nstring\r\n$9\r\nWRONGTYPE\r\n"
+            "$20\r\nWRONGTYPE wrong kind\r\n");
+  // Any other error and all results of a call that returns are unchanged.
+  EXPECT_EQ(
+      RunWithHost("local _, a = pcall(error, {code = 7}) "
+                  "local _, b = pcall(error, 'text', 0) "
+                  "local _, c = pcall(error, {err = {}}) "
+                  "return {a.code, b, type(c), select('#', pcall(error)), "
+                  "select('#', pcall(function() return 1, nil, nil end))"
+                  "}")
+          .reply_,
+      "*5\r\n:7\r\n$4\r\ntext\r\n$5\r\ntable\r\n:2\r\n:4\r\n");
+  EXPECT_EQ(RunWithHost("local t = {} for i = 1, 7000 do t[i] = i end "
+                        "return select('#', pcall(unpack, t))")
+                .reply_,
+            ":7001\r\n");
+  // xpcall hands the table to its handler and returns what that returns.
+  EXPECT_EQ(RunWithHost("local ok, e = xpcall(function() "
+                        "redis.call('GET', 'k') end, "
+                        "function(e) return e end) return {type(e), e.err}")
+                .reply_,
+            "*2\r\n$5\r\ntable\r\n$20\r\nWRONGTYPE wrong kind\r\n");
 }
 
 TEST(LuaEvalTest, YieldOfTheScriptItselfIsAnError) {
