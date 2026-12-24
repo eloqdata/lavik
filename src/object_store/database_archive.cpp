@@ -111,16 +111,77 @@ bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
 bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
     std::uint64_t device_id, std::uint64_t offset,
     std::span<const std::byte> page) const {
-  // Later versions of the page overwrite the same key, so an old PUT must not
-  // be left in flight.
   const auto key = PageKey(*generation_, device_id, offset);
+  const std::string_view bytes(reinterpret_cast<const char*>(page.data()),
+                               page.size());
+  if (!conditional_put_) {
+    // Later versions of the page overwrite the same key, so an old PUT must
+    // not be left in flight.
+    co_return co_await Retry(
+        absl::StrCat("PUT ", key), net::HttpRetry::kAlways,
+        [&]() -> bycorf::Task<absl::Status> {
+          co_return (co_await client_.Put(key, bytes)).status();
+        });
+  }
+  // Each PUT names the version it replaces. An attempt without an answer can
+  // then only take effect while that version is still the current one.
+  auto version = PageVersion(key);
   co_return co_await Retry(
-      absl::StrCat("PUT ", key), net::HttpRetry::kAlways,
+      absl::StrCat("PUT ", key), net::HttpRetry::kIfRepeatable,
       [&]() -> bycorf::Task<absl::Status> {
-        auto put = co_await client_.Put(
-            key, {reinterpret_cast<const char*>(page.data()), page.size()});
+        if (version.empty()) {
+          auto current = co_await client_.Get(key, &version);
+          if (current.ok() && *current == bytes) {
+            // An earlier attempt did arrive.
+            SetPageVersion(key, version);
+            co_return absl::OkStatus();
+          }
+          if (!current.ok() && !absl::IsNotFound(current.status()))
+            co_return current.status();
+        }
+        auto put = version.empty() ? co_await client_.PutIfAbsent(key, bytes)
+                                   : co_await client_.Put(key, bytes, version);
+        if (put.ok()) {
+          SetPageVersion(key, *std::move(put));
+          co_return absl::OkStatus();
+        }
+        version.clear();
+        // 412, or 409 for a concurrent request: an earlier attempt was faster.
+        if (absl::IsFailedPrecondition(put.status()) ||
+            absl::IsAborted(put.status()))
+          co_return net::MarkHttpRetry(put.status(), net::HttpRetry::kAlways);
         co_return put.status();
       });
+}
+std::string DatabaseArchive::PageVersion(const std::string& key) const {
+  absl::MutexLock lock(&page_versions_mutex_);
+  const auto found = page_versions_.find(key);
+  return found == page_versions_.end() ? std::string() : found->second;
+}
+void DatabaseArchive::SetPageVersion(const std::string& key,
+                                     std::string etag) const {
+  absl::MutexLock lock(&page_versions_mutex_);
+  page_versions_.insert_or_assign(key, std::move(etag));
+}
+bycorf::Task<absl::Status> DatabaseArchive::ProbeConditionalPut(
+    std::string page_key) {
+  std::string version;
+  auto page = co_await client_.Get(page_key, &version);
+  if (!page.ok()) co_return page.status();
+  // The current version must be accepted and a tag that no version has must be
+  // refused. Both write the bytes that are there already.
+  auto match = co_await client_.Put(page_key, *page, version);
+  auto mismatch = co_await client_.Put(page_key, *page, "\"no-such-version\"");
+  conditional_put_ =
+      match.ok() && absl::IsFailedPrecondition(mismatch.status());
+  if (conditional_put_) co_return absl::OkStatus();
+  // Only an attempt that may still be running is a reason not to start.
+  for (const auto& put : {match.status(), mismatch.status()})
+    if (net::GetHttpRetry(put) != net::HttpRetry::kNo) co_return put;
+  spdlog::warn(
+      "object storage: the service does not support If-Match for PUT; the "
+      "server stops writing if the PUT of a metadata page gets no answer");
+  co_return absl::OkStatus();
 }
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
   auto key = absl::StrCat(generation_->FragmentPrefix(part.source_block_id_),
@@ -205,6 +266,11 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     status = Reconcile(net, client_, *current, *local, *disks);
     if (!status.ok()) return status;
   }
+  status = net.Run(ProbeConditionalPut(
+      PageKey(*current, anchor.label.device_id_,
+              MetadataPageSlotOffset(kEpochMetadataOffset, /*page_index=*/0,
+                                     /*slot=*/0))));
+  if (!status.ok()) return status;
   auto run = GenerationId::Random();
   if (!run.ok()) return run.status();
   run_id_ = run->str();

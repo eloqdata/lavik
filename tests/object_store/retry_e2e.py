@@ -4,7 +4,8 @@
 """Check that a running server repeats failed archive requests where it is safe.
 
 A minimal S3 service in this process fails chosen requests. It answers with an
-HTTP status, or closes the connection without an answer.
+HTTP status, or closes the connection without an answer. Such a request can
+still take effect later.
 """
 
 import hashlib
@@ -22,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from redis_follower_smoke import H, process
 
 DROP = "close without an answer"
+LATE = "close without an answer, take effect later"
+LATE_SECONDS = 1.0
 
 # Keys of the archive, after "blocks/<generation>/".
 FRAGMENT = r"^blocks/[^/]+/\d+/\d+/\d+$"
@@ -52,7 +55,12 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         key = unquote(url.path).lstrip("/").partition("/")[2]
         fault = store.take_fault(self.command, key)
-        if fault == DROP:
+        if fault in (DROP, LATE):
+            if fault == LATE:
+                assert self.command == "PUT"
+                threading.Timer(
+                    LATE_SECONDS, store.put_late, (key, body, self.headers)
+                ).start()
             self.close_connection = True
             return
         if fault:
@@ -62,14 +70,10 @@ class Handler(BaseHTTPRequestHandler):
             objects = store.objects
             found = objects.get(key)
             if self.command == "PUT":
-                match = self.headers.get("If-Match")
-                if (self.headers.get("If-None-Match") and found is not None) or (
-                    match and (found is None or match != etag(found))
-                ):
+                if store.put(key, body, self.headers):
+                    self.answer(200, headers=[("ETag", etag(body))])
+                else:
                     self.answer(412)
-                    return
-                objects[key] = body
-                self.answer(200, headers=[("ETag", etag(body))])
             elif self.command == "DELETE":
                 objects.pop(key, None)
                 self.answer(204)
@@ -115,12 +119,29 @@ class Store(ThreadingHTTPServer):
         self.objects = {}
         self.faults = []
         self.failed = []
+        self.late = []
+        self.conditions = True
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def handle_error(self, request, client_address):
         # The server under test closes connections when it stops.
         if not isinstance(sys.exc_info()[1], ConnectionError):
             super().handle_error(request, client_address)
+
+    def put(self, key, body, headers):
+        """Store the object unless a condition fails. Needs the lock."""
+        found = self.objects.get(key)
+        match = headers.get("If-Match")
+        if headers.get("If-None-Match") and found is not None:
+            return False
+        if self.conditions and match and (found is None or match != etag(found)):
+            return False
+        self.objects[key] = body
+        return True
+
+    def put_late(self, key, body, headers):
+        with self.lock:
+            self.late.append((key, self.put(key, body, headers)))
 
     def fail(self, method, pattern, *faults):
         """Fail the next len(faults) requests whose key matches pattern."""
@@ -205,6 +226,53 @@ def check(binary, store, directory, name, faults, error=None):
     print(f"{name}: kept {len(written)} keys")
 
 
+def late_pages(binary, store, directory):
+    """A page PUT that arrives late must not undo a later version."""
+    arguments = [
+        "--object-store=s3",
+        f"--object-endpoint=http://127.0.0.1:{store.server_port}",
+        "--object-region=us-east-1",
+        "--object-container=late",
+    ]
+    store.objects.clear()
+    store.faults = []
+
+    def pages():
+        with store.lock:
+            return {k: v for k, v in store.objects.items() if PAGE in k}
+
+    with process(binary, directory / "late", "first", extra=arguments) as (
+        client,
+        _,
+        log,
+    ):
+        assert "does not support If-Match" not in log.read_text()
+        for index, faults in enumerate(([LATE], [DROP], [LATE, LATE, 503], [DROP])):
+            store.late.clear()
+            store.fail("PUT", PAGE, *faults)
+            # Each load writes the other one of the two copies of a page.
+            for version in range(4):
+                library = LIBRARY.format(index * 4 + version)
+                client.call("FUNCTION", "LOAD", "REPLACE", library)
+            assert not store.pending() and len(store.failed) == len(faults)
+            before = pages()
+            deadline = time.monotonic() + 30
+            while len(store.late) < faults.count(LATE):
+                assert time.monotonic() < deadline, store.late
+                time.sleep(0.05)
+            assert not any(stored for _, stored in store.late), store.late
+            assert pages() == before
+        client.call("SET", "key", "value")
+    with process(binary, directory / "late", "second", extra=arguments) as (
+        client,
+        _,
+        _,
+    ):
+        assert client.call("GET", "key") == "value"
+        assert client.call("FCALL", "f", 0) == 15, "not the last library"
+    print("late: no page went back to an earlier version")
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     os.environ["AWS_ACCESS_KEY_ID"] = "test"
@@ -229,9 +297,12 @@ def main():
         check(
             binary, store, directory, "forbidden", [("PUT", FRAGMENT, 403)], "HTTP 403"
         )
+        late_pages(binary, store, directory)
         # These keys are used again. A second request is not safe while the
-        # first one may still arrive.
+        # first one may still arrive. For a page this holds only if the service
+        # ignores If-Match.
         for method, pattern in (("DELETE", MARKER), ("PUT", PAGE)):
+            store.conditions = method == "DELETE"
             check(
                 binary,
                 store,
