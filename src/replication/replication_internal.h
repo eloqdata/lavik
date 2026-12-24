@@ -2446,6 +2446,7 @@ class ReplicationManager::ReplicationGroup {
   Task<ReplicationIdentity> identity() const;
   ReplicationHeartbeatObservation ObserveHeartbeat() const;
   bool HeartbeatObservationIsCurrent(std::uint64_t version) const;
+  Task<std::optional<std::vector<std::uint64_t>>> SampleFencedOwnerFrontier();
   ClusterPopulationStatus CapturePopulationStatus() const;
   ClusterSourcePauseStatus CaptureSourcePauseStatus() const;
   ClusterFailoverActionStatus CaptureFailoverActionStatus() const;

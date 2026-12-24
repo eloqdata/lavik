@@ -364,6 +364,50 @@ TEST(MetaLeaseChallengeRotationTest,
       MetaLeaseChallengeRotation::IsCommittedOwner(std::array{group}, kLocal));
 }
 
+TEST(FencedOwnerCandidacyTest, OffersOnlyWhenNoOtherMemberIsSelected) {
+  using namespace std::chrono_literals;
+  constexpr char kLocal[] = "1111111111111111111111111111111111111111";
+  constexpr char kOther[] = "2222222222222222222222222222222222222222";
+  const control::WireId128 assignment{1};
+  std::array groups{control::WireDesiredGroup{
+      .group_id = "group-a",
+      .members = {{.node_id = kLocal, .assignment_id = assignment}},
+      .owner_node_id = kLocal,
+      .owner_assignment_id = assignment,
+      .group_term = 8,
+      .grant_active = true,
+  }};
+  detail::FencedOwnerCandidacy candidacy;
+  const std::chrono::steady_clock::time_point start{};
+  const auto delay = detail::FencedOwnerCandidacy::kDelay;
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start));
+
+  groups[0].grant_active = false;
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + 1h));
+  auto& transition = groups[0].failover_transition;
+  transition = control::WireFailoverTransition{
+      .mode = control::WireFailoverMode::kUncontrolled, .target_term = 8};
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + 1h));
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + 1h + delay - 1ms));
+  EXPECT_TRUE(candidacy.MayOffer(groups, kLocal, start + 1h + delay));
+  EXPECT_FALSE(candidacy.MayOffer(groups, kOther, start + 1h + delay));
+
+  // A selected replica keeps its turn. The wait starts again when it fails.
+  transition->candidate_action = control::WireFailoverCandidateAction{
+      .candidate = {.node_id = kOther, .assignment_id = {2}}};
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + 2h));
+  transition->candidate_action.reset();
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + 3h));
+  EXPECT_TRUE(candidacy.MayOffer(groups, kLocal, start + 3h + delay));
+
+  // Meta drops a selected Candidate that stops reporting.
+  transition->candidate_action = control::WireFailoverCandidateAction{
+      .candidate = {.node_id = kLocal, .assignment_id = assignment}};
+  EXPECT_TRUE(candidacy.MayOffer(groups, kLocal, start + 3h + delay));
+  transition->mode = control::WireFailoverMode::kControlled;
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + 4h));
+}
+
 TEST(MetaCandidateProjectionTest,
      FencedHistoricalOwnerUsesAuthenticatedSelfOriginLineage) {
   constexpr char kLocal[] = "1111111111111111111111111111111111111111";

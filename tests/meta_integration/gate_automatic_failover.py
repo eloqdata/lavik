@@ -25,6 +25,7 @@ by the existing transition executor.
 """
 
 import argparse
+import contextlib
 import os
 import re
 import sys
@@ -274,19 +275,27 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
         fixture.force_kill()
 
 
-def run_stall_without_replicas(meta_binary, data_binary, ctl, workdir):
-    """Nobody can take over, so the Owner must keep its role past the limit."""
+@contextlib.contextmanager
+def group_without_replicas(
+    meta_binary,
+    data_binary,
+    ctl,
+    workdir,
+    *,
+    suspect_after_ms=1000,
+    environment=None,
+    extra_args=(),
+):
     meta_dir = os.path.join(workdir, "meta")
     os.makedirs(meta_dir)
     meta = H.Node(meta_binary, meta_dir, 1, args=C.creation_raft_args())
-    hold = os.path.join(workdir, "device-sync.hold")
     owner = C.DataProcess(
         data_binary,
         os.path.join(workdir, "data"),
         C.DATA_NODE,
         meta.data_control_endpoint,
-        environment={**os.environ, "LAVIK_DEVICE_SYNC_HOLD_FILE": hold},
-        extra_args=("--storage-stall-unready-ms", "3000"),
+        environment={**os.environ, **(environment or {})},
+        extra_args=extra_args,
     )
     manifest = os.path.join(workdir, "cluster.toml")
     C.write_manifest(manifest, owner.advertised_endpoint, meta)
@@ -299,10 +308,31 @@ def run_stall_without_replicas(meta_binary, data_binary, ctl, workdir):
         C.CTL = ctl
         C.wait_cluster_ready(meta, "Group without replicas created", 40)
         reply = meta.put_automatic_uncontrolled_failover_policy(
-            2, suspect_after_ms=1000
+            2, suspect_after_ms=suspect_after_ms
         )
         if re.fullmatch(r"OK [1-9][0-9]*", reply) is None:
             raise H.Failure(f"automatic Policy update failed: {reply}")
+        yield meta, owner
+    except Exception:
+        H.dump_node_logs([meta])
+        print(owner.log_tail(lines=60), file=sys.stderr)
+        raise
+    finally:
+        owner.force_kill()
+        meta.force_kill()
+
+
+def run_stall_without_replicas(meta_binary, data_binary, ctl, workdir):
+    """Nobody can take over, so the Owner must keep its role past the limit."""
+    hold = os.path.join(workdir, "device-sync.hold")
+    with group_without_replicas(
+        meta_binary,
+        data_binary,
+        ctl,
+        workdir,
+        environment={"LAVIK_DEVICE_SYNC_HOLD_FILE": hold},
+        extra_args=("--storage-stall-unready-ms", "3000"),
+    ) as (meta, owner):
         if C.redis_call(owner, ["SET", "key", "before"]) != "OK":
             raise H.Failure("the Owner rejected a write")
 
@@ -324,13 +354,46 @@ def run_stall_without_replicas(meta_binary, data_binary, ctl, workdir):
         [group] = C.cluster_status(meta)["groups"]
         if group["term"] != "1":
             raise H.Failure(f"a failover began without a successor: {group}")
-    except Exception:
-        H.dump_node_logs([meta])
-        print(owner.log_tail(lines=60), file=sys.stderr)
-        raise
-    finally:
-        owner.force_kill()
-        meta.force_kill()
+
+
+def run_pause_without_replicas(meta_binary, data_binary, ctl, workdir):
+    """A fenced Owner that keeps running is the only Candidate and returns."""
+    # Promotion rotates the history and reconnects the Meta session. A shorter
+    # suspicion time could count that as another failure.
+    with group_without_replicas(
+        meta_binary, data_binary, ctl, workdir, suspect_after_ms=5000
+    ) as (meta, owner):
+        process = owner.proc
+        written = 0
+        # The second round starts from the history that the first one promoted.
+        for term in (2, 3):
+            for _ in range(100):
+                if C.redis_call(owner, ["SET", f"key-{written}", "x"]) != "OK":
+                    raise H.Failure("the Owner rejected a write")
+                written += 1
+
+            def group():
+                [current] = C.cluster_status(meta)["groups"]
+                return current
+
+            owner.pause()
+            H.wait_until(
+                "the paused Owner is fenced", 40, lambda: group()["term"] == str(term)
+            )
+            owner.resume()
+            H.wait_until(
+                "the fenced Owner serves again",
+                40,
+                lambda: group()["serving_ready"]
+                and group()["owner_node_id"] == C.DATA_NODE,
+            )
+            if group()["term"] != str(term):
+                raise H.Failure(f"unexpected further failover: {group()}")
+            keys = C.redis_call(owner, ["DBSIZE"])
+            if keys != written:
+                raise H.Failure(f"the returned Owner has {keys} of {written} keys")
+        if owner.proc is not process or process.poll() is not None:
+            raise H.Failure("the Owner did not return as the same process")
 
 
 def run_multi_group(meta_binary, data_binary, ctl, workdir):
@@ -759,6 +822,7 @@ def parse_args():
             "owner-kill",
             "multi-group",
             "owner-pause",
+            "owner-pause-alone",
             "owner-stall",
             "owner-stall-alone",
             "one-way-partition",
@@ -790,6 +854,8 @@ def main():
             run_multi_group(*common)
         elif args.case in ("owner-kill", "owner-pause", "owner-stall"):
             run_owner_loss(*common, args.case, args.require_fault_hook)
+        elif args.case == "owner-pause-alone":
+            run_pause_without_replicas(*common)
         elif args.case == "owner-stall-alone":
             run_stall_without_replicas(*common)
         elif args.case == "one-way-partition":

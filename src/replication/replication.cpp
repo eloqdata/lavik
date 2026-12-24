@@ -6615,6 +6615,45 @@ auto ReplicationManager::ReplicationGroup::HeartbeatObservationIsCurrent(
              ->observation_.version_ == version;
 }
 
+auto ReplicationManager::ReplicationGroup::SampleFencedOwnerFrontier()
+    -> Task<std::optional<std::vector<std::uint64_t>>> {
+  if (bycorf::ThisWorker().id_ != 0) {
+    co_return co_await bycorf::SubmitTaskTo(
+        0, [this] { return SampleFencedOwnerFrontier(); });
+  }
+  AssertStateOwner();
+  // Only the process that served can make this claim. A prepared but never
+  // activated promotion is not a master, and a recovered population reports
+  // the frontier of its Clean Shutdown Proof instead.
+  if (role_.load(std::memory_order_acquire) != ReplicationRole::kMaster ||
+      upstream_.has_value() || recovered_population_fenced_ ||
+      failed_stopped_.load(std::memory_order_acquire) ||
+      !native_dataset_valid_.load(std::memory_order_acquire) ||
+      storage_->ReplicaRecoveryFenced() || cluster_rebuild_ == nullptr ||
+      !cluster_rebuild_->ready_token_.has_value()) {
+    co_return std::nullopt;
+  }
+  // The population is complete whatever the state of its logs. Candidate
+  // recovery starts a disabled log again.
+  bool invalid = false;
+  std::vector<std::uint64_t> next_lsns(storage_->worker_count());
+  for (unsigned worker = 0; worker < next_lsns.size(); ++worker) {
+    const auto log = co_await bycorf::SubmitTo(
+        worker, [this] { return storage_->LocalReplicationLogInfo(); });
+    next_lsns[worker] = log.tail_lsn_ + 1;
+    invalid |= log.state_ == storage::ReplicationLogState::kInvalid;
+  }
+  if (!invalid) co_return next_lsns;
+  // No replica can continue from this history. Retire it before Meta selects
+  // it, because recovery can freeze only the history that was selected. The new
+  // identity reaches Meta through another session.
+  absl::Status reset = co_await EnsureReplicationHistoryReady();
+  if (!reset.ok()) {
+    spdlog::warn("replication history cleanup failed: {}", reset.message());
+  }
+  co_return std::nullopt;
+}
+
 auto ReplicationManager::ReplicationGroup::PublishUpstreamSnapshot() -> void {
   const auto version = upstream_version_.load(std::memory_order_relaxed);
   if (version == std::numeric_limits<std::uint64_t>::max()) std::terminate();
@@ -13073,6 +13112,11 @@ ReplicationHeartbeatObservation ReplicationManager::ObserveHeartbeat() const {
 bool ReplicationManager::HeartbeatObservationIsCurrent(
     std::uint64_t version) const {
   return group_->HeartbeatObservationIsCurrent(version);
+}
+
+Task<std::optional<std::vector<std::uint64_t>>>
+ReplicationManager::SampleFencedOwnerFrontier() {
+  return group_->SampleFencedOwnerFrontier();
 }
 
 Task<ReplicationIdentity> ReplicationManager::ObserveIdentity() const {

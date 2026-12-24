@@ -4372,8 +4372,7 @@ class NativeFailoverActionService final : public bycorf::Service {
   }
 
   bycorf::Task<absl::Status> Exercise() {
-    const lavik::ReplicationIdentity local =
-        co_await replication_->ObserveIdentity();
+    lavik::ReplicationIdentity local = co_await replication_->ObserveIdentity();
     auto manifest = lavik::PopulationManifest::Create({});
     if (!manifest.ok()) co_return manifest.status();
     lavik::RebuildIdentity identity{
@@ -4398,6 +4397,38 @@ class NativeFailoverActionService final : public bycorf::Service {
     if (!initialized.ok()) co_return initialized.status();
     absl::Status ready = co_await initialized->Await();
     if (!ready.ok()) co_return ready;
+
+    // The heartbeat of an Owner carries no applied frontier. Its source logs
+    // provide one when an uncontrolled transition has fenced it.
+    const auto sampled = co_await replication_->SampleFencedOwnerFrontier();
+    if (replication_->ObserveHeartbeat()
+            .population_.applied_next_lsns_.has_value() ||
+        !sampled.has_value() || sampled->size() != storage_->worker_count()) {
+      co_return TestFailure("fenced Owner frontier was not sampled");
+    }
+
+    // A history that lost an event is replaced before it is offered.
+    const absl::Status broken = storage_->PublishLateAdmittedReplicationCommand(
+        {.log_epoch_ = storage_->LocalReplicationLogInfo().log_epoch_},
+        lavik::storage::ReplicationEventKind::kCatalogMutation, 0, {});
+    if (broken.ok() || !co_await EveryReplicationLogIs(
+                           lavik::storage::ReplicationLogState::kInvalid)) {
+      co_return TestFailure("the source history was not broken");
+    }
+    const std::string broken_history = local.local_history_id_;
+    if ((co_await replication_->SampleFencedOwnerFrontier()).has_value()) {
+      co_return TestFailure("a broken source history was offered");
+    }
+    local = co_await replication_->ObserveIdentity();
+    if (local.local_history_id_ == broken_history ||
+        !(co_await replication_->SampleFencedOwnerFrontier()).has_value()) {
+      co_return TestFailure("a broken source history was not replaced");
+    }
+    // Candidate recovery starts the log of the new history. The actions below
+    // are authorized without it.
+    absl::Status enabled = co_await storage_->EnableReplicationLog(
+        2, lavik::storage::kStorageBlockBytes);
+    if (!enabled.ok()) co_return enabled;
 
     lavik::DesiredClusterFailoverAction action;
     action.transition_id_.fill(4);
@@ -4535,6 +4566,9 @@ class NativeFailoverActionService final : public bycorf::Service {
         !replication_->is_loading() || !replication_->reject_writes()) {
       co_return TestFailure(
           "former Owner native population was not prepared while fenced");
+    }
+    if ((co_await replication_->SampleFencedOwnerFrontier()).has_value()) {
+      co_return TestFailure("a prepared promotion was sampled as an Owner");
     }
     co_return co_await replication_->ReconcileClusterFailoverAction(
         std::nullopt);
