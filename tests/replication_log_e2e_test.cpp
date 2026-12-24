@@ -644,6 +644,121 @@ class ReplicationLogService final : public bycorf::Service {
     co_return co_await storage_->DisableReplicationLog();
   }
 
+  // Everything that a queue stands for at the cut must survive later writes.
+  bycorf::Task<absl::Status> ExerciseSealedPublishQueue() {
+    using lavik::storage::SnapshotRecord;
+    constexpr std::uint64_t kSession = 854;
+    constexpr std::uint8_t kDb = 0;
+    const std::string small = "sealed-small{cut}";
+    const std::string large = "sealed-large{cut}";
+    const std::string gone = "sealed-gone{cut}";
+    const std::string command_key = "sealed-command{cut}";
+    const auto partition_id = lavik::storage::RedisSlot(small);
+    auto status = co_await storage_->EnableReplicationLog(kSession, 32 * kMiB);
+    if (!status.ok()) co_return status;
+    auto session = storage_->BeginFullSyncSession(kSession);
+    if (!session.ok()) co_return session.status();
+    auto start = storage_->BeginPartitionReplication(kSession, partition_id, 1);
+    if (!start.ok()) co_return start.status();
+    auto skipped = storage_->TrySkipEmptyPartitionDbReplication(
+        kSession, partition_id, kDb);
+    if (!skipped.ok()) co_return skipped.status();
+    Check(*skipped, "sealed queue fixture partition is not empty");
+    status = storage_->CompletePartitionReplication(kSession, partition_id);
+    if (!status.ok()) co_return status;
+
+    // Two records in memory, one that has to be pinned, and one command.
+    const std::string large_value(3 * kMiB, 'c');
+    for (const auto& [key, value] :
+         {std::pair{small, std::string("cut")}, std::pair{large, large_value},
+          std::pair{gone, std::string("cut")}}) {
+      auto written = co_await storage_->Set(kDb, key, value, {});
+      if (!written.ok()) co_return written.status();
+    }
+    auto removed = co_await storage_->Delete(kDb, gone);
+    if (!removed.ok()) co_return removed.status();
+    std::vector<std::string> command{"SET", command_key, "cut"};
+    status = co_await ExecuteClientCommand(kDb, std::move(command), "+OK\r\n");
+    if (!status.ok()) co_return status;
+    auto info = storage_->GetFullSyncPublishQueueInfo(kSession);
+    if (!info.ok()) co_return info.status();
+    Check(info->queued_items_ == 4 && info->queued_records_ == 3,
+          "queue information does not tell records from commands");
+
+    storage_->SealFullSyncSession(kSession);
+    status = co_await storage_->ReadSealedFullSyncRecords(kSession);
+    if (!status.ok()) co_return status;
+    for (const std::string& key : {small, large, gone}) {
+      auto written = co_await storage_->Set(kDb, key, "after", {});
+      if (!written.ok()) co_return written.status();
+    }
+    std::vector<std::string> later{"SET", command_key, "after"};
+    status = co_await ExecuteClientCommand(kDb, std::move(later), "+OK\r\n");
+    if (!status.ok()) co_return status;
+
+    auto priority = lavik::storage::NextReplicationPublisherPriority();
+    if (!priority.ok()) co_return priority.status();
+    lavik::storage::ReplicationPublisherWaiter waiter{.priority_ = *priority};
+    auto admission =
+        storage_->TryAcquireReplicationPublisherAdmission(waiter, 1);
+    if (!admission.ok()) co_return admission.status();
+    Check(admission->has_value() && (*admission)->fullsync_session_ids_.empty(),
+          "a publisher waits for room in a sealed queue");
+    storage_->ReleaseReplicationPublisherAdmission(**admission, 1);
+    storage_->FinishReplicationPublisherAdmission(waiter);
+
+    auto queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 4 && (*queued)[0].record_.has_value() &&
+              (*queued)[1].record_.has_value() &&
+              (*queued)[2].record_.has_value() &&
+              (*queued)[3].command_ != nullptr &&
+              (*queued)[3].command_->args_[2] == "cut",
+          "a write after the cut changed the sealed queue");
+    auto read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[0].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == small && read->value_ == "cut",
+          "a sealed record does not hold the value of the cut");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[0].id_);
+
+    read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[1].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == large && read->source_id_ != 0,
+          "a large sealed record was copied instead of pinned");
+    auto measured = co_await storage_->MeasureFullSyncValue(
+        kSession, partition_id, read->source_id_);
+    if (!measured.ok()) co_return measured.status();
+    Check(*measured == large_value.size(),
+          "a pinned value has the wrong wire length");
+    std::string streamed;
+    while (streamed.size() < *measured) {
+      auto chunk = co_await storage_->ReadFullSyncValueChunk(
+          kSession, partition_id, read->source_id_, streamed.size(), 2 * kMiB);
+      if (!chunk.ok()) co_return chunk.status();
+      streamed += *chunk;
+    }
+    Check(streamed == large_value,
+          "a pinned value changed with a write after the cut");
+    storage_->ReleaseFullSyncValue(kSession, partition_id, read->source_id_);
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[1].id_);
+
+    read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[2].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == gone && read->kind_ == SnapshotRecord::Kind::kDelete,
+          "a key that was deleted before the cut came back");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[2].id_);
+    storage_->EndPartitionReplication(kSession, partition_id);
+    storage_->EndFullSyncSession(kSession);
+    for (const std::string& key : {small, large, gone, command_key}) {
+      removed = co_await storage_->Delete(kDb, key);
+      if (!removed.ok()) co_return removed.status();
+    }
+    co_return co_await storage_->DisableReplicationLog();
+  }
+
   bycorf::Task<absl::Status> ExerciseSharedHistoryQuota() {
     auto history = std::make_shared<lavik::ReplicationHistory>(8 * kMiB);
     auto reset = history->Reset("parent", 2);
@@ -4958,6 +5073,8 @@ class ReplicationLogService final : public bycorf::Service {
     if (!status.ok()) co_return status;
     current_stage_ = "empty FULL databases";
     status = co_await ExerciseQueuedAfterImageCoalescing();
+    if (!status.ok()) co_return status;
+    status = co_await ExerciseSealedPublishQueue();
     if (!status.ok()) co_return status;
     status = co_await ExerciseEmptyFullSyncDbs();
     if (!status.ok()) co_return status;
