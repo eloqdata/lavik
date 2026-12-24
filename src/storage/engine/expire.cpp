@@ -354,12 +354,26 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   if (!matches_candidate(current)) {
     co_return absl::OkStatus();
   }
+  // FULL already captures the tombstone as an after-image. Live replicas
+  // hide expired values but need an ordered DEL to retire their index entry.
+  // Both deletion paths publish under the key hold, before any replacement.
+  const auto replicate_delete = [&](std::uint64_t sequence) {
+    if (!ReplicationLogActive()) return;
+    (void)TryEnqueueReplicationCommand(ReplicationCommandAppend{
+        .db_id_ = candidate.db_id_,
+        .partition_id_ = candidate.partition_id_,
+        .partition_sequence_ = sequence,
+        .args_ = {"DEL", candidate.key_},
+    });
+  };
+
   // Prefer a durable delete so a later wall-clock rollback cannot expose the
   // expired value again. If the device has no foreground space left, an
   // unshielded record is nevertheless safe to retire in memory: there is no
   // older live version for this record to hide, and recovery still observes
   // its own expiration timestamp. This is the full-disk escape valve that
   // lets expiration free blocks which can then accept durable tombstones.
+  std::uint64_t committed_sequence = 0;
   absl::Status durable;
 #if LAVIK_FAULTS_ENABLED
   std::optional<absl::Status> injected_durable;
@@ -374,13 +388,16 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     durable = co_await AppendLocked(
         store, partition, candidate.db_id_, candidate.key_, candidate.digest_,
         {}, RecordKind::kTombstone, ValueType::kNone, 0, nullptr, 0, nullptr,
-        nullptr, nullptr, true, nullptr, &expiration_precondition);
+        &committed_sequence, nullptr, true, nullptr, &expiration_precondition);
 #if LAVIK_FAULTS_ENABLED
   }
 #endif
   if (IsExpirationAuthorityCancellation(durable)) co_return absl::OkStatus();
-  if (durable.ok() || durable.code() != absl::StatusCode::kResourceExhausted)
+  if (durable.ok()) {
+    replicate_delete(committed_sequence);
     co_return durable;
+  }
+  if (durable.code() != absl::StatusCode::kResourceExhausted) co_return durable;
 
   // Append may release store_state_mutex_ while acquiring space or pinning
   // transaction dependencies. The key hold excludes logical writes, but GC
@@ -471,6 +488,7 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   assert(erased);
   if (erased) {
     RemoveFullSyncCoverageEntry(partition, candidate.db_id_, logical_key_bytes);
+    replicate_delete(sequence);
   }
   if (dropped.external()) {
     SpawnExtentReclaim(store, dropped_extents);
