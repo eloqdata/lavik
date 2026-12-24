@@ -86,7 +86,7 @@ Task<absl::StatusOr<TransferValue>>
 StorageEngine::Impl::ReadValueForTransferLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     std::optional<StreamRangeAccess> stream_range,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   // Only the callback escapes this coroutine. Its shared owner pins the exact
   // source graph, so RENAME may delete the source on another shard while the
   // destination continues reading pages. It does not borrow an RDB session.
@@ -530,9 +530,11 @@ StorageEngine::Impl::ReadValueForTransferLocked(
       co_return absl::NotFoundError("key not found");
     const auto location = MaterializeIndexLocation(**found);
     if (!location.grouped() || location.value_type() == ValueType::kString) {
-      if (IsExpiredNow(**found)) co_return absl::NotFoundError("key not found");
+      if (IsExpiredAt(**found, now_ms))
+        co_return absl::NotFoundError("key not found");
       unlock.Unlock();
-      auto raw = co_await ReadRawValueLocked(db_id, key, digest, diagnostics);
+      auto raw =
+          co_await ReadRawValueLocked(db_id, key, digest, diagnostics, now_ms);
       if (!raw.ok()) co_return raw.status();
       co_return TransferValue{.metadata_ = std::move(*raw), .reader_ = {}};
     }
@@ -545,7 +547,8 @@ StorageEngine::Impl::ReadValueForTransferLocked(
     if (!object.ok()) co_return object.status();
     // A failed publication is an error even if its uncommitted TTL would
     // make the key appear expired. Never disguise an uncertain root as nil.
-    if (IsExpiredNow(**found)) co_return absl::NotFoundError("key not found");
+    if (IsExpiredAt(**found, now_ms))
+      co_return absl::NotFoundError("key not found");
     if (*object == nullptr)
       co_return absl::DataLossError("collection transfer view is missing");
     if (key.size() >
@@ -702,7 +705,7 @@ Task<absl::Status> StorageEngine::Impl::WriteValueForTransferLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     const TransferValue& value, TxShardWrites* tx,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   if (!value.reader_)
     co_return co_await WriteRawValueLocked(db_id, key, digest, value.metadata_,
                                            tx, replication,
@@ -710,25 +713,26 @@ Task<absl::Status> StorageEngine::Impl::WriteValueForTransferLocked(
   auto restored = co_await RestoreCollectionValueLocked(
       db_id, key, digest, value.metadata_.value_type_,
       value.metadata_.expire_at_ms_, true, value.metadata_.logical_size_,
-      value.reader_, tx, replication, mutation_precondition);
+      value.reader_, tx, replication, mutation_precondition, now_ms);
   co_return restored.ok() ? absl::OkStatus() : restored.status();
 }
 
 Task<absl::StatusOr<TransferValue>> StorageEngine::ReadValueForTransferLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     std::optional<StreamRangeAccess> stream_range,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   return impl_->ReadValueForTransferLocked(db_id, key, digest, stream_range,
-                                           diagnostics);
+                                           diagnostics, now_ms);
 }
 
 Task<absl::Status> StorageEngine::WriteValueForTransferLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     const TransferValue& value, TxShardWrites* tx,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   return impl_->WriteValueForTransferLocked(db_id, key, digest, value, tx,
-                                            replication, mutation_precondition);
+                                            replication, mutation_precondition,
+                                            now_ms);
 }
 
 }  // namespace lavik::storage

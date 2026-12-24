@@ -696,6 +696,8 @@ struct SetOptions {
   // Absolute Unix time in milliseconds. Zero clears the TTL unless
   // keep_ttl is set.
   std::uint64_t expire_at_ms_ = 0;
+  // Time at which the old value must be live. Zero uses the current clock.
+  std::uint64_t now_ms_ = 0;
   bool keep_ttl_ = false;
   bool return_old_value_ = false;
 };
@@ -904,6 +906,8 @@ struct ListOperation {
   std::uint64_t count_ = 0;
   std::int64_t rank_ = 1;
   std::uint64_t max_length_ = 0;
+  // Zero uses the current clock.
+  std::uint64_t now_ms_ = 0;
   bool count_provided_ = false;
   bool max_length_provided_ = false;
   // Only a single-key command retaining its key intent and database admission
@@ -1277,6 +1281,8 @@ struct StringSegmentOperation {
   std::int64_t start_ = 0;
   std::int64_t stop_ = -1;
   std::string_view value_;
+  // Zero uses the current clock.
+  std::uint64_t now_ms_ = 0;
   bool bit_ = false;
 };
 
@@ -2088,9 +2094,14 @@ class StorageEngine {
   // record that makes the transaction survive recovery, and only then lets
   // the superseded records leave their blocks' accounting. Without a commit,
   // recovery drops every tagged record — all-or-nothing.
+  //
+  // now_ms, here or as now_ms_ in an operation, is the time that decides
+  // whether a key has expired. A caller whose lookups form one command,
+  // transaction, or script passes the same value to each of them, so that no
+  // key expires between two of its steps. Zero uses the current clock.
   bycorf::Task<absl::StatusOr<DiskValue>> GetLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      ReadLatencyTrace* trace = nullptr);
+      ReadLatencyTrace* trace = nullptr, std::uint64_t now_ms = 0);
 
   // Caller holds the key intent (exclusive for writes). Grouped Strings read
   // and replace only intersecting fixed-size segments, publishing one root.
@@ -2101,10 +2112,10 @@ class StorageEngine {
       const MutationPrecondition* mutation_precondition = nullptr);
   bycorf::Task<std::vector<BatchGetValue>> BatchGetLocked(
       std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<std::uint64_t>> StringLengthLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<SetResult>> SetLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       std::string_view value, SetOptions options = {},
@@ -2141,7 +2152,8 @@ class StorageEngine {
       CompactAccessOptions access = {});
   bycorf::Task<ExpirationInfo> GetExpirationLocked(std::uint8_t db_id,
                                                    std::string_view key,
-                                                   const Digest& digest);
+                                                   const Digest& digest,
+                                                   std::uint64_t now_ms = 0);
   // Checked metadata for externally observable TYPE/TTL/EXISTS replies.
   // Missing/expired is an OK exists_=false result; an indeterminate grouped
   // transaction is an error, never an invented absence or partial metadata.
@@ -2151,10 +2163,10 @@ class StorageEngine {
       OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<ExpirationInfo>> ReadKeyMetadataLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<RawValue>> ReadRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<RawValue>> ReadRawValue(std::uint8_t db_id,
                                                       std::string_view key);
   // Captures a graph under the caller's key intent. The returned reader pins
@@ -2165,12 +2177,13 @@ class StorageEngine {
   bycorf::Task<absl::StatusOr<TransferValue>> ReadValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       std::optional<StreamRangeAccess> stream_range = std::nullopt,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::Status> WriteValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const TransferValue& value, TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<RestoreRawResult>> RestoreRawValue(
       std::uint8_t db_id, std::string_view key, const RawValue& value,
       bool replace, ReplicationCommandAppend* replication = nullptr,
@@ -2194,12 +2207,14 @@ class StorageEngine {
       std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<RestoreRawResult>> RestoreRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const RawValue& value, bool replace, TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   bycorf::Task<absl::Status> WriteRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const RawValue& value, TxShardWrites* tx = nullptr,
@@ -2211,15 +2226,16 @@ class StorageEngine {
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<bool>> DeleteLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<bool> ExistsLocked(std::uint8_t db_id, std::string_view key,
-                                  const Digest& digest);
+                                  const Digest& digest,
+                                  std::uint64_t now_ms = 0);
 
   // Appends the commit record for a transaction whose shard writes all
   // succeeded. Runs on any worker; fences and retirements come from the
@@ -2372,7 +2388,7 @@ class StorageEngine {
   // Non-suspending index probe for WATCH: whether the key currently holds a
   // live (non-tombstone, unexpired) value. Must run on OwnerForKey(key).
   bycorf::Task<bool> KeyLive(std::uint8_t db_id, std::string_view key,
-                             const Digest& digest);
+                             const Digest& digest, std::uint64_t now_ms = 0);
 
  private:
   friend class ExpirationAuthorityTestPeer;
