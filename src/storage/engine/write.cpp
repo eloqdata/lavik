@@ -3601,822 +3601,848 @@ acquire_active_stream:
     logical_size = batch->logical_size_;
     mutation_sequence = batch->sequence_;
   }
-  const bool has_index_extra = request.expire_at_ms_ != 0;
-  const unsigned index_logical_bytes = RecordIndexPrefix::LogicalBytesFor(
-      static_cast<std::uint32_t>(logical_size));
-  const auto index_tail_bytes =
-      index_logical_bytes +
-      (previous_entry && previous_entry->value_.has_pin_slot() ? sizeof(PinSlot)
-                                                               : 0);
-  const bool needs_index_allocation =
-      index_ptr != nullptr &&
-      (previous_entry == nullptr ||
-       previous_entry->has_extra() != has_index_extra ||
-       previous_entry->value_.logical_bytes() < index_logical_bytes);
-  if (needs_index_allocation &&
-      !index_ptr->CanAllocateEntry(request.key_, has_index_extra,
-                                   index_tail_bytes)) {
-    // The handle's 21-bit page ID is a hard per-worker capacity boundary.
-    // Check it after every suspension and before mutating the staging buffer,
-    // so exhaustion is reported without leaving a durable record whose index
-    // entry cannot be published. Logical-size width growth needs the same
-    // reservation as expiry subtype changes. Page IDs never wrap.
-    co_return absl::ResourceExhaustedError(
-        "record index entry page capacity exhausted");
-  }
-  if (!auxiliary && request.tx_ != nullptr && request.tx_->collect_undo_) {
-    const auto undo = store.tx_undo_.find(txid);
-    if (undo != store.tx_undo_.end() &&
-        !undo->second.CanTrack(previous_entry)) {
-      // The journal must reject its deterministic handle limit before the
-      // durable staging buffer changes; allocator failure while growing the
-      // admitted journal is a process-fatal physical OOM instead.
-      co_return absl::ResourceExhaustedError(
-          "transaction undo handle capacity exhausted");
+  // Keep the non-suspending publication work on the native stack. In
+  // particular, GCC otherwise reserves space for staging and grouped write
+  // temporaries in every suspended writer. Keep both index guards and the
+  // failure guard in the coroutine through any remote retirement below.
+  enum class Publication { kRetry, kPublished };
+  RecordLocation location;
+  std::optional<RecordLocation> previous;
+  const auto publish = [&]() -> absl::StatusOr<Publication> {
+    const bool has_index_extra = request.expire_at_ms_ != 0;
+    const unsigned index_logical_bytes = RecordIndexPrefix::LogicalBytesFor(
+        static_cast<std::uint32_t>(logical_size));
+    const auto index_tail_bytes =
+        index_logical_bytes +
+        (previous_entry && previous_entry->value_.has_pin_slot()
+             ? sizeof(PinSlot)
+             : 0);
+    const bool needs_index_allocation =
+        index_ptr != nullptr &&
+        (previous_entry == nullptr ||
+         previous_entry->has_extra() != has_index_extra ||
+         previous_entry->value_.logical_bytes() < index_logical_bytes);
+    if (needs_index_allocation &&
+        !index_ptr->CanAllocateEntry(request.key_, has_index_extra,
+                                     index_tail_bytes)) {
+      // The handle's 21-bit page ID is a hard per-worker capacity boundary.
+      // Check it after every suspension and before mutating the staging buffer,
+      // so exhaustion is reported without leaving a durable record whose index
+      // entry cannot be published. Logical-size width growth needs the same
+      // reservation as expiry subtype changes. Page IDs never wrap.
+      return absl::ResourceExhaustedError(
+          "record index entry page capacity exhausted");
     }
-  }
-  std::optional<MemoryReservation> index_memory_reservation;
-  if (needs_index_allocation) {
-    const std::size_t allocation_bytes = index_ptr->RequiredAllocationBytes(
-        request.digest_, request.key_, has_index_extra,
-        previous_entry == nullptr, index_tail_bytes);
-    if (allocation_bytes != 0) {
-      index_memory_reservation = TryReserveMemory(allocation_bytes);
-      if (!index_memory_reservation.has_value()) {
-        RecordMemoryRejection();
-        co_return MemoryLimitError(
-            "OOM record index allocation exceeds this worker's maxmemory "
-            "share");
+    if (!auxiliary && request.tx_ != nullptr && request.tx_->collect_undo_) {
+      const auto undo = store.tx_undo_.find(txid);
+      if (undo != store.tx_undo_.end() &&
+          !undo->second.CanTrack(previous_entry)) {
+        // The journal must reject its deterministic handle limit before the
+        // durable staging buffer changes; allocator failure while growing the
+        // admitted journal is a process-fatal physical OOM instead.
+        return absl::ResourceExhaustedError(
+            "transaction undo handle capacity exhausted");
       }
     }
-  }
-  const std::optional<RecordLocation> previous =
-      previous_entry == nullptr
-          ? std::nullopt
-          : std::optional<RecordLocation>(
-                MaterializeIndexLocation(*previous_entry));
-  const ExtentManifest previous_extents = ExtentsFor(store, previous_entry);
-  const ExtentManifest retired_value_extents = ExtentsNotReferencedBy(
-      previous_extents, request.external_ ? extents : nullptr);
-  const ExtentManifest previous_dependent_extents = ExtentManifest{};
-  ActiveBlock updated = *active_stream();
-  const std::uint32_t record_offset =
-      updated.committed_bytes_ + (batch ? batch->disk_bytes_ : 0);
-  updated.committed_bytes_ += static_cast<std::uint32_t>(append_bytes);
-  updated.record_count_ += 1 + (batch ? batch->records_.size() : 0);
-
-  BlockState* state_ptr = FindBlockState(store, updated.block_id_);
-  if (state_ptr == nullptr) {
-    co_return absl::Status(absl::StatusCode::kInternal,
-                           "active block has no owner state");
-  }
-  BlockState& state = *state_ptr;
-  StagingSlot* staging_state = StagingFor(store, state);
-  if (staging_state == nullptr) {
-    co_return absl::Status(absl::StatusCode::kInternal,
-                           "active block has no staging slot");
-  }
-  FixedBuffer staging = store.buffers_.write_buffer(updated.write_buffer_id_);
-  if (staging.data_ == nullptr ||
-      record_offset + total_disk_bytes > staging.size_) {
-    co_return absl::Status(absl::StatusCode::kInternal,
-                           "invalid active staging block");
-  }
-  if (batch) {
-    std::uint32_t offset = record_offset - batch->disk_bytes_;
-    for (auto& page : batch->records_) {
-      page.location_ = RecordLocation(
-          updated.block_id_, batch->revision_, updated.allocation_epoch_, 0,
-          static_cast<std::uint32_t>(page.logical_size_),
-          RecordLocation::PackedMetadata::Encode(
-              offset, static_cast<std::uint32_t>(page.disk_bytes_), writer_id,
-              false, request.key_indirect_, false, false, true,
-              RecordKind::kValue, request.value_type_, false, false));
-      offset += page.disk_bytes_;
-    }
-    assert(offset == record_offset);
-  }
-  if (grouped_root && request.group_->prepare_root_) {
-    const RecordLocation provisional(
-        updated.block_id_, mutation_sequence, updated.allocation_epoch_,
-        request.expire_at_ms_, static_cast<std::uint32_t>(logical_size),
-        RecordLocation::PackedMetadata::Encode(
-            record_offset, static_cast<std::uint32_t>(total_disk_bytes),
-            writer_id, request.external_, request.key_indirect_, false, false,
-            txid != 0, request.kind_, request.value_type_,
-            request.expire_at_ms_ != 0, true));
-    const auto prepared = request.group_->prepare_root_(GroupedObjectVersion{
-        .root_ = provisional,
-        .db_epoch_ =
-            request.explicit_root_ != nullptr
-                ? request.explicit_root_->db_epoch_
-                : EffectiveRecordDbEpoch(*partition_ptr, request.db_id_),
-        .replication_epoch_ = request.explicit_root_ != nullptr
-                                  ? request.explicit_root_->replication_epoch_
-                                  : partition_ptr->replication_epoch_,
-        .index_generation_ =
-            partition_ptr->grouped_generations_[request.db_id_],
-    });
-    if (!prepared.ok()) co_return prepared;
-  }
-  GroupedObject::Handle previous_grouped;
-  std::shared_ptr<std::vector<RetiredRecord>> grouped_retirements;
-  std::shared_ptr<std::vector<RetiredRecord>> grouped_abort_retirements;
-  GroupedObject::Handle replacement_grouped =
-      grouped_root ? GroupedObject::Handle(*request.group_->prepared_root_)
-                   : nullptr;
-  auto touched_groups = grouped_root
-                            ? std::optional(request.group_->changed_groups_)
-                            : std::nullopt;
-  if (!request.for_defrag_ && previous && previous->grouped()) {
-    auto old_view = partition_ptr->grouped_objects_[request.db_id_].Lookup(
-        request.key_,
-        GroupedObjectVersion{
-            .root_ = *previous,
-            .db_epoch_ = EffectiveRecordDbEpoch(*partition_ptr, request.db_id_),
-            .replication_epoch_ = partition_ptr->replication_epoch_,
-            .index_generation_ =
-                partition_ptr->grouped_generations_[request.db_id_],
-        },
-        /*allow_failed=*/request.replacement_undo_ != nullptr);
-    if (!old_view.ok()) co_return old_view.status();
-    previous_grouped = std::move(*old_view);
-    if (request.tx_ != nullptr && previous->tx_tagged() &&
-        (grouped_dependency_pins == nullptr ||
-         !grouped_dependency_pins->Contains(RetiredRecordOf(*previous)))) {
-      // The physical root can move independently of every unchanged child,
-      // including during a TTL-only write. Re-enter the pre-stage owner-hop
-      // protocol instead of borrowing the new block's transaction identity.
-      // Prepared batches checked this pin before prepare_ and cannot suspend
-      // afterwards, so losing it violates their publication contract.
-      assert(!batch && "prepared root lost its dependency pin");
-      goto acquire_active_stream;
-    }
-    if (request.tx_ != nullptr) {
-      // Replacing a grouped graph also needs a shared failure decision: the
-      // top-level root may be compact, but its old graph is still atomic.
-      auto decision = PrepareGroupedDecision(*request.tx_);
-      if (!decision.ok()) co_return decision.status();
-    }
-    if (replacement_grouped != nullptr &&
-        previous_grouped->incarnation() != replacement_grouped->incarnation())
-      touched_groups.reset();
-    auto retired = CollectGroupedRetirements(
-        previous_grouped, replacement_grouped, touched_groups);
-    if (!retired.ok()) co_return retired.status();
-    for (const auto& child : *retired) {
-      if (child.tx_tagged_ && (grouped_dependency_pins == nullptr ||
-                               !grouped_dependency_pins->Contains(child))) {
-        // A physical-only relocation won during pinning/index resolution.
-        // Nothing is staged yet; re-pin the new identity before re-entering
-        // this non-suspending root publication section.
-        // Prepared batches have already passed their final pin check.
-        assert(!batch && "prepared page lost its dependency pin");
-        goto acquire_active_stream;
-      }
-    }
-    if (!retired->empty())
-      grouped_retirements =
-          std::make_shared<std::vector<RetiredRecord>>(std::move(*retired));
-  }
-  if (!request.for_defrag_ && request.tx_ != nullptr &&
-      request.tx_->collect_undo_ && replacement_grouped != nullptr) {
-    auto discarded = CollectGroupedRetirements(
-        replacement_grouped, previous_grouped, touched_groups);
-    if (!discarded.ok()) co_return discarded.status();
-    if (!discarded->empty())
-      grouped_abort_retirements =
-          std::make_shared<std::vector<RetiredRecord>>(std::move(*discarded));
-  }
-  if (grouped_retirements != nullptr) {
-    // Capacity is admitted before the first staged byte. All later routing
-    // consists only of moves/copies into these preallocated receipt vectors.
-    if (request.tx_ != nullptr) {
-      request.tx_->retirements_.reserve(request.tx_->retirements_.size() +
-                                        grouped_retirements->size() + 1);
-    } else {
-      if (commit_retirements == nullptr)
-        commit_retirements = std::make_unique<std::vector<RetiredRecord>>();
-      commit_retirements->reserve(commit_retirements->size() +
-                                  grouped_retirements->size());
-    }
-  }
-  // FinalizeRoot requires exclusive ownership of its unpublished builder.
-  // These temporary const aliases were used only for fallible preparation.
-  replacement_grouped.reset();
-  // The closed stripe excludes new readers. Prepare replacement residency
-  // before touching staging, then publish alongside the root without yielding.
-  // A physical relocation keeps the same logical bytes and decision.
-  const auto old_pin =
-      previous_entry ? previous_entry->value_.pin() : PinSlot{};
-  PinnedString::Ref undo_pin;
-  PinnedString::Ref next_pin;
-  bool reuse_pin = false;
-  const bool update_pin = old_pin && !request.for_defrag_;
-  if (update_pin) {
-    if (request.tx_ && request.tx_->collect_undo_)
-      undo_pin = PinnedString::Ref::Retain(old_pin);
-    if (!request.replacement_undo_ &&
-        request.value_type_ == ValueType::kString &&
-        !IsExpiredNow(*previous_entry)) {
-      if (request.external_ && external_payload.size() != logical_size)
-        co_return absl::InternalError("missing external String after-image");
-      if (grouped_root) {
-        auto status = ValidatePinnedPages(request.group_->string_pages_,
-                                          old_pin.view().size(), logical_size);
-        if (!status.ok()) co_return status;
-      }
-      // Never mutate an outstanding reply or rollback version. Return large
-      // excess capacity on shrink instead of retaining a former large String.
-      auto* heap = old_pin.heap();
-      reuse_pin = heap && heap->grouped() == grouped_root &&
-                  !PinnedString::CanInline(logical_size, grouped_root) &&
-                  heap->unique() && logical_size <= heap->capacity() &&
-                  heap->capacity() <= 2 * logical_size + 64;
-      if (!reuse_pin) {
-        next_pin = PinnedString::Allocate(logical_size, grouped_root);
-        if (!next_pin) {
+    std::optional<MemoryReservation> index_memory_reservation;
+    if (needs_index_allocation) {
+      const std::size_t allocation_bytes = index_ptr->RequiredAllocationBytes(
+          request.digest_, request.key_, has_index_extra,
+          previous_entry == nullptr, index_tail_bytes);
+      if (allocation_bytes != 0) {
+        index_memory_reservation = TryReserveMemory(allocation_bytes);
+        if (!index_memory_reservation.has_value()) {
           RecordMemoryRejection();
-          co_return MemoryLimitError("OOM updating pinned string");
-        }
-        if (grouped_root) {
-          auto before = old_pin.view().substr(0, logical_size);
-          std::memcpy(next_pin.data(), before.data(), before.size());
+          return MemoryLimitError(
+              "OOM record index allocation exceeds this worker's maxmemory "
+              "share");
         }
       }
     }
-  }
-  // Assign the physical tie-breaker only after the final suspension/retry.
-  // In particular, GC may publish the old value while a foreground replay
-  // write waits for allocation. Reserving this LSN before that wait would let
-  // the old GC copy outrank the later publication at the same command seq.
-  // From here through index/side publication the owner never yields.
-  auto allocated_lsn = AllocateLsn(store);
-  if (!allocated_lsn.ok()) co_return allocated_lsn.status();
-  const std::uint64_t lsn = *allocated_lsn;
-  updated.max_lsn_ = std::max(updated.max_lsn_, lsn);
-  LAVIK_FAULT_INJECT(
-      if (!auxiliary &&
-          LAVIK_FAULT_MATCHES("LAVIK_RECORD_WRITE_PAUSE_KEY", request.key_)) {
-        spdlog::info("record publication test type={} lsn={}",
-                     static_cast<unsigned>(request.value_type_), lsn);
-      });
-  // This is the last no-await cut before the staging buffer and key index can
-  // change. An explicit empty precondition is meaningful: rollback uses it to
-  // bypass the stale admission inherited from its TxShardWrites receipt.
-  const MutationPrecondition* effective_precondition =
-      request.mutation_precondition_;
-  if (effective_precondition == nullptr && request.tx_ != nullptr) {
-    effective_precondition = &request.tx_->mutation_precondition_;
-  }
-  if (index_ptr != nullptr && effective_precondition != nullptr &&
-      static_cast<bool>(*effective_precondition)) {
-    absl::Status admissible = effective_precondition->Validate();
-    if (!admissible.ok()) co_return admissible;
-  }
-  if (request.inline_payload_ != nullptr) {
-    // Allocation and retry paths above have not consumed the borrowed encoder.
-    // No await remains: its source and this staging allocation stay stable
-    // through encoding, CRC and publication. On length failure the active
-    // append boundary is unchanged; subsequent writes overwrite this private
-    // tail, and neither an index identity nor an indirect-key reference exists.
-    auto encoded = request.inline_payload_->WriteTo(std::span<std::byte>(
-        staging.data_ + record_offset + record_header_bytes, payload_bytes));
-    LAVIK_FAULT_INJECT(
-        if (LAVIK_FAULT_MATCHES(auxiliary
-                                    ? "LAVIK_FAIL_INLINE_GROUP_ENCODE_KEY"
-                                    : "LAVIK_FAIL_INLINE_COMPACT_ENCODE_KEY",
-                                request.key_)) {
-          static std::atomic<bool> injected{false};
-          if (!injected.exchange(true, std::memory_order_relaxed))
-            encoded = absl::DataLossError(
-                auxiliary ? "injected inline group encoding fault"
-                          : "injected inline compact encoding fault");
-        });
-    if (!encoded.ok()) co_return encoded;
-  }
-  // WATCH invalidation belongs to the same linearization cut as publication:
-  // rejected authority checks must not invalidate it, while an observer must
-  // never see the new index value before the watch fingerprint changes.
-  if (index_ptr != nullptr && request.mark_watched_) {
-    tx::CurrentTxShard().MarkWatched(request.db_id_,
-                                     tx::FingerprintOf(request.digest_));
-  }
-  // The encoder overwrites the complete header; either the inline encoder
-  // above or the copy below overwrites the complete payload. Preserve padding
-  // without clearing those bytes twice on every append.
-  TraceSpanScope value_process(trace ? trace->diagnostics_ : nullptr,
-                               TraceStage::kValueProcess);
-  const std::size_t encoded_record_bytes = record_header_bytes + payload_bytes;
-  if (!batch)
-    grouped_root_guard.armed_ = grouped_root || previous_grouped != nullptr;
-  std::fill_n(staging.data_ + record_offset + encoded_record_bytes,
-              total_disk_bytes - encoded_record_bytes, std::byte{0});
-  RecordHeader record{
-      .header_bytes_ = static_cast<std::uint16_t>(record_header_bytes),
-      .kind_ = request.kind_,
-      .db_id_ = request.db_id_,
-      .value_type_ = request.value_type_,
-      .external_ = request.external_,
-      .key_indirect_ = request.key_indirect_,
-      .grouped_ = grouped_root,
-      .auxiliary_group_ = auxiliary,
-      .group_retired_ = auxiliary && request.group_->retired_,
-      .group_incarnation_ = auxiliary ? request.group_->incarnation_ : 0,
-      .group_prefix_ = auxiliary ? request.group_->id_.prefix_ : 0,
-      .group_prefix_bits_ =
-          auxiliary ? request.group_->id_.bits_ : std::uint8_t{0},
-      .group_batch_txid_ = auxiliary ? request.group_->batch_txid_ : 0,
-      .key_id_ = indirect_key ? indirect_key->key_->id_ : IndirectKeyId{},
-      .key_bytes_ = static_cast<std::uint32_t>(request.key_.size()),
-      .logical_size_ = static_cast<std::uint32_t>(logical_size),
-      .payload_bytes_ = static_cast<std::uint32_t>(payload_bytes),
-      .total_disk_bytes_ = static_cast<std::uint32_t>(total_disk_bytes),
-      .txid_ = txid,
-      .replication_epoch_ =
-          request.explicit_root_ != nullptr
-              ? request.explicit_root_->replication_epoch_
-              : (partition_ptr == nullptr ? 1
-                                          : partition_ptr->replication_epoch_),
-      // A relocation stamps the epoch its source was validated under, not a
-      // fresh read: worker 0 publishes a FLUSHDB epoch concurrently, and a
-      // fresh read here could adopt it mid-append — turning a record
-      // recovery must drop into one it must keep.
-      .db_epoch_ = request.indirect_key_record_ ? 1
-                   : request.explicit_root_ != nullptr
-                       ? request.explicit_root_->db_epoch_
-                       : (request.relocation_ != nullptr
-                              ? request.relocation_->db_epoch_
-                              : (partition_ptr != nullptr
-                                     ? EffectiveRecordDbEpoch(*partition_ptr,
-                                                              request.db_id_)
-                                     : DbEpoch(request.db_id_))),
-      .mutation_sequence_ = mutation_sequence,
-      .expire_at_ms_ = request.expire_at_ms_,
-      .lsn_ = lsn,
-      .allocation_epoch_ = updated.allocation_epoch_,
-      .payload_checksum_ = 0,
-      .header_checksum_ = 0,
-      .no_crc_ = !options_.record_crc_,
-  };
-  std::span<std::byte> record_output(staging.data_ + record_offset,
-                                     record_header_bytes);
-  std::byte* payload_output =
-      staging.data_ + record_offset + record_header_bytes;
-  if (!request.value_.empty()) {
-    std::memcpy(payload_output, request.value_.data(), request.value_.size());
-  }
-  assert(request.relocation_ == nullptr ||
-         !request.relocation_->verified_payload_checksum_.has_value() ||
-         (request.kind_ == RecordKind::kValue &&
-          request.value_type_ == ValueType::kString && !request.external_ &&
-          !request.key_indirect_ && !auxiliary && !grouped_root));
-  if (!record.no_crc_) {
-    record.payload_checksum_ =
-        request.relocation_ != nullptr &&
-                request.relocation_->verified_payload_checksum_.has_value()
-            ? *request.relocation_->verified_payload_checksum_
-            : Crc32c(std::span<const std::byte>(
-                  staging.data_ + record_offset + record_header_bytes,
-                  payload_bytes));
-  }
-  if (batch) {
-    // All pages stay in the private append tail until the root and every
-    // auxiliary have encoded successfully. No buffer acquisition, extent IO,
-    // key lookup or coroutine handoff is permitted in this section.
-    const auto header_bytes = RecordHeaderBytes(
-        request.key_.size(), request.key_indirect_, true, false, true);
-    for (std::size_t i = 0; i < batch->records_.size(); ++i) {
-      const auto& page = batch->records_[i];
-      if (LAVIK_FAULT_MATCHES_NTH("LAVIK_FAIL_GROUP_AUX_KEY", request.key_,
-                                  "LAVIK_FAIL_GROUP_AUX_NTH", i + 1))
-        co_return MemoryLimitError(
-            "OOM injected grouped auxiliary admission failure");
-      const auto offset = page.location_.record_offset();
-      auto output = std::span<std::byte>(staging.data_ + offset + header_bytes,
-                                         page.payload_.encoded_bytes());
-      auto encoded = page.payload_.WriteTo(output);
-      LAVIK_FAULT_INJECT(if (LAVIK_FAULT_MATCHES(
-                                 "LAVIK_FAIL_INLINE_GROUP_ENCODE_KEY",
-                                 request.key_)) {
-        static std::atomic<bool> injected{false};
-        if (!injected.exchange(true, std::memory_order_relaxed))
-          encoded = absl::DataLossError("injected inline group encoding fault");
-      });
-      if (!encoded.ok()) co_return encoded;
-      auto page_lsn = AllocateLsn(store);
-      if (!page_lsn.ok()) co_return page_lsn.status();
-      updated.max_lsn_ = std::max(updated.max_lsn_, *page_lsn);
-      RecordHeader auxiliary_header = record;
-      auxiliary_header.header_bytes_ = header_bytes;
-      auxiliary_header.grouped_ = false;
-      auxiliary_header.auxiliary_group_ = true;
-      auxiliary_header.group_incarnation_ = request.group_->root_incarnation_;
-      auxiliary_header.group_prefix_ = page.id_.prefix_;
-      auxiliary_header.group_prefix_bits_ = page.id_.bits_;
-      auxiliary_header.logical_size_ = page.logical_size_;
-      auxiliary_header.payload_bytes_ = output.size();
-      auxiliary_header.total_disk_bytes_ = page.disk_bytes_;
-      auxiliary_header.mutation_sequence_ = batch->revision_;
-      auxiliary_header.expire_at_ms_ = 0;
-      auxiliary_header.lsn_ = *page_lsn;
-      auxiliary_header.payload_checksum_ = record.no_crc_ ? 0 : Crc32c(output);
-      // The admitted batch fixes every header field and output bound. Encoding
-      // must still run in Release; rejection indicates a batch-builder bug.
-      [[maybe_unused]] const bool header_encoded =
-          EncodeRecordHeader(auxiliary_header, request.key_,
-                             {staging.data_ + offset, header_bytes});
-      assert(header_encoded && "prepared group header encoding failed");
-      std::fill_n(staging.data_ + offset + header_bytes + output.size(),
-                  page.disk_bytes_ - header_bytes - output.size(),
-                  std::byte{0});
-    }
-  }
-  if (!EncodeRecordHeader(record, request.key_, record_output)) {
-    co_return absl::Status(absl::StatusCode::kInternal,
-                           "record checksum encoding failed");
-  }
-  value_process.End();
+    previous = previous_entry == nullptr
+                   ? std::nullopt
+                   : std::optional<RecordLocation>(
+                         MaterializeIndexLocation(*previous_entry));
+    const ExtentManifest previous_extents = ExtentsFor(store, previous_entry);
+    const ExtentManifest retired_value_extents = ExtentsNotReferencedBy(
+        previous_extents, request.external_ ? extents : nullptr);
+    const ExtentManifest previous_dependent_extents = ExtentManifest{};
+    ActiveBlock updated = *active_stream();
+    const std::uint32_t record_offset =
+        updated.committed_bytes_ + (batch ? batch->disk_bytes_ : 0);
+    updated.committed_bytes_ += static_cast<std::uint32_t>(append_bytes);
+    updated.record_count_ += 1 + (batch ? batch->records_.size() : 0);
 
-  // Register physical key dependencies only after every payload and header
-  // has encoded. A failed prepared batch leaves this tail reusable; even its
-  // root reference would otherwise outlive the failed append and make a later
-  // record at the same offset resolve to the wrong key. No recoverable failure
-  // or suspension remains before publishing the append boundary below.
-  if (indirect_key) {
-    auto& references = store.indirect_key_references_[{
-        updated.block_id_, updated.allocation_epoch_}];
-    references.emplace(record_offset, indirect_key);
+    BlockState* state_ptr = FindBlockState(store, updated.block_id_);
+    if (state_ptr == nullptr) {
+      return absl::Status(absl::StatusCode::kInternal,
+                          "active block has no owner state");
+    }
+    BlockState& state = *state_ptr;
+    StagingSlot* staging_state = StagingFor(store, state);
+    if (staging_state == nullptr) {
+      return absl::Status(absl::StatusCode::kInternal,
+                          "active block has no staging slot");
+    }
+    FixedBuffer staging = store.buffers_.write_buffer(updated.write_buffer_id_);
+    if (staging.data_ == nullptr ||
+        record_offset + total_disk_bytes > staging.size_) {
+      return absl::Status(absl::StatusCode::kInternal,
+                          "invalid active staging block");
+    }
     if (batch) {
-      for (const auto& page : batch->records_)
-        references.emplace(page.location_.record_offset(), indirect_key);
+      std::uint32_t offset = record_offset - batch->disk_bytes_;
+      for (auto& page : batch->records_) {
+        page.location_ = RecordLocation(
+            updated.block_id_, batch->revision_, updated.allocation_epoch_, 0,
+            static_cast<std::uint32_t>(page.logical_size_),
+            RecordLocation::PackedMetadata::Encode(
+                offset, static_cast<std::uint32_t>(page.disk_bytes_), writer_id,
+                false, request.key_indirect_, false, false, true,
+                RecordKind::kValue, request.value_type_, false, false));
+        offset += page.disk_bytes_;
+      }
+      assert(offset == record_offset);
     }
-  }
-  if (request.indirect_key_record_) {
-    IndirectKeyId id;
-    std::memcpy(id.data(), request.key_.data(), sizeof(id));
-    store.indirect_key_records_[{updated.block_id_, updated.allocation_epoch_}]
-        .emplace_back(id, record_offset);
-  }
-
-  grouped_root_guard.armed_ = grouped_root || previous_grouped != nullptr;
-
-  // No suspension separates append validation from publication. The buffer
-  // remains attached until its full dirty tail and outstanding readers drain.
-  if (updated.committed_bytes_ == kStorageBlockBytes) {
-    state.in_memory_ = true;
-    RequestBufferReturn(store, state, updated.block_id_);
-    // This append still owns its buffer. Publish the final byte count below
-    // before charging the sealed Tx backlog; flush handles buffer retirement.
-    active_stream().reset();
-  } else {
-    active_stream() = updated;
-  }
-
-  const RecordLocation location(
-      updated.block_id_, mutation_sequence, updated.allocation_epoch_,
-      request.expire_at_ms_, static_cast<std::uint32_t>(logical_size),
-      // A relocation rewrites the same logical version, so it carries the
-      // bit unchanged. A real overwrite shields what its predecessor was
-      // shielding, plus the buried value itself — but only if that value
-      // could outlive this record's own erasure deadline: a predecessor
-      // whose expiry falls before it would already be self-suppressed by
-      // its timestamp whenever this entry may be dropped. Records with no
-      // deadline of their own (tombstones, TTL-less values) must judge
-      // against now instead, since their successors' deadlines are unknown.
-      RecordLocation::PackedMetadata::Encode(
-          record_offset, static_cast<std::uint32_t>(total_disk_bytes),
-          writer_id, request.external_, request.key_indirect_,
-          previous.has_value() &&
-              (request.relocation_ != nullptr
-                   ? previous->shielding()
-                   : (previous->shielding() ||
-                      (previous->kind() == RecordKind::kValue &&
-                       (previous->expire_at_ms_ == 0 ||
-                        previous->expire_at_ms_ >
-                            std::max(request.expire_at_ms_,
-                                     UnixTimeMillis()))))),
-          false, txid != 0 && request.kind_ != RecordKind::kTxCommit,
-          // Commit records never enter the key index. Their temporary
-          // RecordLocation is used only to request the destination block's
-          // flush, so encode the packed, index-only type state as its empty
-          // default rather than spending one of the remaining reserve
-          // bits.
-          request.kind_ == RecordKind::kTxCommit ? RecordKind::kValue
-                                                 : request.kind_,
-          request.value_type_, request.expire_at_ms_ != 0, grouped_root));
-  if (transaction_append) {
-    NoteTxRecordLocal(
-        store, updated.block_id_, updated.allocation_epoch_, txid,
-        location.total_disk_bytes(), request.kind_ == RecordKind::kTxCommit,
-        request.tx_,
-        request.kind_ == RecordKind::kTxCommit
-            ? static_cast<std::uint32_t>(location.record_offset() +
-                                         location.total_disk_bytes())
-            : 0,
-        request.group_ != nullptr ? request.group_->batch_txid_ : 0);
-  }
-  if (batch) {
-    for (const auto& page : batch->records_)
-      NoteTxRecordLocal(store, updated.block_id_, updated.allocation_epoch_,
-                        txid, page.disk_bytes_, false, request.tx_, 0, 0);
-  }
-  const bool was_live =
-      previous.has_value() && previous->kind() == RecordKind::kValue;
-  const bool is_live = request.kind_ == RecordKind::kValue;
-  const bool was_expiring = was_live && previous->expire_at_ms_ != 0;
-  if (persistent_predecessor)
-    *persistent_predecessor = was_live && !was_expiring;
-  const bool is_expiring = is_live && request.expire_at_ms_ != 0;
-  if (grouped_root) {
-    GroupedObjectVersion version{
-        .root_ = location,
-        .db_epoch_ = record.db_epoch_,
-        .replication_epoch_ = record.replication_epoch_,
-        .index_generation_ =
-            partition_ptr->grouped_generations_[request.db_id_],
-        .decision_ =
-            request.tx_ != nullptr ? request.tx_->grouped_decision_ : nullptr,
-    };
-    absl::Status finalized;
-    if (request.for_defrag_) {
-      auto current = partition_ptr->grouped_objects_[request.db_id_].Lookup(
+    if (grouped_root && request.group_->prepare_root_) {
+      const RecordLocation provisional(
+          updated.block_id_, mutation_sequence, updated.allocation_epoch_,
+          request.expire_at_ms_, static_cast<std::uint32_t>(logical_size),
+          RecordLocation::PackedMetadata::Encode(
+              record_offset, static_cast<std::uint32_t>(total_disk_bytes),
+              writer_id, request.external_, request.key_indirect_, false, false,
+              txid != 0, request.kind_, request.value_type_,
+              request.expire_at_ms_ != 0, true));
+      const auto prepared = request.group_->prepare_root_(GroupedObjectVersion{
+          .root_ = provisional,
+          .db_epoch_ =
+              request.explicit_root_ != nullptr
+                  ? request.explicit_root_->db_epoch_
+                  : EffectiveRecordDbEpoch(*partition_ptr, request.db_id_),
+          .replication_epoch_ = request.explicit_root_ != nullptr
+                                    ? request.explicit_root_->replication_epoch_
+                                    : partition_ptr->replication_epoch_,
+          .index_generation_ =
+              partition_ptr->grouped_generations_[request.db_id_],
+      });
+      if (!prepared.ok()) return prepared;
+    }
+    GroupedObject::Handle previous_grouped;
+    std::shared_ptr<std::vector<RetiredRecord>> grouped_retirements;
+    std::shared_ptr<std::vector<RetiredRecord>> grouped_abort_retirements;
+    GroupedObject::Handle replacement_grouped =
+        grouped_root ? GroupedObject::Handle(*request.group_->prepared_root_)
+                     : nullptr;
+    auto touched_groups = grouped_root
+                              ? std::optional(request.group_->changed_groups_)
+                              : std::nullopt;
+    if (!request.for_defrag_ && previous && previous->grouped()) {
+      auto old_view = partition_ptr->grouped_objects_[request.db_id_].Lookup(
           request.key_,
           GroupedObjectVersion{
               .root_ = *previous,
-              .db_epoch_ = record.db_epoch_,
-              .replication_epoch_ = record.replication_epoch_,
+              .db_epoch_ =
+                  EffectiveRecordDbEpoch(*partition_ptr, request.db_id_),
+              .replication_epoch_ = partition_ptr->replication_epoch_,
               .index_generation_ =
                   partition_ptr->grouped_generations_[request.db_id_],
-          });
-      if (current.ok()) version.decision_ = (*current)->version().decision_;
-      finalized = current.ok()
-                      ? GroupedObject::FinalizeRootRelocation(
-                            *request.group_->prepared_root_, *current, version)
-                      : current.status();
-      if (finalized.ok()) {
-        finalized = request.group_->publication_->RefreshExpected(*current);
+          },
+          /*allow_failed=*/request.replacement_undo_ != nullptr);
+      if (!old_view.ok()) return old_view.status();
+      previous_grouped = std::move(*old_view);
+      if (request.tx_ != nullptr && previous->tx_tagged() &&
+          (grouped_dependency_pins == nullptr ||
+           !grouped_dependency_pins->Contains(RetiredRecordOf(*previous)))) {
+        // The physical root can move independently of every unchanged child,
+        // including during a TTL-only write. Re-enter the pre-stage owner-hop
+        // protocol instead of borrowing the new block's transaction identity.
+        // Prepared batches checked this pin before prepare_ and cannot suspend
+        // afterwards, so losing it violates their publication contract.
+        assert(!batch && "prepared root lost its dependency pin");
+        return Publication::kRetry;
       }
-    } else {
-      finalized =
-          GroupedObject::FinalizeRoot(*request.group_->prepared_root_, version);
-    }
-    if (!finalized.ok()) {
-      // This can only be an internal contract violation after the validated
-      // builder was admitted. Never acknowledge a root without its view.
-      store.write_failed_ = true;
-      co_return finalized;
-    }
-  }
-  RecordIndex::Entry* inserted_entry = nullptr;
-  if (index_ptr != nullptr) {
-    if (previous_entry != nullptr) {
-      TxUndoLog* current_tx_undo = request.replacement_undo_;
-      if (current_tx_undo == nullptr && request.tx_ != nullptr &&
-          request.tx_->collect_undo_) {
-        if (auto found = store.tx_undo_.find(txid);
-            found != store.tx_undo_.end()) {
-          current_tx_undo = &found->second;
+      if (request.tx_ != nullptr) {
+        // Replacing a grouped graph also needs a shared failure decision: the
+        // top-level root may be compact, but its old graph is still atomic.
+        auto decision = PrepareGroupedDecision(*request.tx_);
+        if (!decision.ok()) return decision.status();
+      }
+      if (replacement_grouped != nullptr &&
+          previous_grouped->incarnation() != replacement_grouped->incarnation())
+        touched_groups.reset();
+      auto retired = CollectGroupedRetirements(
+          previous_grouped, replacement_grouped, touched_groups);
+      if (!retired.ok()) return retired.status();
+      for (const auto& child : *retired) {
+        if (child.tx_tagged_ && (grouped_dependency_pins == nullptr ||
+                                 !grouped_dependency_pins->Contains(child))) {
+          // A physical-only relocation won during pinning/index resolution.
+          // Nothing is staged yet; re-pin the new identity before re-entering
+          // this non-suspending root publication section.
+          // Prepared batches have already passed their final pin check.
+          assert(!batch && "prepared page lost its dependency pin");
+          return Publication::kRetry;
         }
       }
-      auto replaced =
-          ReplaceIndexLocation(store, *index_ptr, previous_entry,
-                               request.digest_, location, current_tx_undo);
-      if (!replaced.ok()) {
-        LatchRuntimeFailure(store);
-        co_return replaced.status();
+      if (!retired->empty())
+        grouped_retirements =
+            std::make_shared<std::vector<RetiredRecord>>(std::move(*retired));
+    }
+    if (!request.for_defrag_ && request.tx_ != nullptr &&
+        request.tx_->collect_undo_ && replacement_grouped != nullptr) {
+      auto discarded = CollectGroupedRetirements(
+          replacement_grouped, previous_grouped, touched_groups);
+      if (!discarded.ok()) return discarded.status();
+      if (!discarded->empty())
+        grouped_abort_retirements =
+            std::make_shared<std::vector<RetiredRecord>>(std::move(*discarded));
+    }
+    if (grouped_retirements != nullptr) {
+      // Capacity is admitted before the first staged byte. All later routing
+      // consists only of moves/copies into these preallocated receipt vectors.
+      if (request.tx_ != nullptr) {
+        request.tx_->retirements_.reserve(request.tx_->retirements_.size() +
+                                          grouped_retirements->size() + 1);
+      } else {
+        if (commit_retirements == nullptr)
+          commit_retirements = std::make_unique<std::vector<RetiredRecord>>();
+        commit_retirements->reserve(commit_retirements->size() +
+                                    grouped_retirements->size());
       }
-      inserted_entry = *replaced;
-      if (update_pin) {
-        // No bytes in the old version change until the complete write has
-        // passed staging, encoding and index replacement.
-        if (reuse_pin || next_pin) {
-          auto* heap = reuse_pin ? old_pin.heap() : next_pin.heap();
-          if (reuse_pin) heap->Resize(logical_size);
-          char* target = reuse_pin ? heap->data() : next_pin.data();
+    }
+    // FinalizeRoot requires exclusive ownership of its unpublished builder.
+    // These temporary const aliases were used only for fallible preparation.
+    replacement_grouped.reset();
+    // The closed stripe excludes new readers. Prepare replacement residency
+    // before touching staging, then publish alongside the root without
+    // yielding. A physical relocation keeps the same logical bytes and
+    // decision.
+    const auto old_pin =
+        previous_entry ? previous_entry->value_.pin() : PinSlot{};
+    PinnedString::Ref undo_pin;
+    PinnedString::Ref next_pin;
+    bool reuse_pin = false;
+    const bool update_pin = old_pin && !request.for_defrag_;
+    if (update_pin) {
+      if (request.tx_ && request.tx_->collect_undo_)
+        undo_pin = PinnedString::Ref::Retain(old_pin);
+      if (!request.replacement_undo_ &&
+          request.value_type_ == ValueType::kString &&
+          !IsExpiredNow(*previous_entry)) {
+        if (request.external_ && external_payload.size() != logical_size)
+          return absl::InternalError("missing external String after-image");
+        if (grouped_root) {
+          auto status =
+              ValidatePinnedPages(request.group_->string_pages_,
+                                  old_pin.view().size(), logical_size);
+          if (!status.ok()) return status;
+        }
+        // Never mutate an outstanding reply or rollback version. Return large
+        // excess capacity on shrink instead of retaining a former large String.
+        auto* heap = old_pin.heap();
+        reuse_pin = heap && heap->grouped() == grouped_root &&
+                    !PinnedString::CanInline(logical_size, grouped_root) &&
+                    heap->unique() && logical_size <= heap->capacity() &&
+                    heap->capacity() <= 2 * logical_size + 64;
+        if (!reuse_pin) {
+          next_pin = PinnedString::Allocate(logical_size, grouped_root);
+          if (!next_pin) {
+            RecordMemoryRejection();
+            return MemoryLimitError("OOM updating pinned string");
+          }
           if (grouped_root) {
-            for (const auto& page : request.group_->string_pages_) {
-              const auto bytes = OrderedStringBytes(page);
-              std::memcpy(target + (page.id_ - 1) * kStringGroupBytes,
-                          bytes.data(), bytes.size());
-            }
-            heap->decision() =
-                request.tx_ ? request.tx_->grouped_decision_ : nullptr;
-          } else if (logical_size) {
-            const void* source =
-                request.external_
-                    ? static_cast<const void*>(external_payload.data())
-                    : payload_output;
-            std::memcpy(target, source, logical_size);
+            auto before = old_pin.view().substr(0, logical_size);
+            std::memcpy(next_pin.data(), before.data(), before.size());
           }
         }
-        if (!reuse_pin) inserted_entry->value_.SetPin(std::move(next_pin));
       }
-    } else {
-      inserted_entry =
-          index_ptr->InsertNew(request.digest_, request.key_, location);
-      if (inserted_entry == nullptr) {
-        LatchRuntimeFailure(store);
-        co_return absl::ResourceExhaustedError(
-            "record index entry capacity exhausted");
-      }
-      assert(partition_ptr != nullptr);
-      AddFullSyncCoverageEntry(*partition_ptr, request.db_id_,
-                               request.key_.size());
     }
-    if (request.external_) {
-      store.external_manifests_.insert_or_assign(inserted_entry, extents);
-    } else {
-      store.external_manifests_.erase(inserted_entry);
-    }
-  }
-  if (grouped_root) {
-    auto published =
-        request.group_->publication_->Commit(*request.group_->prepared_root_);
-    if (!published.ok()) {
-      store.write_failed_ = true;
-      co_return published;
-    }
-  } else if (previous_grouped != nullptr) {
-    const bool retain_undo_slot =
-        (request.tx_ != nullptr && request.tx_->collect_undo_) ||
-        request.replacement_undo_ != nullptr;
-    auto removed =
-        retain_undo_slot
-            ? partition_ptr->grouped_objects_[request.db_id_].ClearKeepingSlot(
-                  request.key_, previous_grouped)
-            : partition_ptr->grouped_objects_[request.db_id_].Erase(
-                  request.key_, previous_grouped);
-    if (!removed.ok()) {
-      store.write_failed_ = true;
-      co_return removed;
-    }
-  }
-  const bool route_to_commit = request.tx_ != nullptr && previous.has_value();
-  const bool dependency_pinned =
-      route_to_commit &&
-      (previous_grouped != nullptr
-           ? (grouped_dependency_pins != nullptr &&
-              grouped_dependency_pins->Take(RetiredRecordOf(*previous)))
-           : PinTxDependencyLocal(store, *previous));
-  const bool defer_defrag_retirement =
-      request.for_defrag_ && commit_retirements != nullptr;
-  if (grouped_retirements != nullptr) {
-    for (auto& child : *grouped_retirements) {
-      child.dependency_pinned_ = grouped_dependency_pins != nullptr &&
-                                 grouped_dependency_pins->Take(child);
-      if (request.tx_ != nullptr) {
-        request.tx_->retirements_.push_back(TxShardWrites::Retired{
-            .block_id_ = child.block_id_,
-            .allocation_epoch_ = child.allocation_epoch_,
-            .total_disk_bytes_ = child.total_disk_bytes_,
-            .block_owner_ = child.block_owner_,
-            .record_offset_ = child.record_offset_,
-            .tx_tagged_ = child.tx_tagged_,
-            .dependency_pinned_ = child.dependency_pinned_,
-            .dependent_extents_ = child.dependent_extents_,
-            .immediate_extents_ = child.immediate_extents_,
-            .retained_owner_ = child.retained_owner_,
+    // Assign the physical tie-breaker only after the final suspension/retry.
+    // In particular, GC may publish the old value while a foreground replay
+    // write waits for allocation. Reserving this LSN before that wait would let
+    // the old GC copy outrank the later publication at the same command seq.
+    // From here through index/side publication the owner never yields.
+    auto allocated_lsn = AllocateLsn(store);
+    if (!allocated_lsn.ok()) return allocated_lsn.status();
+    const std::uint64_t lsn = *allocated_lsn;
+    updated.max_lsn_ = std::max(updated.max_lsn_, lsn);
+    LAVIK_FAULT_INJECT(
+        if (!auxiliary &&
+            LAVIK_FAULT_MATCHES("LAVIK_RECORD_WRITE_PAUSE_KEY", request.key_)) {
+          spdlog::info("record publication test type={} lsn={}",
+                       static_cast<unsigned>(request.value_type_), lsn);
         });
-      } else {
-        commit_retirements->push_back(child);
-      }
+    // This is the last no-await cut before the staging buffer and key index can
+    // change. An explicit empty precondition is meaningful: rollback uses it to
+    // bypass the stale admission inherited from its TxShardWrites receipt.
+    const MutationPrecondition* effective_precondition =
+        request.mutation_precondition_;
+    if (effective_precondition == nullptr && request.tx_ != nullptr) {
+      effective_precondition = &request.tx_->mutation_precondition_;
     }
-  }
-  if ((!request.for_defrag_ || defer_defrag_retirement) && !route_to_commit &&
-      previous.has_value()) {
-    auto& staged = store.staged_records_[updated.block_id_];
-    if (staged.retired_records_.capacity() == 0)
-      store.retired_record_spare_.Take(staged.retired_records_);
-    staged.retired_records_.push_back(
-        StagedRetiredRecordOf(*previous, previous_dependent_extents));
-    if (previous->external() && retired_value_extents != nullptr) {
-      staged.retired_extents_.push_back(retired_value_extents);
+    if (index_ptr != nullptr && effective_precondition != nullptr &&
+        static_cast<bool>(*effective_precondition)) {
+      absl::Status admissible = effective_precondition->Validate();
+      if (!admissible.ok()) return admissible;
     }
-  }
-  if (commit_retirements != nullptr && !commit_retirements->empty()) {
-    auto& staged = store.staged_records_[updated.block_id_];
-    if (staged.publication_retirements_.empty()) {
-      staged.publication_retirements_ = std::move(*commit_retirements);
-    } else {
-      staged.publication_retirements_.insert(
-          staged.publication_retirements_.end(),
-          std::make_move_iterator(commit_retirements->begin()),
-          std::make_move_iterator(commit_retirements->end()));
+    if (request.inline_payload_ != nullptr) {
+      // Allocation and retry paths above have not consumed the borrowed
+      // encoder. No await remains: its source and this staging allocation stay
+      // stable through encoding, CRC and publication. On length failure the
+      // active append boundary is unchanged; subsequent writes overwrite this
+      // private tail, and neither an index identity nor an indirect-key
+      // reference exists.
+      auto encoded = request.inline_payload_->WriteTo(std::span<std::byte>(
+          staging.data_ + record_offset + record_header_bytes, payload_bytes));
+      LAVIK_FAULT_INJECT(
+          if (LAVIK_FAULT_MATCHES(auxiliary
+                                      ? "LAVIK_FAIL_INLINE_GROUP_ENCODE_KEY"
+                                      : "LAVIK_FAIL_INLINE_COMPACT_ENCODE_KEY",
+                                  request.key_)) {
+            static std::atomic<bool> injected{false};
+            if (!injected.exchange(true, std::memory_order_relaxed))
+              encoded = absl::DataLossError(
+                  auxiliary ? "injected inline group encoding fault"
+                            : "injected inline compact encoding fault");
+          });
+      if (!encoded.ok()) return encoded;
     }
-  }
-  if (request.tx_ != nullptr && request.tx_->collect_undo_ &&
-      inserted_entry != nullptr) {
-    TxUndoLog& undo = store.tx_undo_[txid];
-    const std::optional<std::uint32_t> entry_handle =
-        undo.Track(inserted_entry);
-    if (!entry_handle.has_value()) {
-      co_return absl::ResourceExhaustedError(
-          "transaction undo handle capacity exhausted");
+    // WATCH invalidation belongs to the same linearization cut as publication:
+    // rejected authority checks must not invalidate it, while an observer must
+    // never see the new index value before the watch fingerprint changes.
+    if (index_ptr != nullptr && request.mark_watched_) {
+      tx::CurrentTxShard().MarkWatched(request.db_id_,
+                                       tx::FingerprintOf(request.digest_));
     }
-    undo.entries_.push_back(TxUndoEntry{
-        .entry_handle_ = *entry_handle,
-        .previous_ = previous,
-        .previous_pin_ = std::move(undo_pin),
-        .previous_extents_ = previous_extents,
-        .previous_grouped_ = previous_grouped,
-        .previous_dependency_pinned_ = dependency_pinned,
-        .previous_grouped_retirements_ = grouped_retirements,
-        .applied_grouped_retirements_ = grouped_abort_retirements,
+    // The encoder overwrites the complete header; either the inline encoder
+    // above or the copy below overwrites the complete payload. Preserve padding
+    // without clearing those bytes twice on every append.
+    TraceSpanScope value_process(trace ? trace->diagnostics_ : nullptr,
+                                 TraceStage::kValueProcess);
+    const std::size_t encoded_record_bytes =
+        record_header_bytes + payload_bytes;
+    if (!batch)
+      grouped_root_guard.armed_ = grouped_root || previous_grouped != nullptr;
+    std::fill_n(staging.data_ + record_offset + encoded_record_bytes,
+                total_disk_bytes - encoded_record_bytes, std::byte{0});
+    RecordHeader record{
+        .header_bytes_ = static_cast<std::uint16_t>(record_header_bytes),
+        .kind_ = request.kind_,
         .db_id_ = request.db_id_,
-    });
-  }
-  if (route_to_commit) {
-    // The superseded version may only leave its block's accounting once the
-    // commit record is durable — recovery drops uncommitted replacements and
-    // must still find the old copy — so its retirement travels with the
-    // transaction instead of this record's flush.
-    request.tx_->retirements_.push_back(TxShardWrites::Retired{
-        .block_id_ = previous->block_id(),
-        .allocation_epoch_ = previous->allocation_epoch(),
-        .total_disk_bytes_ = previous->total_disk_bytes(),
-        .block_owner_ = previous->block_owner(),
-        .record_offset_ = previous->record_offset(),
-        .tx_tagged_ = previous->tx_tagged(),
-        .dependency_pinned_ = dependency_pinned,
-        .dependent_extents_ = previous_dependent_extents,
-        .immediate_extents_ = retired_value_extents,
-    });
-  }
-  if (request.tx_ != nullptr) {
-    const std::uint32_t staged_end =
-        static_cast<std::uint32_t>(record_offset + total_disk_bytes);
-    bool merged = false;
-    for (TxShardWrites::Fence& fence : request.tx_->fences_) {
-      if (fence.block_id_ == updated.block_id_ &&
-          fence.allocation_epoch_ == updated.allocation_epoch_) {
-        fence.committed_bytes_ = std::max(fence.committed_bytes_, staged_end);
-        merged = true;
-        break;
+        .value_type_ = request.value_type_,
+        .external_ = request.external_,
+        .key_indirect_ = request.key_indirect_,
+        .grouped_ = grouped_root,
+        .auxiliary_group_ = auxiliary,
+        .group_retired_ = auxiliary && request.group_->retired_,
+        .group_incarnation_ = auxiliary ? request.group_->incarnation_ : 0,
+        .group_prefix_ = auxiliary ? request.group_->id_.prefix_ : 0,
+        .group_prefix_bits_ =
+            auxiliary ? request.group_->id_.bits_ : std::uint8_t{0},
+        .group_batch_txid_ = auxiliary ? request.group_->batch_txid_ : 0,
+        .key_id_ = indirect_key ? indirect_key->key_->id_ : IndirectKeyId{},
+        .key_bytes_ = static_cast<std::uint32_t>(request.key_.size()),
+        .logical_size_ = static_cast<std::uint32_t>(logical_size),
+        .payload_bytes_ = static_cast<std::uint32_t>(payload_bytes),
+        .total_disk_bytes_ = static_cast<std::uint32_t>(total_disk_bytes),
+        .txid_ = txid,
+        .replication_epoch_ = request.explicit_root_ != nullptr
+                                  ? request.explicit_root_->replication_epoch_
+                                  : (partition_ptr == nullptr
+                                         ? 1
+                                         : partition_ptr->replication_epoch_),
+        // A relocation stamps the epoch its source was validated under, not a
+        // fresh read: worker 0 publishes a FLUSHDB epoch concurrently, and a
+        // fresh read here could adopt it mid-append — turning a record
+        // recovery must drop into one it must keep.
+        .db_epoch_ = request.indirect_key_record_ ? 1
+                     : request.explicit_root_ != nullptr
+                         ? request.explicit_root_->db_epoch_
+                         : (request.relocation_ != nullptr
+                                ? request.relocation_->db_epoch_
+                                : (partition_ptr != nullptr
+                                       ? EffectiveRecordDbEpoch(*partition_ptr,
+                                                                request.db_id_)
+                                       : DbEpoch(request.db_id_))),
+        .mutation_sequence_ = mutation_sequence,
+        .expire_at_ms_ = request.expire_at_ms_,
+        .lsn_ = lsn,
+        .allocation_epoch_ = updated.allocation_epoch_,
+        .payload_checksum_ = 0,
+        .header_checksum_ = 0,
+        .no_crc_ = !options_.record_crc_,
+    };
+    std::span<std::byte> record_output(staging.data_ + record_offset,
+                                       record_header_bytes);
+    std::byte* payload_output =
+        staging.data_ + record_offset + record_header_bytes;
+    if (!request.value_.empty()) {
+      std::memcpy(payload_output, request.value_.data(), request.value_.size());
+    }
+    assert(request.relocation_ == nullptr ||
+           !request.relocation_->verified_payload_checksum_.has_value() ||
+           (request.kind_ == RecordKind::kValue &&
+            request.value_type_ == ValueType::kString && !request.external_ &&
+            !request.key_indirect_ && !auxiliary && !grouped_root));
+    if (!record.no_crc_) {
+      record.payload_checksum_ =
+          request.relocation_ != nullptr &&
+                  request.relocation_->verified_payload_checksum_.has_value()
+              ? *request.relocation_->verified_payload_checksum_
+              : Crc32c(std::span<const std::byte>(
+                    staging.data_ + record_offset + record_header_bytes,
+                    payload_bytes));
+    }
+    if (batch) {
+      // All pages stay in the private append tail until the root and every
+      // auxiliary have encoded successfully. No buffer acquisition, extent IO,
+      // key lookup or coroutine handoff is permitted in this section.
+      const auto header_bytes = RecordHeaderBytes(
+          request.key_.size(), request.key_indirect_, true, false, true);
+      for (std::size_t i = 0; i < batch->records_.size(); ++i) {
+        const auto& page = batch->records_[i];
+        if (LAVIK_FAULT_MATCHES_NTH("LAVIK_FAIL_GROUP_AUX_KEY", request.key_,
+                                    "LAVIK_FAIL_GROUP_AUX_NTH", i + 1))
+          return MemoryLimitError(
+              "OOM injected grouped auxiliary admission failure");
+        const auto offset = page.location_.record_offset();
+        auto output =
+            std::span<std::byte>(staging.data_ + offset + header_bytes,
+                                 page.payload_.encoded_bytes());
+        auto encoded = page.payload_.WriteTo(output);
+        LAVIK_FAULT_INJECT(
+            if (LAVIK_FAULT_MATCHES("LAVIK_FAIL_INLINE_GROUP_ENCODE_KEY",
+                                    request.key_)) {
+              static std::atomic<bool> injected{false};
+              if (!injected.exchange(true, std::memory_order_relaxed))
+                encoded =
+                    absl::DataLossError("injected inline group encoding fault");
+            });
+        if (!encoded.ok()) return encoded;
+        auto page_lsn = AllocateLsn(store);
+        if (!page_lsn.ok()) return page_lsn.status();
+        updated.max_lsn_ = std::max(updated.max_lsn_, *page_lsn);
+        RecordHeader auxiliary_header = record;
+        auxiliary_header.header_bytes_ = header_bytes;
+        auxiliary_header.grouped_ = false;
+        auxiliary_header.auxiliary_group_ = true;
+        auxiliary_header.group_incarnation_ = request.group_->root_incarnation_;
+        auxiliary_header.group_prefix_ = page.id_.prefix_;
+        auxiliary_header.group_prefix_bits_ = page.id_.bits_;
+        auxiliary_header.logical_size_ = page.logical_size_;
+        auxiliary_header.payload_bytes_ = output.size();
+        auxiliary_header.total_disk_bytes_ = page.disk_bytes_;
+        auxiliary_header.mutation_sequence_ = batch->revision_;
+        auxiliary_header.expire_at_ms_ = 0;
+        auxiliary_header.lsn_ = *page_lsn;
+        auxiliary_header.payload_checksum_ =
+            record.no_crc_ ? 0 : Crc32c(output);
+        // The admitted batch fixes every header field and output bound.
+        // Encoding must still run in Release; rejection indicates a
+        // batch-builder bug.
+        [[maybe_unused]] const bool header_encoded =
+            EncodeRecordHeader(auxiliary_header, request.key_,
+                               {staging.data_ + offset, header_bytes});
+        assert(header_encoded && "prepared group header encoding failed");
+        std::fill_n(staging.data_ + offset + header_bytes + output.size(),
+                    page.disk_bytes_ - header_bytes - output.size(),
+                    std::byte{0});
       }
     }
-    if (!merged) {
-      request.tx_->fences_.push_back(TxShardWrites::Fence{
-          .block_id_ = updated.block_id_,
-          .allocation_epoch_ = updated.allocation_epoch_,
-          .committed_bytes_ = staged_end,
-          .block_owner_ = writer_id,
+    if (!EncodeRecordHeader(record, request.key_, record_output)) {
+      return absl::Status(absl::StatusCode::kInternal,
+                          "record checksum encoding failed");
+    }
+    value_process.End();
+
+    // Register physical key dependencies only after every payload and header
+    // has encoded. A failed prepared batch leaves this tail reusable; even its
+    // root reference would otherwise outlive the failed append and make a later
+    // record at the same offset resolve to the wrong key. No recoverable
+    // failure or suspension remains before publishing the append boundary
+    // below.
+    if (indirect_key) {
+      auto& references = store.indirect_key_references_[{
+          updated.block_id_, updated.allocation_epoch_}];
+      references.emplace(record_offset, indirect_key);
+      if (batch) {
+        for (const auto& page : batch->records_)
+          references.emplace(page.location_.record_offset(), indirect_key);
+      }
+    }
+    if (request.indirect_key_record_) {
+      IndirectKeyId id;
+      std::memcpy(id.data(), request.key_.data(), sizeof(id));
+      store
+          .indirect_key_records_[{updated.block_id_, updated.allocation_epoch_}]
+          .emplace_back(id, record_offset);
+    }
+
+    grouped_root_guard.armed_ = grouped_root || previous_grouped != nullptr;
+
+    // No suspension separates append validation from publication. The buffer
+    // remains attached until its full dirty tail and outstanding readers drain.
+    if (updated.committed_bytes_ == kStorageBlockBytes) {
+      state.in_memory_ = true;
+      RequestBufferReturn(store, state, updated.block_id_);
+      // This append still owns its buffer. Publish the final byte count below
+      // before charging the sealed Tx backlog; flush handles buffer retirement.
+      active_stream().reset();
+    } else {
+      active_stream() = updated;
+    }
+
+    location = RecordLocation(
+        updated.block_id_, mutation_sequence, updated.allocation_epoch_,
+        request.expire_at_ms_, static_cast<std::uint32_t>(logical_size),
+        // A relocation rewrites the same logical version, so it carries the
+        // bit unchanged. A real overwrite shields what its predecessor was
+        // shielding, plus the buried value itself — but only if that value
+        // could outlive this record's own erasure deadline: a predecessor
+        // whose expiry falls before it would already be self-suppressed by
+        // its timestamp whenever this entry may be dropped. Records with no
+        // deadline of their own (tombstones, TTL-less values) must judge
+        // against now instead, since their successors' deadlines are unknown.
+        RecordLocation::PackedMetadata::Encode(
+            record_offset, static_cast<std::uint32_t>(total_disk_bytes),
+            writer_id, request.external_, request.key_indirect_,
+            previous.has_value() &&
+                (request.relocation_ != nullptr
+                     ? previous->shielding()
+                     : (previous->shielding() ||
+                        (previous->kind() == RecordKind::kValue &&
+                         (previous->expire_at_ms_ == 0 ||
+                          previous->expire_at_ms_ >
+                              std::max(request.expire_at_ms_,
+                                       UnixTimeMillis()))))),
+            false, txid != 0 && request.kind_ != RecordKind::kTxCommit,
+            // Commit records never enter the key index. Their temporary
+            // RecordLocation is used only to request the destination block's
+            // flush, so encode the packed, index-only type state as its empty
+            // default rather than spending one of the remaining reserve
+            // bits.
+            request.kind_ == RecordKind::kTxCommit ? RecordKind::kValue
+                                                   : request.kind_,
+            request.value_type_, request.expire_at_ms_ != 0, grouped_root));
+    if (transaction_append) {
+      NoteTxRecordLocal(
+          store, updated.block_id_, updated.allocation_epoch_, txid,
+          location.total_disk_bytes(), request.kind_ == RecordKind::kTxCommit,
+          request.tx_,
+          request.kind_ == RecordKind::kTxCommit
+              ? static_cast<std::uint32_t>(location.record_offset() +
+                                           location.total_disk_bytes())
+              : 0,
+          request.group_ != nullptr ? request.group_->batch_txid_ : 0);
+    }
+    if (batch) {
+      for (const auto& page : batch->records_)
+        NoteTxRecordLocal(store, updated.block_id_, updated.allocation_epoch_,
+                          txid, page.disk_bytes_, false, request.tx_, 0, 0);
+    }
+    const bool was_live =
+        previous.has_value() && previous->kind() == RecordKind::kValue;
+    const bool is_live = request.kind_ == RecordKind::kValue;
+    const bool was_expiring = was_live && previous->expire_at_ms_ != 0;
+    if (persistent_predecessor)
+      *persistent_predecessor = was_live && !was_expiring;
+    const bool is_expiring = is_live && request.expire_at_ms_ != 0;
+    if (grouped_root) {
+      GroupedObjectVersion version{
+          .root_ = location,
+          .db_epoch_ = record.db_epoch_,
+          .replication_epoch_ = record.replication_epoch_,
+          .index_generation_ =
+              partition_ptr->grouped_generations_[request.db_id_],
+          .decision_ =
+              request.tx_ != nullptr ? request.tx_->grouped_decision_ : nullptr,
+      };
+      absl::Status finalized;
+      if (request.for_defrag_) {
+        auto current = partition_ptr->grouped_objects_[request.db_id_].Lookup(
+            request.key_,
+            GroupedObjectVersion{
+                .root_ = *previous,
+                .db_epoch_ = record.db_epoch_,
+                .replication_epoch_ = record.replication_epoch_,
+                .index_generation_ =
+                    partition_ptr->grouped_generations_[request.db_id_],
+            });
+        if (current.ok()) version.decision_ = (*current)->version().decision_;
+        finalized = current.ok() ? GroupedObject::FinalizeRootRelocation(
+                                       *request.group_->prepared_root_,
+                                       *current, version)
+                                 : current.status();
+        if (finalized.ok()) {
+          finalized = request.group_->publication_->RefreshExpected(*current);
+        }
+      } else {
+        finalized = GroupedObject::FinalizeRoot(*request.group_->prepared_root_,
+                                                version);
+      }
+      if (!finalized.ok()) {
+        // This can only be an internal contract violation after the validated
+        // builder was admitted. Never acknowledge a root without its view.
+        store.write_failed_ = true;
+        return finalized;
+      }
+    }
+    RecordIndex::Entry* inserted_entry = nullptr;
+    if (index_ptr != nullptr) {
+      if (previous_entry != nullptr) {
+        TxUndoLog* current_tx_undo = request.replacement_undo_;
+        if (current_tx_undo == nullptr && request.tx_ != nullptr &&
+            request.tx_->collect_undo_) {
+          if (auto found = store.tx_undo_.find(txid);
+              found != store.tx_undo_.end()) {
+            current_tx_undo = &found->second;
+          }
+        }
+        auto replaced =
+            ReplaceIndexLocation(store, *index_ptr, previous_entry,
+                                 request.digest_, location, current_tx_undo);
+        if (!replaced.ok()) {
+          LatchRuntimeFailure(store);
+          return replaced.status();
+        }
+        inserted_entry = *replaced;
+        if (update_pin) {
+          // No bytes in the old version change until the complete write has
+          // passed staging, encoding and index replacement.
+          if (reuse_pin || next_pin) {
+            auto* heap = reuse_pin ? old_pin.heap() : next_pin.heap();
+            if (reuse_pin) heap->Resize(logical_size);
+            char* target = reuse_pin ? heap->data() : next_pin.data();
+            if (grouped_root) {
+              for (const auto& page : request.group_->string_pages_) {
+                const auto bytes = OrderedStringBytes(page);
+                std::memcpy(target + (page.id_ - 1) * kStringGroupBytes,
+                            bytes.data(), bytes.size());
+              }
+              heap->decision() =
+                  request.tx_ ? request.tx_->grouped_decision_ : nullptr;
+            } else if (logical_size) {
+              const void* source =
+                  request.external_
+                      ? static_cast<const void*>(external_payload.data())
+                      : payload_output;
+              std::memcpy(target, source, logical_size);
+            }
+          }
+          if (!reuse_pin) inserted_entry->value_.SetPin(std::move(next_pin));
+        }
+      } else {
+        inserted_entry =
+            index_ptr->InsertNew(request.digest_, request.key_, location);
+        if (inserted_entry == nullptr) {
+          LatchRuntimeFailure(store);
+          return absl::ResourceExhaustedError(
+              "record index entry capacity exhausted");
+        }
+        assert(partition_ptr != nullptr);
+        AddFullSyncCoverageEntry(*partition_ptr, request.db_id_,
+                                 request.key_.size());
+      }
+      if (request.external_) {
+        store.external_manifests_.insert_or_assign(inserted_entry, extents);
+      } else {
+        store.external_manifests_.erase(inserted_entry);
+      }
+    }
+    if (grouped_root) {
+      auto published =
+          request.group_->publication_->Commit(*request.group_->prepared_root_);
+      if (!published.ok()) {
+        store.write_failed_ = true;
+        return published;
+      }
+    } else if (previous_grouped != nullptr) {
+      const bool retain_undo_slot =
+          (request.tx_ != nullptr && request.tx_->collect_undo_) ||
+          request.replacement_undo_ != nullptr;
+      auto removed =
+          retain_undo_slot
+              ? partition_ptr->grouped_objects_[request.db_id_]
+                    .ClearKeepingSlot(request.key_, previous_grouped)
+              : partition_ptr->grouped_objects_[request.db_id_].Erase(
+                    request.key_, previous_grouped);
+      if (!removed.ok()) {
+        store.write_failed_ = true;
+        return removed;
+      }
+    }
+    const bool route_to_commit = request.tx_ != nullptr && previous.has_value();
+    const bool dependency_pinned =
+        route_to_commit &&
+        (previous_grouped != nullptr
+             ? (grouped_dependency_pins != nullptr &&
+                grouped_dependency_pins->Take(RetiredRecordOf(*previous)))
+             : PinTxDependencyLocal(store, *previous));
+    const bool defer_defrag_retirement =
+        request.for_defrag_ && commit_retirements != nullptr;
+    if (grouped_retirements != nullptr) {
+      for (auto& child : *grouped_retirements) {
+        child.dependency_pinned_ = grouped_dependency_pins != nullptr &&
+                                   grouped_dependency_pins->Take(child);
+        if (request.tx_ != nullptr) {
+          request.tx_->retirements_.push_back(TxShardWrites::Retired{
+              .block_id_ = child.block_id_,
+              .allocation_epoch_ = child.allocation_epoch_,
+              .total_disk_bytes_ = child.total_disk_bytes_,
+              .block_owner_ = child.block_owner_,
+              .record_offset_ = child.record_offset_,
+              .tx_tagged_ = child.tx_tagged_,
+              .dependency_pinned_ = child.dependency_pinned_,
+              .dependent_extents_ = child.dependent_extents_,
+              .immediate_extents_ = child.immediate_extents_,
+              .retained_owner_ = child.retained_owner_,
+          });
+        } else {
+          commit_retirements->push_back(child);
+        }
+      }
+    }
+    if ((!request.for_defrag_ || defer_defrag_retirement) && !route_to_commit &&
+        previous.has_value()) {
+      auto& staged = store.staged_records_[updated.block_id_];
+      if (staged.retired_records_.capacity() == 0)
+        store.retired_record_spare_.Take(staged.retired_records_);
+      staged.retired_records_.push_back(
+          StagedRetiredRecordOf(*previous, previous_dependent_extents));
+      if (previous->external() && retired_value_extents != nullptr) {
+        staged.retired_extents_.push_back(retired_value_extents);
+      }
+    }
+    if (commit_retirements != nullptr && !commit_retirements->empty()) {
+      auto& staged = store.staged_records_[updated.block_id_];
+      if (staged.publication_retirements_.empty()) {
+        staged.publication_retirements_ = std::move(*commit_retirements);
+      } else {
+        staged.publication_retirements_.insert(
+            staged.publication_retirements_.end(),
+            std::make_move_iterator(commit_retirements->begin()),
+            std::make_move_iterator(commit_retirements->end()));
+      }
+    }
+    if (request.tx_ != nullptr && request.tx_->collect_undo_ &&
+        inserted_entry != nullptr) {
+      TxUndoLog& undo = store.tx_undo_[txid];
+      const std::optional<std::uint32_t> entry_handle =
+          undo.Track(inserted_entry);
+      if (!entry_handle.has_value()) {
+        return absl::ResourceExhaustedError(
+            "transaction undo handle capacity exhausted");
+      }
+      undo.entries_.push_back(TxUndoEntry{
+          .entry_handle_ = *entry_handle,
+          .previous_ = previous,
+          .previous_pin_ = std::move(undo_pin),
+          .previous_extents_ = previous_extents,
+          .previous_grouped_ = previous_grouped,
+          .previous_dependency_pinned_ = dependency_pinned,
+          .previous_grouped_retirements_ = grouped_retirements,
+          .applied_grouped_retirements_ = grouped_abort_retirements,
+          .db_id_ = request.db_id_,
       });
     }
-  }
-  if (!auxiliary && !request.indirect_key_record_ && was_live != is_live) {
-    if (is_live) {
-      if (request.explicit_root_ != nullptr) {
-        ++*request.explicit_root_->live_key_count_;
-        if (request.explicit_root_->store_live_key_count_ != nullptr) {
-          ++*request.explicit_root_->store_live_key_count_;
+    if (route_to_commit) {
+      // The superseded version may only leave its block's accounting once the
+      // commit record is durable — recovery drops uncommitted replacements and
+      // must still find the old copy — so its retirement travels with the
+      // transaction instead of this record's flush.
+      request.tx_->retirements_.push_back(TxShardWrites::Retired{
+          .block_id_ = previous->block_id(),
+          .allocation_epoch_ = previous->allocation_epoch(),
+          .total_disk_bytes_ = previous->total_disk_bytes(),
+          .block_owner_ = previous->block_owner(),
+          .record_offset_ = previous->record_offset(),
+          .tx_tagged_ = previous->tx_tagged(),
+          .dependency_pinned_ = dependency_pinned,
+          .dependent_extents_ = previous_dependent_extents,
+          .immediate_extents_ = retired_value_extents,
+      });
+    }
+    if (request.tx_ != nullptr) {
+      const std::uint32_t staged_end =
+          static_cast<std::uint32_t>(record_offset + total_disk_bytes);
+      bool merged = false;
+      for (TxShardWrites::Fence& fence : request.tx_->fences_) {
+        if (fence.block_id_ == updated.block_id_ &&
+            fence.allocation_epoch_ == updated.allocation_epoch_) {
+          fence.committed_bytes_ = std::max(fence.committed_bytes_, staged_end);
+          merged = true;
+          break;
         }
-      } else {
-        ++partition_ptr->live_key_count_[request.db_id_];
-        ++store.live_key_count_[request.db_id_];
       }
-    } else {
-      if (request.explicit_root_ != nullptr) {
-        --*request.explicit_root_->live_key_count_;
-        if (request.explicit_root_->store_live_key_count_ != nullptr) {
-          --*request.explicit_root_->store_live_key_count_;
-        }
-      } else {
-        --partition_ptr->live_key_count_[request.db_id_];
-        --store.live_key_count_[request.db_id_];
+      if (!merged) {
+        request.tx_->fences_.push_back(TxShardWrites::Fence{
+            .block_id_ = updated.block_id_,
+            .allocation_epoch_ = updated.allocation_epoch_,
+            .committed_bytes_ = staged_end,
+            .block_owner_ = writer_id,
+        });
       }
     }
-  }
-  if (!auxiliary && !request.indirect_key_record_ &&
-      was_expiring != is_expiring) {
-    if (is_expiring) {
-      if (request.explicit_root_ != nullptr) {
-        ++*request.explicit_root_->expiring_key_count_;
+    if (!auxiliary && !request.indirect_key_record_ && was_live != is_live) {
+      if (is_live) {
+        if (request.explicit_root_ != nullptr) {
+          ++*request.explicit_root_->live_key_count_;
+          if (request.explicit_root_->store_live_key_count_ != nullptr) {
+            ++*request.explicit_root_->store_live_key_count_;
+          }
+        } else {
+          ++partition_ptr->live_key_count_[request.db_id_];
+          ++store.live_key_count_[request.db_id_];
+        }
       } else {
-        ++partition_ptr->expiring_key_count_[request.db_id_];
-      }
-    } else {
-      if (request.explicit_root_ != nullptr) {
-        --*request.explicit_root_->expiring_key_count_;
-      } else {
-        --partition_ptr->expiring_key_count_[request.db_id_];
+        if (request.explicit_root_ != nullptr) {
+          --*request.explicit_root_->live_key_count_;
+          if (request.explicit_root_->store_live_key_count_ != nullptr) {
+            --*request.explicit_root_->store_live_key_count_;
+          }
+        } else {
+          --partition_ptr->live_key_count_[request.db_id_];
+          --store.live_key_count_[request.db_id_];
+        }
       }
     }
-  }
-  state.committed_bytes_ = updated.committed_bytes_;
-  state.in_memory_ = true;
-  staging_state->committed_bytes_ = updated.committed_bytes_;
-  staging_state->record_count_ = updated.record_count_;
-  staging_state->max_lsn_ = updated.max_lsn_;
-  state.live_bytes_ += append_bytes;
-  // Queued partial flushes remain queued across later appends. Queue ownership
-  // belongs to RequestFlush/the flusher; it does not mean the stream is sealed.
-  if (transaction_append && updated.committed_bytes_ == kStorageBlockBytes)
-    NoteTxBlockSealedLocal(store, updated.block_id_);
-  if (state.committed_bytes_ - staging_state->durable_bytes_ >=
-      options_.flush_size_bytes_) {
-    RequestFlush(store, updated.block_id_);
-  }
+    if (!auxiliary && !request.indirect_key_record_ &&
+        was_expiring != is_expiring) {
+      if (is_expiring) {
+        if (request.explicit_root_ != nullptr) {
+          ++*request.explicit_root_->expiring_key_count_;
+        } else {
+          ++partition_ptr->expiring_key_count_[request.db_id_];
+        }
+      } else {
+        if (request.explicit_root_ != nullptr) {
+          --*request.explicit_root_->expiring_key_count_;
+        } else {
+          --partition_ptr->expiring_key_count_[request.db_id_];
+        }
+      }
+    }
+    state.committed_bytes_ = updated.committed_bytes_;
+    state.in_memory_ = true;
+    staging_state->committed_bytes_ = updated.committed_bytes_;
+    staging_state->record_count_ = updated.record_count_;
+    staging_state->max_lsn_ = updated.max_lsn_;
+    state.live_bytes_ += append_bytes;
+    // Queued partial flushes remain queued across later appends. Queue
+    // ownership belongs to RequestFlush/the flusher; it does not mean the
+    // stream is sealed.
+    if (transaction_append && updated.committed_bytes_ == kStorageBlockBytes)
+      NoteTxBlockSealedLocal(store, updated.block_id_);
+    if (state.committed_bytes_ - staging_state->durable_bytes_ >=
+        options_.flush_size_bytes_) {
+      RequestFlush(store, updated.block_id_);
+    }
+    return Publication::kPublished;
+  };
+  auto published = publish();
+  if (!published.ok()) co_return published.status();
+  if (*published == Publication::kRetry) goto acquire_active_stream;
+
   // A superseded record stays in its block's live_bytes until this record's
   // flush completes (the staged batch above carries it there): the old copy
   // is the key's only durable version until then, and retiring it now lets
@@ -4425,7 +4451,8 @@ acquire_active_stream:
   // Defrag relocations keep the inline retirement: their source blocks are
   // protected by RelocationDurabilityFence, and the defrag pass needs the
   // decrement to observe the block emptying within the same pass.
-  if (request.for_defrag_ && !defer_defrag_retirement && previous.has_value()) {
+  if (request.for_defrag_ && commit_retirements == nullptr &&
+      previous.has_value()) {
     // The local retirement cannot suspend. Match flush settlement's direct
     // owner-local path instead of allocating a child coroutine for every
     // relocated record; foreign block owners still use the existing handoff.
@@ -4442,9 +4469,9 @@ acquire_active_stream:
     }
   }
   if (!request.for_defrag_ && previous.has_value() && previous->external()) {
-    RequestFlush(store, updated.block_id_);
+    RequestFlush(store, location.block_id());
     if (active_stream().has_value() &&
-        active_stream()->block_id_ == updated.block_id_) {
+        active_stream()->block_id_ == location.block_id()) {
       SealAppendStream(store, active_stream());
     }
   }
