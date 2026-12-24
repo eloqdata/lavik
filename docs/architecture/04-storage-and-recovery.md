@@ -1382,7 +1382,10 @@ and shielding state and the next round repeats the proof.
 
 Index capacity follows removal from the in-memory index: replacing a value with a
 tombstone retains its slot, while erasing the entry enables incremental bucket
-shrinking. Worker-local maintenance completes pending rehashes even without
+shrinking. When a worker is close to its memory limit and tombstones hold a
+relevant part of its share, the scheduler therefore starts a round ahead of the
+configured time and limits such rounds to a fraction of the elapsed time.
+Worker-local maintenance completes pending rehashes even without
 foreground requests or expiring keys, including on replicas. It shares the
 expiration pause/drain boundary used by stable scans and shutdown checkpoints.
 Shrinking preserves entry addresses and the cursor guarantee that continuously

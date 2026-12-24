@@ -2909,6 +2909,8 @@ class StorageEngine::Impl {
       after = tomb_raider_config_.generation_.load(std::memory_order_acquire);
     } while (before != after || (after & 1) != 0);
     totals.rounds_ = tomb_raider_rounds_.load(std::memory_order_relaxed);
+    totals.memory_rounds_ =
+        tomb_raider_memory_rounds_.load(std::memory_order_relaxed);
     totals.reaped_ = tomb_raider_reaped_.load(std::memory_order_relaxed);
     totals.refreshed_ = tomb_raider_refreshed_.load(std::memory_order_relaxed);
     totals.enabled_ = totals.mode_ != TombRaiderMode::kOff;
@@ -5198,6 +5200,10 @@ class StorageEngine::Impl {
 #endif
 
   Task<absl::Status> TombRaiderLoop(WorkerStore* store);
+  // Tombstones on workers that are close to their memory limit and have enough
+  // of them for a round to make room for writes. Zero if there is no such
+  // worker.
+  Task<std::size_t> TombstonesUnderMemoryPressure();
   absl::Status ApplyTombRaiderConfig(TombRaiderConfigUpdate update);
   Task<absl::Status> RunTombRaider();
   // Does not include user OFF: operator reconfiguration lets an admitted
@@ -5290,7 +5296,14 @@ class StorageEngine::Impl {
   bool IsActiveBlock(const WorkerStore& store,
                      std::uint64_t block_id) const noexcept;
 
-  void MaybeQueueDefrag(WorkerStore& store, std::uint64_t block_id);
+  // A sealed block qualifies up to this share of live bytes, in permille.
+  static constexpr std::uint64_t kDefragMaxLivePermille = 500;
+  void MaybeQueueDefrag(
+      WorkerStore& store, std::uint64_t block_id,
+      std::uint64_t max_live_permille = kDefragMaxLivePermille);
+  // Queues all blocks that qualify with a higher share. This frees less space
+  // for each byte written, so it is for callers that need the garbage gone.
+  Task<absl::Status> QueueDefragUpTo(std::uint64_t max_live_permille);
 
   bool TryAcquireDefragPermit(std::size_t device_index);
 
@@ -5493,6 +5506,7 @@ class StorageEngine::Impl {
   absl::flat_hash_map<std::uint64_t, std::uint64_t>
       tomb_raider_population_changes_;
   std::atomic<std::uint64_t> tomb_raider_rounds_{0};
+  std::atomic<std::uint64_t> tomb_raider_memory_rounds_{0};
   std::atomic<std::uint64_t> tomb_raider_reaped_{0};
   std::atomic<std::uint64_t> tomb_raider_refreshed_{0};
   std::vector<std::unique_ptr<WorkerStore>> stores_;

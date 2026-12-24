@@ -2396,6 +2396,14 @@ endforeach()
       set_tests_properties(lavik_tomb_raider_multiworker PROPERTIES TIMEOUT 120)
     endif()
 
+    add_test(
+      NAME lavik_tomb_raider_memory_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/tomb_raider_memory_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_tomb_raider_memory_e2e PROPERTIES TIMEOUT 600)
+
     add_executable(lavik_multikey_e2e_test
       tests/multikey_e2e_test.cpp
     )
