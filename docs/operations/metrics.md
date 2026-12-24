@@ -666,7 +666,7 @@ measures block count, allocated device bytes, or retained metadata heap.
 ### Transaction and durability diagnostics
 
 INFO and Prometheus share `StorageEngine::CollectDiagnostics()`. The following
-names have the prefix `lavik_storage_`. A ready process exports 21 process-wide
+names have the prefix `lavik_storage_`. A ready process exports 23 process-wide
 series and one queue peak per worker, including zero values. Idle pending gauges
 return to zero. Counters and queue peaks retain their history. Before startup readiness, only `lavik_server_ready`
 is emitted. After a latched runtime storage failure withdraws readiness on a
@@ -695,6 +695,7 @@ workers. A Meta-managed node exits with status 1 instead.
 | `oldest_unflushed_seconds` | gauge, seconds | `storage_oldest_unflushed_ms` divided by 1000: age of the oldest of these bytes over all workers, zero if there are none |
 | `flushes_pending` | gauge | `storage_flushes_pending`: active per-worker flush runners, not queued blocks or I/Os |
 | `tx_commits_pending` | gauge | `storage_tx_commits_pending`: unfinished commit chains, including dequeued in-flight work |
+| `oldest_device_write_ms` | gauge, milliseconds | `storage_oldest_device_write_ms`: age of the oldest data-file write or sync that has not completed, 0 if none; a hung device makes it grow without an error |
 | `durability_failed` | gauge, 0/1 | `storage_durability_failed`: terminal durability failure, latched until engine restart |
 | `durability_pending` | gauge, 0/1 | `storage_durability_pending`: dirty bytes, flush runners, or commits remain |
 | `expiration_pause_count` | gauge | `storage_expiration_pause_count`: current nested pause depth, not cumulative events |

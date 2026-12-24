@@ -151,6 +151,10 @@ struct ServerOptions {
   // Meta is the only supported control source. The directory learned from
   // Meta is process-local and is never persisted by the data node.
   std::vector<std::string> meta_seeds_;
+  // Report storage as not ready to Meta while a device write is older than
+  // this, so that automatic failover replaces an Owner whose device hangs.
+  // Zero only reports the stall.
+  std::uint32_t storage_stall_unready_ms_ = 0;
   // Stable 160-bit data-node identity. Boot/session incarnations remain
   // volatile and are generated separately.
   std::string node_id_;

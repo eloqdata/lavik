@@ -182,7 +182,7 @@ Task<absl::Status> StorageEngine::Impl::PersistBitmapPages(
         .active_slot_ = next_slot,
     });
   }
-  absl::Status synced = co_await bycorf::Fdatasync(
+  absl::Status synced = co_await SyncStorageFile(
       *store.worker_, store.files_[device.file_index_]);
   if (!synced.ok()) {
     co_return synced;
@@ -258,8 +258,8 @@ Task<absl::Status> StorageEngine::Impl::InvalidateActivatedBlockHeadersLocal(
     }
   }
   if (status.ok()) {
-    status = co_await bycorf::Fdatasync(*store.worker_,
-                                        store.files_[device.file_index_]);
+    status = co_await SyncStorageFile(*store.worker_,
+                                      store.files_[device.file_index_]);
   }
   co_return status;
 }
@@ -724,8 +724,8 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValueOnDeviceLocal(
     LAVIK_FAULT_INJECT(if (EpochIoFails("sync", device_index)) {
       co_return absl::UnavailableError("injected epoch sync failure");
     });
-    co_return co_await bycorf::Fdatasync(*store.worker_,
-                                         store.files_[device.file_index_]);
+    co_return co_await SyncStorageFile(*store.worker_,
+                                       store.files_[device.file_index_]);
   };
   absl::Status synced = co_await sync();
   if (synced.ok() && options_.archive_) {
@@ -880,8 +880,8 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValuesOnDeviceLocal(
     LAVIK_FAULT_INJECT(if (EpochIoFails("sync", device_index)) {
       co_return absl::UnavailableError("injected epoch sync failure");
     });
-    co_return co_await bycorf::Fdatasync(*store.worker_,
-                                         store.files_[device.file_index_]);
+    co_return co_await SyncStorageFile(*store.worker_,
+                                       store.files_[device.file_index_]);
   };
   absl::Status synced = co_await sync();
   if (!synced.ok()) {

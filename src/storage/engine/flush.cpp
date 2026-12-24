@@ -528,7 +528,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     // after the data it describes is durable. Otherwise a crash between the
     // two can leave a header advertising records that were never written.
     auto synced =
-        co_await bycorf::Fdatasync(*store->worker_, store->files_[file_id]);
+        co_await SyncStorageFile(*store->worker_, store->files_[file_id]);
     if (!synced.ok()) {
       co_return co_await fail_flush(synced);
     }
@@ -551,8 +551,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_return co_await fail_flush(std::move(header_status));
     }
     note_shutdown_progress();
-    synced =
-        co_await bycorf::Fdatasync(*store->worker_, store->files_[file_id]);
+    synced = co_await SyncStorageFile(*store->worker_, store->files_[file_id]);
     if (!synced.ok()) {
       co_return co_await fail_flush(synced);
     }

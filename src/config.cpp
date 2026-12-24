@@ -172,6 +172,8 @@ constexpr ConfigOption kScalarOptions[] = {
     ScalarOption<&ServerOptions::shard_count_>("threads"),
     ScalarOption<&ServerOptions::shard_count_>("io-threads"),
     ScalarOption<&ServerOptions::meta_exclusive_cpu_>("meta-exclusive-cpu"),
+    ScalarOption<&ServerOptions::storage_stall_unready_ms_>(
+        "storage-stall-unready-ms", true),
     ScalarOption<&ServerOptions::max_clients_>("maxclients"),
     ScalarOption<&ServerOptions::announce_ip_>("announce-ip"),
     ScalarOption<&ServerOptions::node_id_>("node-id"),
