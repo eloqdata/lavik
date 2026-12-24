@@ -178,7 +178,8 @@ void StorageEngine::Impl::UnpinRemoteBlock(BlockState& state, unsigned owner,
 }
 
 void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
-                                           std::uint64_t block_id) {
+                                           std::uint64_t block_id,
+                                           std::uint64_t max_live_permille) {
   BlockState* state = FindBlockState(store, block_id);
   if (state == nullptr || !state->allocated_ || state->defrag_queued_ ||
       state->defragging_ || state->freeing_ || state->release_pending_)
@@ -195,10 +196,12 @@ void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
     return;
   }
   const std::uint64_t used = state->committed_bytes_ - kBlockHeaderBytes;
-  // Preserve the integer-rounded threshold: floor(1000 * live / used) <= 500
-  // is exactly 1000 * live < 501 * used for positive used. Both products fit
-  // in uint64_t, so candidate checks need no division or rounding change.
-  if (static_cast<std::uint64_t>(state->live_bytes_) * 1000 >= used * 501) {
+  // Preserve the integer-rounded threshold: floor(1000 * live / used) <= limit
+  // is exactly 1000 * live < (limit + 1) * used for positive used. Both
+  // products fit in uint64_t, so candidate checks need no division or rounding
+  // change.
+  if (static_cast<std::uint64_t>(state->live_bytes_) * 1000 >=
+      used * (max_live_permille + 1)) {
     state->OpenRemotePins();
     return;
   }
@@ -209,6 +212,20 @@ void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
   state->defrag_queued_ = true;
   store.defrag_queue_.push_back(block_id);
   RequestDefrag(store);
+}
+
+Task<absl::Status> StorageEngine::Impl::QueueDefragUpTo(
+    std::uint64_t max_live_permille) {
+  for (unsigned worker = 0; worker < worker_count_; ++worker) {
+    (void)co_await bycorf::SubmitTo(worker, [this, worker, max_live_permille] {
+      WorkerStore& store = *stores_[worker];
+      ForEachOwnedBlock(store, [&](std::uint64_t block_id, BlockState&) {
+        MaybeQueueDefrag(store, block_id, max_live_permille);
+      });
+      return absl::OkStatus();
+    });
+  }
+  co_return absl::OkStatus();
 }
 
 Task<absl::Status> StorageEngine::Impl::ConfigureDefrag(
