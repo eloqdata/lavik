@@ -922,6 +922,9 @@ struct ListOperation {
   // Multi-key callers leave this false even when they have no durable tx;
   // storage independently excludes transactions and native candidate/loading.
   bool prepare_unlocked_ = false;
+  // A push treats the key as missing and replaces its value of any type, and
+  // its deadline, with one write. A refused push leaves the old value alone.
+  bool replace_existing_ = false;
   // Only read-only range consumers may opt into immutable page blocks.
   // Internal mutable consumers retain the owned-string representation.
   bool packed_output_ = false;

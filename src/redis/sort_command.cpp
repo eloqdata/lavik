@@ -604,15 +604,18 @@ Task<absl::StatusOr<bool>> ReplaceDestinationLocked(
     // authoritative final check after every possible suspension.
     const absl::Status authority = RecheckClusterRequestAuthority(request);
     if (!authority.ok()) co_return authority;
-    auto deleted = co_await g_storage->DeleteLocked(
-        request.db_id_, destination.name_, destination.digest_, writes, nullptr,
-        nullptr, nullptr, now_ms);
-    if (!deleted.ok()) co_return deleted.status();
-    if (values.empty()) co_return *deleted;
+    if (values.empty()) {
+      co_return co_await g_storage->DeleteLocked(
+          request.db_id_, destination.name_, destination.digest_, writes,
+          nullptr, nullptr, nullptr, now_ms);
+    }
+    // One write replaces the old value, so an error leaves it in place and
+    // there is nothing to restore. A full device could refuse to restore it.
     storage::ListOperation push;
     push.diagnostics_ = request.latency_trace_;
     push.kind_ = storage::ListOperationKind::kPushRight;
     push.now_ms_ = now_ms;
+    push.replace_existing_ = true;
     push.values_.reserve(values.size());
     for (const std::string& value : values) push.values_.push_back(value);
     auto pushed = co_await g_storage->ExecuteListLocked(
@@ -876,48 +879,10 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
   if (destination == nullptr) {
     co_return EncodeCommandError("ERR SORT destination is missing");
   }
-  auto prior = co_await SubmitTaskTo(
-      destination->owner_,
-      [db = request.db_id_, name = destination->name_,
-       digest = destination->digest_, diagnostics = request.latency_trace_,
-       now_ms = request.now_ms_]() {
-        return g_storage->ReadRawValueLocked(db, name, digest, diagnostics,
-                                             now_ms);
-      });
-  const bool prior_missing =
-      !prior.ok() && prior.status().code() == absl::StatusCode::kNotFound;
-  if (!prior.ok() && !prior_missing) co_return EncodeSortError(prior.status());
   auto replaced = co_await ReplaceDestinationLocked(
       request, *destination, product->stored_values_, request.now_ms_,
       &tx_writes[destination->owner_]);
-  if (!replaced.ok()) {
-    // Command-local compensation must restore the value even when the
-    // admission that rejected the second half of SORT STORE is now stale.
-    const storage::MutationPrecondition bypass_mutation_precondition;
-    absl::Status restored;
-    if (prior_missing) {
-      auto deleted = co_await SubmitTaskTo(
-          destination->owner_,
-          [db = request.db_id_, name = destination->name_,
-           digest = destination->digest_,
-           writes = &tx_writes[destination->owner_],
-           bypass = &bypass_mutation_precondition, now_ms = request.now_ms_] {
-            return g_storage->DeleteLocked(db, name, digest, writes, nullptr,
-                                           bypass, nullptr, now_ms);
-          });
-      restored = deleted.ok() ? absl::OkStatus() : deleted.status();
-    } else {
-      restored = co_await SubmitTaskTo(
-          destination->owner_, [db = request.db_id_, name = destination->name_,
-                                digest = destination->digest_, value = &*prior,
-                                writes = &tx_writes[destination->owner_],
-                                bypass = &bypass_mutation_precondition] {
-            return g_storage->WriteRawValueLocked(db, name, digest, *value,
-                                                  writes, nullptr, bypass);
-          });
-    }
-    co_return EncodeSortError(restored.ok() ? replaced.status() : restored);
-  }
+  if (!replaced.ok()) co_return EncodeSortError(replaced.status());
   if (*replaced) {
     if (request.replication_capture_ != nullptr)
       CaptureReplicationCommand(request, {"DEL", destination_name});
