@@ -943,7 +943,16 @@ Active expiration reserves the live log slot and relevant FULL queue slots
 together before taking the key lock. The shared byte reservation covers the
 larger of the DEL command and the FULL after-image. If a foreground writer
 is waiting or capacity is unavailable, the candidate stays queued for a later
-cycle while reads continue to hide it by deadline.
+cycle while reads continue to hide it by deadline. This also delays the
+owner's full-device fallback while backlog pressure persists. ACK progress
+or release of the pin restores admission under the configured backlog policy.
+A history reset discards the reservation. The replacement history captures
+the removal through FULL and drains expiration before its cut.
+
+A replica may need space for a tombstone even when its deadline already hides
+the value. If applying the DEL fails, the normal apply failure path invalidates
+continuation and requires a fresh FULL. The owner's in-memory fallback grants
+no independent deletion authority to the replica.
 
 ## RedisShake import into managed targets
 

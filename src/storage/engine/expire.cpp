@@ -333,6 +333,10 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     // The still-indexed key may be rediscovered under a later exact grant.
     co_return absl::OkStatus();
   }
+  // Entered directly from publisher admission. Snapshot its history before
+  // the first suspension, since a reset discards that history's reservations.
+  const auto admitted_epoch =
+      ReplicationLogActive() ? store.replication_log_.log_epoch_ : 0;
   auto& partition = PartitionFor(store, candidate.partition_id_);
   auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
       candidate.db_id_, tx::FingerprintOf(candidate.digest_),
@@ -358,7 +362,11 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   // hide expired values but need an ordered DEL to retire their index entry.
   // Both deletion paths publish under the key hold, before any replacement.
   const auto replicate_delete = [&](std::uint64_t sequence) {
-    if (!ReplicationLogActive()) return;
+    // A replacement history starts from FULL, which captures this removal
+    // independently and drains expiration before its final cut.
+    if (admitted_epoch == 0 ||
+        store.replication_log_.log_epoch_ != admitted_epoch)
+      return;
     (void)TryEnqueueReplicationCommand(ReplicationCommandAppend{
         .db_id_ = candidate.db_id_,
         .partition_id_ = candidate.partition_id_,
@@ -651,8 +659,8 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
     bool warned_failure = false;
     while (processed < deletes && !store->expired_candidates_.empty()) {
       // A revoked, replaced, or elapsed grant can leave a queue prefix behind.
-      // Drop that prefix before asking full-sync consumers for replacement
-      // credit. Cancellation cleanup shares the configured per-cycle work
+      // Drop that prefix before reserving publisher capacity.
+      // Cancellation cleanup shares the configured per-cycle work
       // bound with actual and failed deletion attempts.
       processed +=
           DiscardStaleExpirationCandidates(*store, deletes - processed);
