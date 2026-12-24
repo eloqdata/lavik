@@ -629,9 +629,13 @@ allowlist rules. The CTest labels are `cluster-model`,
 
 ## Continuous integration
 
-The [CI workflow](../../.github/workflows/ci.yml) runs on pushes to `main`, pull
-requests, and manual dispatch. Formatting and CI-runner regression checks run
-independently. AMD64 and ARM64 each build the complete software test runtime
+The [CI workflow](../../.github/workflows/ci.yml) runs on pull requests, manual
+dispatch, and pushes to `main` and numeric `major.minor` maintenance branches
+such as `0.8`. A merge triggers a fresh run on the resulting branch commit.
+Maintenance branch pushes do not publish nightly packages.
+
+Formatting and CI-runner regression checks run independently.
+AMD64 and ARM64 each build the complete software test runtime
 once, then distribute it to six isolated runners of the same architecture.
 All registered CTest, native large-List/Hash, >1 GiB RDB, and vendored Valkey TCL
 coverage runs on both architectures; there is no separate reduced PR tier.
