@@ -73,9 +73,25 @@ CandidatePlan CandidatePlanForDomain(
     const MetaCommittedFacts& facts, const MetaObservationStore& observations,
     std::int64_t now_unix_ms);
 
+// True for a population recovered from disk by a member that was away while the
+// Owner served. Its proof covers what it holds, not the writes that it missed.
+bool IsKnownStaleCandidate(const MetaCandidateProgressObs& candidate,
+                           const MetaCommittedFacts& facts);
+
+// Whether this member may be the operator-recovery Candidate of the Group now.
+// Any eligible automatic Candidate excludes it, except that the committed Owner
+// goes ahead of Candidates that are all known to be stale.
+bool OperatorRecoveryAllowed(std::string_view group_id,
+                             std::string_view node_id,
+                             const MetaAssignmentId& assignment_id,
+                             const MetaCommittedFacts& facts,
+                             const MetaObservationStore& observations,
+                             std::int64_t now_unix_ms);
+
 // Uncontrolled failover considers compatibility domains newest source term
 // first and falls back one exact domain at a time. Domains at the same term
 // use canonical identity order, so every Meta leader makes the same choice.
+// Known stale candidates are considered only when there is no other.
 CandidatePlan UncontrolledCandidatePlanFor(
     std::string_view group_id, const MetaCommittedFacts& facts,
     const MetaObservationStore& observations, std::int64_t now_unix_ms,

@@ -846,9 +846,37 @@ selection without rebuilding. It remains fenced until Meta commits promotion
 and grants a fresh lease. This applies to the first Owner and ordinary replicas
 as well as later Owners; `shutdown-checkpoint` is not required.
 
-A crash or interrupted shutdown without a published proof requires FULL before
-automatic candidacy. When the Group has no eligible Candidate and no usable
-Owner can supply FULL, select one readable recovered member explicitly:
+A proof does not show what the Owner acknowledged after the member left. While
+an Owner serves, Meta records which members did not follow it for at least one
+second. If the Owner is then lost and every eligible Candidate is such a member
+restarted from its own data, Meta prefers the former Owner:
+
+- As soon as the former Owner is back with readable data, Meta selects it with
+  `loss=unknown`, also after a crash.
+- Until then the Group stays without an Owner for up to
+  `--former-owner-wait-ms` (default 60000) after Meta first found only such
+  Candidates. `cluster-status` shows the blocker `candidates_missed_writes`
+  with detail `waiting_for_former_owner`, and Meta logs a warning. Bring the
+  former Owner back in this time if its data matters.
+- After the wait Meta selects the best of these Candidates. Writes from the
+  time it was away are lost, and the Meta log says so.
+
+A Candidate that followed the Owner until it was lost never waits. To end the
+wait at once for a Group whose former Owner is gone for good, run `promote` as
+below for one of these Candidates. To raise the wait, or to turn the preference
+off with `0`, set the option to the same value on every Meta member; the
+current leader's value applies, and a leader change or restart begins the wait
+again. The record is the operation `replica-absence-v1` of the Group; it stays
+in the operation list, and generic `submitop`, `completeop` and `abortop`
+refuse it. Members of an older version keep the record but do not use it when
+they lead, so the preference is reliable once all members are upgraded.
+
+Meta cannot know of an absence shorter than one second, of writes made after it
+last saw the Owner serve, or that a member's disk was replaced by an older copy.
+
+A crash or interrupted shutdown without a published proof otherwise requires
+FULL before automatic candidacy. When the Group has no eligible Candidate and no
+usable Owner can supply FULL, select one readable recovered member explicitly:
 
 ```bash
 lavik-ctl --socket /path/to/leader.sock \
@@ -867,9 +895,10 @@ and absent readable recovery evidence. Corrupt storage/catalog or incomplete
 destructive FULL must be repaired or rebuilt, and cannot be promoted.
 
 For a whole-cluster outage, make this choice separately for each affected
-Group. There is no automatic selection of arbitrary crash-recovered data. If a
-request times out, inspect the Group's transition/action and audit before
-issuing another mutation; a timeout does not prove rejection.
+Group. Apart from the former Owner in the case above, there is no automatic
+selection of crash-recovered data. If a request times out, inspect the Group's
+transition/action and audit before issuing another mutation; a timeout does not
+prove rejection.
 
 For postmortems, search Meta logs for `failover event=`. Accepted transition
 commits carry `mode`, `group`, `transition`, `action`, `loss`, and

@@ -188,6 +188,28 @@ CandidatePlan CandidatePlanForDomain(
   return SelectWithinDomain(std::move(candidates));
 }
 
+bool IsKnownStaleCandidate(const MetaCandidateProgressObs& candidate,
+                           const MetaCommittedFacts& facts) {
+  return candidate.recovered_ &&
+         facts.MissedOwnerWrites(candidate.group_id_, candidate.node_id_,
+                                 candidate.assignment_id_);
+}
+
+bool OperatorRecoveryAllowed(std::string_view group_id,
+                             std::string_view node_id,
+                             const MetaAssignmentId& assignment_id,
+                             const MetaCommittedFacts& facts,
+                             const MetaObservationStore& observations,
+                             std::int64_t now_unix_ms) {
+  const auto candidates =
+      observations.LiveCandidateProgressFor(group_id, facts, now_unix_ms);
+  return candidates.empty() ||
+         (facts.IsOwnerAssignment(group_id, node_id, assignment_id) &&
+          std::ranges::all_of(candidates, [&](const auto& candidate) {
+            return IsKnownStaleCandidate(candidate, facts);
+          }));
+}
+
 CandidatePlan UncontrolledCandidatePlanFor(
     std::string_view group_id, const MetaCommittedFacts& facts,
     const MetaObservationStore& observations, std::int64_t now_unix_ms,
@@ -209,6 +231,12 @@ CandidatePlan UncontrolledCandidatePlanFor(
              CandidateCompatibilityDomain(candidate) ==
                  excluded_action->domain_;
     });
+  }
+  const auto stale = [&](const auto& candidate) {
+    return IsKnownStaleCandidate(candidate, facts);
+  };
+  if (!std::ranges::all_of(candidates, stale)) {
+    std::erase_if(candidates, stale);
   }
   if (candidates.empty()) return plan;
 
