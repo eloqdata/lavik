@@ -43,6 +43,7 @@
 #include "absl/strings/str_split.h"
 #include "absl/strings/strip.h"
 #include "lavik/resp.h"
+#include "script_stack.h"
 #include "spdlog/spdlog.h"
 
 extern "C" {
@@ -87,18 +88,25 @@ enum class LuaRunState : std::uint8_t {
 };
 
 struct LuaRunControl {
-  // The invocation's own thread, as opposed to coroutines the script creates.
-  lua_State* thread_ = nullptr;
   std::chrono::steady_clock::time_point started_at_;
   std::chrono::steady_clock::time_point deadline_;
   std::atomic<LuaRunState> state_{LuaRunState::kClean};
   std::atomic<bool> busy_{false};
   bool replication_origin_ = false;
   bool is_function_ = false;
-  bool scheduler_yield_pending_ = false;
   std::string script_name_;
   std::vector<std::string> invocation_command_;
   RespVersion resp_version_ = RespVersion::k2;
+
+  // The script runs on its own C stack while this is set, and leaves it with a
+  // command in call_, or without one to let the worker do other work. What
+  // both sides use lives here: a script that is given up while suspended never
+  // unwinds its stack.
+  std::unique_ptr<ScriptStack> stack_;
+  std::optional<LuaRedisCall> call_;
+  std::string_view command_reply_;
+  bool reply_error_counted_ = false;
+  std::vector<LuaErrorCount> pending_errors_;
 };
 
 char g_run_control_registry_key;
@@ -146,6 +154,7 @@ struct FunctionLoadContext {
 };
 
 void RawGetField(lua_State* state, int table, const char* field);
+int RedisCall(lua_State* state);
 
 std::optional<std::uint64_t> ParseScriptFlag(std::string_view flag) {
   if (flag == "no-writes") return kLuaFunctionNoWrites;
@@ -460,18 +469,10 @@ void ScriptInstructionHook(lua_State* state, lua_Debug*) {
         g_script_busy_threshold_ms.load(std::memory_order_acquire),
         control->is_function_ ? "FUNCTION" : "SCRIPT", control->script_name_);
   }
-  // A yield from a coroutine that the script created would only return to the
-  // script, which would take it for its own coroutine.yield(). Keep running;
-  // the hook also fires in the invocation's thread, because all threads share
-  // one instruction count.
-  if (state != control->thread_) return;
-  // After the busy threshold, yield the coroutine so this worker can process
-  // pending requests including SCRIPT KILL without aborting the script. Below
-  // a C call such as pcall, lua_yield raises an error instead. Nothing is
-  // pending then: Run() would mistake the next redis.call for this yield and
-  // drop the command.
-  control->scheduler_yield_pending_ = lua_isyieldable(state) != 0;
-  (void)lua_yield(state, 0);
+  // After the busy threshold, return to the host from time to time so that this
+  // worker can process pending requests, SCRIPT KILL included, without ending
+  // the script.
+  control->stack_->Suspend();
 }
 
 std::string LuaError(lua_State* state) {
@@ -491,28 +492,6 @@ void OpenLibrary(lua_State* state, const char* name, lua_CFunction open) {
   lua_pushcfunction(state, open);
   lua_pushstring(state, name);
   lua_call(state, 1, 0);
-}
-
-// Hands a command to the host by yielding the invocation's thread. Lua 5.1
-// cannot do that below a C function, and a yield from a coroutine of the script
-// goes to the script, which would continue without the command having run.
-int YieldRedisCall(lua_State* state) {
-  lua_pushlightuserdata(state, &g_run_control_registry_key);
-  lua_rawget(state, LUA_REGISTRYINDEX);
-  const auto* control =
-      static_cast<const LuaRunControl*>(lua_touserdata(state, -1));
-  lua_pop(state, 1);
-  if (control == nullptr) {
-    return luaL_error(
-        state, "redis commands can only be called inside a script invocation");
-  }
-  if (state != control->thread_ || lua_isyieldable(state) == 0) {
-    return luaL_error(state,
-                      "redis commands cannot run inside a coroutine, pcall, "
-                      "xpcall, a table.sort or string.gsub callback, or a "
-                      "metamethod");
-  }
-  return lua_yield(state, lua_gettop(state));
 }
 
 int Sha1Hex(lua_State* state) {
@@ -788,7 +767,7 @@ class LuaWorkerRuntime {
       lua_pushnil(state);
       lua_setglobal(state, unsafe);
     }
-    lua_pushcfunction(state, YieldRedisCall);
+    lua_pushcfunction(state, RedisCall);
     lua_setglobal(state, "__lavik_call");
     lua_pushcfunction(state, Sha1Hex);
     lua_setglobal(state, "__lavik_sha1hex");
@@ -1032,6 +1011,8 @@ class LuaWorkerRuntime {
 
 thread_local std::shared_ptr<LuaWorkerRuntime> g_lua_runtime;
 thread_local std::shared_ptr<LuaWorkerRuntime> g_staged_lua_runtime;
+// A worker runs one script at a time, so one stack serves all of them.
+thread_local std::unique_ptr<ScriptStack> g_idle_script_stack;
 
 absl::StatusOr<std::shared_ptr<LuaWorkerRuntime>> WorkerLuaRuntime() {
   if (g_lua_runtime == nullptr) {
@@ -1296,11 +1277,11 @@ absl::Status PushRespValue(lua_State* state, std::string_view encoded,
   }
 }
 
-std::string RespErrorMessage(std::string_view encoded) {
+std::string_view RespErrorMessage(std::string_view encoded) {
   if (!encoded.empty() && encoded.front() == '-') encoded.remove_prefix(1);
   const std::size_t end = encoded.find("\r\n");
   if (end != std::string_view::npos) encoded = encoded.substr(0, end);
-  return std::string(encoded);
+  return encoded;
 }
 
 void RawGetField(lua_State* state, int table, const char* field) {
@@ -1339,6 +1320,88 @@ void AddLuaError(std::vector<LuaErrorCount>* errors, CommandErrorPrefix prefix,
     }
   }
   errors->push_back({prefix, count});
+}
+
+// Hands a command to the host and returns `true, reply` or `false, error text,
+// whether the error was counted`. Runs on the script's own stack, so it can
+// wait for the host at any depth of C functions and Lua coroutines. Building
+// the reply here keeps a Lua error on the stack that it unwinds.
+int RedisCall(lua_State* state) {
+  lua_pushlightuserdata(state, &g_run_control_registry_key);
+  lua_rawget(state, LUA_REGISTRYINDEX);
+  auto* control = static_cast<LuaRunControl*>(lua_touserdata(state, -1));
+  lua_pop(state, 1);
+  if (control == nullptr) {
+    return luaL_error(
+        state, "redis commands can only be called inside a script invocation");
+  }
+
+  const int count = lua_gettop(state);
+  const bool missing_command = count < 2;
+  bool valid = count >= 2 && lua_isboolean(state, 1);
+  if (valid) {
+    LuaRedisCall& call = control->call_.emplace();
+    call.protected_call_ = lua_toboolean(state, 1) != 0;
+    call.args_.reserve(static_cast<std::size_t>(count - 1));
+    for (int i = 2; i <= count; ++i) {
+      if (lua_type(state, i) == LUA_TNUMBER) {
+        // Lua 5.1's lua_tolstring uses a precision-losing format, and
+        // commands that take integers do not accept an exponent. Use
+        // Redis's spelling. Adding zero turns -0 into 0, as Redis does for
+        // arguments but not for replies.
+        std::array<char, kMaximumFormattedDoubleBytes> buffer;
+        call.args_.push_back(
+            FormatDoubleTo(lua_tonumber(state, i) + 0.0, buffer));
+      } else {
+        std::size_t size = 0;
+        const char* value = lua_tolstring(state, i, &size);
+        if (value == nullptr) {
+          valid = false;
+          break;
+        }
+        call.args_.push_back(std::string_view(value, size));
+      }
+    }
+  }
+  lua_settop(state, 0);
+  if (!valid) {
+    control->call_.reset();
+    AddLuaError(&control->pending_errors_, CommandErrorPrefix::kErr);
+    lua_pushboolean(state, 0);
+    lua_pushstring(
+        state, missing_command
+                   ? "ERR Please specify at least one argument for this redis "
+                     "lib call"
+                   : "ERR Lua redis lib command arguments must be strings or "
+                     "integers");
+    lua_pushboolean(state, 1);
+    return 3;
+  }
+
+  control->stack_->Suspend();
+
+  const std::string_view reply = control->command_reply_;
+  if (reply.starts_with('-')) {
+    const std::string_view error = RespErrorMessage(reply);
+    lua_pushboolean(state, 0);
+    lua_pushlstring(state, error.data(), error.size());
+    lua_pushboolean(state, control->reply_error_counted_);
+    return 3;
+  }
+  lua_pushboolean(state, 1);
+  std::size_t position = 0;
+  const absl::Status parsed = PushRespValue(state, reply, &position, 0);
+  if (!parsed.ok() || position != reply.size()) {
+    AddLuaError(&control->pending_errors_, CommandErrorPrefix::kErr);
+    lua_settop(state, 0);
+    lua_pushboolean(state, 0);
+    const std::string error =
+        absl::StrCat("ERR invalid internal command reply: ", parsed.message());
+    lua_pushlstring(state, error.data(), error.size());
+    lua_pushboolean(state, 1);
+    return 3;
+  }
+  return 2;
 }
 
 void AppendLuaValue(lua_State* state, int index, ReplyBuilder* builder,
@@ -1570,6 +1633,7 @@ struct LuaExecution::Impl {
   bool active_registered_ = false;
   RespVersion client_resp_version_ = RespVersion::k2;
   int initial_args_ = 0;
+  int status_ = 0;
   std::uint64_t flags_ = 0;
   bool is_function_ = false;
 
@@ -1588,98 +1652,48 @@ struct LuaExecution::Impl {
     runtime_->ReleaseThread(thread_ref_);
   }
 
-  std::vector<LuaErrorCount> pending_errors_;
-
   LuaExecutionStep WithPendingErrors(LuaExecutionStep step) {
-    for (const auto& error : pending_errors_)
+    for (const auto& error : run_control_.pending_errors_)
       AddLuaError(&step.errors_, error.prefix_, error.count_);
-    pending_errors_.clear();
+    run_control_.pending_errors_.clear();
     return step;
   }
 
-  LuaExecutionStep Run(int resume_args) {
-    for (;;) {
-      const int status = lua_resume(state_, resume_args);
-      resume_args = 0;
-      if (status == 0) {
-        if (run_control_.state_.load(std::memory_order_acquire) ==
-            LuaRunState::kKillRequested) {
-          return WithPendingErrors(KilledStep(run_control_.is_function_));
-        }
-        ReplyBuilder builder(client_resp_version_);
-        std::vector<LuaErrorCount> errors;
-        // The reply is the first returned value; further ones are ignored.
-        if (lua_gettop(state_) == 0)
-          builder.AppendNull();
-        else
-          AppendLuaValue(state_, 1, &builder, run_control_.resp_version_, 0,
-                         &errors);
-        auto outcome = builder.outcome();
-        if (outcome.result_ == CommandResult::kFailed)
-          outcome.reason_ = CommandErrorReason::kScript;
-        // The coordinator records the individual fresh errors. The outer
-        // command still failed, but must not recount the final array element.
-        outcome.prefix_ = CommandErrorPrefix::kNone;
-        return WithPendingErrors(
-            LuaExecutionStep{.call_ = std::nullopt,
-                             .reply_ = std::move(builder).Release(),
-                             .outcome_ = outcome,
-                             .errors_ = std::move(errors)});
-      }
-      if (status != LUA_YIELD)
-        return WithPendingErrors(RuntimeErrorStep(state_));
+  // Runs on the script's own stack.
+  static void CallScript(void* argument) {
+    auto* impl = static_cast<Impl*>(argument);
+    // The reply is the first returned value; further ones are ignored.
+    impl->status_ = lua_pcall(impl->state_, impl->initial_args_, 1, 0);
+  }
 
-      if (run_control_.scheduler_yield_pending_) {
-        run_control_.scheduler_yield_pending_ = false;
-        return WithPendingErrors(LuaExecutionStep{
-            .call_ = std::nullopt, .reply_ = {}, .scheduler_yield_ = true});
-      }
-
-      const int count = lua_gettop(state_);
-      const bool missing_command = count < 2;
-      bool valid = count >= 2 && lua_isboolean(state_, 1);
-      LuaRedisCall call;
-      if (valid) {
-        call.protected_call_ = lua_toboolean(state_, 1) != 0;
-        call.args_.reserve(static_cast<std::size_t>(count - 1));
-        for (int i = 2; i <= count; ++i) {
-          if (lua_type(state_, i) == LUA_TNUMBER) {
-            // Lua 5.1's lua_tolstring uses a precision-losing format, and
-            // commands that take integers do not accept an exponent. Use
-            // Redis's spelling. Adding zero turns -0 into 0, as Redis does for
-            // arguments but not for replies.
-            std::array<char, kMaximumFormattedDoubleBytes> buffer;
-            call.args_.push_back(
-                FormatDoubleTo(lua_tonumber(state_, i) + 0.0, buffer));
-          } else {
-            std::size_t size = 0;
-            const char* value = lua_tolstring(state_, i, &size);
-            if (value == nullptr) {
-              valid = false;
-              break;
-            }
-            call.args_.push_back(std::string_view(value, size));
-          }
-        }
-      }
-      if (valid && !call.args_.empty()) {
-        return WithPendingErrors(
-            LuaExecutionStep{.call_ = std::move(call), .reply_ = {}});
-      }
-
-      lua_settop(state_, 0);
-      lua_pushboolean(state_, 0);
-      const std::string_view error =
-          missing_command
-              ? "ERR Please specify at least one argument for this redis lib "
-                "call"
-              : "ERR Lua redis lib command arguments must be strings or "
-                "integers";
-      AddLuaError(&pending_errors_, CommandErrorPrefix::kErr);
-      lua_pushlstring(state_, error.data(), error.size());
-      lua_pushboolean(state_, true);
-      resume_args = 3;
+  // Tells why the script returned control to the host.
+  LuaExecutionStep NextStep() {
+    if (!run_control_.stack_->finished()) {
+      LuaExecutionStep step;
+      step.scheduler_yield_ = !run_control_.call_.has_value();
+      step.call_.swap(run_control_.call_);
+      return WithPendingErrors(std::move(step));
     }
+    g_idle_script_stack = std::move(run_control_.stack_);
+    if (status_ != 0) return WithPendingErrors(RuntimeErrorStep(state_));
+    if (run_control_.state_.load(std::memory_order_acquire) ==
+        LuaRunState::kKillRequested) {
+      return WithPendingErrors(KilledStep(run_control_.is_function_));
+    }
+    ReplyBuilder builder(client_resp_version_);
+    std::vector<LuaErrorCount> errors;
+    AppendLuaValue(state_, 1, &builder, run_control_.resp_version_, 0, &errors);
+    auto outcome = builder.outcome();
+    if (outcome.result_ == CommandResult::kFailed)
+      outcome.reason_ = CommandErrorReason::kScript;
+    // The coordinator records the individual fresh errors. The outer
+    // command still failed, but must not recount the final array element.
+    outcome.prefix_ = CommandErrorPrefix::kNone;
+    return WithPendingErrors(
+        LuaExecutionStep{.call_ = std::nullopt,
+                         .reply_ = std::move(builder).Release(),
+                         .outcome_ = outcome,
+                         .errors_ = std::move(errors)});
   }
 };
 
@@ -1797,7 +1811,6 @@ LuaExecutionStep LuaExecution::Start(bool replication_origin,
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::time_point::max() - now)
                              .count();
-  impl_->run_control_.thread_ = impl_->state_;
   impl_->run_control_.started_at_ = now;
   impl_->run_control_.deadline_ =
       threshold > static_cast<std::uint64_t>(remaining)
@@ -1817,38 +1830,27 @@ LuaExecutionStep LuaExecution::Start(bool replication_origin,
   lua_rawset(impl_->state_, LUA_REGISTRYINDEX);
   impl_->active_registered_ = true;
   RegisterActiveScript(&impl_->run_control_);
-  return impl_->Run(impl_->initial_args_);
+  std::unique_ptr<ScriptStack>& stack = impl_->run_control_.stack_;
+  stack = std::move(g_idle_script_stack);
+  if (stack == nullptr) stack = ScriptStack::Create();
+  if (stack == nullptr) {
+    return LuaErrorStep("ERR unable to allocate a stack for the script");
+  }
+  stack->Start(&Impl::CallScript, impl_.get());
+  return impl_->NextStep();
 }
 
 LuaExecutionStep LuaExecution::Resume(std::string_view command_reply,
                                       bool error_already_counted) {
-  lua_settop(impl_->state_, 0);
-  if (!command_reply.empty() && command_reply.front() == '-') {
-    const std::string error = RespErrorMessage(command_reply);
-    lua_pushboolean(impl_->state_, 0);
-    lua_pushlstring(impl_->state_, error.data(), error.size());
-    lua_pushboolean(impl_->state_, error_already_counted);
-    return impl_->Run(3);
-  }
-  lua_pushboolean(impl_->state_, 1);
-  std::size_t position = 0;
-  absl::Status parsed =
-      PushRespValue(impl_->state_, command_reply, &position, 0);
-  if (!parsed.ok() || position != command_reply.size()) {
-    lua_settop(impl_->state_, 0);
-    lua_pushboolean(impl_->state_, 0);
-    const std::string error =
-        absl::StrCat("ERR invalid internal command reply: ", parsed.message());
-    AddLuaError(&impl_->pending_errors_, CommandErrorPrefix::kErr);
-    lua_pushlstring(impl_->state_, error.data(), error.size());
-    lua_pushboolean(impl_->state_, true);
-    return impl_->Run(3);
-  }
-  return impl_->Run(2);
+  impl_->run_control_.command_reply_ = command_reply;
+  impl_->run_control_.reply_error_counted_ = error_already_counted;
+  impl_->run_control_.stack_->Resume();
+  return impl_->NextStep();
 }
 
 LuaExecutionStep LuaExecution::ResumeAfterSchedulerYield() {
-  return impl_->Run(0);
+  impl_->run_control_.stack_->Resume();
+  return impl_->NextStep();
 }
 
 bool LuaExecution::MarkWriteCommand() {

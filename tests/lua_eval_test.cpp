@@ -256,58 +256,205 @@ TEST(LuaEvalTest, ReplyIsTheFirstReturnedValue) {
   EXPECT_EQ(RunScript("return"), "$-1\r\n");
 }
 
-TEST(LuaEvalTest, RedisCallOutsideTheMainThreadIsAnError) {
+// Plays the host for a script: answers ECHO with its argument and every other
+// command with an error, and grants all scheduler turns.
+struct HostRun {
+  std::string reply_;
+  std::vector<std::string> commands_;
+  int turns_ = 0;
+};
+
+HostRun RunWithHost(std::string_view script) {
   const std::vector<std::string> no_arguments;
-  for (const std::string_view script : {
-           "local ok, e = pcall(redis.call, 'PING') return tostring(ok) .. e",
-           "local ok, e = pcall(function() return redis.pcall('PING') end) "
-           "return tostring(ok) .. e",
-           "local ok, e = coroutine.resume(coroutine.create(function() "
-           "return redis.call('PING') end)) return tostring(ok) .. e",
-           "local ok, e = coroutine.resume(coroutine.create(function() "
-           "return redis.pcall('PING') end)) return tostring(ok) .. e",
-           "return (string.gsub('a', 'a', function() "
-           "return redis.call('PING') end))",
-           "local t = {2, 1} table.sort(t, function(a, b) "
-           "redis.call('PING') return a < b end) return t",
-           "return setmetatable({}, {__index = function() "
-           "return redis.call('PING') end}).x",
-       }) {
-    auto execution =
-        lavik::LuaExecution::Create(script, no_arguments, no_arguments);
-    ASSERT_TRUE(execution.ok());
-    const auto step = (*execution)->Start(false);
-    EXPECT_FALSE(step.call_.has_value()) << script;
-    EXPECT_NE(step.reply_.find("redis commands cannot run inside a coroutine"),
-              std::string::npos)
-        << script << " -> " << step.reply_;
+  HostRun run;
+  auto execution =
+      lavik::LuaExecution::Create(script, no_arguments, no_arguments);
+  if (!execution.ok()) return {std::string(execution.status().message())};
+  auto step = (*execution)->Start(false);
+  for (;;) {
+    if (step.scheduler_yield_) {
+      ++run.turns_;
+      step = (*execution)->ResumeAfterSchedulerYield();
+    } else if (step.call_.has_value()) {
+      const auto& args = step.call_->args_;
+      const std::string text(args[args.size() - 1]);
+      run.commands_.push_back(text);
+      step =
+          (*execution)
+              ->Resume(args[0] == "ECHO" ? "$" + std::to_string(text.size()) +
+                                               "\r\n" + text + "\r\n"
+                                         : "-WRONGTYPE wrong kind\r\n");
+    } else {
+      run.reply_ = std::move(step.reply_);
+      return run;
+    }
   }
 }
 
-// Past the slow-script threshold the hook wants to yield, but cannot inside
-// pcall or a coroutine. The command that follows must still reach the host.
-TEST(LuaEvalTest, SlowUnyieldableCodeDoesNotDropTheNextCommand) {
-  struct ThresholdReset {
-    std::uint64_t threshold_ = lavik::LuaScriptBusyThresholdMs();
-    ~ThresholdReset() { lavik::SetLuaScriptBusyThresholdMs(threshold_); }
-  } reset;
-  lavik::SetLuaScriptBusyThresholdMs(1);
+// Every way in which a script can have C functions or coroutines of its own
+// below the point where it leaves for the host. Each calls `body` once or more.
+constexpr std::string_view kNestings[] = {
+    "body()",
+    "pcall(body)",
+    "xpcall(body, function(e) return e end)",
+    "xpcall(error, body)",
+    "pcall(pcall, xpcall, body, error)",
+    "coroutine.resume(coroutine.create(body))",
+    "coroutine.wrap(function() pcall(body) coroutine.yield() end)()",
+    "pcall(coroutine.wrap(function() coroutine.wrap(body)() end))",
+    "table.sort({2, 1}, function(a, b) body() return a < b end)",
+    "string.gsub('a', 'a', function() body() end)",
+    "local _ = setmetatable({}, {__index = function() body() end}).x",
+    "local mt = {__lt = function() body() return true end} "
+    "local _ = setmetatable({}, mt) < setmetatable({}, mt)",
+    "for _ in body do end",
+    "loadstring('local f = ... f()')(body)",
+};
+
+std::string Nested(std::string_view body, std::string_view nesting) {
+  return "local function body() " + std::string(body) + " end " +
+         std::string(nesting);
+}
+
+TEST(LuaEvalTest, RedisCallWorksAtAnyDepth) {
+  for (const std::string_view nesting : kNestings) {
+    const HostRun run = RunWithHost(
+        "local seen = {} " +
+        Nested("seen[#seen + 1] = redis.call('ECHO', 'in')", nesting) +
+        " seen[#seen + 1] = redis.call('ECHO', 'after') "
+        "return table.concat(seen, ' ')");
+    EXPECT_EQ(run.reply_, "$8\r\nin after\r\n") << nesting;
+    EXPECT_EQ(run.commands_, (std::vector<std::string>{"in", "after"}))
+        << nesting;
+  }
+  // As deep as Lua lets C calls nest.
+  const HostRun deep = RunWithHost(
+      "local function f(n) if n == 0 then return redis.call('ECHO', 'x') end "
+      "return select(2, pcall(f, n - 1)) end return f(150)");
+  EXPECT_EQ(deep.reply_, "$1\r\nx\r\n");
+}
+
+TEST(LuaEvalTest, CommandErrorsCanBeCaughtAtAnyDepth) {
+  EXPECT_EQ(RunWithHost("local ok, e = pcall(redis.call, 'GET', 'k') "
+                        "return {tostring(ok), e.err, redis.call('ECHO', 'x')}")
+                .reply_,
+            "*3\r\n$5\r\nfalse\r\n$20\r\nWRONGTYPE wrong kind\r\n"
+            "$1\r\nx\r\n");
+  EXPECT_EQ(RunWithHost("local ok, e = coroutine.resume(coroutine.create("
+                        "function() redis.call('GET', 'k') end)) "
+                        "return e")
+                .reply_,
+            "-WRONGTYPE wrong kind\r\n");
+  EXPECT_EQ(RunWithHost("pcall(function() local x = redis.pcall('GET', 'k') "
+                        "redis.call('ECHO', x.err) end) "
+                        "return redis.call('GET', 'k')")
+                .reply_,
+            "-WRONGTYPE wrong kind\r\n");
+}
+
+TEST(LuaEvalTest, YieldOfTheScriptItselfIsAnError) {
+  const HostRun run = RunWithHost("coroutine.yield(true, 'ECHO', 'x')");
+  EXPECT_NE(run.reply_.find("attempt to yield across"), std::string::npos)
+      << run.reply_;
+  EXPECT_TRUE(run.commands_.empty());
+}
+
+class BusyThreshold {
+ public:
+  explicit BusyThreshold(std::uint64_t milliseconds) {
+    lavik::SetLuaScriptBusyThresholdMs(milliseconds);
+  }
+  ~BusyThreshold() { lavik::SetLuaScriptBusyThresholdMs(previous_); }
+
+ private:
+  const std::uint64_t previous_ = lavik::LuaScriptBusyThresholdMs();
+};
+
+// The threshold only reports a script as slow. The script goes on, and its
+// worker gets a turn from time to time.
+TEST(LuaEvalTest, SlowCodeGivesTheWorkerTurnsAtAnyDepth) {
+  BusyThreshold threshold(1);
+  for (const std::string_view nesting : kNestings) {
+    const HostRun run =
+        RunWithHost("local count = 0 " +
+                    Nested("for i = 1, 10000000 do count = i end", nesting) +
+                    " return redis.call('ECHO', count)");
+    EXPECT_EQ(run.reply_, "$8\r\n10000000\r\n") << nesting;
+    EXPECT_GT(run.turns_, 1) << nesting;
+  }
+}
+
+TEST(LuaEvalTest, KillEndsScriptsAtAnyDepth) {
+  BusyThreshold threshold(1);
   const std::vector<std::string> no_arguments;
-  for (const std::string_view call :
-       {"pcall(spin)", "coroutine.resume(coroutine.create(spin))",
-        "coroutine.wrap(function() pcall(spin) end)()"}) {
-    auto execution = lavik::LuaExecution::Create(
-        "local function spin() for i=1,10000000 do end end " +
-            std::string(call) + " return redis.call('ECHO', 'x')",
-        no_arguments, no_arguments);
-    ASSERT_TRUE(execution.ok());
-    auto step = (*execution)->Start(false);
-    while (step.scheduler_yield_) {
-      step = (*execution)->ResumeAfterSchedulerYield();
+  for (const std::string_view body :
+       {"while true do end", "while true do redis.call('ECHO', 'x') end"}) {
+    for (const std::string_view nesting : kNestings) {
+      SCOPED_TRACE(std::string(body) + " in " + std::string(nesting));
+      // The outer loop starts again whatever was caught.
+      auto execution = lavik::LuaExecution::Create(
+          "while true do " + Nested(body, nesting) + " end", no_arguments,
+          no_arguments);
+      ASSERT_TRUE(execution.ok()) << execution.status();
+      auto step = (*execution)->Start(false);
+      int turns = 0;
+      while (step.scheduler_yield_ || step.call_.has_value()) {
+        if (step.call_.has_value()) {
+          step = (*execution)->Resume("$1\r\nx\r\n");
+          continue;
+        }
+        if (++turns == 2) {
+          EXPECT_EQ(lavik::RequestLuaScriptKill(false),
+                    lavik::LuaScriptKillResult::kKilled);
+        }
+        ASSERT_LT(turns, 100);
+        step = (*execution)->ResumeAfterSchedulerYield();
+      }
+      EXPECT_NE(step.reply_.find("Script killed by user with SCRIPT KILL"),
+                std::string::npos)
+          << step.reply_;
     }
-    ASSERT_TRUE(step.call_.has_value()) << call << " -> " << step.reply_;
-    EXPECT_EQ(step.call_->args_[0], "ECHO");
-    EXPECT_EQ((*execution)->Resume("$1\r\nx\r\n").reply_, "$1\r\nx\r\n");
+  }
+}
+
+// Other workers publish and flush scripts in this worker's VM while its script
+// is away, which can run a full garbage collection.
+TEST(LuaEvalTest, SuspendedScriptSurvivesGarbageCollection) {
+  const std::vector<std::string> no_arguments;
+  for (const std::string_view nesting : kNestings) {
+    SCOPED_TRACE(nesting);
+    auto execution = lavik::LuaExecution::Create(
+        "local kept " +
+            Nested("local t = {} for i = 1, 50 do t[i] = {'v' .. i} end "
+                   "redis.call('ECHO', 'x') kept = t[50][1] .. #t",
+                   nesting) +
+            " return kept",
+        no_arguments, no_arguments);
+    ASSERT_TRUE(execution.ok()) << execution.status();
+    ASSERT_TRUE((*execution)->Start(false).call_.has_value());
+    const std::string sha = lavik::LuaScriptSha1(nesting);
+    ASSERT_TRUE(lavik::CacheLuaScriptLocally(
+        sha, lavik::StoreLuaScript(sha, (*execution)->bytecode()), 0));
+    lavik::ClearLocalLuaScriptCache();
+    EXPECT_EQ((*execution)->Resume("$1\r\nx\r\n").reply_, "$5\r\nv5050\r\n");
+  }
+}
+
+// A worker that stops destroys its suspended invocations.
+TEST(LuaEvalTest, SuspendedScriptCanBeDropped) {
+  BusyThreshold threshold(1);
+  const std::vector<std::string> no_arguments;
+  for (const std::string_view body :
+       {"redis.call('ECHO', 'x')", "while true do end"}) {
+    for (const std::string_view nesting : kNestings) {
+      auto execution = lavik::LuaExecution::Create(Nested(body, nesting),
+                                                   no_arguments, no_arguments);
+      ASSERT_TRUE(execution.ok()) << execution.status();
+      const auto step = (*execution)->Start(false);
+      EXPECT_TRUE(step.scheduler_yield_ || step.call_.has_value()) << nesting;
+      execution->reset();
+      EXPECT_EQ(RunWithHost("collectgarbage() return 1").reply_, ":1\r\n");
+    }
   }
 }
 
