@@ -271,6 +271,18 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     return storage_.impl_->space_reclaim_generation_.load();
   }
 
+  // Stands for a refill of the free blocks whose writes have not finished.
+  void StartRefill() {
+    On(0);
+    auto lock = storage_.impl_->device_allocators_[0]->mutex_.Lock();
+    ASSERT_TRUE(lock.await_ready());
+  }
+
+  void FinishRefill() {
+    On(0);
+    storage_.impl_->device_allocators_[0]->mutex_.Unlock(workers_[0]);
+  }
+
   void StartCapacityProbe(unsigned owner, std::uint64_t completed,
                           std::uint64_t space) {
     capacity_probe_.emplace(storage_.impl_->AwaitRunningTxCleanerForCapacity(
@@ -1893,6 +1905,23 @@ TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockWaitsForCooldown) {
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(promotion_scans_, 2);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, ReadyBlockDoesNotWaitForARefill) {
+  PrepareFullDevice();
+  StartRefill();
+  ReleaseCapacityBlock();
+  StartCapacity(0);
+  EXPECT_TRUE(PumpUntil([&] { return CapacityDone(0); }));
+  // The next writer finds only the reserve and needs the result of the refill.
+  StartCapacity(1);
+  for (unsigned round = 0; round < 20; ++round) Pump();
+  EXPECT_FALSE(CapacityDone(1));
+  ReleaseCapacityBlock();
+  FinishRefill();
+  ASSERT_TRUE(PumpUntil([&] { return CapacityTasksDone(); }));
+  EXPECT_TRUE(CapacityResult(0).ok());
+  EXPECT_TRUE(CapacityResult(1).ok());
 }
 
 TEST_F(TxCleanerPipelineTestPeer, RefusedReadDoesNotStartTheCooldown) {
