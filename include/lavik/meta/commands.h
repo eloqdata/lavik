@@ -140,7 +140,6 @@ inline constexpr std::string_view kMetaClusterCreateV1GroupOperationKind =
     "cluster-create-v1";
 inline constexpr std::string_view kMetaMembershipOperationKind =
     "meta-membership-workflow-v1";
-inline constexpr std::string_view kSlotMoveOperationKind = "slot-move-v1";
 // A declarative create installs source authorization first, then retains each
 // acknowledged authorization while adding the replica's rebuild at a later
 // operation revision. The resulting maximum of two current directives per
@@ -201,8 +200,9 @@ enum class MetaAuditPolicy : std::uint8_t {
   kStrictExport = 2,
 };
 
-// The v1 WAL envelope is shared with v0.8.0. A change to committed apply
-// semantics needs a distinct tag even when the command body is unchanged.
+// The Raft command/WAL envelope uses the current unreleased v1 layout only.
+// Equal markers do not promise compatibility with earlier development WALs;
+// incompatible data directories must be recreated. Removed tags stay reserved.
 inline constexpr std::uint16_t kMetaCommandFormatVersion = 1;
 
 // Wire tag per command. Tags are append-only and never reused.
@@ -213,7 +213,7 @@ enum class MetaCommandTag : std::uint16_t {
   kCreateGroup = 4,
   kAssignNodeToGroup = 5,
   kRemoveNodeFromGroup = 6,
-  kSetSlotMap = 7,  // v0.8.0 WAL replay only
+  kSetSlotMap = 7,
   kBeginGroupTerm = 8,
   // 9 was GrantAuthority and remains reserved.
   kActivateAuthority = 10,
@@ -246,10 +246,6 @@ enum class MetaCommandTag : std::uint16_t {
   kCommitControlledFailover = 36,
   kCommitUncontrolledFailover = 37,
   kStartCandidateRecovery = 38,
-  kBeginMove = 39,
-  kAbortMove = 40,
-  kSetSlotMapV2 = 41,
-  kBeginUncontrolledFailoverV2 = 42,
 };
 
 // ---------------------------------------------------------------------------
@@ -343,13 +339,10 @@ struct MetaSlotAssignment {
 struct SetSlotMap {
   MetaRequestId request_id_{};
   ActorContext actor_;
-  // Absolute replacement for provisioning. After Cluster creation, apply
-  // only allows replay of the installed map at its current epoch.
+  // Absolute replacement. MetaStateApply requires every group whose slot
+  // coverage changes to be fenced before this can commit.
   std::vector<MetaSlotAssignment> ranges_;
   std::uint64_t new_topology_epoch_ = 0;  // absolute
-  // Derived from tag 7 on decode only. Never encode a new proposal with the
-  // legacy fenced-replacement semantics.
-  bool legacy_replay_ = false;
   bool operator==(const SetSlotMap&) const = default;
 };
 
@@ -387,78 +380,6 @@ struct MetaGroupRecord {
   MetaHash256 population_manifest_digest_{};
   std::uint64_t partition_replication_epoch_ = 0;
   bool operator==(const MetaGroupRecord&) const = default;
-};
-
-// Keep user-supplied endpoints wide until the planner has checked both ends.
-// Canonical task ranges are ordered, disjoint, inclusive and non-adjacent.
-struct SlotMoveRange {
-  std::uint32_t first_slot_ = 0;
-  std::uint32_t last_slot_ = 0;
-  bool operator==(const SlotMoveRange&) const = default;
-};
-
-// Group ids are permanent within a Genesis. A future group deletion protocol
-// must supply an incarnation before allowing the same name to be reused.
-struct SlotMoveGroup {
-  std::string group_id_;
-  std::uint32_t copies_ = 0;  // includes the owner
-  std::uint64_t membership_revision_ = 0;
-  MetaAssignmentId owner_assignment_{};
-  MetaGroupRecord before_;
-  MetaHash256 next_manifest_digest_{};
-  bool operator==(const SlotMoveGroup&) const = default;
-};
-
-// Bind the operator's limits to approval. The reservation checks their
-// shape only. Resource availability and clock evidence require participants.
-struct SlotMoveLimits {
-  std::uint64_t max_batch_bytes_ = 0;
-  std::uint64_t staging_bytes_ = 0;
-  std::uint64_t log_bytes_ = 0;
-  std::uint64_t bytes_per_second_ = 0;
-  std::uint64_t max_clock_skew_ms_ = 0;
-  std::uint64_t max_write_pause_ms_ = 0;
-  std::uint32_t max_retries_ = 0;
-  bool operator==(const SlotMoveLimits&) const = default;
-};
-
-// Immutable approval for one batch. The operation journal supplies the UUID,
-// submit index, lifecycle and revision. The plan digest excludes that envelope
-// so a read-only preview needs neither a UUID nor a Raft proposal.
-struct SlotMoveTask {
-  MetaOperationId cluster_root_{};
-  std::uint64_t genesis_commit_index_ = 0;
-  std::uint64_t resize_seq_ = 0;
-  std::uint64_t topology_epoch_ = 0;
-  std::uint64_t lease_policy_version_ = 0;
-  std::uint64_t batch_id_ = 1;
-  std::uint64_t attempt_ = 1;
-  SlotMoveGroup source_;
-  SlotMoveGroup target_;
-  std::vector<SlotMoveRange> ranges_;
-  SlotMoveLimits limits_;
-  MetaHash256 plan_digest_{};
-  bool operator==(const SlotMoveTask&) const = default;
-};
-
-struct BeginMove {
-  MetaRequestId request_id_{};
-  ActorContext actor_;
-  MetaOperationId operation_id_{};
-  SlotMoveTask task_;
-  bool operator==(const BeginMove&) const = default;
-};
-
-// Only a Reserved batch can be cancelled directly. No Data work has been
-// issued at this point, so there are no participant obligations to unwind.
-struct AbortMove {
-  MetaRequestId request_id_{};
-  ActorContext actor_;
-  MetaOperationId operation_id_{};
-  std::uint64_t resize_seq_ = 0;
-  std::uint64_t attempt_ = 1;
-  std::uint64_t expected_revision_ = 0;
-  bool operator==(const AbortMove&) const = default;
 };
 
 // ---------------------------------------------------------------------------
@@ -674,10 +595,6 @@ struct BeginUncontrolledFailover {
   std::uint64_t expected_population_manifest_revision_ = 0;
   MetaHash256 expected_population_manifest_digest_{};
   std::uint64_t expected_partition_replication_epoch_ = 0;
-  // Automatic triggers must not revoke authority on evidence predating a
-  // completed reservation. Tag 31 implies zero, tag 42 carries a nonzero
-  // sequence. Manual recovery is independent of the detector clock.
-  std::uint64_t expected_last_released_move_seq_ = 0;
   bool operator==(const BeginUncontrolledFailover&) const = default;
 };
 
@@ -832,8 +749,9 @@ struct PutPolicy {
 
 // ---------------------------------------------------------------------------
 // operation journal: Submitted -> Running -> Completed |
-// Aborted. Generic phase blobs are opaque to apply. Typed workflows can
-// reserve a kind and require their own aggregate commands for mutation.
+// Aborted. kind-specific phase-graph legality is checked by coordinator-
+// registered ValidateProposal plugins (leader-local), never by apply; the
+// schema therefore treats kind and phase blobs as opaque bounded values.
 // ---------------------------------------------------------------------------
 
 struct SubmitOperation {
@@ -846,9 +764,6 @@ struct SubmitOperation {
   // All-zero means no replication-history binding. Population tasks use
   // this committed history to bind their target identity.
   MetaReplicationHistoryId replication_history_id_{};
-  // Old WALs could submit a generic operation under the now-reserved move
-  // name. Only the decoder admits those entries, always as generic records.
-  bool legacy_move_name_ = false;
   bool operator==(const SubmitOperation&) const = default;
 };
 
@@ -1065,14 +980,16 @@ using MetaCommand = std::variant<
     BeginControlledFailover, BeginUncontrolledFailover,
     SetUncontrolledCandidate, AuthorizeFailoverPrepare, AbortControlledFailover,
     DegradeControlledFailover, CommitControlledFailover,
-    CommitUncontrolledFailover, StartCandidateRecovery, BeginMove, AbortMove>;
+    CommitUncontrolledFailover, StartCandidateRecovery>;
 
-// Returns the wire tag, including the historical tag on replay. Removed
-// values remain permanent holes and a variant may have multiple wire tags.
+// Returns the append-only wire tag for a command alternative. The variant is
+// kept in tag order, while removed tag values remain permanent holes; callers
+// must use this helper instead of deriving a tag directly from variant index.
 MetaCommandTag MetaCommandTagOf(const MetaCommand& command) noexcept;
 
-// Encode produces a new proposal envelope. Replay-only commands, over-cap
-// fields and totals above kMaxMetaCommandBytes return kDomainReject.
+// Encode produces the full envelope. Fails (kDomainReject class) when a field
+// exceeds its cap or the total exceeds kMaxMetaCommandBytes; the encoding is
+// never silently truncated.
 absl::StatusOr<std::string> EncodeMetaCommand(const MetaCommand& command);
 
 // Decode is strict: unknown version/tag, truncation, over-cap fields, and

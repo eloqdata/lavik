@@ -104,13 +104,9 @@ std::optional<MetaAssignmentId> AssignmentFor(
 
 // The proposal hook already owns one complete selected Group. Adapt just its
 // detector facts without changing the proposal capture or its dependency map.
-MetaAutomaticGroupFacts DetectionFacts(
-    const MetaTopologyGroupView& group,
-    const MetaProposalAutomaticPolicies& current) {
+MetaAutomaticGroupFacts DetectionFacts(const MetaTopologyGroupView& group) {
   MetaAutomaticGroupFacts facts;
   facts.group_id_ = group.group_id_;
-  facts.slot_move_reserved_ = current.slot_move_reserved_;
-  facts.last_released_move_seq_ = current.last_released_move_seq_;
   facts.record_ = group.record_;
   facts.revision_ = group.revision_;
   facts.owner_assignment_ = AssignmentFor(group, group.record_.owner_);
@@ -420,12 +416,10 @@ absl::StatusOr<MetaAutomaticFailoverStateMachine::Input> BuildInput(
               .group_term_ = group.record_.group_term_,
               .automatic_failover_policy_version_ = automatic.version_,
               .authority_lease_policy_version_ = lease.version_,
-              .last_released_move_seq_ = group.last_released_move_seq_,
           },
       .leader_authority_eligible_ = runtime.leader_authority_eligible_,
       .suspect_after_ms_ = automatic.suspect_after_ms_,
       .owner_serviceability_ = EvaluateOwnerServiceability(cut),
-      .slot_move_reserved_ = group.slot_move_reserved_,
   };
 }
 
@@ -467,7 +461,6 @@ void SetGroupAnchors(BeginUncontrolledFailover& command,
   command.expected_owner_node_id_ = group.record_.owner_;
   command.expected_owner_assignment_id_ = owner_assignment;
   command.expected_membership_revision_ = group.revision_;
-  command.expected_last_released_move_seq_ = group.last_released_move_seq_;
   command.expected_group_term_ = group.record_.group_term_;
   command.expected_population_manifest_revision_ =
       group.record_.population_manifest_revision_;
@@ -607,16 +600,6 @@ absl::Status ValidateAutomaticProposal(
     return absl::FailedPreconditionError(
         "automatic failover Begin disagrees with detector admission");
   }
-  // A move may commit between the detector poll and proposal admission.
-  // It excludes a concurrent transition, including an uncertain Begin retry.
-  const auto& current = view.automatic_policies();
-  if (current.slot_move_reserved_ ||
-      current.last_released_move_seq_ !=
-          admission.anchor_.last_released_move_seq_ ||
-      current.last_released_move_seq_ !=
-          command->expected_last_released_move_seq_)
-    return absl::FailedPreconditionError(
-        "automatic failover superseded by a slot move");
   // Once an append outcome becomes uncertain, health or Policy changes must
   // not make a retry use a new identity or abandon reconciliation. Durable
   // Group/authority CAS still rejects an obsolete command at apply.
@@ -638,19 +621,18 @@ absl::Status ValidateAutomaticProposal(
     return absl::FailedPreconditionError(
         "automatic failover group disappeared before append");
   }
-  const auto& automatic = current.automatic_;
-  const auto& lease = current.lease_;
+  const auto& automatic = view.automatic_policies().automatic_;
+  const auto& lease = view.automatic_policies().lease_;
   if (!automatic.has_value() || !lease.has_value()) {
     return absl::FailedPreconditionError(
         "automatic failover requires both current global Policies");
   }
   auto input = BuildInput(
-      view.applied_index(), current.topology_epoch_,
+      view.applied_index(), view.automatic_policies().topology_epoch_,
       view.authority(command->group_id_) ? &*view.authority(command->group_id_)
                                          : nullptr,
-      DetectionFacts(*group, current), *automatic, *lease, runtime,
-      observations, core->options_.now_steady_ms_(),
-      core->options_.observation_ttl_ms_,
+      DetectionFacts(*group), *automatic, *lease, runtime, observations,
+      core->options_.now_steady_ms_(), core->options_.observation_ttl_ms_,
       /*warmup_complete=*/true);
   if (!input.ok()) return input.status();
   // The command records the exact reason observed at the threshold edge, but
@@ -979,15 +961,7 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
     // new edge. A matching transition is definitive even when the proposal
     // reply was lost.
     for (auto it = core->pending_.begin(); it != core->pending_.end();) {
-      const auto group = detection.FindGroup(it->first);
-      // A completed move can be invisible to the current reservation flag.
-      // Retire even uncertain retries and in-flight admissions. The window
-      // owns submitted commands independently until their replies arrive.
-      const bool superseded_by_move =
-          group && (group->slot_move_reserved_ ||
-                    group->last_released_move_seq_ !=
-                        it->second.anchor_.last_released_move_seq_);
-      if (proposals.Contains(it->first) && !superseded_by_move) {
+      if (proposals.Contains(it->first)) {
         ++it;
         continue;
       }
@@ -1003,7 +977,8 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
         it = core->pending_.erase(it);
         continue;
       }
-      if (superseded_by_move || (group && group->transition_)) {
+      const auto group = detection.FindGroup(it->first);
+      if (group != nullptr && group->transition_.has_value()) {
         spdlog::info(
             "automatic failover proposal superseded group={} transition={}",
             it->first, Hex(it->second.command_.transition_id_));
@@ -1024,9 +999,8 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
         runtime.leader_term_ != 0) {
       for (const MetaAutomaticGroupFacts& group : detection.groups_) {
         live_groups.insert(group.group_id_);
-        if (!group.slot_move_reserved_ &&
-            (core->pending_.contains(group.group_id_) ||
-             proposals.Contains(group.group_id_)))
+        if (core->pending_.contains(group.group_id_) ||
+            proposals.Contains(group.group_id_))
           continue;
         if (!automatic.has_value() || !lease.has_value()) {
           if (last_error !=

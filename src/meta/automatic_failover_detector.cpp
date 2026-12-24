@@ -83,7 +83,6 @@ bool IsValidBlocker(MetaAutomaticFailoverBlocker blocker) noexcept {
     case MetaAutomaticFailoverBlocker::kStaleOwnerAnchor:
     case MetaAutomaticFailoverBlocker::kCausalLeasePending:
     case MetaAutomaticFailoverBlocker::kIndeterminateEvidence:
-    case MetaAutomaticFailoverBlocker::kSlotMoveReserved:
       return true;
   }
   return false;
@@ -231,10 +230,7 @@ MetaAutomaticFailoverStateMachine::Advance(const Input& input,
     runtime.status_ = {};
     clear_suspect_clock();
   }
-  // A reservation supersedes even a latched edge. On release the Owner
-  // must satisfy a new, uninterrupted suspect interval.
-  if (!input.slot_move_reserved_ &&
-      runtime.status_.state_ == MetaAutomaticFailoverState::kTriggering) {
+  if (runtime.status_.state_ == MetaAutomaticFailoverState::kTriggering) {
     return finish(AdvanceResult{.status_ = runtime.status_});
   }
   if (now_steady_ms < runtime.last_now_ms_) {
@@ -248,11 +244,6 @@ MetaAutomaticFailoverStateMachine::Advance(const Input& input,
       .effective_threshold_ms_ = input.suspect_after_ms_,
   };
   runtime.last_now_ms_ = now_steady_ms;
-  if (input.slot_move_reserved_) {
-    runtime.status_.blocker_ = MetaAutomaticFailoverBlocker::kSlotMoveReserved;
-    clear_suspect_clock();
-    return finish(AdvanceResult{.status_ = runtime.status_});
-  }
   if (!input.leader_authority_eligible_) {
     runtime.status_.blocker_ = MetaAutomaticFailoverBlocker::kLeaderIneligible;
     clear_suspect_clock();
@@ -344,8 +335,6 @@ std::string_view MetaAutomaticFailoverBlockerName(
       return "causal_lease_pending";
     case MetaAutomaticFailoverBlocker::kIndeterminateEvidence:
       return "indeterminate_evidence";
-    case MetaAutomaticFailoverBlocker::kSlotMoveReserved:
-      return "slot_move_reserved";
   }
   return "unknown";
 }
