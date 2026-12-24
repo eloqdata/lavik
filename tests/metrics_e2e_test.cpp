@@ -2195,6 +2195,20 @@ TEST(MetricsE2eTest, SlowLogRecordsBoundsQueriesAndDisables) {
       << redacted;
   EXPECT_EQ(redacted.find("slowlog-secret"), std::string::npos) << redacted;
 
+  // Nothing tells which arguments of an unknown command are passwords.
+  EXPECT_EQ(client.Command({"SLOWLOG", "RESET"}), "+OK");
+  EXPECT_TRUE(client.Command({"ACL", "SETUSER", "bob", ">slowlog-secret"})
+                  .starts_with("-ERR unknown command"));
+  EXPECT_TRUE(client
+                  .Command({"MIGRATE", "127.0.0.1", "1", "key", "0", "10",
+                            "AUTH", "slowlog-secret"})
+                  .starts_with("-ERR unknown command"));
+  EXPECT_EQ(client.Command({"PING"}), "+PONG");
+  const std::string known = client.RawCommand({"SLOWLOG", "GET", "-1"});
+  EXPECT_TRUE(known.starts_with("*2\r\n")) << known;
+  EXPECT_NE(known.find("PING"), std::string::npos) << known;
+  EXPECT_EQ(known.find("slowlog-secret"), std::string::npos) << known;
+
   EXPECT_EQ(client.Command({"CONFIG", "SET", "slowlog-log-slower-than", "-1"}),
             "+OK");
   EXPECT_EQ(client.Command({"SLOWLOG", "RESET"}), "+OK");

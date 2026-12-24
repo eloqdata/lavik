@@ -549,8 +549,9 @@ socket, preventing Pub/Sub delivery from consuming unbounded worker memory.
 
 SLOWLOG uses one bounded, single-owner ring per worker. Command completion
 records eligible non-blocking commands after dispatch, redacts credentials,
-and bounds copied arguments; `SLOWLOG GET` merges worker snapshots by a global
-entry ID. Its threshold and capacity are runtime-configurable. `CONFIG
+and bounds copied arguments. Unknown commands are not recorded, because their
+credentials cannot be recognized. `SLOWLOG GET` merges worker snapshots by a
+global entry ID. Its threshold and capacity are runtime-configurable. `CONFIG
 RESETSTAT` visits every worker and clears command and input-error counters; it
 does not alter data or persistence dirty state. The successful `config|resetstat` command is
 recorded after the reset traversal returns, but the traversal does not globally
