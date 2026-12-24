@@ -806,6 +806,25 @@ void SlotCaptureFlow::Rebase(std::uint64_t txid, std::string_view key,
   }
 }
 
+// Collection ingest publishes intermediate roots under an isolated undo
+// journal, then counts one logical change. Keep the final image and reuse
+// rollback accounting for only the superseded records of this command.
+void SlotCaptureFlow::SquashRestore(std::uint64_t txid, std::size_t prefix,
+                                    std::string_view key) {
+  auto entry = pending_.find(txid);
+  if (entry == pending_.end()) return;
+  auto& records = entry->second->records_;
+  if (prefix >= records.size() || records.size() - prefix == 1) return;
+  for (std::size_t i = prefix; i < records.size(); ++i) {
+    if (records[i].key_ != key) {
+      state_->Fail(Failure::kGap);
+      return;
+    }
+  }
+  std::swap(records[prefix], records.back());
+  Rollback(txid, prefix + 1);
+}
+
 void SlotCaptureFlow::Rollback(std::uint64_t txid, std::size_t keep) {
   auto entry = pending_.find(txid);
   if (entry == pending_.end()) return;

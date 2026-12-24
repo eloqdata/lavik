@@ -165,6 +165,8 @@ struct SlotCaptureFlow {
   // different physical version while preserving the same logical value.
   void Rebase(std::uint64_t txid, std::string_view key, std::uint64_t sequence);
   std::size_t PendingCount(std::uint64_t txid) const;
+  void SquashRestore(std::uint64_t txid, std::size_t prefix,
+                     std::string_view key);
   void Rollback(std::uint64_t txid, std::size_t keep = 0);
   void Release(std::size_t bytes);
   void Publish(std::unique_ptr<Buffered> frame);

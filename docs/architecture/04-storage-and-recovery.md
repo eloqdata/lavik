@@ -1424,6 +1424,8 @@ immutable value pins for the selected partition. Each source worker keeps
 these in an isolated session and releases them at partition handoff. An
 explicit fixed-cut capture instead owns a filtered RDB before-image map.
 Physical relocation and transaction compensation generate no tail events.
+Collection RESTORE contributes only its final logical image. Collapsing its
+intermediate roots preserves earlier effects within the same transaction.
 Expiration, including disk-full retirement, follows the same coverage rules
 as a foreground delete. Capture excludes target imports, public RDB snapshots,
 native FULL, DB and partition resets and catalog replacement. Neither capture

@@ -144,6 +144,7 @@ SlotCaptureView View() {
 enum class Action {
   kCut,
   kExecRollback,
+  kRestoreList,
   kCommandUndo,
   kGroupedUndo,
   kCancelLockOrder,
@@ -441,6 +442,49 @@ class CaptureService final : public bycorf::Service {
     auto empty = co_await Source::Peek(s, token, 0);
     if (!empty.ok()) co_return empty.status();
     EXPECT_FALSE(*empty);
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> RestoreList(const SlotCaptureToken& token) {
+    ConnectionContext client;
+    client.conn_id_ = 105;
+    const auto tag = "{" + Key(8000) + "}";
+    EXPECT_EQ(
+        (co_await Dispatch(client, "RPUSH", Key(7998), "x", "y")).value_or(""),
+        ":2\r\n");
+    auto skipped = co_await Take(storage_, token, Kind::kSkip);
+    if (!skipped.ok()) co_return skipped.status();
+    auto dump = co_await Dispatch(client, "DUMP", Key(7998));
+    if (!dump.ok()) co_return dump.status();
+    auto header = dump->find("\r\n");
+    if (!dump->starts_with("$") || header == std::string::npos ||
+        dump->size() <= header + 4)
+      co_return absl::InternalError("missing list dump");
+    auto payload = dump->substr(header + 2, dump->size() - header - 4);
+    for (bool exec : {false, true}) {
+      auto key = tag + (exec ? "queued" : "direct");
+      if (exec) {
+        EXPECT_EQ((co_await Dispatch(client, "MULTI")).value_or(""), "+OK\r\n");
+        EXPECT_EQ((co_await Dispatch(client, "SET", tag + "prefix", "before"))
+                      .value_or(""),
+                  "+QUEUED\r\n");
+      }
+      auto restored = co_await Dispatch(client, "RESTORE", key, "0", payload);
+      EXPECT_EQ(restored.value_or(""), exec ? "+QUEUED\r\n" : "+OK\r\n");
+      if (exec)
+        EXPECT_EQ((co_await Dispatch(client, "EXEC")).value_or(""),
+                  "*2\r\n+OK\r\n+OK\r\n");
+      auto delta = co_await Take(storage_, token, Kind::kDelta);
+      if (!delta.ok()) co_return delta.status();
+      const auto& records = (*delta)->records_;
+      EXPECT_EQ(records.size(), exec ? 2u : 1u);
+      if (exec) {
+        EXPECT_EQ(records.at(0).key_, tag + "prefix");
+        EXPECT_EQ(records.at(0).value_, "before");
+      }
+      EXPECT_EQ(records.at(exec ? 1 : 0).key_, key);
+      EXPECT_EQ(records.at(exec ? 1 : 0).kind_, SnapshotRecord::Kind::kValue);
+    }
     co_return absl::OkStatus();
   }
 
@@ -1253,7 +1297,8 @@ class CaptureService final : public bycorf::Service {
     if (action_ == Action::kDormantCredit) {
       status = co_await DormantCredit(token);
       if (!status.ok()) co_return status;
-    } else if (pressure || undo || action_ == Action::kExecRollback) {
+    } else if (pressure || undo || action_ == Action::kExecRollback ||
+               action_ == Action::kRestoreList) {
       auto end = co_await Take(s, token, Kind::kSnapshotEnd);
       if (!end.ok()) co_return end.status();
       if (pressure) {
@@ -1263,6 +1308,8 @@ class CaptureService final : public bycorf::Service {
           co_return status;
       } else if (undo) {
         status = co_await CommandUndo(token);
+      } else if (action_ == Action::kRestoreList) {
+        status = co_await RestoreList(token);
       } else {
         status = co_await ExecRollback(token);
       }
@@ -1523,6 +1570,9 @@ TEST_F(SlotCaptureTest, CancelLetsExecReleaseSnapshotKey) {
   Boot(Action::kCancelLockOrder);
 }
 #endif
+TEST_F(SlotCaptureTest, RestoreListCapturesOneImageAndKeepsExecPrefix) {
+  Boot(Action::kRestoreList);
+}
 TEST_F(SlotCaptureTest, FailedExecChildRetainsEarlierSet) {
   Boot(Action::kExecRollback);
 }

@@ -18,6 +18,7 @@
 #include "lavik/error_detail.h"
 #include "lavik/storage/detail/collection_ingest_budget.h"
 #include "lavik/storage/detail/stream_records.h"
+#include "slot_capture.h"
 
 namespace lavik::storage {
 namespace {
@@ -629,6 +630,9 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     if (suffix.entries_.size() != 1) {
       status = absl::InternalError("collection restore lost squashed undo");
     } else {
+      if (store.slot_capture_) [[unlikely]]
+        store.slot_capture_->SquashRestore(writes.txid_, suffix.capture_prefix_,
+                                           key);
       auto* current = suffix.Current(suffix.entries_.front().entry_handle_);
       if (prefix_address != nullptr)
         prefix.NoAllocReplace(prefix_address, current);
