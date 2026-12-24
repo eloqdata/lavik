@@ -367,6 +367,16 @@ for the command suites exercised by the project. Operational differences include
 - A successful write is not a synchronous `fsync` fence; see the
   [storage architecture](docs/architecture/04-storage-and-recovery.md) before
   selecting failure semantics.
+- A client must read replies while it sends a large pipeline. On ordinary
+  request/reply connections (outside RESP3 subscribed mode, which uses separate
+  reader and writer coroutines), Lavik reads no further commands while a reply
+  waits for the client, so the server never collects unsent replies without a
+  limit as Redis does. A client that first sends the whole pipeline and then
+  reads, as many libraries do, gets stuck once the socket buffers on both sides
+  are full, which takes a few megabytes. Split such a pipeline, for example
+  into 10,000 commands each. On ordinary request/reply connections, Lavik
+  closes the connection only if a streamed reply, such as that of `KEYS`, makes
+  no progress for 30 seconds, and logs a warning.
 - Redis-style configuration files may enable automatic RDB snapshots with
   `save <seconds> <changes>` pairs; `save ""` disables them. Lavik keeps
   automatic snapshots disabled when no `save` directive is present.

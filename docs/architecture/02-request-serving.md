@@ -230,6 +230,15 @@ racing closure is either rejected or remains visible to the drain.
    owned composite fragments, or bounded chunks. Composite MGET and finite
    client EXEC replies retain independently encoded frames through bounded
    vectored writes. Small contiguous pipeline replies are coalesced up to 64 KiB.
+   On ordinary request/reply connections, the serve loop reads no further
+   commands while a reply waits for the socket, so a peer that does not read
+   holds at most one non-transactional command batch and its current reply;
+   commands queued inside `MULTI` remain retained in `ctx.queued_` under
+   `maxmemory-clients` accounting across batches. Subscribed RESP3 connections
+   use separate reader and writer coroutines, so command reads continue while
+   replies are queued. That ordinary reply wait has no limit of its own. Only a
+   chunked reply, which can retain a snapshot, ends the connection after 30
+   seconds without progress.
 
 ## Command metadata and routing
 
