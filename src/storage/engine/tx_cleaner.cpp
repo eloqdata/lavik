@@ -778,7 +778,10 @@ Task<absl::Status> StorageEngine::Impl::PromoteTxBlockLocal(
     if (const auto current = store.tx_blocks_.find(block.block_id_);
         current != store.tx_blocks_.end() &&
         current->second.allocation_epoch_ == block.allocation_epoch_)
-      current->second.scan_failed_ms_ = scan_failed ? MonotonicMillis() : 0;
+      // A read that a busy device refused (EAGAIN) can succeed in the next
+      // round.
+      current->second.scan_failed_ms_ =
+          scan_failed && !absl::IsUnavailable(promoted) ? MonotonicMillis() : 0;
   }
   if (const auto owed = store.pending_relocation_fences_.find(block.block_id_);
       owed != store.pending_relocation_fences_.end())

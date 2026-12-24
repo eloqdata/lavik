@@ -315,6 +315,30 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     engine.tx_promotion_scan_for_test_ = [this] { return ScanPromotion(); };
   }
 
+  // Queues one block that is mostly garbage.
+  void QueueDefrag() {
+    PreparePromotion();
+    InitWorkerMetrics(kWorkers);
+    auto& engine = *storage_.impl_;
+    engine.active_defrags_by_device_ =
+        std::make_unique<std::atomic<unsigned>[]>(1);
+    engine.defrag_ready_by_device_ = std::make_unique<
+        decltype(engine.defrag_ready_by_device_)::element_type[]>(1);
+    engine.defrag_scan_for_test_ = [this] { return ScanPromotion(); };
+    Store(0).tx_blocks_.clear();
+    promotion_blocks_[0].kind_ = BlockKind::kRecords;
+    promotion_blocks_[0].live_bytes_ = 64;
+    engine.MaybeQueueDefrag(Store(0), 1);
+  }
+
+  bool WritersIgnoreDefrag() { return storage_.impl_->DefragStarved(); }
+
+  bool DefragIdle() {
+    const auto& store = Store(0);
+    return store.defrag_queue_.empty() && !store.defrag_running_ &&
+           !store.defrag_waiting_ && storage_.impl_->active_defrags_ == 0;
+  }
+
   void ResetPromotionSource(std::uint64_t epoch, std::uint64_t block_id = 1) {
     On(0);
     auto& source = promotion_blocks_[block_id - 1];
@@ -1865,6 +1889,33 @@ TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockWaitsForCooldown) {
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(promotion_scans_, 2);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, RefusedReadDoesNotStartTheCooldown) {
+  PreparePromotion();
+  // A busy device refused the read. The block itself is fine.
+  promotion_scan_result_ = absl::UnavailableError("fixture device is busy");
+  EXPECT_TRUE(absl::IsFailedPrecondition(Promote()));
+  promotion_scan_result_ = absl::OkStatus();
+  EXPECT_EQ(Promote(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, DefragRetriesARefusedRead) {
+  promotion_scan_result_ = absl::UnavailableError("fixture device is busy");
+  QueueDefrag();
+  EXPECT_TRUE(PumpUntil([&] { return promotion_scans_ >= 3; }));
+  // Writers do not wait for a device that keeps refusing.
+  EXPECT_TRUE(PumpUntil([&] { return WritersIgnoreDefrag(); }));
+  promotion_scan_result_ = absl::OkStatus();
+  EXPECT_TRUE(PumpUntil([&] { return DefragIdle(); }));
+}
+
+TEST_F(TxCleanerPipelineTestPeer, DefragDoesNotRetryOtherReadErrors) {
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+  QueueDefrag();
+  EXPECT_TRUE(PumpUntil([&] { return DefragIdle(); }));
+  EXPECT_EQ(promotion_scans_, 1);
 }
 
 TEST_F(TxCleanerPipelineTestPeer, ShutdownReadsUnreadableBlockOnceMore) {

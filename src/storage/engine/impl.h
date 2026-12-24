@@ -5422,7 +5422,8 @@ class StorageEngine::Impl {
 
   void RequestDefrag(WorkerStore& store);
 
-  // `starved`: the pass found no free block for its output.
+  // `starved`: the pass found no free block for its output, or a busy device
+  // refused a read.
   void FinishDefragPass(WorkerStore& store, bool starved = false);
   bool DefragStarved() const noexcept;
 
@@ -5745,6 +5746,8 @@ class StorageEngine::Impl {
   // Replace only the physical scan, retaining promotion validation, progress
   // tracking and destination durability waits in deterministic runtime tests.
   std::function<Task<absl::Status>()> tx_promotion_scan_for_test_;
+  // The same for a defrag pass over a block with live records.
+  std::function<Task<absl::Status>()> defrag_scan_for_test_;
 #endif
   std::atomic<std::int64_t> tx_cleaner_next_run_ms_{0};
   std::atomic<bool> tx_cleaner_dirty_{true};
