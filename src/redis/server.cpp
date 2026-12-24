@@ -1391,13 +1391,19 @@ class StreamStallRef {
 // Watchdog for one streamed reply. shutdown() rather than close: it fails
 // the parked write immediately without releasing the descriptor out from
 // under the pending io_uring operation, and the serve loop's normal
-// teardown then reopens the gate and closes the socket.
-Task<absl::Status> BreakStalledStream(StreamStallRef state, int fd) {
+// teardown then reopens the gate and closes the socket. `ctx` belongs to the
+// serving frame, which outlives the reply: read it only while `done_` is unset.
+Task<absl::Status> BreakStalledStream(StreamStallRef state,
+                                      const ConnectionContext& ctx) {
   while (!state->done_) {
     const auto deadline = state->last_progress_ + kStreamStallLimit;
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
-      ::shutdown(fd, SHUT_RDWR);
+      spdlog::warn(
+          "closing client id={} addr={}: a large reply made no progress for {} "
+          "seconds; the client must read replies while it sends commands",
+          ctx.conn_id_, ctx.peer_address_, kStreamStallLimit.count());
+      ::shutdown(ctx.socket_fd_, SHUT_RDWR);
       co_return absl::OkStatus();
     }
     absl::Status slept = co_await bycorf::SleepFor(
@@ -1976,7 +1982,7 @@ Task<absl::Status> RedisService::Serve(TcpStream& stream,
       stall = StreamStallRef::Make();
       stall->last_progress_ = std::chrono::steady_clock::now();
       retire_stall.state_ = stall;
-      ThisWorker().self_->Spawn(BreakStalledStream(stall, stream.NativeFd()));
+      ThisWorker().self_->Spawn(BreakStalledStream(stall, ctx));
     }
 
     absl::Status write_status;

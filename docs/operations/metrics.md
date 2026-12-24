@@ -474,7 +474,7 @@ and SLOWLOG retain their existing boundaries and configuration.
 | Signal | Semantics |
 |---|---|
 | `lavik_request_queue_length` | Complete parsed commands still in a connection's ready batch; excludes time queued inside MULTI. |
-| `lavik_response_writes_inflight` | Ordinary Redis reply writes awaiting completion; a pipeline batch counts as one write. Excludes replication and metrics HTTP. |
+| `lavik_response_writes_inflight` | Ordinary Redis reply writes awaiting completion; a pipeline batch counts as one write. Excludes replication and metrics HTTP. A value that stays above zero while traffic is low points to clients that do not read their replies. |
 | `lavik_wait_events_total{resource}` / `lavik_waiters{resource}` | Actual suspensions and current waiters for `key_lock`, `store_lock`, `read_buffer`, `write_buffer`, and `durability`. Counts include storage maintenance; they are not per-command counts. Fast acquisitions read no clock and add no event. |
 | `lavik_latency_diagnostics_stage_seconds{command_family,stage}` | Histogram of stages actually observed in selected commands whose server-total duration reaches the threshold. Missing stages do not contribute synthetic zero samples. |
 | `lavik_latency_diagnostics_samples_total{result}` | `eligible`, `selected`, `pool_dropped`, `filtered`, `retained`, `overwritten`, `cancelled`, and `log_dropped`. `eligible` counts complete parsed commands seen while enabled, before session/arity validation. LATENCY and diagnostic CONFIG controls are excluded to avoid observing the diagnostic reader itself; unsupported session handoffs are cancelled. These counters are cumulative and have different meanings, not disjoint command outcomes. |

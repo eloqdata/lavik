@@ -190,6 +190,30 @@ def stalled_keys(port, tls):
             assert sorted(response(slow_reader) for _ in names) == sorted(names)
 
 
+def stalled_client_is_closed(root, port):
+    """A streamed reply that nobody reads ends its connection, and the log says so."""
+    names = [b"unread:%d:" % i + b"k" * 8192 for i in range(1024)]
+    with connection(port) as (sock, reader), connection(port) as (slow, slow_reader):
+        sock.sendall(b"".join(wire("SET", name, "v") for name in names))
+        expect(reader, b"+OK\r\n" * len(names))
+        address = "%s:%d" % slow.getsockname()
+        slow.sendall(wire("KEYS", "unread:*"))
+        assert slow_reader.readline() == b"*%d\r\n" % len(names)
+        message = f"addr={address}: a large reply made no progress for 30 seconds"
+        deadline = time.monotonic() + 45
+        while not any(message in path.read_text() for path in root.rglob("*.log")):
+            assert time.monotonic() < deadline, "no warning about the stalled reply"
+            time.sleep(0.2)
+        # The rest of the reply never arrives, and other clients are served.
+        try:
+            while slow_reader.read(65536):
+                pass
+        except ConnectionError:
+            pass
+        sock.sendall(wire("DEL", *names))
+        expect(reader, b":%d\r\n" % len(names))
+
+
 def run(root, binary):
     tls_port = S.H.free_port()
     openssl = shutil.which("openssl")
@@ -245,6 +269,7 @@ def run(root, binary):
             stalled_keys(tls_port, True)
         else:
             print("SKIP TLS: openssl executable unavailable")
+        stalled_client_is_closed(root, port)
 
 
 if __name__ == "__main__":
