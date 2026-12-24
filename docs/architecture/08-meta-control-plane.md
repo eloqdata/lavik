@@ -338,13 +338,57 @@ Admission budgets the upgraded snapshot, cancellation and both audit records.
 A capacity rejection is stable at its committed index even if appending its
 audit record rotates out a larger record. A new index reevaluates capacity.
 
-`AbortMove` checks the UUID, resize sequence, attempt and Reserved revision,
-records the decision index and releases both Groups together. That decision
-sets each participant's last released resize sequence exactly once. The
-sequence survives archival and pruning. Generic journal commands cannot
-create or advance these operations. Neither command issues
-Data work, publishes candidate manifests, changes slot ownership or restores
-a revoked grant. There is no Admin entry for executing a slot move.
+`AdvanceMoveClaim` binds the target Owner assignment and one storage set in
+`Claiming` before any work can be dispatched. Its committed index identifies
+the Claim. A matching receipt advances it to `Claimed`. An emergency fence
+prevents starting or acknowledging a Claim while cleanup remains possible.
+A local projection derives the authorized slots, staging limit and target
+identity from that decision. It uses the current slot map and the original
+target manifest for independent ownership checks. Only `Claimed` permits
+the original source Owner to obtain a [capture plan](05-replication.md#slot-migration-source).
+It repeats the grant checks and binds the same batch and slots to the
+approved log, staging, rate, clock and pause limits.
+
+The same journal binds `StoppingA` to one transfer session and the source
+storage set. Only A can project that stop. `StoppingB` requires a source
+seal receipt for that session and the committed A stop index. `Prepared`
+requires the target receipt for those exact predecessors and the B stop
+index. The trusted coordinator derives the receipt digests from matched
+[storage seals](04-storage-and-recovery.md#slot-transfer-barriers).
+Raft records the decisions and digests with the Claim. Only the original
+Data processes retain the stop and the full seal reports. The source reports
+a frozen cursor and the target flushes its data before reporting.
+A retry cannot change a stop index, substitute another session or skip an
+intermediate phase.
+The two-owner protocol requires one approved copy per Group. Larger copy
+requirements block the stop until member proofs are supported. Both Groups
+remain reserved and all original grants must still match to advance.
+
+`AbortMove` checks the UUID, resize sequence, attempt and revision. A
+`Reserved` abort releases both Groups immediately. From `Claiming` through
+`Prepared` it commits the Abort index and enters `Aborting`. The source is
+free to fail over even if the target never replied. The target stays
+reserved until a retirement receipt matches the assignment, storage set,
+Claim, Abort indexes and committed barrier. While the reservation exists,
+each side can project the cancellation even if the volatile offer was lost.
+The source's released resize sequence advances at Abort and the target's
+at retirement. Both survive archival and pruning. Meta projects this value
+with Group ownership from the same committed state into the Owner's
+bootstrap and live local updates. A source that missed Abort can reconcile after
+target retirement without delaying release for a source acknowledgement.
+A restarted source has no local stop to clear and may serve its unchanged slots once readmitted.
+
+From `StoppingA` through `Prepared`, the Data publication view carries
+both Owner identities and the current Abort CAS. A replacement control
+session cannot prove that a local stop survived. After binding the node,
+the leader proposes `AbortMove` and closes that handshake. A retry reads
+the committed result before bootstrap. A stop racing the initial state
+installation also forces a retry before authority issuance. Existing
+sessions keep their local gates closed while the stop is in force.
+
+Generic operations cannot advance a move. These internal commands leave
+slot ownership, manifests and grants unchanged. The control transport does
+not dispatch import work and Admin exposes no migration command.
 Exact retries resolve from the retained operation or summary. Pruning leaves
 the resize high-water mark intact, so an old sequence with no retained result
 returns `RESULT_PRUNED`.
@@ -444,8 +488,8 @@ operation, movement of terminal records into the archive, removal of
 existing archived summaries or terminal receipts, removal of an existing
 unreferenced manifest, or an audit prune whose serialized window is smaller
 even after its own audit record. Generic terminalization still requires a
-bounded empty result. A typed slot move cancellation must release the live
-reservation. Cluster Create root terminalization is simulated
+bounded empty result. A typed slot move cancellation must release at least
+the source reservation. A retirement receipt must free the remaining target. Cluster Create root terminalization is simulated
 against the complete stores and must atomically produce `Created` with
 `cluster-created`, or `ProvisioningFailed` with an abort; validating only the
 operation half is not safe recovery. A no-op prune, stale revision, or other
@@ -756,8 +800,9 @@ never changes readiness or serving authority by itself.
 
 A committed slot reservation puts both Groups in `BLOCKED` with reason
 `slot_move_reserved`. It clears suspicion and supersedes pending triggers.
-The detector allocates no new proposal identities for either Group while
-reserved. Each Group's detector clock is bound to its last released resize
+The detector allocates no new proposal identities for a reserved Group.
+During target retirement the source is already eligible for a new detection
+interval. Each Group's detector clock is bound to its last released resize
 sequence. Even if an entire reservation falls between polls, a changed
 sequence discards elapsed suspicion and pending retries, including uncertain
 attempts. The first fresh failure observation starts a full interval. Other
@@ -1194,7 +1239,9 @@ The operation store writes v1 until the first slot reservation. Its v2
 snapshot persists the resize high-water mark, an optional active UUID checked
 against the reconstructed reservation, the latest released resize sequence
 for each participating Group and a resize sequence on each live record and
-archive summary. A nonzero record sequence identifies a typed move and must
+archive summary. Typed records and summaries retain the Claim and Abort
+identity for retry, including the revision consumed by Abort. A nonzero
+record sequence identifies a typed move and must
 match the retained task when present. Legacy generic operations keep sequence
 zero even when their kind is `slot-move-v1`. New generic submissions cannot
 use that name. Archive exports use v2 when they contain a move summary.
@@ -1628,7 +1675,7 @@ audit history rather than replacing it.
 |---|---|
 | Public Meta boundaries, commands, store composition, and correctness contracts | `include/lavik/meta/` |
 | Deterministic apply, stores, coordinator, observations, and administrative protocol implementations | `src/meta/` |
-| Slot move planning, two-Group reservation, typed cancellation and recovery | `include/lavik/meta/slot_move.h`, `src/meta/slot_move.cpp`, `src/meta/operation_store.cpp`, `src/meta/state_apply.cpp`, `tests/meta_slot_move_apply_test.cpp` |
+| Slot move planning, two-Group reservation, target claims, stop and seal receipts, cancellation and recovery | `include/lavik/meta/slot_move.h`, `src/meta/slot_move.cpp`, `src/meta/operation_store.cpp`, `src/meta/state_apply.cpp`, `tests/meta_slot_move_apply_test.cpp` |
 | Per-Group durable failover transition, nine typed commands, exact replay/CAS apply, leader-resumable planner, controlled Admin entry, and structured commit logs | `include/lavik/meta/commands.h`, `include/lavik/meta/failover.h`, `include/lavik/meta/failover_reconciler.h`, `include/lavik/meta/failover_admin.h`, `src/meta/failover.cpp`, `src/meta/failover_reconciler.cpp`, `src/meta/failover_admin.cpp`, `src/meta/state_apply.cpp`, `src/meta/state_machine.cpp`, `src/meta/ctl_server.cpp` |
 | Registered typed durable Policy families, strict raw JSON admission/history, and current-value accessors | `include/lavik/meta/policy_store.h`, `src/meta/policy_store.cpp`, `tests/meta_stores_test.cpp` |
 | Pure Owner Serviceability cut, causal lease confirmation, leader-local detector state, automatic Begin adapter, and generation-bracketed diagnostics | `include/lavik/meta/owner_serviceability.h`, `src/meta/owner_serviceability.cpp`, `include/lavik/meta/automatic_failover_detector.h`, `src/meta/automatic_failover_detector.cpp`, `include/lavik/meta/automatic_failover_reconciler.h`, `src/meta/automatic_failover_reconciler.cpp` |

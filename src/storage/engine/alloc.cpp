@@ -300,7 +300,13 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
       purpose == AllocationPurpose::kDefrag
           ? 0
           : DefragReserveForDevice(device_index) +
-                (purpose == AllocationPurpose::kRedisExportBacklog ? 2 : 0);
+                (purpose == AllocationPurpose::kRedisExportBacklog ? 2 : 0) +
+                // Preserve both retirement roots while ordinary writes and
+                // imported records share the remaining space.
+                (purpose != AllocationPurpose::kShutdownMetadata &&
+                         import_active_.load()
+                     ? 2
+                     : 0);
   if (allocator.ready_blocks_.size() <= reserve) {
     absl::Status refill =
         co_await RefillReadyBlocksLocal(device_index, allocator);
@@ -864,6 +870,13 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValues(
           });
     }
     if (!persisted.ok()) co_return persisted;
+    LAVIK_FAULT_INJECT(if (import_active_.load() && device_index == 0) {
+      if (import_retiring_.load()) {
+        LAVIK_MAYBE_CRASH_AT("slot-import-first-retire-device");
+      } else {
+        LAVIK_MAYBE_CRASH_AT("slot-import-first-claim-device");
+      }
+    });
   }
   co_return absl::OkStatus();
 }

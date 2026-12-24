@@ -20,6 +20,7 @@
 
 #include "absl/strings/cord.h"
 #include "impl.h"
+#include "slot_capture.h"
 
 namespace lavik::storage {
 
@@ -240,7 +241,8 @@ absl::Status StorageEngine::Impl::SetExpirationAuthorityUntil(
   }
 }
 
-Task<absl::Status> StorageEngine::Impl::QuiesceExpiration() {
+Task<absl::Status> StorageEngine::Impl::QuiesceExpiration(
+    std::chrono::steady_clock::time_point deadline) {
   expiration_pause_count_.fetch_add(1, std::memory_order_acq_rel);
   // Drain the in-flight expiration cycle on every worker. The flag spans a
   // whole cycle, so once it drops every tombstone of that cycle has landed —
@@ -248,12 +250,22 @@ Task<absl::Status> StorageEngine::Impl::QuiesceExpiration() {
   // flag before it checks the pause count, so it either sees the increment
   // above and abstains, or is seen here and waited out.
   for (unsigned target = 0; target < worker_count_; ++target) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      ResumeExpiration();
+      co_return absl::DeadlineExceededError("expiration drain timed out");
+    }
     absl::Status drained = co_await bycorf::SubmitTaskTo(
-        target, [this, target]() -> Task<absl::Status> {
+        target, [this, target, deadline]() -> Task<absl::Status> {
           WorkerStore& store = *stores_[target];
           while (store.expiry_cycle_running_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+              co_return absl::DeadlineExceededError(
+                  "expiration drain timed out");
             absl::Status waited = co_await bycorf::SleepFor(
-                *store.worker_, std::chrono::milliseconds(1));
+                *store.worker_,
+                std::min<std::chrono::steady_clock::duration>(
+                    deadline - now, std::chrono::milliseconds(1)));
             if (!waited.ok()) {
               co_return waited;
             }
@@ -274,7 +286,7 @@ void StorageEngine::Impl::QueueExpiredCandidate(WorkerStore& store,
                                                 const RecordIndex::Entry& entry,
                                                 std::string_view known_key) {
   auto expiration_authority = CurrentExpirationAuthority(store);
-  if (expiration_authority == nullptr ||
+  if (expiration_authority == nullptr || slot_gate_.Contains(partition_id) ||
       store.expired_candidates_.size() >= kMaxQueuedExpiredCandidates ||
       entry.value_.kind() != RecordKind::kValue || ExpireAt(entry) == 0) {
     return;
@@ -334,11 +346,19 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     co_return absl::OkStatus();
   }
   auto& partition = PartitionFor(store, candidate.partition_id_);
+  // Scope both deletion paths to this partition. A candidate queued
+  // before the cut may wake later, including after a failed append.
+  if (slot_gate_.Contains(partition.id_)) co_return absl::OkStatus();
+  WorkerStore::PartitionStore::MutationGuard mutation(&partition);
   auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
       candidate.db_id_, tx::FingerprintOf(candidate.digest_),
       tx::LockMode::kExclusive, lavik::storage::RedisSlot(candidate.key_));
   co_await store.store_state_mutex_.Lock();
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
+  // A queued business expiration can outlive its old slot generation.
+  // An imported record may reuse both its sequence and its timestamp.
+  if (slot_gate_.Contains(partition.id_) || partition.indexes_.hidden_)
+    co_return absl::OkStatus();
   auto resolved =
       co_await FindVerifiedEntry(store, partition.indexes_[candidate.db_id_],
                                  candidate.digest_, candidate.key_);
@@ -346,8 +366,10 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
     co_return resolved.status();
   }
   auto* current = *resolved;
-  const auto matches_candidate = [&candidate](const RecordIndex::Entry* entry) {
-    return entry != nullptr && entry->value_.kind() == RecordKind::kValue &&
+  const auto matches_candidate = [&candidate,
+                                  &partition](const RecordIndex::Entry* entry) {
+    return !partition.indexes_.hidden_ && entry != nullptr &&
+           entry->value_.kind() == RecordKind::kValue &&
            entry->value_.mutation_sequence_ == candidate.mutation_sequence_ &&
            ExpireAt(*entry) == candidate.expire_at_ms_ && IsExpiredNow(*entry);
   };
@@ -381,6 +403,14 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   if (IsExpirationAuthorityCancellation(durable)) co_return absl::OkStatus();
   if (durable.ok() || durable.code() != absl::StatusCode::kResourceExhausted)
     co_return durable;
+
+  // An out-of-space append can fail before the ordinary before-image hook.
+  // The fallback still removes a key that was live at the snapshot time.
+  // The hook deduplicates an earlier successful capture of this key.
+  if (partition.rdb_snapshot_) {
+    (void)co_await CaptureRdbSnapshotBeforeWriteLocked(
+        store, partition, candidate.db_id_, candidate.key_, candidate.digest_);
+  }
 
   // Append may release store_state_mutex_ while acquiring space or pinning
   // transaction dependencies. The key hold excludes logical writes, but GC
@@ -437,6 +467,11 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   tx::CurrentTxShard().MarkWatched(candidate.db_id_,
                                    tx::FingerprintOf(candidate.digest_));
   const std::uint64_t sequence = ++partition.mutation_sequence_;
+  // A disk-full expiry can retire an unshielded value without an append.
+  if (store.slot_capture_) [[unlikely]]
+    store.slot_capture_->Record(partition.id_, candidate.key_, {},
+                                ValueType::kNone, 0, 0, sequence, 0, true,
+                                false);
   if (!partition.fullsync_subscribers_.empty()) [[unlikely]] {
     FullSyncOnCommit(store, partition,
                      SnapshotRecord{
@@ -570,7 +605,8 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
          ++step) {
       auto& partition = store->partitions_[store->expiry_partition_cursor_];
       const std::uint8_t db_id = store->expiry_db_cursor_;
-      if (partition.expiring_key_count_[db_id] == 0) {
+      if (partition.indexes_.hidden_ || slot_gate_.Contains(partition.id_) ||
+          partition.expiring_key_count_[db_id] == 0) {
         AdvanceExpiryMap(*store);
       } else {
         auto& index = partition.indexes_[db_id];

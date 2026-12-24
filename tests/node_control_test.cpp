@@ -1860,6 +1860,7 @@ class LeaseExpiryService final : public bycorf::Service {
     grant.sent_at_ = LeaseClockNow();
     grant.granted_duration_ = lease_duration;
     const auto original_lease = control_.actions.expiration_lease_;
+    EXPECT_EQ(control_.installer.InstalledLease(grant), original_lease);
     EXPECT_EQ(original_lease, control_.actions.source_lease_);
     EXPECT_EQ(control_.actions.expiration_authority_enables_, 1);
     EXPECT_EQ(control_.actions.source_admission_enables_, 1);
@@ -1869,12 +1870,15 @@ class LeaseExpiryService final : public bycorf::Service {
     control_.actions.block_source_admission_enable_ = true;
     auto mismatched = grant;
     mismatched.session_ = Session(2);
+    EXPECT_FALSE(control_.installer.InstalledLease(mismatched));
     EXPECT_FALSE(control_.installer.TryRenewLease(mismatched));
     mismatched = grant;
     mismatched.projection_ = Basis(11);
+    EXPECT_FALSE(control_.installer.InstalledLease(mismatched));
     EXPECT_FALSE(control_.installer.TryRenewLease(mismatched));
     mismatched = grant;
     ++mismatched.anchor_.group_term_;
+    EXPECT_FALSE(control_.installer.InstalledLease(mismatched));
     EXPECT_FALSE(control_.installer.TryRenewLease(mismatched));
     mismatched = grant;
     mismatched.granted_duration_ = 2s;

@@ -34,16 +34,34 @@ MetaDataPublicationView::CaptureData MetaDataPublicationView::Extract(
   data.groups_ = stores.topology_.Groups();
   data.slots_ = stores.topology_.SlotRanges();
   data.authorities_.reserve(data.groups_.size());
+  data.released_move_sequences_.reserve(data.groups_.size());
   std::set<MetaHash256> manifests;
   for (const auto& group : data.groups_) {
     data.authorities_.push_back(
         *stores.topology_.AuthorityFor(group.group_id_));
+    data.released_move_sequences_.push_back(
+        stores.operation_.LastReleasedMoveSeq(group.group_id_));
     if (group.record_.population_manifest_revision_ != 0)
       manifests.insert(group.record_.population_manifest_digest_);
   }
   // Inspect borrowed headers/directives before copying. Capacity must grow
   // with selected records, never the size of the unrelated live journal.
+  const auto& move = stores.operation_.ActiveMove();
   for (const auto& operation : stores.operation_.LiveOperationsView()) {
+    // Carry just the participants and CAS, without copying the move plan.
+    if (move && move->operation_id_ == operation.operation_id_ &&
+        operation.claim_.barrier_.source_stop_index_ &&
+        !operation.claim_.abort_index_) {
+      const auto& task = move->task_;
+      AbortMove abort{{},
+                      {},
+                      operation.operation_id_,
+                      task.resize_seq_,
+                      task.attempt_,
+                      operation.revision_};
+      data.stopped_move_ = Data::StoppedMove{
+          task.source_.before_.owner_, task.target_.before_.owner_, abort};
+    }
     const bool creation_root =
         data.lifecycle_.state_ == MetaClusterLifecycle::kCreating &&
         operation.operation_id_ == data.lifecycle_.root_operation_id_;
@@ -80,6 +98,14 @@ MetaDataPublicationView MetaDataPublicationView::FromStores(
   return MetaDataPublicationView(Extract(stores, cursor));
 }
 
+std::optional<AbortMove> MetaDataPublicationView::SlotAbortForBootstrap(
+    std::string_view node_id) const {
+  const auto& move = data_.stopped_move_;
+  if (!move || (node_id != move->source_ && node_id != move->target_))
+    return std::nullopt;
+  return move->abort_;
+}
+
 const MetaNodeRecord* MetaDataPublicationView::FindNode(
     std::string_view id) const {
   return Find(data_.nodes_, id, &MetaNodeRecord::node_id_);
@@ -96,6 +122,12 @@ const MetaGroupAuthorityView* MetaDataPublicationView::AuthorityFor(
     std::string_view id) const {
   const auto* group = FindGroup(id);
   return group ? &data_.authorities_[group - data_.groups_.data()] : nullptr;
+}
+std::uint64_t MetaDataPublicationView::LastReleasedMoveSeq(
+    std::string_view group_id) const {
+  const auto* group = FindGroup(group_id);
+  return group ? data_.released_move_sequences_[group - data_.groups_.data()]
+               : 0;
 }
 const MetaOperationRecord* MetaDataPublicationView::FindOperation(
     const MetaOperationId& id) const {

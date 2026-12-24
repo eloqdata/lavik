@@ -1575,6 +1575,62 @@ TEST_F(MetaCoordinatorServerTest,
   EXPECT_EQ(result.operation_->revision_, 2);
 }
 
+TEST_F(MetaCoordinatorServerTest, SlotClaimRecoveryCanRetireUnderSnapshotGate) {
+  using namespace lavik::meta;
+  StartServer();
+  MakeCoordinator();
+  WaitLeader();
+  for (const auto& cmd : lavik::test::SlotMoveClusterCommands())
+    ASSERT_NO_FATAL_FAILURE(ProposeAccepted(cmd));
+  const auto request = lavik::test::SlotMoveExample();
+  const auto plan =
+      BuildMovePlan(machine_->CaptureSlotMoveView(request), request);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const BeginMove begin{{}, {}, MakeOperationId(0xc2), plan->task_};
+  ProposeAccepted(begin);
+  AdvanceMoveClaim claim{
+      {}, {}, begin.operation_id_,      1,
+      1,  1,  MoveClaimStep::kClaiming, plan->task_.target_.owner_assignment_,
+      701};
+  std::uint64_t claim_index = 0;
+  ProposeAccepted(claim, &claim_index);
+  const auto snapshot = server_->create_snapshot({});
+  ASSERT_GE(snapshot, claim_index);
+  ASSERT_TRUE(WaitFor([&] { return server_->FirstLogIndex() == snapshot + 1; },
+                      std::chrono::seconds(5)));
+  // Lost Claim ACK. The snapshot knows the target and the WAL records the
+  // Abort. Neither permits another Claim after a leader restart.
+  const AbortMove abort{{}, {}, begin.operation_id_, 1, 1, 2};
+  std::uint64_t abort_index = 0;
+  ProposeAccepted(abort, &abort_index);
+  StopServer();
+
+  StartServer();
+  MetaCoordinatorOptions gated;
+  gated.max_consecutive_snapshot_failures_ = 0;
+  MakeCoordinator(gated);
+  WaitLeader();
+  const auto cut = machine_->CaptureRecoveryStores();
+  auto projected = ProjectSlotImport(cut.stores_, claim.target_assignment_);
+  ASSERT_TRUE(projected.ok()) << projected.status();
+  EXPECT_FALSE(projected->view_);
+  EXPECT_EQ(projected->abort_index_, abort_index);
+  EXPECT_EQ(projected->claim_.id_.claim_index_, claim_index);
+  EXPECT_FALSE(cut.stores_.operation_.GroupReserved("a"));
+  EXPECT_TRUE(cut.stores_.operation_.GroupReserved("b"));
+  EXPECT_FALSE(ProposeSync(abort).ok());
+  claim.step_ = MoveClaimStep::kRetired;
+  claim.claim_index_ = claim_index;
+  claim.abort_index_ = abort_index;
+  claim.expected_revision_ = 3;
+  ++claim.storage_set_id_;
+  EXPECT_FALSE(ProposeSync(claim).ok());
+  --claim.storage_set_id_;
+  ProposeAccepted(claim);
+  EXPECT_FALSE(ProposeSync(claim).ok());
+  EXPECT_FALSE(machine_->CaptureSlotMoveView(request).active_move_);
+}
+
 TEST_F(MetaCoordinatorServerTest, FailSafeSnapshotFailureGate) {
   StartServer();
   MakeCoordinator();

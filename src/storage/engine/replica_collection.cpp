@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "absl/cleanup/cleanup.h"
 #include "impl.h"
 #include "lavik/error_detail.h"
 
@@ -318,16 +319,32 @@ Task<absl::Status> StorageEngine::Impl::WriteReplicaCollectionPage(
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   auto* sync = partition.replica_sync_.get();
   const bool native_snapshot = state->writes_.grouped_ingest_batch_ == nullptr;
-  if (native_snapshot && (!sync || sync->command_sequence_))
+  // The same streaming decoder can write a hidden import. Bind only
+  // this transaction and page, while holding the owner state lock. No
+  // replica session, command position or client-visible root is created.
+  if (stage.importing_ &&
+      (!partition.import_id_ || !partition.indexes_.hidden_ || sync ||
+       partition.import_txid_ || !native_snapshot))
+    co_return absl::FailedPreconditionError("collection import lost its claim");
+  if (stage.importing_) {
+    partition.import_txid_ = state->writes_.txid_;
+    partition.import_sequence_ = stage.mutation_sequence_;
+  }
+  absl::Cleanup clear_import = [&] {
+    if (stage.importing_)
+      partition.import_txid_ = partition.import_sequence_ = 0;
+  };
+  const bool replica = native_snapshot && !stage.importing_;
+  if (replica && (!sync || sync->command_sequence_))
     co_return absl::FailedPreconditionError(
         "collection snapshot conflicts with a replica command");
-  if (native_snapshot) sync->command_sequence_ = stage.mutation_sequence_;
+  if (replica) sync->command_sequence_ = stage.mutation_sequence_;
   struct CommandScope {
     WorkerStore::PartitionStore::ReplicaSyncState* sync_;
     ~CommandScope() {
       if (sync_ != nullptr) sync_->command_sequence_.reset();
     }
-  } command_scope{native_snapshot ? sync : nullptr};
+  } command_scope{replica ? sync : nullptr};
   const auto digest = ComputeDigest(stage.key_);
   GroupedObject::Handle previous;
   if (state->applied_count_ != 0) {

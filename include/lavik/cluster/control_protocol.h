@@ -888,6 +888,9 @@ struct WireDesiredGroup {
   // failover and population actions may still temporarily supersede it.
   bool steady_replication_enabled = false;
   std::optional<WireFailoverTransition> failover_transition;
+  // Group reservation releases survive both operation pruning and reconnect.
+  // This is never a write grant and says nothing about current ownership.
+  std::uint64_t last_released_move_seq = 0;
 
   friend bool operator==(const WireDesiredGroup&,
                          const WireDesiredGroup&) = default;

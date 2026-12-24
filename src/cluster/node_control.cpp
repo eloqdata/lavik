@@ -1441,6 +1441,23 @@ absl::Status NodeControlInstaller::ApplyAuthority(
   return result;
 }
 
+std::shared_ptr<const LeaseDeadline> NodeControlInstaller::InstalledLease(
+    const AuthorityMessage& message) const {
+  const auto it = lease_expiry_schedules_.find(message.anchor_.group_id_);
+  if (it == lease_expiry_schedules_.end()) return {};
+  const auto& schedule = *it->second;
+  if (message.kind_ != AuthorityMessage::Kind::kLeaseGrant ||
+      !schedule.active_ || schedule.session_ != message.session_ ||
+      schedule.anchor_ != message.anchor_ ||
+      schedule.projection_ != message.projection_ ||
+      schedule.admission_generation_ != directive_admission_generation_ ||
+      !ValidateProjection(message.projection_).ok() ||
+      !authority_.HasExactLease(message.session_, message.anchor_,
+                                schedule.deadline_, LeaseClockNow()))
+    return {};
+  return schedule.lease_;
+}
+
 bool NodeControlInstaller::TryRenewLease(const AuthorityMessage& message) {
   // Every authority-changing transition invalidates admissions before it can
   // suspend. Matching this generation and projection reuses the full checks

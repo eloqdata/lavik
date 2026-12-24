@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "absl/cleanup/cleanup.h"
 #include "impl.h"
 
 namespace lavik::storage {
@@ -137,11 +138,11 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncValue(
   }
   absl::Status pinned = co_await PinFullSyncExtents(extents);
   if (!pinned.ok()) co_return pinned;
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  const auto session = store.fullsync_sessions_.find(session_id);
-  if (session == store.fullsync_sessions_.end() ||
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  const auto session = store.ScanSessions().find(session_id);
+  if (session == store.ScanSessions().end() ||
       session->second.db_epoch_invalidated_ ||
-      capture == partition.fullsync_subscribers_.end() ||
+      capture == store.ScanCaptures(partition).end() ||
       capture->second.next_pinned_value_id_ == 0) {
     store.worker_->Spawn(ReleaseFullSyncExtents(std::move(extents)));
     co_return absl::FailedPreconditionError(
@@ -180,11 +181,11 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
         db_id, tx::FingerprintOf(digest), tx::LockMode::kShared,
         lavik::storage::RedisSlot(*key));
     const std::string& coverage_key = *key;
-    auto capture = partition.fullsync_subscribers_.find(session_id);
-    const auto active_session = store.fullsync_sessions_.find(session_id);
-    if (active_session == store.fullsync_sessions_.end() ||
+    auto capture = store.ScanCaptures(partition).find(session_id);
+    const auto active_session = store.ScanSessions().find(session_id);
+    if (active_session == store.ScanSessions().end() ||
         active_session->second.db_epoch_invalidated_ ||
-        capture == partition.fullsync_subscribers_.end() ||
+        capture == store.ScanCaptures(partition).end() ||
         capture->second.phase_ !=
             WorkerStore::FullSyncCapture::Phase::kCapturing ||
         capture->second.db_phases_[db_id] !=
@@ -200,10 +201,10 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
     if (!resolved.ok()) {
       status = resolved.status();
     } else {
-      capture = partition.fullsync_subscribers_.find(session_id);
-      const auto resumed_session = store.fullsync_sessions_.find(session_id);
-      if (capture == partition.fullsync_subscribers_.end() ||
-          resumed_session == store.fullsync_sessions_.end() ||
+      capture = store.ScanCaptures(partition).find(session_id);
+      const auto resumed_session = store.ScanSessions().find(session_id);
+      if (capture == store.ScanCaptures(partition).end() ||
+          resumed_session == store.ScanSessions().end() ||
           resumed_session->second.db_epoch_invalidated_ ||
           capture->second.phase_ !=
               WorkerStore::FullSyncCapture::Phase::kCapturing ||
@@ -305,8 +306,8 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
       }
     }
     if (phase_inserted && (!status.ok() || !output->has_value())) {
-      capture = partition.fullsync_subscribers_.find(session_id);
-      if (capture != partition.fullsync_subscribers_.end()) {
+      capture = store.ScanCaptures(partition).find(session_id);
+      if (capture != store.ScanCaptures(partition).end()) {
         auto* phase = capture->second.key_phases_.Find(digest, coverage_key);
         if (phase != nullptr &&
             phase->value_ ==
@@ -316,15 +317,15 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
       }
     }
     if (status.ok() && output->has_value()) {
-      capture = partition.fullsync_subscribers_.find(session_id);
-      const auto active_session = store.fullsync_sessions_.find(session_id);
-      if (capture == partition.fullsync_subscribers_.end() ||
-          active_session == store.fullsync_sessions_.end() ||
+      capture = store.ScanCaptures(partition).find(session_id);
+      const auto active_session = store.ScanSessions().find(session_id);
+      if (capture == store.ScanCaptures(partition).end() ||
+          active_session == store.ScanSessions().end() ||
           active_session->second.db_epoch_invalidated_ ||
           capture->second.phase_ !=
               WorkerStore::FullSyncCapture::Phase::kCapturing) {
         if ((*output)->source_id_ != 0 &&
-            capture != partition.fullsync_subscribers_.end()) {
+            capture != store.ScanCaptures(partition).end()) {
           ReleaseFullSyncValue(session_id, partition.id_,
                                (*output)->source_id_);
         }
@@ -596,6 +597,9 @@ void StorageEngine::Impl::RemoveFullSyncCoverageEntry(
 absl::StatusOr<FullSyncSessionStart> StorageEngine::Impl::BeginFullSyncSession(
     std::uint64_t session_id) {
   WorkerStore& store = CurrentStore();
+  if (import_active_.load() || slot_capture_active_.load() ||
+      slot_paused_.load())
+    return absl::FailedPreconditionError("FULL export during slot migration");
   auto [session, inserted] = store.fullsync_sessions_.try_emplace(session_id);
   if (!inserted) {
     if (session->second.db_epoch_invalidated_) {
@@ -628,9 +632,7 @@ absl::StatusOr<FullSyncSessionStart> StorageEngine::Impl::BeginFullSyncSession(
   // excluded. Keep a conservative fixed allowance for bucket/node/control
   // overhead and both possible logical key copies. This is reservation
   // accounting, not an on-disk format constant.
-  constexpr std::size_t kCoverageControlBytes = 64 * 1024;
-  constexpr std::size_t kCoverageFixedBytes =
-      ScanHashMapEntryArena::kSmallSpanAdmissionBytes + kCoverageControlBytes;
+  constexpr auto kCoverageFixedBytes = WorkerStore::kScanFixedBytes;
   std::size_t largest_partition_db_bytes = 0;
   for (const auto& partition : store.partitions_) {
     for (const std::uint64_t coverage_bytes :
@@ -696,8 +698,8 @@ StorageEngine::Impl::BeginPartitionReplication(std::uint64_t session_id,
     return absl::InvalidArgumentError("invalid full-sync database count");
   }
   WorkerStore& store = CurrentStore();
-  const auto session = store.fullsync_sessions_.find(session_id);
-  if (session == store.fullsync_sessions_.end()) {
+  const auto session = store.ScanSessions().find(session_id);
+  if (session == store.ScanSessions().end()) {
     return absl::FailedPreconditionError(
         "full-sync session has not been started on this worker");
   }
@@ -707,7 +709,7 @@ StorageEngine::Impl::BeginPartitionReplication(std::uint64_t session_id,
   }
   auto& partition = PartitionFor(store, partition_id);
   auto [capture, inserted] =
-      partition.fullsync_subscribers_.try_emplace(session_id);
+      store.ScanCaptures(partition).try_emplace(session_id);
   if (!inserted) {
     ClearFullSyncCapture(store, session_id, capture->second);
   }
@@ -732,11 +734,11 @@ absl::StatusOr<bool> StorageEngine::Impl::TrySkipEmptyPartitionDbReplication(
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.fullsync_sessions_.find(session_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (session == store.fullsync_sessions_.end() ||
+  const auto session = store.ScanSessions().find(session_id);
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (session == store.ScanSessions().end() ||
       session->second.db_epoch_invalidated_ ||
-      capture == partition.fullsync_subscribers_.end() ||
+      capture == store.ScanCaptures(partition).end() ||
       capture->second.phase_ !=
           WorkerStore::FullSyncCapture::Phase::kCapturing ||
       capture->second.db_phases_[db_id] !=
@@ -764,13 +766,13 @@ absl::Status StorageEngine::Impl::BeginPartitionDbReplication(
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.fullsync_sessions_.find(session_id);
-  if (session == store.fullsync_sessions_.end() ||
+  const auto session = store.ScanSessions().find(session_id);
+  if (session == store.ScanSessions().end() ||
       session->second.db_epoch_invalidated_) {
     return absl::FailedPreconditionError("full-sync session is not active");
   }
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (capture == partition.fullsync_subscribers_.end() ||
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (capture == store.ScanCaptures(partition).end() ||
       capture->second.phase_ !=
           WorkerStore::FullSyncCapture::Phase::kCapturing) {
     return absl::FailedPreconditionError(
@@ -805,16 +807,16 @@ void StorageEngine::Impl::EndPartitionReplication(std::uint64_t session_id,
                                                   std::uint16_t partition_id) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (capture == partition.fullsync_subscribers_.end()) return;
-  auto session = store.fullsync_sessions_.find(session_id);
-  if (session != store.fullsync_sessions_.end()) {
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (capture == store.ScanCaptures(partition).end()) return;
+  auto session = store.ScanSessions().find(session_id);
+  if (session != store.ScanSessions().end()) {
     session->second.publish_queue_bytes_ -=
         std::min(session->second.publish_queue_bytes_,
                  capture->second.replacement_credit_bytes_);
   }
   ClearFullSyncCapture(store, session_id, capture->second);
-  partition.fullsync_subscribers_.erase(capture);
+  store.ScanCaptures(partition).erase(capture);
   store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
 }
 
@@ -832,11 +834,11 @@ StorageEngine::Impl::SnapshotPartition(std::uint64_t session_id,
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.fullsync_sessions_.find(session_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (session == store.fullsync_sessions_.end() ||
+  const auto session = store.ScanSessions().find(session_id);
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (session == store.ScanSessions().end() ||
       session->second.db_epoch_invalidated_ ||
-      capture == partition.fullsync_subscribers_.end() ||
+      capture == store.ScanCaptures(partition).end() ||
       capture->second.phase_ !=
           WorkerStore::FullSyncCapture::Phase::kCapturing ||
       capture->second.db_phases_[db_id] !=
@@ -854,8 +856,8 @@ StorageEngine::Impl::SnapshotPartition(std::uint64_t session_id,
     if (!scanned.ok()) {
       co_return scanned.status();
     }
-    capture = partition.fullsync_subscribers_.find(session_id);
-    if (capture == partition.fullsync_subscribers_.end()) {
+    capture = store.ScanCaptures(partition).find(session_id);
+    if (capture == store.ScanCaptures(partition).end()) {
       co_return absl::FailedPreconditionError(
           "full-sync partition capture ended during scan");
     }
@@ -944,11 +946,11 @@ StorageEngine::Impl::ReadPartitionFullSyncOverrides(std::uint64_t session_id,
                                                     std::size_t max_bytes) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.fullsync_sessions_.find(session_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (session == store.fullsync_sessions_.end() ||
+  const auto session = store.ScanSessions().find(session_id);
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (session == store.ScanSessions().end() ||
       session->second.db_epoch_invalidated_ ||
-      capture == partition.fullsync_subscribers_.end()) {
+      capture == store.ScanCaptures(partition).end()) {
     co_return absl::FailedPreconditionError(
         "full-sync partition capture is not active");
   }
@@ -1032,11 +1034,11 @@ StorageEngine::Impl::MaterializeFullSyncPublishRecord(
     const SnapshotRecord& requested) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.fullsync_sessions_.find(session_id);
-  const auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (session == store.fullsync_sessions_.end() ||
+  const auto session = store.ScanSessions().find(session_id);
+  const auto capture = store.ScanCaptures(partition).find(session_id);
+  if (session == store.ScanSessions().end() ||
       session->second.db_epoch_invalidated_ ||
-      capture == partition.fullsync_subscribers_.end()) {
+      capture == store.ScanCaptures(partition).end()) {
     co_return absl::FailedPreconditionError(
         "full-sync publish session is not active");
   }
@@ -1052,8 +1054,8 @@ Task<absl::StatusOr<std::string>> StorageEngine::Impl::ReadFullSyncValueChunk(
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (capture == partition.fullsync_subscribers_.end()) {
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (capture == store.ScanCaptures(partition).end()) {
     co_return absl::FailedPreconditionError(
         "full-sync value capture is not active");
   }
@@ -1123,8 +1125,8 @@ void StorageEngine::Impl::ReleaseFullSyncValue(std::uint64_t session_id,
   if (source_id == 0) return;
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (capture == partition.fullsync_subscribers_.end()) return;
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (capture == store.ScanCaptures(partition).end()) return;
   auto pinned = capture->second.pinned_values_.find(source_id);
   if (pinned == capture->second.pinned_values_.end()) return;
   auto collection = std::move(pinned->second.collection_);
@@ -1143,11 +1145,11 @@ void StorageEngine::Impl::AcknowledgePartitionFullSyncOverrides(
     std::span<const SnapshotRecord> records) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.fullsync_sessions_.find(session_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (session == store.fullsync_sessions_.end() ||
+  const auto session = store.ScanSessions().find(session_id);
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (session == store.ScanSessions().end() ||
       session->second.db_epoch_invalidated_ ||
-      capture == partition.fullsync_subscribers_.end()) {
+      capture == store.ScanCaptures(partition).end()) {
     return;
   }
   for (const SnapshotRecord& acknowledged : records) {
@@ -1212,8 +1214,8 @@ void StorageEngine::Impl::AcknowledgePartitionSnapshotRecords(
     std::span<const SnapshotRecord> records) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (capture == partition.fullsync_subscribers_.end() ||
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (capture == store.ScanCaptures(partition).end() ||
       capture->second.phase_ !=
           WorkerStore::FullSyncCapture::Phase::kCapturing) {
     return;
@@ -1242,8 +1244,8 @@ absl::Status StorageEngine::Impl::CompletePartitionReplication(
     std::uint64_t session_id, std::uint16_t partition_id) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (capture == partition.fullsync_subscribers_.end()) {
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (capture == store.ScanCaptures(partition).end()) {
     return absl::FailedPreconditionError(
         "full-sync partition capture is not active");
   }
@@ -1275,8 +1277,8 @@ absl::Status StorageEngine::Impl::CompletePartitionDbReplication(
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (capture == partition.fullsync_subscribers_.end() ||
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (capture == store.ScanCaptures(partition).end() ||
       capture->second.db_phases_[db_id] !=
           WorkerStore::FullSyncCapture::DbPhase::kScanning) {
     return absl::FailedPreconditionError(
@@ -1385,6 +1387,9 @@ StorageEngine::Impl::ResetReplicaPartitions(
   WorkerStore::PopulationReadFence population_fence(store);
   co_await store.replica_apply_mutex_.Lock();
   UnlockGuard replica_unlock(&store.replica_apply_mutex_, store.worker_);
+  if (import_active_.load() || slot_capture_active_.load() ||
+      slot_paused_.load())
+    co_return absl::FailedPreconditionError("FULL reset during slot migration");
   std::array<bool, kLogicalStorageShards> seen{};
   std::array<std::uint64_t, kLogicalDatabaseCount> local_db_epochs{};
   for (std::uint8_t db_id = 0; db_id < kLogicalDatabaseCount; ++db_id) {
@@ -1512,6 +1517,12 @@ Task<absl::Status> StorageEngine::Impl::ResetPartitionsDetach(
         });
   }
 
+  if (import_active_.load() || slot_capture_active_.load() ||
+      slot_paused_.load())
+    co_return absl::FailedPreconditionError(
+        "partition reset during slot migration");
+  ++db_changes_;
+  absl::Cleanup changing = [this] { --db_changes_; };
   std::array<bool, kLogicalStorageShards> seen{};
   std::vector<std::vector<std::uint16_t>> by_worker(worker_count_);
   for (const std::uint16_t partition_id : partition_ids) {
@@ -1748,6 +1759,172 @@ Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecords(
   co_return status;
 }
 
+Task<absl::Status> StorageEngine::Impl::StageReplicaValue(
+    WorkerStore& store, WorkerStore::PartitionStore& partition,
+    const SnapshotRecord& record, bool importing,
+    std::optional<SnapshotRecord>& materialized) {
+  const auto& active = partition.replica_value_stage_;
+  if (active && active->importing_ != importing)
+    co_return absl::FailedPreconditionError("value stream owner changed");
+  if (importing && active &&
+      (active->value_type_ != record.value_type_ ||
+       active->expire_at_ms_ != record.expire_at_ms_ ||
+       active->logical_size_ != record.logical_size_ ||
+       active->chunk_count_ != record.chunk_count_))
+    co_return absl::InvalidArgumentError("import value metadata changed");
+  if (record.kind_ == SnapshotRecord::Kind::kValueBegin) {
+    std::uint64_t value_logical_size = 0;
+    if (record.value_.size() == sizeof(value_logical_size)) {
+      for (std::size_t byte = 0; byte < sizeof(value_logical_size); ++byte) {
+        value_logical_size |=
+            static_cast<std::uint64_t>(
+                static_cast<unsigned char>(record.value_[byte]))
+            << (byte * 8);
+      }
+    }
+    const bool nonempty_collection =
+        record.value_type_ == ValueType::kList ||
+        record.value_type_ == ValueType::kHash ||
+        record.value_type_ == ValueType::kSet ||
+        record.value_type_ == ValueType::kSortedSet;
+    const bool streamed_collection =
+        nonempty_collection || record.value_type_ == ValueType::kStream;
+    if (partition.replica_value_stage_.has_value() ||
+        (record.value_type_ != ValueType::kString &&
+         record.value_type_ != ValueType::kList &&
+         record.value_type_ != ValueType::kHash &&
+         record.value_type_ != ValueType::kSet &&
+         record.value_type_ != ValueType::kSortedSet &&
+         record.value_type_ != ValueType::kStream) ||
+        record.value_.size() != sizeof(value_logical_size) ||
+        (nonempty_collection && value_logical_size == 0) ||
+        (record.value_type_ == ValueType::kString &&
+         value_logical_size != record.logical_size_) ||
+        value_logical_size > std::numeric_limits<std::uint32_t>::max() ||
+        record.logical_size_ == 0 ||
+        (!streamed_collection && record.logical_size_ > kMaxBitmapBytes) ||
+        record.chunk_count_ == 0 ||
+        record.chunk_count_ !=
+            (record.logical_size_ - 1) / kReplicationTransferBytes + 1) {
+      co_return absl::Status(absl::StatusCode::kInvalidArgument,
+                             "invalid replicated large value begin frame");
+    }
+    constexpr std::size_t kReplicaStageBookkeepingAllowance = 4096;
+    std::size_t stage_bytes = kReplicaStageBookkeepingAllowance;
+    if (record.key_.size() >
+            std::numeric_limits<std::size_t>::max() - stage_bytes ||
+        (!streamed_collection &&
+         record.logical_size_ > std::numeric_limits<std::size_t>::max() -
+                                    stage_bytes - record.key_.size())) {
+      co_return absl::ResourceExhaustedError(
+          "replica large-value staging size overflow");
+    }
+    stage_bytes += record.key_.size();
+    if (!streamed_collection)
+      stage_bytes += static_cast<std::size_t>(record.logical_size_);
+    auto stage_reservation = TryReserveMemory(stage_bytes);
+    if (!stage_reservation.has_value()) {
+      RecordMemoryRejection();
+      co_return absl::ResourceExhaustedError(
+          "replica large-value staging exceeds this worker's retained-memory "
+          "budget");
+    }
+    partition.replica_value_stage_ = ReplicaValueStage{
+        .importing_ = importing,
+        .db_id_ = record.db_id_,
+        .db_epoch_ = record.db_epoch_,
+        .mutation_sequence_ = record.mutation_sequence_,
+        .expire_at_ms_ = record.expire_at_ms_,
+        .logical_size_ = value_logical_size,
+        .encoded_size_ = record.logical_size_,
+        .next_chunk_ = 0,
+        .chunk_count_ = record.chunk_count_,
+        .value_type_ = record.value_type_,
+        .key_ = record.key_,
+        .value_ = {},
+        .collection_ = nullptr,
+        .memory_charge_ = {},
+    };
+    // Reserve once while the memory permit is live. Chunks append within
+    // this capacity, so a peer cannot create an unaccounted allocation at
+    // an arbitrary point later in the stream.
+    partition.replica_value_stage_->memory_charge_.Adopt(&*stage_reservation,
+                                                         stage_bytes);
+    if (streamed_collection) {
+      const auto started = co_await BeginReplicaCollection(
+          store, partition, *partition.replica_value_stage_);
+      if (!started.ok()) co_return started;
+    } else {
+      partition.replica_value_stage_->value_.reserve(
+          static_cast<std::size_t>(record.logical_size_));
+    }
+    co_return absl::OkStatus();
+  }
+  if (record.kind_ == SnapshotRecord::Kind::kValueChunk) {
+    auto& stage = partition.replica_value_stage_;
+    if (!stage.has_value() || stage->db_id_ != record.db_id_ ||
+        stage->db_epoch_ != record.db_epoch_ ||
+        stage->mutation_sequence_ != record.mutation_sequence_ ||
+        stage->key_ != record.key_ ||
+        stage->next_chunk_ != record.chunk_index_ ||
+        stage->chunk_count_ != record.chunk_count_ || record.value_.empty() ||
+        record.value_.size() > kReplicationTransferBytes ||
+        record.value_.size() > stage->encoded_size_ ||
+        (stage->collection_ ? stage->collection_->received_bytes_
+                            : stage->value_.size()) >
+            stage->encoded_size_ - record.value_.size()) {
+      co_return absl::Status(absl::StatusCode::kInvalidArgument,
+                             "invalid replicated large value chunk frame");
+    }
+    if (stage->collection_) {
+      const auto consumed = co_await ConsumeReplicaCollection(
+          store, partition, *stage, record.value_, false);
+      if (!consumed.ok()) co_return consumed;
+    } else {
+      stage->value_.append(record.value_);
+    }
+    ++stage->next_chunk_;
+    co_return absl::OkStatus();
+  }
+  if (record.kind_ == SnapshotRecord::Kind::kValueCommit) {
+    auto& stage = partition.replica_value_stage_;
+    if (!stage.has_value() || stage->db_id_ != record.db_id_ ||
+        stage->db_epoch_ != record.db_epoch_ ||
+        stage->mutation_sequence_ != record.mutation_sequence_ ||
+        stage->key_ != record.key_ || !record.value_.empty() ||
+        stage->next_chunk_ != stage->chunk_count_ ||
+        record.chunk_index_ != stage->chunk_count_ ||
+        (stage->collection_ ? stage->collection_->received_bytes_
+                            : stage->value_.size()) != stage->encoded_size_) {
+      co_return absl::Status(absl::StatusCode::kInvalidArgument,
+                             "invalid replicated large value commit frame");
+    }
+    if (stage->collection_) {
+      const auto complete =
+          co_await ConsumeReplicaCollection(store, partition, *stage, {}, true);
+      if (!complete.ok()) co_return complete;
+      stage.reset();
+      co_return absl::OkStatus();
+    }
+    materialized.emplace(SnapshotRecord{
+        .kind_ = SnapshotRecord::Kind::kValue,
+        .db_id_ = stage->db_id_,
+        .db_epoch_ = stage->db_epoch_,
+        .mutation_sequence_ = stage->mutation_sequence_,
+        .expire_at_ms_ = stage->expire_at_ms_,
+        .value_type_ = stage->value_type_,
+        .logical_size_ = stage->logical_size_,
+        .key_ = std::move(stage->key_),
+        .value_ = std::move(stage->value_),
+    });
+    stage.reset();
+
+  } else {
+    co_return absl::InvalidArgumentError("unknown replicated value frame");
+  }
+  co_return absl::OkStatus();
+}
+
 Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecordsLocked(
     std::uint64_t session_id, std::uint16_t partition_id,
     std::uint64_t replication_epoch, std::span<const SnapshotRecord> records) {
@@ -1772,151 +1949,13 @@ Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecordsLocked(
                              "replica record database epoch changed");
     }
 
-    if (record.kind_ == SnapshotRecord::Kind::kValueBegin) {
-      std::uint64_t value_logical_size = 0;
-      if (record.value_.size() == sizeof(value_logical_size)) {
-        for (std::size_t byte = 0; byte < sizeof(value_logical_size); ++byte) {
-          value_logical_size |=
-              static_cast<std::uint64_t>(
-                  static_cast<unsigned char>(record.value_[byte]))
-              << (byte * 8);
-        }
-      }
-      const bool nonempty_collection =
-          record.value_type_ == ValueType::kList ||
-          record.value_type_ == ValueType::kHash ||
-          record.value_type_ == ValueType::kSet ||
-          record.value_type_ == ValueType::kSortedSet;
-      const bool streamed_collection =
-          nonempty_collection || record.value_type_ == ValueType::kStream;
-      if (partition.replica_value_stage_.has_value() ||
-          (record.value_type_ != ValueType::kString &&
-           record.value_type_ != ValueType::kList &&
-           record.value_type_ != ValueType::kHash &&
-           record.value_type_ != ValueType::kSet &&
-           record.value_type_ != ValueType::kSortedSet &&
-           record.value_type_ != ValueType::kStream) ||
-          record.value_.size() != sizeof(value_logical_size) ||
-          (nonempty_collection && value_logical_size == 0) ||
-          (record.value_type_ == ValueType::kString &&
-           value_logical_size != record.logical_size_) ||
-          value_logical_size > std::numeric_limits<std::uint32_t>::max() ||
-          record.logical_size_ == 0 ||
-          (!streamed_collection && record.logical_size_ > kMaxBitmapBytes) ||
-          record.chunk_count_ == 0 ||
-          record.chunk_count_ !=
-              (record.logical_size_ - 1) / kReplicationTransferBytes + 1) {
-        co_return absl::Status(absl::StatusCode::kInvalidArgument,
-                               "invalid replicated large value begin frame");
-      }
-      constexpr std::size_t kReplicaStageBookkeepingAllowance = 4096;
-      std::size_t stage_bytes = kReplicaStageBookkeepingAllowance;
-      if (record.key_.size() >
-              std::numeric_limits<std::size_t>::max() - stage_bytes ||
-          (!streamed_collection &&
-           record.logical_size_ > std::numeric_limits<std::size_t>::max() -
-                                      stage_bytes - record.key_.size())) {
-        co_return absl::ResourceExhaustedError(
-            "replica large-value staging size overflow");
-      }
-      stage_bytes += record.key_.size();
-      if (!streamed_collection)
-        stage_bytes += static_cast<std::size_t>(record.logical_size_);
-      auto stage_reservation = TryReserveMemory(stage_bytes);
-      if (!stage_reservation.has_value()) {
-        RecordMemoryRejection();
-        co_return absl::ResourceExhaustedError(
-            "replica large-value staging exceeds this worker's retained-memory "
-            "budget");
-      }
-      partition.replica_value_stage_ = ReplicaValueStage{
-          .db_id_ = record.db_id_,
-          .db_epoch_ = record.db_epoch_,
-          .mutation_sequence_ = record.mutation_sequence_,
-          .expire_at_ms_ = record.expire_at_ms_,
-          .logical_size_ = value_logical_size,
-          .encoded_size_ = record.logical_size_,
-          .next_chunk_ = 0,
-          .chunk_count_ = record.chunk_count_,
-          .value_type_ = record.value_type_,
-          .key_ = record.key_,
-          .value_ = {},
-          .collection_ = nullptr,
-          .memory_charge_ = {},
-      };
-      // Reserve once while the memory permit is live. Chunks append within
-      // this capacity, so a peer cannot create an unaccounted allocation at
-      // an arbitrary point later in the stream.
-      partition.replica_value_stage_->memory_charge_.Adopt(&*stage_reservation,
-                                                           stage_bytes);
-      if (streamed_collection) {
-        const auto started = co_await BeginReplicaCollection(
-            store, partition, *partition.replica_value_stage_);
-        if (!started.ok()) co_return started;
-      } else {
-        partition.replica_value_stage_->value_.reserve(
-            static_cast<std::size_t>(record.logical_size_));
-      }
-      continue;
-    }
-    if (record.kind_ == SnapshotRecord::Kind::kValueChunk) {
-      auto& stage = partition.replica_value_stage_;
-      if (!stage.has_value() || stage->db_id_ != record.db_id_ ||
-          stage->db_epoch_ != record.db_epoch_ ||
-          stage->mutation_sequence_ != record.mutation_sequence_ ||
-          stage->key_ != record.key_ ||
-          stage->next_chunk_ != record.chunk_index_ ||
-          stage->chunk_count_ != record.chunk_count_ || record.value_.empty() ||
-          record.value_.size() > kReplicationTransferBytes ||
-          record.value_.size() > stage->encoded_size_ ||
-          (stage->collection_ ? stage->collection_->received_bytes_
-                              : stage->value_.size()) >
-              stage->encoded_size_ - record.value_.size()) {
-        co_return absl::Status(absl::StatusCode::kInvalidArgument,
-                               "invalid replicated large value chunk frame");
-      }
-      if (stage->collection_) {
-        const auto consumed = co_await ConsumeReplicaCollection(
-            store, partition, *stage, record.value_, false);
-        if (!consumed.ok()) co_return consumed;
-      } else {
-        stage->value_.append(record.value_);
-      }
-      ++stage->next_chunk_;
-      continue;
-    }
-    if (record.kind_ == SnapshotRecord::Kind::kValueCommit) {
-      auto& stage = partition.replica_value_stage_;
-      if (!stage.has_value() || stage->db_id_ != record.db_id_ ||
-          stage->db_epoch_ != record.db_epoch_ ||
-          stage->mutation_sequence_ != record.mutation_sequence_ ||
-          stage->key_ != record.key_ || !record.value_.empty() ||
-          stage->next_chunk_ != stage->chunk_count_ ||
-          record.chunk_index_ != stage->chunk_count_ ||
-          (stage->collection_ ? stage->collection_->received_bytes_
-                              : stage->value_.size()) != stage->encoded_size_) {
-        co_return absl::Status(absl::StatusCode::kInvalidArgument,
-                               "invalid replicated large value commit frame");
-      }
-      if (stage->collection_) {
-        const auto complete = co_await ConsumeReplicaCollection(
-            store, partition, *stage, {}, true);
-        if (!complete.ok()) co_return complete;
-        stage.reset();
-        continue;
-      }
-      materialized.emplace(SnapshotRecord{
-          .kind_ = SnapshotRecord::Kind::kValue,
-          .db_id_ = stage->db_id_,
-          .db_epoch_ = stage->db_epoch_,
-          .mutation_sequence_ = stage->mutation_sequence_,
-          .expire_at_ms_ = stage->expire_at_ms_,
-          .value_type_ = stage->value_type_,
-          .logical_size_ = stage->logical_size_,
-          .key_ = std::move(stage->key_),
-          .value_ = std::move(stage->value_),
-      });
-      stage.reset();
+    if (record.kind_ == SnapshotRecord::Kind::kValueBegin ||
+        record.kind_ == SnapshotRecord::Kind::kValueChunk ||
+        record.kind_ == SnapshotRecord::Kind::kValueCommit) {
+      auto status = co_await StageReplicaValue(store, partition, record, false,
+                                               materialized);
+      if (!status.ok()) co_return status;
+      if (!materialized) continue;
       effective = &*materialized;
     } else if (partition.replica_value_stage_.has_value()) {
       co_return absl::Status(
@@ -2060,15 +2099,43 @@ Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecordsLocked(
   co_return absl::OkStatus();
 }
 
+Task<absl::Status> StorageEngine::Impl::FlushAcceptedPrefixLocal(
+    WorkerStore& store) {
+  // RequestFlush coalesces with an older in-flight snapshot. Its completion
+  // can empty the queue while a below-threshold tail is still dirty. Fence
+  // accepted prefix of every dirty staging slot, including older blocks
+  // still queued after rollover. An online slot cut cannot wait for an
+  // empty flush queue while unrelated slots keep appending.
+  std::vector<RelocationDurabilityFence> prefixes;
+  {
+    co_await store.store_state_mutex_.Lock();
+    UnlockGuard write_unlock(&store.store_state_mutex_, store.worker_);
+    for (const auto& slot : store.staging_slots_) {
+      if (slot.durable_bytes_ >= slot.committed_bytes_) continue;
+      const auto* state = FindBlockState(store, slot.block_id_);
+      if (!state || StagingFor(store, *state) != &slot)
+        co_return absl::DataLossError("dirty staging block identity changed");
+      prefixes.push_back(
+          {.block_id_ = slot.block_id_,
+           .allocation_epoch_ = state->allocation_epoch_,
+           .block_owner_ = static_cast<std::uint16_t>(store.worker_->id()),
+           .committed_bytes_ = state->committed_bytes_});
+    }
+    FlushActiveBlock(store);
+  }
+  for (const auto& fence : prefixes) {
+    auto status = co_await AwaitRelocationDurableLocal(store, fence);
+    if (!status.ok()) co_return status;
+  }
+  co_return absl::OkStatus();
+}
+
 Task<absl::Status> StorageEngine::Impl::DrainReplicaRootWritesLocal(
     WorkerStore& store) {
   co_await store.replica_apply_mutex_.Lock();
   UnlockGuard replica_unlock(&store.replica_apply_mutex_, store.worker_);
-  {
-    co_await store.store_state_mutex_.Lock();
-    UnlockGuard write_unlock(&store.store_state_mutex_, store.worker_);
-    FlushActiveBlock(store);
-  }
+  auto status = co_await FlushAcceptedPrefixLocal(store);
+  if (!status.ok()) co_return status;
   while (true) {
     bool done = false;
     bool failed = false;

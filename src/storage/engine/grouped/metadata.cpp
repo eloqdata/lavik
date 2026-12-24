@@ -168,6 +168,8 @@ Task<absl::Status> StorageEngine::Impl::UpdateGroupedExpirationLocked(
         co_return MemoryLimitError(
             "OOM completing grouped publication handoff");
       }
+      if (store.slot_capture_) [[unlikely]]
+        co_await ResolveCapturedGroups(standalone, true);
       PublishCommittedFullSyncEffects(&standalone);
       std::vector<TxShardWrites> receipts;
       receipts.push_back(std::move(standalone));

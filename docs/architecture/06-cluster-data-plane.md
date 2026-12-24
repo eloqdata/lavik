@@ -540,8 +540,32 @@ During provisioning, Meta requires every Group whose slot coverage changes
 to be grantless. Once the cluster is `Created`, a new `SetSlotMap` can only
 replay the installed map at the current topology epoch. Fencing both Groups
 cannot authorize a replacement. A Meta slot move reservation leaves slot
-ownership, population manifests and Data grants unchanged. It sends no
-copy or cutover directive. There is no operator migration command.
+ownership, population manifests and Data grants unchanged. A locally
+installed [slot stop](04-storage-and-recovery.md#slot-transfer-barriers)
+returns `TRYAGAIN` for locally routed requests that intersect the batch,
+even if the lease renews while the move remains reserved. Other slots
+continue under their existing grants. A fresh control session for either
+Owner during a committed stop requires Meta to resolve the move before
+bootstrap. Data does not reconstruct the gate from disk.
+
+On a live update or reconnect, the next matching Owner lease lets Data
+reconcile the source with the Group's last released resize sequence.
+The release must cover the local capture, match the cluster genesis, Group
+and assignment, and leave every selected slot on that Owner. Worker zero
+checks the shared lease again under the storage lock before reopening the
+gate. A missing move, a disconnected session or a lease alone cannot open
+it. Reader cleanup runs separately from heartbeat processing and joins
+session shutdown.
+
+The desired Group's optional-field byte keeps bit 0 for failover and uses
+bit 1 for a nonzero released resize sequence. A zero sequence preserves
+the original encoding. Older readers reject the extended tag, so upgrade
+participating Owners before running moves.
+
+The target keeps returning the original route for incoming slots while
+their indexes remain hidden.
+A transfer seal leaves the original routes in place. The internal transfer
+has no operator command or automatic cutover directive.
 
 The authority guard publishes session, lease identities, and revocation
 generation as one immutable snapshot, independently of committed topology.

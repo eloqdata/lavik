@@ -158,7 +158,9 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedOrderedMutationLocked(
   // Refresh only after the population/logical checks, while the lock is held.
   source_side = side.CurrentForMutation(key);
   std::uint64_t sequence = 0;
-  if (replica_loading_.load(std::memory_order_acquire)) {
+  if (tx && tx->txid_ && tx->txid_ == partition.import_txid_) {
+    sequence = partition.import_sequence_;
+  } else if (replica_loading_.load(std::memory_order_acquire)) {
     const auto* sync = partition.replica_sync_.get();
     if (!sync || !sync->command_sequence_) {
       co_return absl::FailedPreconditionError(
@@ -855,6 +857,8 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedOrderedMutationLocked(
       }
       LAVIK_MAYBE_CRASH_AT("group-batch-durable-before-outer-decision");
     } else {
+      if (store.slot_capture_) [[unlikely]]
+        co_await ResolveCapturedGroups(standalone, true);
       PublishCommittedFullSyncEffects(&standalone);
       std::vector<TxShardWrites> receipts;
       receipts.push_back(std::move(standalone));

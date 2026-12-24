@@ -19,10 +19,12 @@
 #include <cstdlib>
 #include <optional>
 
+#include "../../net/transfer/batch_limits.h"
 #include "impl.h"
 #include "lavik/fault_pause.h"
 #include "lavik/memory.h"
 #include "lavik/replication_command.h"
+#include "publisher_capacity.h"
 
 namespace lavik::storage {
 namespace {
@@ -143,18 +145,6 @@ std::optional<std::size_t> TransactionStagingBytes(
     }
   }
   return total;
-}
-
-bool PublisherHasCapacity(std::size_t logical_bytes, std::size_t capacity,
-                          std::size_t queued, std::size_t admitted) noexcept {
-  const std::size_t occupied =
-      queued > std::numeric_limits<std::size_t>::max() - admitted
-          ? std::numeric_limits<std::size_t>::max()
-          : queued + admitted;
-  // An item larger than the configured waterline may proceed only while it is
-  // the exclusive heap-backed item.
-  return logical_bytes > capacity ? occupied == 0
-                                  : occupied <= capacity - logical_bytes;
 }
 
 }  // namespace
@@ -1950,8 +1940,8 @@ StorageEngine::Impl::ReadReplicationLog(ReplicationLogCursor next,
       }
       const std::size_t emitted_bytes =
           sizeof(ReplicationFrameHeader) + header.payload_bytes_;
-      if (!batch.frames_.empty() && (batch.frames_.size() >= max_frames ||
-                                     total_bytes + emitted_bytes > max_bytes)) {
+      const transfer::BatchLimits limits{max_bytes, max_frames};
+      if (!limits.CanAppend(batch.frames_.size(), total_bytes, emitted_bytes)) {
         batch.at_tail_ = batch.next_.lsn_ > tail_lsn;
         co_return batch;
       }

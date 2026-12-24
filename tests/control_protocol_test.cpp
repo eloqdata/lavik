@@ -1368,6 +1368,31 @@ TEST(ControlNodeStateTest, RemoteWorkDoesNotAdvanceLocalControl) {
   EXPECT_FALSE(update.local);
 }
 
+TEST(ControlNodeStateTest, ReleaseReachesLocalOwnerOnUpdateAndReconnect) {
+  auto full = FailoverFullState();
+  const auto owner = *full.groups.front().owner_node_id;
+  auto installed = control::SelectNodeControlState(full, owner);
+  full.groups.front().last_released_move_seq = 42;
+  auto bytes = control::EncodeFullDesiredState(full);
+  ASSERT_TRUE(bytes.ok()) << bytes.status();
+  auto decoded = control::DecodeFullDesiredState(*bytes);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  ASSERT_EQ(*decoded, full);
+  auto next = control::SelectNodeControlState(*decoded, owner);
+  auto update = control::DiffNodeControlState(installed, next);
+  ASSERT_TRUE(update.local);
+  EXPECT_FALSE(update.routing);
+  EXPECT_FALSE(update.tasks);
+  update.request_id = Id(1);
+  auto wire = control::EncodeNodeControlUpdate(update);
+  ASSERT_TRUE(wire.ok()) << wire.status();
+  auto delta = control::DecodeNodeControlUpdate(*wire);
+  ASSERT_TRUE(delta.ok()) << delta.status();
+  ASSERT_TRUE(control::ApplyNodeControlUpdate(installed, *delta).ok());
+  EXPECT_EQ(installed.local.groups.front().last_released_move_seq, 42u);
+  EXPECT_FALSE(control::DiffNodeControlState(installed, next).local);
+}
+
 TEST(ControlNodeStateTest, TaskDeltaIsAtomicIdempotentAndIndependent) {
   control::NodeControlState state;
   state.local.revision = 7;

@@ -28,6 +28,7 @@
 #include "lavik/cluster/control_protocol.h"
 #include "lavik/meta/slot_move.h"
 #include "lavik/meta/value_codec.h"
+#include "slot_barrier_codec.h"
 #include "spdlog/spdlog.h"
 
 namespace lavik::meta {
@@ -309,15 +310,153 @@ absl::Status MetaOperationStore::ReserveMove(const BeginMove& cmd,
   return absl::OkStatus();
 }
 
+absl::Status MetaOperationStore::AdvanceClaim(const AdvanceMoveClaim& cmd,
+                                              std::uint64_t log_index) {
+  using Step = MoveClaimStep;
+  if (!cmd.resize_seq_ || cmd.attempt_ != 1 || !cmd.storage_set_id_ ||
+      IsZero(cmd.target_assignment_) ||
+      (cmd.step_ < Step::kRetired && cmd.barrier_ != storage::SlotBarrier{}))
+    return MetaDomainRejectError("invalid slot claim identity");
+  auto matches = [&](const SlotMoveClaimState& claim) {
+    return claim.storage_set_id_ == cmd.storage_set_id_ &&
+           claim.target_assignment_ == cmd.target_assignment_;
+  };
+  auto retired = [&](const auto& record) {
+    const auto& claim = record.claim_;
+    return cmd.step_ == MoveClaimStep::kRetired && matches(claim) &&
+           cmd.barrier_ == claim.barrier_ &&
+           record.resize_seq_ == cmd.resize_seq_ &&
+           claim.claim_index_ == cmd.claim_index_ && claim.abort_index_ &&
+           claim.abort_index_ == cmd.abort_index_ &&
+           cmd.expected_revision_ == claim.abort_revision_ + 1;
+  };
+  if (auto old = archived_.find(cmd.operation_id_); old != archived_.end())
+    return retired(old->second)
+               ? absl::OkStatus()
+               : MetaDomainRejectError("wrong archived slot claim");
+  auto it = live_.find(cmd.operation_id_);
+  if (it == live_.end())
+    return MetaDomainRejectError(cmd.resize_seq_ <= resize_high_water_
+                                     ? "RESULT_PRUNED"
+                                     : "unknown slot move");
+  auto& op = it->second;
+  if (op.lifecycle_ == MetaOperationLifecycle::kAborted && retired(op))
+    return absl::OkStatus();
+  if (!active_move_ || active_move_->operation_id_ != cmd.operation_id_ ||
+      op.resize_seq_ != cmd.resize_seq_ || log_index <= op.operation_seq_ ||
+      cmd.target_assignment_ != active_move_->task_.target_.owner_assignment_)
+    return MetaDomainRejectError("slot claim reservation mismatch");
+
+  auto& claim = op.claim_;
+  if (cmd.step_ == MoveClaimStep::kClaiming && cmd.expected_revision_ == 1 &&
+      !cmd.claim_index_ && !cmd.abort_index_) {
+    if (op.kind_phase_blob_ == "Claiming" && matches(claim))
+      return absl::OkStatus();
+    if (op.kind_phase_blob_ == "Reserved" && op.revision_ == 1) {
+      claim.target_assignment_ = cmd.target_assignment_;
+      claim.storage_set_id_ = cmd.storage_set_id_;
+      claim.claim_index_ = log_index;
+      op.kind_phase_blob_ = "Claiming";
+      ++op.revision_;
+      return absl::OkStatus();
+    }
+  }
+  if (!matches(claim) || cmd.claim_index_ != claim.claim_index_ ||
+      log_index <= claim.claim_index_)
+    return MetaDomainRejectError("stale slot claim evidence");
+  if (cmd.step_ == MoveClaimStep::kClaimed && cmd.expected_revision_ == 2 &&
+      !cmd.abort_index_) {
+    if (op.kind_phase_blob_ == "Claimed") return absl::OkStatus();
+    if (op.kind_phase_blob_ == "Claiming" && op.revision_ == 2) {
+      op.kind_phase_blob_ = "Claimed";
+      ++op.revision_;
+      return absl::OkStatus();
+    }
+  }
+  if (cmd.step_ >= Step::kStoppingA && cmd.step_ <= Step::kPrepared) {
+    // This receiver has one independently journaled storage set per side.
+    // Until member receipts are collected, never silently reduce the
+    // operator's approved copy count to the two owners.
+    const auto& task = active_move_->task_;
+    if (task.source_.copies_ != 1 || task.target_.copies_ != 1)
+      return MetaDomainRejectError("slot barrier requires per-member proofs");
+    const auto& b = cmd.barrier_;
+    if (cmd.abort_index_ || claim.abort_index_ || !b.source_storage_ ||
+        b.source_storage_ == claim.storage_set_id_ || IsZero(b.session_))
+      return MetaDomainRejectError("invalid slot barrier identity");
+    const auto& prev = claim.barrier_;
+    // Strip the one new piece of evidence and compare the entire prior
+    // journal. A retry reuses the original decision index, even at a new
+    // log position. It must reproduce the exact same committed barrier.
+    auto predecessor = b;
+    auto next = b;
+    std::string_view from, to;
+    std::uint64_t revision;
+    if (cmd.step_ == Step::kStoppingA) {
+      if (b.source_stop_index_ || b.target_stop_index_ ||
+          !IsZero(b.source_receipt_) || !IsZero(b.target_receipt_))
+        return MetaDomainRejectError("premature slot proof");
+      from = "Claimed";
+      to = "StoppingA";
+      revision = 3;
+      predecessor = {};
+      next.source_stop_index_ =
+          prev.source_stop_index_ ? prev.source_stop_index_ : log_index;
+    } else if (cmd.step_ == Step::kStoppingB) {
+      if (!b.source_stop_index_ || log_index <= b.source_stop_index_ ||
+          IsZero(b.source_receipt_) || b.target_stop_index_ ||
+          !IsZero(b.target_receipt_))
+        return MetaDomainRejectError("invalid source seal");
+      from = "StoppingA";
+      to = "StoppingB";
+      revision = 4;
+      predecessor.source_receipt_ = {};
+      next.target_stop_index_ =
+          prev.target_stop_index_ ? prev.target_stop_index_ : log_index;
+    } else {
+      if (!b.target_stop_index_ || log_index <= b.target_stop_index_ ||
+          IsZero(b.target_receipt_) || b.target_receipt_ == b.source_receipt_)
+        return MetaDomainRejectError("invalid target seal");
+      from = "StoppingB";
+      to = "Prepared";
+      revision = 5;
+      predecessor.target_receipt_ = {};
+    }
+    if (cmd.expected_revision_ == revision && op.kind_phase_blob_ == to &&
+        next == prev)
+      return absl::OkStatus();
+    if (cmd.expected_revision_ != revision || op.revision_ != revision ||
+        op.kind_phase_blob_ != from || predecessor != prev)
+      return MetaDomainRejectError("stale slot barrier transition");
+    claim.barrier_ = next;
+    if (cmd.step_ == Step::kPrepared) claim.prepared_index_ = log_index;
+    op.kind_phase_blob_ = to;
+    ++op.revision_;
+    return absl::OkStatus();
+  }
+  if (op.kind_phase_blob_ == "Aborting" && retired(op) &&
+      log_index > claim.abort_index_) {
+    ReleaseMove(op, claim.abort_index_);
+    return absl::OkStatus();
+  }
+  return MetaDomainRejectError("invalid slot claim phase or revision");
+}
+
 absl::Status MetaOperationStore::CancelMove(const AbortMove& cmd,
                                             std::uint64_t log_index) {
-  if (cmd.attempt_ != 1 || !cmd.resize_seq_ || cmd.expected_revision_ != 1)
-    return MetaDomainRejectError("invalid Reserved slot move CAS");
+  if (cmd.attempt_ != 1 || !cmd.resize_seq_ || !cmd.expected_revision_ ||
+      cmd.expected_revision_ > 6)
+    return MetaDomainRejectError("invalid slot move CAS");
   if (active_move_ && cmd.resize_seq_ == active_move_->task_.resize_seq_ &&
       active_move_->operation_id_ != cmd.operation_id_)
     return MetaDomainRejectError("slot move reservation mismatch");
+  auto replay = [&](const auto& record) {
+    const auto rev = record.claim_.abort_revision_;
+    return record.resize_seq_ == cmd.resize_seq_ &&
+           cmd.expected_revision_ == (rev ? rev : 1);
+  };
   if (auto it = archived_.find(cmd.operation_id_); it != archived_.end()) {
-    if (it->second.resize_seq_ == cmd.resize_seq_ &&
+    if (replay(it->second) &&
         it->second.terminal_lifecycle_ == MetaOperationLifecycle::kAborted)
       return absl::OkStatus();
     return MetaDomainRejectError("wrong archived slot move");
@@ -330,21 +469,38 @@ absl::Status MetaOperationStore::CancelMove(const AbortMove& cmd,
   auto& op = it->second;
   if (!op.resize_seq_)
     return MetaDomainRejectError("operation is not a slot move");
-  if (op.lifecycle_ == MetaOperationLifecycle::kAborted) {
-    if (op.resize_seq_ == cmd.resize_seq_ &&
-        op.revision_ == cmd.expected_revision_ + 1)
-      return absl::OkStatus();
-    return MetaDomainRejectError("wrong aborted slot move");
-  }
+  if (op.lifecycle_ == MetaOperationLifecycle::kAborted ||
+      op.kind_phase_blob_ == "Aborting")
+    return replay(op) ? absl::OkStatus()
+                      : MetaDomainRejectError("wrong aborted slot move");
   if (!active_move_ || active_move_->operation_id_ != cmd.operation_id_ ||
       active_move_->task_.resize_seq_ != cmd.resize_seq_ ||
       active_move_->task_.attempt_ != cmd.attempt_ ||
       op.lifecycle_ != MetaOperationLifecycle::kRunning ||
-      op.kind_phase_blob_ != "Reserved" ||
       op.revision_ != cmd.expected_revision_ || log_index <= op.operation_seq_)
     return MetaDomainRejectError("slot move reservation mismatch");
-  // This phase has never issued a participant directive. Release is part of
-  // the same committed decision and does not depend on either owner's health.
+  if (op.kind_phase_blob_ == "Reserved") {
+    ReleaseMove(op, log_index);
+  } else {
+    const auto& c = op.claim_;
+    if (!c.claim_index_ ||
+        log_index <=
+            std::max({c.claim_index_, c.barrier_.source_stop_index_,
+                      c.barrier_.target_stop_index_, c.prepared_index_}))
+      return MetaDomainRejectError("invalid slot abort phase");
+    // The target may have received Claim even with no ACK. Never wait for
+    // its disk to recover before allowing the original source to fail over.
+    op.claim_.abort_index_ = log_index;
+    op.claim_.abort_revision_ = op.revision_;
+    op.kind_phase_blob_ = "Aborting";
+    ++op.revision_;
+    active_move_->source_released_ = true;
+  }
+  return absl::OkStatus();
+}
+
+void MetaOperationStore::ReleaseMove(MetaOperationRecord& op,
+                                     std::uint64_t log_index) {
   op.lifecycle_ = MetaOperationLifecycle::kAborted;
   op.kind_phase_blob_ = "Aborted";
   op.terminal_result_ = absl::StrCat(kAbortPrefix, log_index);
@@ -357,7 +513,6 @@ absl::Status MetaOperationStore::CancelMove(const AbortMove& cmd,
   released_moves_[task.source_.group_id_] = task.resize_seq_;
   released_moves_[task.target_.group_id_] = task.resize_seq_;
   active_move_.reset();
-  return absl::OkStatus();
 }
 
 std::optional<MetaOperationRecord> MetaOperationStore::FindOperation(
@@ -780,6 +935,7 @@ absl::Status MetaOperationStore::ArchiveOperations(
     summary.intent_hash_ = record.intent_hash_;
     // Move records enter the journal only after strict admission or restore.
     summary.resize_seq_ = record.resize_seq_;
+    summary.claim_ = record.claim_;
     summary.actor_ = record.actor_;
     summary.terminal_lifecycle_ = record.lifecycle_;
     summary.terminal_result_ = record.terminal_result_;
@@ -923,6 +1079,87 @@ absl::StatusOr<MetaTerminalReceipt> ReadTerminalReceipt(MetaReader& r) {
   return receipt;
 }
 
+// Only typed records use the claim fields. A fixed allocation makes every
+// transition after dispatch independent of the remaining snapshot budget.
+void WriteMoveClaim(MetaWriter& w, const SlotMoveClaimState& c) {
+  WriteFixedArray(w, c.target_assignment_);
+  w.WriteU64(c.storage_set_id_);
+  w.WriteU64(c.claim_index_);
+  w.WriteU64(c.abort_index_);
+  w.WriteU64(c.abort_revision_);
+  WriteSlotBarrier(w, c.barrier_);
+  w.WriteU64(c.prepared_index_);
+}
+
+absl::Status ReadMoveClaim(MetaReader& r, SlotMoveClaimState& c,
+                           std::uint64_t seq) {
+  auto id = ReadFixedArray<16>(r);
+  if (!id.ok()) return id.status();
+  c.target_assignment_ = *id;
+  for (auto* field : {&c.storage_set_id_, &c.claim_index_, &c.abort_index_,
+                      &c.abort_revision_}) {
+    auto v = r.ReadU64();
+    if (!v.ok()) return v.status();
+    *field = *v;
+  }
+  if (auto st = ReadSlotBarrier(r, c.barrier_); !st.ok()) return st;
+  auto prepared = r.ReadU64();
+  if (!prepared.ok()) return prepared.status();
+  c.prepared_index_ = *prepared;
+  if (c == SlotMoveClaimState{}) return absl::OkStatus();
+  const auto& b = c.barrier_;
+  if (b.source_stop_index_ == 0) {
+    if (b != storage::SlotBarrier{} || c.prepared_index_)
+      return MetaFailStopError("unexpected slot proof before source stop");
+  } else if (!b.source_storage_ || b.source_storage_ == c.storage_set_id_ ||
+             IsZero(b.session_) || b.source_stop_index_ <= c.claim_index_ ||
+             (b.target_stop_index_ &&
+              b.target_stop_index_ <= b.source_stop_index_) ||
+             bool(b.target_stop_index_) == IsZero(b.source_receipt_) ||
+             (c.prepared_index_ && (!b.target_stop_index_ ||
+                                    c.prepared_index_ <= b.target_stop_index_ ||
+                                    b.target_receipt_ == b.source_receipt_)) ||
+             bool(c.prepared_index_) == IsZero(b.target_receipt_))
+    return MetaFailStopError("invalid slot stop or seal proof");
+  if (IsZero(c.target_assignment_) || !c.storage_set_id_ ||
+      c.claim_index_ <= seq ||
+      (c.abort_index_
+           ? c.abort_index_ <=
+                     std::max({c.claim_index_, b.source_stop_index_,
+                               b.target_stop_index_, c.prepared_index_}) ||
+                 (b.source_stop_index_
+                      ? c.abort_revision_ != (c.prepared_index_      ? 6u
+                                              : b.target_stop_index_ ? 5u
+                                                                     : 4u)
+                      : (c.abort_revision_ != 2 && c.abort_revision_ != 3))
+           : c.abort_revision_ != 0))
+    return MetaFailStopError("invalid slot claim journal");
+  return absl::OkStatus();
+}
+
+bool ValidRunningMove(const MetaOperationRecord& op) {
+  const auto& c = op.claim_;
+  if (!c.claim_index_)
+    return op.revision_ == 1 && op.kind_phase_blob_ == "Reserved";
+  if (c.abort_index_)
+    return op.revision_ == c.abort_revision_ + 1 &&
+           op.kind_phase_blob_ == "Aborting";
+  if (c.prepared_index_)
+    return op.revision_ == 6 && op.kind_phase_blob_ == "Prepared";
+  if (c.barrier_.target_stop_index_)
+    return op.revision_ == 5 && op.kind_phase_blob_ == "StoppingB";
+  if (c.barrier_.source_stop_index_)
+    return op.revision_ == 4 && op.kind_phase_blob_ == "StoppingA";
+  return (op.revision_ == 2 && op.kind_phase_blob_ == "Claiming") ||
+         (op.revision_ == 3 && op.kind_phase_blob_ == "Claimed");
+}
+
+bool ValidMoveResult(const SlotMoveClaimState& c, std::string_view result,
+                     std::uint64_t seq) {
+  if (!c.claim_index_) return ValidMoveAbort(result, seq);
+  return c.abort_index_ && result == absl::StrCat(kAbortPrefix, c.abort_index_);
+}
+
 void WriteRecord(MetaWriter& w, const MetaOperationRecord& record,
                  bool resize_format) {
   WriteFixedArray(w, record.operation_id_);
@@ -943,7 +1180,10 @@ void WriteRecord(MetaWriter& w, const MetaOperationRecord& record,
   w.WriteString(record.terminal_result_);
   w.WriteBool(record.data_loss_possible_);
   WriteActorContext(w, record.actor_);
-  if (resize_format) w.WriteU64(record.resize_seq_);
+  if (resize_format) {
+    w.WriteU64(record.resize_seq_);
+    if (record.resize_seq_) WriteMoveClaim(w, record.claim_);
+  }
 }
 
 absl::StatusOr<MetaOperationRecord> ReadRecord(MetaReader& r,
@@ -1005,6 +1245,10 @@ absl::StatusOr<MetaOperationRecord> ReadRecord(MetaReader& r,
     auto seq = r.ReadU64();
     if (!seq.ok()) return seq.status();
     record.resize_seq_ = *seq;
+    if (*seq) {
+      auto st = ReadMoveClaim(r, record.claim_, record.operation_seq_);
+      if (!st.ok()) return st;
+    }
   }
   return record;
 }
@@ -1019,7 +1263,10 @@ void WriteSummary(MetaWriter& w, const MetaOperationArchiveSummary& summary,
   w.WriteString(summary.terminal_result_);
   w.WriteBool(summary.data_loss_possible_);
   w.WriteList(summary.terminal_receipts_, WriteTerminalReceipt);
-  if (resize_format) w.WriteU64(summary.resize_seq_);
+  if (resize_format) {
+    w.WriteU64(summary.resize_seq_);
+    if (summary.resize_seq_) WriteMoveClaim(w, summary.claim_);
+  }
 }
 
 absl::StatusOr<MetaOperationArchiveSummary> ReadSummary(MetaReader& r,
@@ -1060,10 +1307,15 @@ absl::StatusOr<MetaOperationArchiveSummary> ReadSummary(MetaReader& r,
     auto seq = r.ReadU64();
     if (!seq.ok()) return seq.status();
     summary.resize_seq_ = *seq;
+    if (*seq) {
+      auto st = ReadMoveClaim(r, summary.claim_, summary.operation_seq_);
+      if (!st.ok()) return st;
+    }
     if (*seq &&
         (summary.operation_id_ == MetaOperationId{} ||
          summary.terminal_lifecycle_ != MetaOperationLifecycle::kAborted ||
-         !ValidMoveAbort(summary.terminal_result_, summary.operation_seq_) ||
+         !ValidMoveResult(summary.claim_, summary.terminal_result_,
+                          summary.operation_seq_) ||
          summary.data_loss_possible_ || !summary.terminal_receipts_.empty()))
       return MetaFailStopError("invalid archived slot move");
   }
@@ -1250,6 +1502,8 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
       auto task = DecodeSlotMoveTask(record.intent_);
       if (record.kind_ != kSlotMoveOperationKind || !task.ok() ||
           task->resize_seq_ != record.resize_seq_ ||
+          (record.claim_.claim_index_ && record.claim_.target_assignment_ !=
+                                             task->target_.owner_assignment_) ||
           !IsCanonicalSlotMoveTask(*task) ||
           record.operation_seq_ <= task->genesis_commit_index_ ||
           task->resize_seq_ > store.resize_high_water_ ||
@@ -1265,21 +1519,21 @@ absl::StatusOr<MetaOperationStore> MetaOperationStore::Deserialize(
       if (record.lifecycle_ == MetaOperationLifecycle::kRunning) {
         if (reserved_id != record.operation_id_ || store.active_move_ ||
             task->resize_seq_ != store.resize_high_water_ ||
-            record.revision_ != 1 || record.kind_phase_blob_ != "Reserved" ||
-            !record.terminal_result_.empty())
+            !ValidRunningMove(record) || !record.terminal_result_.empty())
           return MetaFailStopError(
               "invalid or duplicate slot move reservation");
         store.active_move_ =
-            SlotMoveReservation{record.operation_id_, std::move(*task)};
+            SlotMoveReservation{record.operation_id_, std::move(*task),
+                                record.claim_.abort_index_ != 0};
       } else if (record.lifecycle_ != MetaOperationLifecycle::kAborted ||
                  store.LastReleasedMoveSeq(task->source_.group_id_) <
                      task->resize_seq_ ||
                  store.LastReleasedMoveSeq(task->target_.group_id_) <
                      task->resize_seq_ ||
-                 record.revision_ != 2 ||
+                 record.revision_ != record.claim_.abort_revision_ + 2 ||
                  record.kind_phase_blob_ != "Aborted" ||
-                 !ValidMoveAbort(record.terminal_result_,
-                                 record.operation_seq_)) {
+                 !ValidMoveResult(record.claim_, record.terminal_result_,
+                                  record.operation_seq_)) {
         return MetaFailStopError("invalid slot move terminal decision");
       }
     }

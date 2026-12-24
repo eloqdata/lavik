@@ -1990,6 +1990,10 @@ bycorf::Task<absl::Status> ValidateBootstrapApplied(
   auto cached_view = PublicationViewAtLeast(*core, high_water);
   if (!cached_view.ok()) co_return cached_view.status();
   const MetaDataPublicationView& view = **cached_view;
+  // A stop may have committed while the bootstrap was in flight. Retry
+  // through the bound-session CAS below before issuing any authority.
+  if (view.SlotAbortForBootstrap(node_id))
+    co_return absl::AbortedError("slot stop raced Data bootstrap");
   auto latest = ProjectNodeBounded(*core, view, node_id);
   const control::FullDesiredState* latest_state =
       latest.ok() ? &latest->full_state : nullptr;
@@ -3813,6 +3817,20 @@ bycorf::Task<absl::Status> MetaDataControlServer::SessionLoop(
   // capacity can be reused safely.
   handshake_permit.Release();
 
+  // The previous control session is gone. The new Hello cannot attest to
+  // the live transfer window, even if the process survived a disconnect.
+  // Resolve the stop through Raft. Never grant from this pre-proposal view,
+  // even on rejection or after losing the proposal reply.
+  if (auto abort = view->SlotAbortForBootstrap(node_id)) {
+    auto request_id = control::GenerateId128();
+    if (!request_id.ok()) co_return finish(request_id.status());
+    abort->request_id_ = *request_id;
+    auto proposed =
+        co_await core->leader_context_->Propose(MetaCommand(*abort));
+    if (!proposed.ok()) co_return finish(proposed.status());
+    co_return finish(
+        absl::AbortedError("retry after slot move reconciliation"));
+  }
   auto projected = ProjectNodeBounded(*core, *view, node_id);
   if (!projected.ok()) co_return finish(projected.status());
   std::shared_ptr<const NodeControlBatch> batch =

@@ -24,6 +24,8 @@
 
 #include "lavik/meta/population_manifest_store.h"
 #include "lavik/meta/topology_store.h"
+#include "lavik/storage/slot_capture_plan.h"
+#include "lavik/storage/slot_import.h"
 
 namespace lavik::meta {
 
@@ -82,6 +84,36 @@ absl::StatusOr<SlotMovePlan> BuildMovePlan(const SlotMoveView& view,
 absl::Status ValidateMoveApproval(const MetaStores& stores,
                                   const SlotMoveTask& task);
 absl::Status ValidateRestoredMove(const MetaStores& stores);
+
+// A stop is legal only on its named side, at its committed index. The
+// controller checks the live session digest (and A receipt on B) before
+// passing this work to Data. An emergency fence revokes the projection.
+absl::StatusOr<storage::SlotBarrier> ProjectSlotBarrier(
+    const MetaStores& stores, const MetaAssignmentId& assignment);
+
+// Abort has no serving preconditions and must be able to overtake the
+// original Claim.
+struct SlotImportWork {
+  storage::SlotImportClaim claim_;
+  std::optional<storage::SlotImportView> view_;
+  std::uint64_t abort_index_ = 0;
+  // On Abort the original source and target both receive the durable
+  // barrier. Neither needs to reconstruct the lost transfer session.
+  storage::SlotBarrier barrier_{};
+};
+
+// Project from a single immutable cut. The caller supplies the assignment
+// installed at the recipient, independently of the approved target.
+absl::StatusOr<SlotImportWork> ProjectSlotImport(
+    const MetaStores& stores, const MetaAssignmentId& local_assignment);
+
+// Only a durable Claim receipt permits the source to begin copying.
+// The projection binds both sides to the same ordered slots and decision.
+absl::StatusOr<storage::SlotCapturePlan> ProjectSlotCapture(
+    const MetaStores& stores, const MetaAssignmentId& local_assignment);
+
+// Only the original pair of active grants permits a Claim or its ACK.
+bool SlotMoveGrantsActive(const MetaStores& stores, const SlotMoveTask& task);
 
 // The command and the durable operation intent share one bounded v1 encoding.
 // Decode rejects malformed bytes. Semantic validation runs at apply/restore.

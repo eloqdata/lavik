@@ -149,27 +149,38 @@ std::size_t StorageEngine::LocalSize(std::uint8_t db_id) const noexcept {
 
 absl::Status StorageEngine::BeginRdbSnapshot(std::uint64_t session_id,
                                              std::uint64_t snapshot_time_ms) {
+  if (impl_->slot_capture_active_.load())
+    return absl::FailedPreconditionError("slot capture owns the snapshot");
   return impl_->BeginRdbSnapshot(session_id, snapshot_time_ms);
 }
 
 Task<absl::StatusOr<RdbSnapshotBatch>> StorageEngine::ReadRdbSnapshotBatch(
     std::uint64_t session_id, RdbSnapshotCursor cursor, std::size_t count,
     std::size_t max_bytes) {
-  return impl_->ReadRdbSnapshotBatch(session_id, cursor, count, max_bytes);
+  if (impl_->CurrentStore().slot_capture_)
+    co_return absl::FailedPreconditionError("slot capture owns the snapshot");
+  co_return co_await impl_->ReadRdbSnapshotBatch(session_id, cursor, count,
+                                                 max_bytes);
 }
 
 Task<absl::Status> StorageEngine::EndRdbSnapshot(std::uint64_t session_id) {
-  return impl_->EndRdbSnapshot(session_id);
+  if (impl_->CurrentStore().slot_capture_)
+    co_return absl::FailedPreconditionError("slot capture owns the snapshot");
+  co_return co_await impl_->EndRdbSnapshot(session_id);
 }
 
 Task<absl::StatusOr<CollectionPage>> StorageEngine::ReadRdbCollectionPage(
     std::uint64_t session_id, std::uint64_t token, std::uint64_t cursor) {
-  return impl_->ReadRdbCollectionPage(session_id, token, cursor);
+  if (impl_->CurrentStore().slot_capture_)
+    co_return absl::FailedPreconditionError("slot capture owns the snapshot");
+  co_return co_await impl_->ReadRdbCollectionPage(session_id, token, cursor);
 }
 
 Task<absl::Status> StorageEngine::FinishRdbCollection(std::uint64_t session_id,
                                                       std::uint64_t token) {
-  return impl_->FinishRdbCollection(session_id, token);
+  if (impl_->CurrentStore().slot_capture_)
+    co_return absl::FailedPreconditionError("slot capture owns the snapshot");
+  co_return co_await impl_->FinishRdbCollection(session_id, token);
 }
 
 Task<absl::StatusOr<std::optional<std::string>>> StorageEngine::RandomKeyLocal(
@@ -932,6 +943,8 @@ Task<absl::Status> StorageEngine::FinishTxLocal(TxShardWrites& shard,
   // FULL consumes participant after-images before its final cut. Publishing
   // in CommitTxWrites would be too late for async commits and could run on
   // the coordinator instead of this participant's owner.
+  if (impl_->CurrentStore().slot_capture_) [[unlikely]]
+    return impl_->FinishCapturedTx(shard);
   impl_->PublishCommittedFullSyncEffects(&shard);
   return impl_->DiscardTxUndoLocal(shard.txid_);
 }

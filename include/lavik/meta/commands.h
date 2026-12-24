@@ -65,6 +65,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "lavik/meta/encoding.h"
+#include "lavik/storage/slot_barrier.h"
 
 namespace lavik::meta {
 
@@ -250,6 +251,7 @@ enum class MetaCommandTag : std::uint16_t {
   kAbortMove = 40,
   kSetSlotMapV2 = 41,
   kBeginUncontrolledFailoverV2 = 42,
+  kAdvanceMoveClaim = 43,
 };
 
 // ---------------------------------------------------------------------------
@@ -449,8 +451,38 @@ struct BeginMove {
   bool operator==(const BeginMove&) const = default;
 };
 
-// Only a Reserved batch can be cancelled directly. No Data work has been
-// issued at this point, so there are no participant obligations to unwind.
+// The first step durably names the one target Owner allowed to claim the
+// batch. Later steps bind an acknowledgement to that exact storage set.
+// Claiming has no predecessor claim index. Claimed echoes the Claiming index.
+// Retired additionally echoes the committed Abort index.
+// StoppingA binds a capture. StoppingB additionally requires A's sealed
+// receipt. Prepared adds B's matching receipt. No step changes authority.
+enum class MoveClaimStep : std::uint8_t {
+  kClaiming = 1,
+  kClaimed,
+  kRetired,
+  kStoppingA,
+  kStoppingB,
+  kPrepared
+};
+struct AdvanceMoveClaim {
+  MetaRequestId request_id_{};
+  ActorContext actor_;
+  MetaOperationId operation_id_{};
+  std::uint64_t resize_seq_ = 0;
+  std::uint64_t attempt_ = 1;
+  std::uint64_t expected_revision_ = 0;
+  MoveClaimStep step_ = MoveClaimStep::kClaiming;
+  MetaAssignmentId target_assignment_{};
+  std::uint64_t storage_set_id_ = 0;
+  std::uint64_t claim_index_ = 0;
+  std::uint64_t abort_index_ = 0;
+  storage::SlotBarrier barrier_{};
+  bool operator==(const AdvanceMoveClaim&) const = default;
+};
+
+// Reserved can release directly. Once Claiming commits the target stays
+// reserved until its storage has durably rejected any late Claim.
 struct AbortMove {
   MetaRequestId request_id_{};
   ActorContext actor_;
@@ -1065,7 +1097,8 @@ using MetaCommand = std::variant<
     BeginControlledFailover, BeginUncontrolledFailover,
     SetUncontrolledCandidate, AuthorizeFailoverPrepare, AbortControlledFailover,
     DegradeControlledFailover, CommitControlledFailover,
-    CommitUncontrolledFailover, StartCandidateRecovery, BeginMove, AbortMove>;
+    CommitUncontrolledFailover, StartCandidateRecovery, BeginMove, AbortMove,
+    AdvanceMoveClaim>;
 
 // Returns the wire tag, including the historical tag on replay. Removed
 // values remain permanent holes and a variant may have multiple wire tags.

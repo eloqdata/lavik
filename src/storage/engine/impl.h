@@ -93,6 +93,10 @@ using bycorf::Task;
 using bycorf::Worker;
 
 class GroupReadLimiter;
+struct SlotCaptureFlow;
+struct SlotCaptureState;
+struct SlotTransferState;
+struct SlotSeal;
 struct HashFieldLookup;
 
 // A selected operation owns its mutable physical sidecars. Parallel pages and
@@ -325,6 +329,9 @@ inline std::string EncodeManifest(std::span<const ExtentRef> refs) {
 // write buffer. Only active or still-staged blocks need it; keeping it in a
 // side table avoids charging every allocated block for this state.
 struct StagingSlot {
+  // A rolled-over block can still be dirty. Keep its identity here so
+  // online durability fences only need to visit the bounded staging pool.
+  std::uint64_t block_id_ = 0;
   std::uint16_t write_buffer_id_ = 0;
   // A rebound buffer contains only this tail, not the durable prefix on disk.
   std::uint32_t buffer_begin_ = kBlockHeaderBytes;
@@ -667,6 +674,11 @@ struct TxUndoEntry {
 };
 
 struct TxUndoLog {
+  // Each EXEC command owns a separate journal. Capture, in contrast, has
+  // one pending frame for the outer transaction. Save its prefix on this
+  // journal's first write, including an isolated collection ingest suffix.
+  std::size_t capture_prefix_ = 0;
+  std::uint64_t changes_before_ = 0;
   // Pull-based restore admits and reserves this before replacing any record,
   // so joining its one squashed entry back to a suspended prefix cannot OOM.
   void ReserveOneEntry() {
@@ -769,6 +781,8 @@ struct TxUndoLog {
 struct ReplicaCollectionStage;
 
 struct ReplicaValueStage {
+  // Fixed by the validated receiver, never by a field in a wire record.
+  bool importing_ = false;
   std::uint8_t db_id_ = 0;
   std::uint64_t db_epoch_ = 0;
   std::uint64_t mutation_sequence_ = 0;
@@ -784,8 +798,8 @@ struct ReplicaValueStage {
   std::string value_;
   // Collection frames are decoded and persisted page by page. The separate
   // state owns their transaction/key hold and must be explicitly settled
-  // before this stage is destroyed; ordinary String/Stream framing is
-  // unchanged.
+  // before this stage is destroyed. Streams use the ordered collection
+  // decoder. Plain strings retain their entire encoded bytes.
   std::shared_ptr<ReplicaCollectionStage> collection_;
   // The staged key/value survives multiple received frames, so its
   // conservative reservation becomes retained ownership until commit, abort,
@@ -1511,12 +1525,18 @@ class StorageEngine::Impl {
     std::array<T*, kLogicalDatabaseCount>* bases_ = nullptr;
     std::size_t offset_ = 0;
 
+    // Physical maintenance owns the same index during import. Only serving
+    // lookups and enumeration see an absent partition.
+    bool hidden_ = false;
     T* Get(std::uint8_t db) const noexcept {
+      return hidden_ ? nullptr : Physical(db);
+    }
+    T* Physical(std::uint8_t db) const noexcept {
       T* base = (*bases_)[db];
       return base ? base + offset_ : nullptr;
     }
     T& operator[](std::uint8_t db) const noexcept {
-      T* index = Get(db);
+      T* index = Physical(db);
       assert(index != nullptr);
       return *index;
     }
@@ -1752,6 +1772,19 @@ class StorageEngine::Impl {
     };
 
     struct PartitionStore {
+      // Owner-local operations that can publish without a Redis command
+      // (in particular the disk-full expiration fallback).
+      std::uint32_t active_slot_mutations_ = 0;
+      struct MutationGuard {
+        explicit MutationGuard(PartitionStore* p) : partition_(p) {
+          if (partition_) ++partition_->active_slot_mutations_;
+        }
+        MutationGuard(const MutationGuard&) = delete;
+        ~MutationGuard() {
+          if (partition_) --partition_->active_slot_mutations_;
+        }
+        PartitionStore* partition_;
+      };
       struct RdbSnapshotValue {
         enum class Phase : std::uint8_t {
           kOldValue,
@@ -1802,6 +1835,12 @@ class StorageEngine::Impl {
         bool stream_failed_ = false;
       };
 
+      // Installed on the owner only after all epoch writes complete.
+      std::shared_ptr<const SlotImportId> import_id_;
+      // One replica_apply_mutex_ owner may publish grouped auxiliary
+      // records for this hidden root. Never authorize by slot alone.
+      std::uint64_t import_txid_ = 0;
+      std::uint64_t import_sequence_ = 0;
       std::uint16_t id_ = 0;
       // Prepare binds the views once. Each DB array is created on demand and
       // keeps its address until worker teardown, including across FLUSHDB.
@@ -1921,6 +1960,9 @@ class StorageEngine::Impl {
       std::unique_ptr<RdbCollectionReadState> collection_;
     };
     std::optional<RdbSnapshotSession> rdb_snapshot_;
+    // The owner holds this through the last snapshot read and write hook.
+    // Remote workers only share the immutable cut and cancellation flag.
+    std::shared_ptr<SlotCaptureFlow> slot_capture_;
     // Serializes replica apply/reset work on this worker across sessions. A
     // disconnected session may still be suspended in storage IO; a new full
     // sync must not reset a partition until that stale apply has completed.
@@ -1929,6 +1971,29 @@ class StorageEngine::Impl {
     // invalid synchronously with the local epoch detach, including sessions
     // whose current partition has not yet installed a capture map.
     absl::flat_hash_map<std::uint64_t, FullSyncSessionState> fullsync_sessions_;
+
+    // A scoped scanner borrows the FULL algorithms, never the native
+    // subscriber registry. Native admission, online history and WAIT must
+    // not observe it. FULL export and scoped capture exclude one another.
+    // Only the current partition needs a coverage map on each worker.
+    // The arena and container control allowance are shared by native
+    // and selected coverage accounting for one active partition DB.
+    static constexpr std::size_t kScanFixedBytes =
+        ScanHashMapEntryArena::kSmallSpanAdmissionBytes + 64 * 1024;
+    struct SelectedScan {
+      std::uint16_t slot_ = kLogicalStorageShards;
+      decltype(fullsync_sessions_) sessions_;
+      decltype(PartitionStore::fullsync_subscribers_) captures_;
+    };
+    std::unique_ptr<SelectedScan> selected_scan_;
+    auto& ScanSessions() {
+      return selected_scan_ ? selected_scan_->sessions_ : fullsync_sessions_;
+    }
+    auto& ScanCaptures(PartitionStore& partition) {
+      return selected_scan_ && selected_scan_->slot_ == partition.id_
+                 ? selected_scan_->captures_
+                 : partition.fullsync_subscribers_;
+    }
     // Stable worker-lifetime notification used by admission waiters. Session
     // objects themselves may be erased on disconnect, so waiters must never
     // suspend on a notification owned by one session.
@@ -2001,6 +2066,10 @@ class StorageEngine::Impl {
     // run on this worker. Keeping receipts here replaces one detached
     // coroutine frame per transaction with one bounded-size batch runner.
     std::deque<PendingTxCommit> tx_commit_queue_;
+    // The single local runner finishes complete FIFO batches. A slot
+    // cut waits for its accepted prefix, even if later enqueues never stop.
+    std::uint64_t tx_commit_accepted_ = 0;
+    std::uint64_t tx_commit_completed_ = 0;
     bool tx_commit_runner_ = false;
     AsyncNotification tx_commit_capacity_;
     RecoveryWorkerState recovery_;
@@ -2422,7 +2491,8 @@ class StorageEngine::Impl {
       const MutationPrecondition* mutation_precondition = nullptr,
       HashGroupMutationPlan* prepared = nullptr,
       bool* retry_exclusive = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr,
+      const HashOperation* projection = nullptr);
 
   // The plan contains complete changed ordered pages, not an append-only
   // mutation log. Null previous creates/promotes a collection; the adapter
@@ -2772,7 +2842,9 @@ class StorageEngine::Impl {
   // gates are per-db, so KEYS on two databases can overlap — and every
   // successful QuiesceExpiration must be paired with exactly one
   // ResumeExpiration.
-  Task<absl::Status> QuiesceExpiration();
+  Task<absl::Status> QuiesceExpiration(
+      std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::time_point::max());
 
   TombRaiderTotals TombRaiderStats() const noexcept {
     TombRaiderTotals totals;
@@ -2959,6 +3031,19 @@ class StorageEngine::Impl {
   Task<absl::Status> DrainTxCommitQueue(WorkerStore* store);
 
   void PublishCommittedFullSyncEffects(TxShardWrites* shard);
+  Task<bool> ResolveCapturedGroups(TxShardWrites& shard, bool locked);
+  Task<absl::Status> FinishCapturedTx(TxShardWrites& shard);
+  // Replica apply gate held, claim verified. Replay only the typed field
+  // edit against a proven hidden predecessor. Never dispatch a Redis command.
+  Task<absl::Status> ApplyImportHash(WorkerStore& store,
+                                     WorkerStore::PartitionStore& partition,
+                                     const SnapshotRecord& edit);
+  Task<absl::Status> FinishImportTransaction(WorkerStore& store,
+                                             TxShardWrites& writes,
+                                             absl::Status status, bool changed);
+  Task<absl::Status> WriteImportValueLocked(
+      WorkerStore& store, WorkerStore::PartitionStore& partition,
+      TxShardWrites& writes, const SnapshotRecord& record);
 
   std::uint64_t ActiveTxCommits() const noexcept;
   TxCommitBatchTotals TxCommitBatchStats() const;
@@ -3416,6 +3501,13 @@ class StorageEngine::Impl {
   Task<absl::Status> ApplyReplicaRecordsLocked(
       std::uint64_t session_id, std::uint16_t partition_id,
       std::uint64_t replication_epoch, std::span<const SnapshotRecord> records);
+  // Caller holds the owner's replica apply gate and has verified the
+  // session or hidden import capability. Only a completed ordinary value
+  // returns a materialized record. Collections commit inside the decoder.
+  Task<absl::Status> StageReplicaValue(
+      WorkerStore& store, WorkerStore::PartitionStore& partition,
+      const SnapshotRecord& record, bool importing,
+      std::optional<SnapshotRecord>& materialized);
   Task<absl::Status> BeginReplicaCollection(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       ReplicaValueStage& stage);
@@ -3434,6 +3526,9 @@ class StorageEngine::Impl {
   void SetReplicaLoading(bool loading) noexcept {
     replica_loading_.store(loading, std::memory_order_release);
   }
+  // Caller owns the replica apply gate. Later foreground traffic need not
+  // quiesce for a bounded flush of the accepted prefix.
+  Task<absl::Status> FlushAcceptedPrefixLocal(WorkerStore& store);
   Task<absl::Status> DrainReplicaRootWritesLocal(WorkerStore& store);
 
   absl::Status FlushForShutdown();
@@ -3529,6 +3624,10 @@ class StorageEngine::Impl {
   friend class RemoteGetTestPeer;
   friend class TxCleanerPipelineTestPeer;
   friend class WriteBufferTestPeer;
+  friend class SlotImportTestPeer;
+  friend class SlotCaptureSource;
+  friend struct SlotCaptureFlow;
+  friend class SlotTransfer;
   friend class RedisExportBufferTestPeer;
   friend class StorageEngine::RemoteReadAwaitable;
 
@@ -3542,11 +3641,23 @@ class StorageEngine::Impl {
     std::optional<PromotionBase> promotion_base_;
     std::string population_identity_;
     std::string clean_shutdown_proof_;
+    std::shared_ptr<const SlotImportManifest> slot_import_;
     PopulationToken population_token_{};
     std::uint64_t full_sync_session_id_ = 0;
     bool catalog_ready_ = false;
   };
 
+  enum class ImportStep { kReserve, kUnhide, kInstall, kDrain, kDetach };
+  Task<absl::Status> VisitImportOwners(SlotImportManifest& manifest,
+                                       ImportStep step);
+  Task<absl::Status> VisitImportLocal(SlotImportManifest& manifest,
+                                      ImportStep step,
+                                      std::span<const std::size_t> positions);
+  absl::Status PrepareImportRecovery();
+  Task<absl::Status> RecoverImportPartitions();
+  Task<absl::Status> FinishImportRetirement();
+  Task<absl::Status> WriteImportEpochs(const SlotImportManifest& manifest);
+  Task<absl::Status> CommitImport(const SlotImportManifest& manifest);
   absl::Status LoadSystemState(FixedBuffer read_buffer);
   Task<absl::Status> CommitSystemState(
       DurableSystemState next, std::string_view catalog_dump,
@@ -4550,6 +4661,7 @@ class StorageEngine::Impl {
     std::size_t* expiring_key_count_ = nullptr;
     std::uint64_t replication_epoch_ = 0;
     std::uint64_t db_epoch_ = 0;
+    bool importing_ = false;
     bool reject_older_sequence_ = false;
     // Snapshot records reject equal sequence duplicates. A serialized replay
     // command envelope may intentionally mutate one key repeatedly at the
@@ -5161,6 +5273,46 @@ class StorageEngine::Impl {
   // All catalog and promotion updates serialize through worker zero and this
   // mutex. The manifest is always rewritten from the current state so one
   // field update cannot erase the other.
+  std::uint64_t storage_set_id_ = 0;
+  // A worker-zero transition closes admission before visiting any worker.
+  // Local replica_apply_mutex_ joins writes already admitted on each owner.
+  // Worker zero serializes source lifetime against population changes.
+  std::shared_ptr<SlotCaptureState> slot_capture_state_;
+  std::atomic<bool> slot_capture_active_{false};
+  std::shared_ptr<SlotTransferState> slot_transfer_;
+  // Worker zero owns the stop and its eventual receipt for this boot only.
+  // The Meta journal decides cancellation if either participant restarts.
+  std::shared_ptr<const SlotSeal> slot_seal_;
+  // Worker zero publishes the selected words before the admission flag.
+  // The words remain atomic because an old reader can outlive a failed
+  // attempt and overlap installation of another mask. Each new cut must
+  // visit every admission worker before it can sample any frontier.
+  struct SlotGate {
+    std::array<std::atomic<std::uint64_t>, kLogicalStorageShards / 64> words_{};
+    std::atomic<bool> closed_{false};
+
+    void Close(std::span<const std::uint16_t> slots) noexcept;
+    void Open() noexcept { closed_.store(false, std::memory_order_release); }
+    bool Contains(std::uint16_t slot) const noexcept {
+      return closed_.load(std::memory_order_acquire) &&
+             slot < kLogicalStorageShards &&
+             (words_[slot / 64].load(std::memory_order_relaxed) &
+              (std::uint64_t{1} << (slot % 64)));
+    }
+  } slot_gate_;
+  Task<absl::Status> FlushSlotCut(
+      std::chrono::steady_clock::time_point deadline);
+  Task<absl::Status> DrainSlotGate(
+      StorageEngine& engine, std::span<const std::uint16_t> slots,
+      std::chrono::steady_clock::time_point deadline);
+  // Publish the storage fence only after admitted commands have finished,
+  // including transaction compensation. Administrative changes still
+  // conflict with a live slot stop.
+  std::atomic<bool> slot_paused_{false};
+  std::atomic<bool> slot_receiver_attached_{false};
+  std::atomic<bool> import_active_{false};
+  std::atomic<bool> import_retiring_{false};
+  unsigned db_changes_ = 0;  // worker zero only
   AsyncMutex system_state_mutex_;
   DurableSystemState system_state_;
   std::string staged_clean_shutdown_proof_;

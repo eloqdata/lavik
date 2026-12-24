@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
@@ -218,6 +219,16 @@ class BlockingWaiter : public std::enable_shared_from_this<BlockingWaiter> {
 
   WakeReason reason() const noexcept { return reason_; }
 
+  std::stop_token AdmissionToken() {
+    if (!admission_stop_.stop_possible()) {
+      admission_stop_ = std::stop_source{};
+      // EOF may have been replayed synchronously by SetClientBlocked.
+      if (reason_ != WakeReason::kWaiting && reason_ != WakeReason::kReady)
+        admission_stop_.request_stop();
+    }
+    return admission_stop_.get_token();
+  }
+
   BlockingWakeCascade* ResetReady() noexcept {
     if (reason_ != WakeReason::kReady) return nullptr;
     reason_ = WakeReason::kWaiting;
@@ -243,6 +254,9 @@ class BlockingWaiter : public std::enable_shared_from_this<BlockingWaiter> {
       cascade_ = nullptr;
     }
     reason_ = reason;
+    // During publisher admission the coroutine is asleep on storage's
+    // capacity notification, not on handle_. Only terminal wakes cancel it.
+    admission_stop_.request_stop();
     std::coroutine_handle<> handle = std::exchange(handle_, {});
     if (handle) worker_->Enqueue(handle);
     return true;
@@ -276,6 +290,7 @@ class BlockingWaiter : public std::enable_shared_from_this<BlockingWaiter> {
   bycorf::Worker* worker_ = nullptr;
   std::uint64_t ticket_ = 0;
   WakeReason reason_ = WakeReason::kWaiting;
+  std::stop_source admission_stop_{std::nostopstate};
   BlockingWakeCascade* cascade_ = nullptr;
   std::coroutine_handle<> handle_{};
 };
@@ -432,12 +447,13 @@ class BlockingWaitRegistry {
     }
   }
 
-  void NotifyAll() {
-    // A generation fence invalidates every waiter rather than transferring
-    // FIFO ownership for one key. Signal all registrations; a waiter present
-    // in several lanes accepts only its first idempotent ready transition.
+  void NotifyAll(const storage::StorageEngine* stopped = nullptr) {
+    // A serving-generation fence covers every lane. A slot stop covers
+    // only matching registrations. A waiter present in several lanes
+    // accepts only its first idempotent ready transition.
     for (auto& [key, state] : queues_) {
-      (void)key;
+      if (stopped && !stopped->SlotTransferPaused(storage::RedisSlot(key.key_)))
+        continue;
       for (const Entry& entry : state.entries_) {
         if (const auto waiter = entry.waiter_.lock()) {
           SignalBlockingReady(waiter, nullptr);
@@ -714,6 +730,10 @@ std::optional<CommandReply> RegisterClusterBlockingWriteAttempt(
                                                  guards);
 }
 
+void WakeStoppedSlotWaiters(const storage::StorageEngine& engine) {
+  if (g_storage == &engine) LocalBlockingWaiters().NotifyAll(&engine);
+}
+
 void NotifyServingGenerationChanged() noexcept {
   const bycorf::CurrentWorker& current = bycorf::ThisWorker();
   if (current.self_ == nullptr || current.cross_core_ == nullptr) return;
@@ -825,6 +845,12 @@ Task<absl::StatusOr<std::unique_ptr<BlockingWaitHandle>>>
 RegisterClientBlockingWait(
     std::uint64_t client_id,
     std::optional<std::chrono::steady_clock::time_point> deadline) {
+  co_return BlockingWaitHandle::RegisterClient(client_id, deadline);
+}
+
+std::unique_ptr<BlockingWaitHandle> BlockingWaitHandle::RegisterClient(
+    std::uint64_t client_id,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
   auto impl = std::make_unique<BlockingWaitHandle::Impl>();
   impl->client_id_ = client_id;
   impl->waiter_ = std::make_shared<BlockingWaiter>(
@@ -835,8 +861,37 @@ RegisterClientBlockingWait(
     bycorf::SpawnOnCurrentWorker(
         TimeoutBlockingWaiter(impl->waiter_, *deadline));
   }
-  co_return std::unique_ptr<BlockingWaitHandle>(
+  return std::unique_ptr<BlockingWaitHandle>(
       new BlockingWaitHandle(std::move(impl)));
+}
+
+std::stop_token BlockingAdmission::Arm() {
+  if (!waiter_) {
+    waiter_ = BlockingWaitHandle::RegisterClient(client_id_, deadline_);
+    temporary_ = true;
+  }
+  return waiter_->impl_->waiter_->AdmissionToken();
+}
+
+bool BlockingAdmission::Cancelled() {
+  // A closed DB gate alone does not establish an empty result. Preserve
+  // the initial probe unless we actually blocked on credit. Once storage
+  // starts, its errors must never become client timeout replies.
+  if (!waiter_ || started_) return false;
+  // A grant can race the timer's dispatch. Latch the deadline here too,
+  // preserving an earlier CLIENT UNBLOCK ERROR or disconnect.
+  if (deadline_ && std::chrono::steady_clock::now() >= *deadline_) {
+    waiter_->impl_->waiter_->SignalTimeout();
+  }
+  const auto state = BlockingWaitState(*waiter_);
+  return state != WakeReason::kWaiting && state != WakeReason::kReady;
+}
+
+bool BlockingAdmission::BeginAttempt() {
+  if (Cancelled()) return false;
+  started_ = true;
+  if (temporary_) waiter_.reset();
+  return true;
 }
 
 Task<BlockingWakeReason> WaitForBlockingReady(BlockingWaitHandle& handle) {
@@ -875,22 +930,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
     BlockingReplyFactory timeout_reply,
     BlockingReplyFactory unblock_error_reply,
     BlockingStatusReplyFactory status_reply, bool yield_before_retry) {
-  class AttemptDbGuard {
-   public:
-    explicit AttemptDbGuard(std::uint8_t db_id) : db_id_(db_id) {}
-    ~AttemptDbGuard() { Release(); }
-
-    void Release() {
-      if (!active_) return;
-      EndCommandDbOperation(db_id_);
-      active_ = false;
-    }
-
-   private:
-    std::uint8_t db_id_;
-    bool active_ = true;
-  };
-
   std::unique_ptr<BlockingWaitHandle> waiter;
   std::optional<TraceSpanScope> wake_resume;
   // Blocking waits outlive the admission that accepted them. The
@@ -922,37 +961,41 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       }
     } cascade_completion{attempt_cascade};
 
-    while (!TryBeginCommandDbOperation(request.db_id_)) {
-      // A FULL/backup cut can delay the first key lookup without making the
-      // key unavailable. Only a registered waiter has observed an empty key;
-      // its timeout may end this admission wait without another attempt.
-      if (waiter && deadline && std::chrono::steady_clock::now() >= *deadline) {
-        co_return timeout_reply();
-      }
-      const auto admission_start = bycorf::ReadCycleCounter();
-      TraceSpanScope admission(request.latency_trace_,
-                               TraceStage::kAdmissionWait);
-      absl::Status slept = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      reply_builder.ExcludeExecutionTicks(bycorf::ReadCycleCounter() -
-                                          admission_start);
-      if (!slept.ok()) co_return status_reply(slept);
-    }
-    AttemptDbGuard gate(request.db_id_);
-    if (!CommandWriteAdmissionIsCurrent(request)) {
-      co_return status_reply(
-          absl::AbortedError("replication role changed; retry command"));
-    }
-    if (const char* error = CommandServingGenerationError(request);
-        error != nullptr) [[unlikely]] {
-      CommandReply reply;
-      reply.encoded_ = reply_builder.AppendRejectedError(
-          CommandErrorReason::kAuthority, error);
-      co_return reply;
-    }
-
+    // Match Stream group reads. A dormant list or sorted-set consumer
+    // must not own capacity that the writer waking it may need. Release
+    // DB and authority holds before returning either publisher's credit.
     BlockingAttemptResult result;
-    {
+    bool db_gate_closed = false;
+    auto run_attempt = [&]() -> Task<absl::Status> {
+      auto complete = [&](CommandReply reply) {
+        result.state_ = BlockingAttemptState::kComplete;
+        result.reply_ = std::move(reply);
+        return absl::OkStatus();
+      };
+      if (!TryBeginCommandDbOperation(request.db_id_)) {
+        db_gate_closed = true;
+        co_return absl::OkStatus();
+      }
+      absl::Cleanup gate = [&] { EndCommandDbOperation(request.db_id_); };
+      if (!CommandWriteAdmissionIsCurrent(request)) {
+        co_return absl::AbortedError("replication role changed; retry command");
+      }
+      SlotCommandGuard slot_access;
+      if (!slot_access.Enter(request)) {
+        CommandReply reply;
+        reply.encoded_ = reply_builder.AppendRejectedError(
+            CommandErrorReason::kTryAgain,
+            "TRYAGAIN slot migration has stopped this slot");
+        co_return complete(std::move(reply));
+      }
+      if (const char* error = CommandServingGenerationError(request);
+          error != nullptr) [[unlikely]] {
+        CommandReply reply;
+        reply.encoded_ = reply_builder.AppendRejectedError(
+            CommandErrorReason::kAuthority, error);
+        co_return complete(std::move(reply));
+      }
+
       // This guard covers only the storage attempt. In particular it is gone
       // before RegisterBlockingWait or WaitForBlockingReady can suspend for an
       // unbounded client timeout, allowing a Meta fence/FDS transition to
@@ -962,12 +1005,34 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
               RegisterClusterBlockingWriteAttempt(request, reply_builder,
                                                   &attempt_guards);
           fenced.has_value()) {
-        co_return std::move(*fenced);
+        co_return complete(std::move(*fenced));
       }
       wake_resume.reset();  // Retry admission ends before active storage work.
       result = co_await attempt(attempt_cascade);
-    }
+      co_return absl::OkStatus();
+    };
+    BlockingAdmission admission(waiter, client_id, deadline);
+    auto admitted = co_await RunReplicationAdmittedAttempt(request, run_attempt,
+                                                           &admission);
+    // The loop owns the protocol-specific timeout and UNBLOCK replies.
+    if (absl::IsCancelled(admitted) && admission.Cancelled()) continue;
+    if (!admitted.ok()) co_return status_reply(admitted);
     cascade_completion.Finish();
+    if (db_gate_closed) {
+      // Waiting with a publisher reservation can pin a FULL partition.
+      // No key was examined, so preserve the original wait registration.
+      if (waiter && deadline && std::chrono::steady_clock::now() >= *deadline)
+        co_return timeout_reply();
+      const auto admission_start = bycorf::ReadCycleCounter();
+      TraceSpanScope admission(request.latency_trace_,
+                               TraceStage::kAdmissionWait);
+      absl::Status slept = co_await bycorf::SleepFor(
+          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
+      reply_builder.ExcludeExecutionTicks(bycorf::ReadCycleCounter() -
+                                          admission_start);
+      if (!slept.ok()) co_return status_reply(slept);
+      continue;
+    }
     if (result.state_ == BlockingAttemptState::kComplete) {
       co_return std::move(result.reply_);
     }
@@ -976,7 +1041,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
     }
 
     if (!waiter) {
-      gate.Release();
       auto registered = co_await RegisterBlockingWait(
           request.db_id_, std::move(specs), client_id, deadline);
       if (!registered.ok()) co_return status_reply(registered.status());
@@ -984,7 +1048,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       continue;  // closes the unavailable-check/register race
     }
 
-    gate.Release();
     const auto wait_start = bycorf::ReadCycleCounter();
     TraceSpanScope blocking(request.latency_trace_, TraceStage::kBlockingWait);
     const BlockingWakeReason woke = co_await WaitForBlockingReady(*waiter);

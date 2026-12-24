@@ -1776,6 +1776,13 @@ Task<CommandReply> ExecuteRead(
             "TRYAGAIN replication role changed; retry command"));
         co_return absl::OkStatus();
       }
+      SlotCommandGuard slot_access;
+      if (owns_attempt_gate && !slot_access.Enter(request)) {
+        attempt_reply = Built(builder.AppendError(
+            CommandErrorReason::kTryAgain,
+            "TRYAGAIN slot migration has stopped this slot"));
+        co_return absl::OkStatus();
+      }
       if (const char* error = CommandServingGenerationError(request);
           error != nullptr) [[unlikely]] {
         attempt_reply = Built(builder.AppendError(error));
@@ -1870,8 +1877,12 @@ Task<CommandReply> ExecuteRead(
     };
     absl::Status attempted;
     if (group_read && locked_keys.empty()) {
-      attempted =
-          co_await RunReplicationAdmittedAttempt(attempt_request, attempt);
+      BlockingAdmission admission(wait_handle, client_id, deadline);
+      auto* cancellation = block && !has_history ? &admission : nullptr;
+      attempted = co_await RunReplicationAdmittedAttempt(attempt_request,
+                                                         attempt, cancellation);
+      if (absl::IsCancelled(attempted) && cancellation && admission.Cancelled())
+        continue;
     } else {
       attempted = co_await attempt();
     }

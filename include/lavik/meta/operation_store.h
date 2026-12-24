@@ -132,9 +132,21 @@ struct MetaTerminalReceipt {
   bool operator==(const MetaTerminalReceipt&) const = default;
 };
 
-// A live operation record. The canonical intent is retained because Raft log
-// compaction removes the submit command; recovery and a new leader must still
-// be able to reconstruct the operation without consulting old log entries.
+// A single target owner may have accepted the Claim even when its reply
+// never arrived. Retain the decision indexes through archival for retries.
+struct SlotMoveClaimState {
+  MetaAssignmentId target_assignment_{};
+  std::uint64_t storage_set_id_ = 0;
+  std::uint64_t claim_index_ = 0;
+  std::uint64_t abort_index_ = 0;
+  std::uint64_t abort_revision_ = 0;  // CAS consumed by AbortMove
+  storage::SlotBarrier barrier_{};
+  std::uint64_t prepared_index_ = 0;
+  bool operator==(const SlotMoveClaimState&) const = default;
+};
+
+// The canonical intent survives Raft compaction so a new leader can
+// reconstruct the operation without consulting old log entries.
 struct MetaOperationRecord {
   MetaOperationId operation_id_{};
   std::uint64_t operation_seq_ = 0;  // raft log index of the submit
@@ -157,6 +169,7 @@ struct MetaOperationRecord {
   // Durable type discriminator in v2. Zero (including every v1 record)
   // denotes an ordinary operation even if its user-supplied kind matches.
   std::uint64_t resize_seq_ = 0;
+  SlotMoveClaimState claim_{};
   bool operator==(const MetaOperationRecord&) const = default;
 };
 
@@ -183,14 +196,16 @@ struct MetaOperationArchiveSummary {
   // Zero for ordinary operations. A delayed AbortMove must identify the
   // original resize even after its full intent has been archived.
   std::uint64_t resize_seq_ = 0;
+  SlotMoveClaimState claim_{};
   bool operator==(const MetaOperationArchiveSummary&) const = default;
 };
 
-// Derived from the single live Reserved intent. This index holds no separate
-// phase or revision and is rebuilt when installing a snapshot.
+// Derived from the live operation. A committed Abort releases the source
+// immediately even when the target still owes durable cleanup.
 struct SlotMoveReservation {
   MetaOperationId operation_id_{};
   SlotMoveTask task_;
+  bool source_released_ = false;
   bool operator==(const SlotMoveReservation&) const = default;
 };
 
@@ -225,7 +240,10 @@ class MetaOperationStore {
   // Exact retries resolve from retained intent even after the Group changes.
   absl::Status ReserveMove(const BeginMove& command, const ActorContext& actor,
                            std::uint64_t operation_seq);
-  // Consume the Reserved revision and release both Groups together.
+  // Begin the target claim or acknowledge its installation or retirement.
+  absl::Status AdvanceClaim(const AdvanceMoveClaim& command,
+                            std::uint64_t log_index);
+  // Cancel before dispatch or retain a durable target cleanup obligation.
   absl::Status CancelMove(const AbortMove& command, std::uint64_t log_index);
   // Survives both archival and pruning. Only first admission advances it.
   std::uint64_t ResizeHighWater() const { return resize_high_water_; }
@@ -233,13 +251,18 @@ class MetaOperationStore {
     return active_move_;
   }
   bool GroupReserved(std::string_view group_id) const {
-    return active_move_ && (active_move_->task_.source_.group_id_ == group_id ||
-                            active_move_->task_.target_.group_id_ == group_id);
+    return active_move_ &&
+           ((!active_move_->source_released_ &&
+             active_move_->task_.source_.group_id_ == group_id) ||
+            active_move_->task_.target_.group_id_ == group_id);
   }
   // The last reservation released by this Group, or zero before its first
   // release. Together with GroupReserved this distinguishes a full move
   // between polls, even after the operation has been archived and pruned.
   std::uint64_t LastReleasedMoveSeq(std::string_view group_id) const {
+    if (active_move_ && active_move_->source_released_ &&
+        active_move_->task_.source_.group_id_ == group_id)
+      return active_move_->task_.resize_seq_;
     const auto it = released_moves_.find(group_id);
     return it == released_moves_.end() ? 0 : it->second;
   }
@@ -346,6 +369,7 @@ class MetaOperationStore {
   std::map<MetaOperationId, MetaOperationArchiveSummary> archived_;
   std::map<std::uint64_t, MetaOperationId> archived_by_seq_;
   std::uint32_t active_count_ = 0;  // live_ entries in Submitted/Running
+  void ReleaseMove(MetaOperationRecord& op, std::uint64_t decision_index);
   std::uint64_t resize_high_water_ = 0;
   std::optional<SlotMoveReservation> active_move_;
   std::map<std::string, std::uint64_t, std::less<>> released_moves_;

@@ -245,6 +245,7 @@ StorageEngine::Impl::RandomKeyLocal(std::uint8_t db_id) {
     std::uint64_t rank = RandomRank(population, RandomSampleGenerator());
     WorkerStore::PartitionStore* selected_partition = nullptr;
     for (WorkerStore::PartitionStore& partition : store.partitions_) {
+      if (partition.indexes_.hidden_) continue;
       const std::size_t size = partition.live_key_count_[db_id];
       if (rank < size) {
         selected_partition = &partition;
@@ -341,6 +342,9 @@ void StorageEngine::Impl::PrepareRemoteRead(RemoteReadAwaitable& result,
   const auto db_epoch = DbEpoch(db_id);
   const auto replication_epoch =
       remote_replication_epochs_[slot].load(std::memory_order_acquire);
+  // Zero is the hidden population sentinel. A reader that sampled the
+  // old epoch must also pass the existing final epoch check.
+  if (!replication_epoch) return;
   result.pin_.owner_ = owner;
   result.generation_ = generation;
   result.db_epoch_ = db_epoch;

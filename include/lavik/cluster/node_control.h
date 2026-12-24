@@ -533,6 +533,11 @@ class NodeControlInstaller {
   // with one lock-free atomic operation and preserves admitted request proofs.
   bool TryRenewLease(const AuthorityMessage& message);
 
+  // Pin the live capability for work dispatched to a data worker. The
+  // recipient must still check expiry and revocation at its own boundary.
+  std::shared_ptr<const LeaseDeadline> InstalledLease(
+      const AuthorityMessage& message) const;
+
   // Meta-only grant boundary. Installs the grant and schedules expiry with
   // bounded relative waits that repeatedly check its suspend-aware deadline.
   // Admission and renewal also compare that clock at their own cut, so a

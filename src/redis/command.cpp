@@ -41,6 +41,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -88,6 +89,7 @@
 #include "lavik/storage/detail/pinned_string.h"
 #include "lavik/storage/engine.h"
 #include "lavik/storage/format.h"
+#include "lavik/storage/slot_capture.h"
 #include "lavik/tx/transaction.h"
 #include "lavik/tx/tx_shard.h"
 #include "lavik/version.h"
@@ -926,6 +928,77 @@ bool UsesLocalGroupAuthority(const CommandRequest& request) {
           request.args_.size() >= 2 &&
           (CmpCaseInsensitive(request.args_[1], "dump") ||
            CmpCaseInsensitive(request.args_[1], "list")));
+}
+
+constexpr char kSlotStopped[] = "TRYAGAIN slot migration has stopped this slot";
+
+// DetermineKeys returns only the inputs for these commands. Include the
+// separate output in migration admission before any EXEC child can run.
+std::optional<std::uint16_t> ExtraStoreDestinationArg(
+    const CommandRequest& command) {
+  if (command.kind_ == CommandKind::kZDiffStore ||
+      command.kind_ == CommandKind::kZInterStore ||
+      command.kind_ == CommandKind::kZUnionStore)
+    return 1;
+  if (command.kind_ != CommandKind::kGeoRadius &&
+      command.kind_ != CommandKind::kGeoRadiusByMember) {
+    return std::nullopt;
+  }
+  const std::size_t begin = command.kind_ == CommandKind::kGeoRadius ? 6 : 5;
+  for (std::size_t i = begin; i + 1 < command.args_.size(); ++i) {
+    if (CmpCaseInsensitive(command.args_[i], "store") ||
+        CmpCaseInsensitive(command.args_[i], "storedist")) {
+      if (i + 1 <= std::numeric_limits<std::uint16_t>::max())
+        return static_cast<std::uint16_t>(i + 1);
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+// A command with an unbounded read set can observe a moving key even when
+// its explicit key is elsewhere. Pure connection/control commands (including
+// PING and DISCARD) never inspect the stopped population.
+bool SlotRequestBlocked(const CommandRequest& request) {
+  if (!g_storage || !g_storage->SlotTransferPaused()) return false;
+  switch (request.kind_) {
+    case CommandKind::kFlushDb:
+    case CommandKind::kFlushAll:
+    case CommandKind::kKeys:
+    case CommandKind::kScan:
+    case CommandKind::kDbSize:
+    case CommandKind::kRandomKey:
+    case CommandKind::kSave:
+    case CommandKind::kBgSave:
+      return true;
+    case CommandKind::kFunction:
+      return IsFunctionCatalogMutation(request);
+    case CommandKind::kPublish:
+      return request.args_.size() >= 2 &&
+             g_storage->SlotTransferPaused(
+                 storage::RedisSlot(request.args_[1]));
+    case CommandKind::kSort:
+    case CommandKind::kSortRo:
+      if (SortReadsPatternKeys(request)) return true;
+      break;
+    default:
+      break;
+  }
+  if (!request.spec_ || (request.spec_->flags_ & kCmdNoKeys)) return false;
+  // Only inspect immutable arguments here. A worker visiting suspended
+  // guards must not borrow the mutable routing cache from an owner hop.
+  const auto keys = DetermineKeys(*request.spec_, request.args_);
+  if (!keys.ok() || keys->empty()) return false;
+  if (const auto dst = ExtraStoreDestinationArg(request);
+      dst &&
+      g_storage->SlotTransferPaused(storage::RedisSlot(request.args_[*dst])))
+    return true;
+  for (std::size_t n = keys->first_; n <= keys->last_; n += keys->step_) {
+    if (g_storage->SlotTransferPaused(storage::RedisSlot(request.args_[n])))
+      return true;
+    if (keys->last_ - n < keys->step_) break;
+  }
+  return false;
 }
 
 // Runs the cluster admission gate for one dispatched command. Returns true
@@ -2742,7 +2815,8 @@ Task<absl::Status> ReleaseReplicationPublisherAdmission(
 Task<absl::StatusOr<ReplicationPublisherAdmission>>
 AcquireReplicationPublisherAdmission(
     std::size_t logical_bytes, const CommandRequest* request = nullptr,
-    OnlineLatencyTrace* diagnostics = nullptr) {
+    OnlineLatencyTrace* diagnostics = nullptr,
+    BlockingAdmission* cancellation = nullptr) {
   TraceSpanScope admission_wait(diagnostics ? diagnostics
                                 : request   ? request->latency_trace_
                                             : nullptr,
@@ -2807,7 +2881,9 @@ AcquireReplicationPublisherAdmission(
     }
   }
   admission.worker_tokens_.reserve(scopes.size());
-  if (scopes.size() == 1) {
+  // Cancellable attempts need a stable intent even for one owner. The
+  // single-owner shortcut keeps its waiter private to the storage coroutine.
+  if (scopes.size() == 1 && !cancellation) {
     // The ordinary owner-local path needs neither a global priority nor a
     // fanout round unless it actually encounters contention.
     const auto& scope = scopes.front();
@@ -2837,6 +2913,10 @@ AcquireReplicationPublisherAdmission(
       });
     };
     for (;;) {
+      if (cancellation && cancellation->Cancelled()) {
+        (void)co_await finish();
+        co_return absl::CancelledError("publisher admission cancelled");
+      }
       // Each remote attempt is nonblocking and touches a distinct scope. Join
       // ALL replies before rollback: no late grant can survive its round.
       auto tried = co_await ForEachParticipantParallel(
@@ -2893,8 +2973,8 @@ AcquireReplicationPublisherAdmission(
       // write, so retries cannot form a hold-and-wait cycle or be overtaken by
       // an unbounded stream of newer writes. Readiness notifications replace
       // polling; a late earlier registration merely forces another round.
-      const auto ready = co_await ForEachParticipantParallel(
-          scopes.size(), [&](std::size_t index) {
+      auto wait =
+          ForEachParticipantParallel(scopes.size(), [&](std::size_t index) {
             auto* scope = &scopes[index];
             return std::pair{
                 scope->worker_, [scope, bytes = admission.logical_bytes_]() {
@@ -2902,6 +2982,30 @@ AcquireReplicationPublisherAdmission(
                       scope->waiter_, bytes, scope->target_);
                 }};
           });
+      absl::Status ready;
+      if (cancellation) {
+        // All tentative grants have been returned. Only the owning worker
+        // can unlink an intent and wake its native/FULL capacity wait. Join
+        // both rounds before reusing or freeing scopes, even if readiness
+        // wins just as the command worker receives a terminal wake.
+        WorkerJoin cleanup;
+        auto stop = cancellation->Arm();
+        {
+          std::stop_callback cancel(stop, [&] {
+            cleanup.pending_ = 1;
+            SpawnOnCurrentWorker(
+                RunJoinedStep(ThisWorker().id_, finish, &cleanup));
+          });
+          ready = co_await std::move(wait);
+        }
+        if (stop.stop_requested()) {
+          co_await cleanup.Join();
+          if (!cleanup.error_.ok()) co_return cleanup.error_;
+          co_return absl::CancelledError("publisher admission cancelled");
+        }
+      } else {
+        ready = co_await std::move(wait);
+      }
       if (!ready.ok()) {
         (void)co_await finish();
         co_return ready;
@@ -6984,24 +7088,6 @@ bool IsExecSequentialStringMulti(CommandKind kind) {
          kind == CommandKind::kLcs || kind == CommandKind::kBitOp;
 }
 
-std::optional<std::uint16_t> GeoStoreDestinationArg(
-    const CommandRequest& command) {
-  if (command.kind_ != CommandKind::kGeoRadius &&
-      command.kind_ != CommandKind::kGeoRadiusByMember) {
-    return std::nullopt;
-  }
-  const std::size_t begin = command.kind_ == CommandKind::kGeoRadius ? 6 : 5;
-  for (std::size_t i = begin; i + 1 < command.args_.size(); ++i) {
-    if (CmpCaseInsensitive(command.args_[i], "store") ||
-        CmpCaseInsensitive(command.args_[i], "storedist")) {
-      if (i + 1 <= std::numeric_limits<std::uint16_t>::max())
-        return static_cast<std::uint16_t>(i + 1);
-      return std::nullopt;
-    }
-  }
-  return std::nullopt;
-}
-
 bool IsExecSequentialStreamRead(CommandKind kind) {
   return kind == CommandKind::kXRead || kind == CommandKind::kXReadGroup;
 }
@@ -10204,6 +10290,12 @@ Task<CommandReply> ExecuteExecBody(
         CommandErrorReason::kExecAbort,
         "EXECABORT Transaction discarded because of previous errors."));
   }
+  SlotCommandGuard slot_access;
+  if (!slot_access.Enter(queued, &ctx)) {
+    co_await DropWatches(ctx);
+    co_return BuiltReply(reply_builder.AppendRejectedError(
+        CommandErrorReason::kTryAgain, kSlotStopped));
+  }
   if (queued.empty()) {
     const bool clean = ctx.watched_.empty() ||
                        co_await CheckConnectionWatches(ctx, diagnostics);
@@ -10363,15 +10455,12 @@ Task<CommandReply> ExecuteExecBody(
       }
       continue;
     }
-    const bool zset_store = cmd.kind_ == CommandKind::kZDiffStore ||
-                            cmd.kind_ == CommandKind::kZInterStore ||
-                            cmd.kind_ == CommandKind::kZUnionStore ||
+    const auto extra_destination = ExtraStoreDestinationArg(cmd);
+    const bool zset_store = extra_destination.has_value() ||
                             cmd.kind_ == CommandKind::kZRangeStore ||
-                            cmd.kind_ == CommandKind::kGeoSearchStore ||
-                            GeoStoreDestinationArg(cmd).has_value();
+                            cmd.kind_ == CommandKind::kGeoSearchStore;
     const bool bitop_store = cmd.kind_ == CommandKind::kBitOp;
-    const std::uint16_t zset_destination =
-        GeoStoreDestinationArg(cmd).value_or(1);
+    const std::uint16_t zset_destination = extra_destination.value_or(1);
     if (zset_store) {
       cmd_keys[i].push_back(ExecKey{
           .digest_ = storage::ComputeDigest(cmd.args_[zset_destination]),
@@ -11599,6 +11688,42 @@ Task<CommandReply> ExecuteExecBody(
   co_return finalize_exec_reply(std::move(reply));
 }
 
+// Reuse native publisher ordering: wait before the first DB or key hold.
+// Never make an EXEC/Lua child wait for bytes held by its own transaction.
+// Keyless commands and writes outside the approved slots take no credit.
+Task<absl::Status> AcquireSlotWriteAdmission(
+    storage::SlotCaptureSource::WriteAdmission& admission,
+    std::span<const CommandRequest> commands,
+    BlockingAdmission* cancellation = nullptr) {
+  std::size_t bytes = 0, count = 0;
+  for (const auto& command : commands) {
+    if (command.replication_origin_ || !ExecCommandMayWrite(command)) continue;
+    auto keys = DetermineKeys(*command.spec_, command.args_);
+    if (!keys.ok() || keys->empty()) continue;
+    const auto before = count;
+    if (const auto dst = ExtraStoreDestinationArg(command);
+        dst &&
+        admission.Select(*g_storage, storage::RedisSlot(command.args_[*dst])))
+      ++count;
+    for (std::size_t n = keys->first_; n <= keys->last_; n += keys->step_) {
+      auto slot = command.HasRoutedPartitionFor(n)
+                      ? command.RoutedPartitionId()
+                      : storage::RedisSlot(command.args_[n]);
+      if (admission.Select(*g_storage, slot)) ++count;
+      if (keys->last_ - n < keys->step_) break;
+    }
+    if (before != count)
+      bytes = SaturatingAdd(bytes, RequestArgumentBytes(command));
+  }
+  if (cancellation) {
+    co_return co_await admission.Acquire(bytes, count, [cancellation] {
+      cancellation->Arm();
+      return cancellation->Cancelled();
+    });
+  }
+  co_return co_await admission.Acquire(bytes, count);
+}
+
 Task<CommandReply> ExecuteExec(ConnectionContext& ctx,
                                ReplyBuilder& reply_builder,
                                OnlineLatencyTrace* diagnostics = nullptr) {
@@ -11689,6 +11814,17 @@ Task<CommandReply> ExecuteExec(ConnectionContext& ctx,
   }
   std::size_t logical_bytes = 0;
   std::size_t event_bytes = 64;
+  storage::SlotCaptureSource::WriteAdmission slot_credit;
+  if (g_storage && storage::SlotCaptureSource::Active(*g_storage))
+      [[unlikely]] {
+    auto admitted =
+        co_await AcquireSlotWriteAdmission(slot_credit, ctx.queued_);
+    if (!admitted.ok()) {
+      ctx.ResetMulti();
+      co_await DropWatches(ctx);
+      co_return BuiltReply(AppendStorageRejection(reply_builder, admitted));
+    }
+  }
   bool source_replicable = false;
   for (const CommandRequest& command : ctx.queued_) {
     if (!command.replication_origin_ && command.spec_ != nullptr &&
@@ -11776,6 +11912,45 @@ Task<CommandReply> ExecuteExec(ConnectionContext& ctx,
 }
 
 }  // namespace
+
+thread_local SlotCommandGuard* SlotCommandGuard::head_ = nullptr;
+
+SlotCommandGuard::~SlotCommandGuard() {
+  if (!previous_) return;
+  *previous_ = next_;
+  if (next_) next_->previous_ = previous_;
+}
+
+bool SlotCommandGuard::Enter(std::span<const CommandRequest> commands,
+                             const ConnectionContext* watches) {
+  assert(!previous_);
+  commands_ = commands;
+  watches_ = watches;
+  // Admission and insertion run without suspension on this worker. A
+  // rejected request (e.g. an EXEC dropping watches) owns no key access.
+  if (Blocked()) return false;
+  previous_ = &head_;
+  next_ = head_;
+  if (next_) next_->previous_ = &next_;
+  head_ = this;
+  return true;
+}
+
+bool SlotCommandGuard::Blocked() const {
+  if (!g_storage || !g_storage->SlotTransferPaused()) return false;
+  if (watches_)
+    for (const auto& watch : watches_->watched_)
+      if (g_storage->SlotTransferPaused(storage::RedisSlot(watch.key_)))
+        return true;
+  return std::any_of(commands_.begin(), commands_.end(), SlotRequestBlocked);
+}
+
+bool SlotCommandGuard::Conflicts(const storage::StorageEngine& engine) {
+  if (g_storage != &engine) return false;
+  for (auto* op = head_; op; op = op->next_)
+    if (op->Blocked()) return true;
+  return false;
+}
 
 Task<absl::Status> ReplaceLuaFunctionCatalog(
     const std::vector<std::string>& library_codes) {
@@ -13113,6 +13288,8 @@ CommandReply ClusterValidatorFailureReply(
 
 const char* CommandServingGenerationError(
     const CommandRequest& request) noexcept {
+  // The slot guard drains an admitted operation as a whole. Rechecking
+  // the mask here could reject a nested child midway through EXEC or Lua.
   if (request.replication_origin_ || !request.serving_generation_valid_ ||
       g_replication == nullptr) {
     return nullptr;
@@ -13214,6 +13391,17 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
     if (ctx.in_multi_) ctx.multi_dirty_ = true;
     co_return BuiltReply(
         reply_builder.AppendRejectedError(CommandErrorReason::kMoved, *moved));
+  }
+  // Preserve the existing routing decision, including MOVED on the target.
+  // Queue admission alone is insufficient: EXEC must check the entire batch
+  // after any publisher waits. WATCH and PUBLISH bypass ExecuteCommandBody.
+  SlotCommandGuard direct_access;
+  const bool direct = !ctx.in_multi_ && (kind == CommandKind::kWatch ||
+                                         kind == CommandKind::kPublish);
+  if (direct ? !direct_access.Enter(request) : SlotRequestBlocked(request)) {
+    if (ctx.in_multi_) ctx.multi_dirty_ = true;
+    co_return BuiltReply(reply_builder.AppendRejectedError(
+        CommandErrorReason::kTryAgain, kSlotStopped));
   }
   if (ctx.in_multi_) {
     switch (kind) {
@@ -13736,6 +13924,10 @@ Task<CommandReply> ExecuteCommandBody(
         CommandErrorReason::kOom,
         "OOM command not allowed when used memory > 'maxmemory'."));
   }
+  SlotCommandGuard slot_access;
+  if (!(cmd_flags & kCmdMayBlock) && !slot_access.Enter(request))
+    co_return BuiltReply(reply_builder.AppendRejectedError(
+        CommandErrorReason::kTryAgain, kSlotStopped));
   if (request.kind_ == CommandKind::kFlushDb ||
       request.kind_ == CommandKind::kFlushAll) {
     co_return co_await ExecuteFlush(request, reply_builder);
@@ -14161,6 +14353,21 @@ Task<CommandReply> ExecuteAdmittedWriteCommand(CommandRequest& request,
                                                Builder& reply_builder,
                                                std::uint64_t client_id,
                                                ConnectionContext* connection) {
+  storage::SlotCaptureSource::WriteAdmission slot_credit;
+  if (storage::SlotCaptureSource::Active(*g_storage)) [[unlikely]] {
+    auto admitted =
+        co_await AcquireSlotWriteAdmission(slot_credit, std::span(&request, 1));
+    if (!admitted.ok())
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReasonForStatus(admitted),
+          absl::StrCat("ERR ", admitted.message())));
+  }
+  if (!g_storage->ReplicationLogActive()) {
+    auto reply = co_await ExecuteCommandBody(request, reply_builder, client_id,
+                                             connection);
+    co_return FinalizeClusterMutationReply(request, reply_builder,
+                                           std::move(reply));
+  }
   const std::size_t event_bytes = ReplicationEventAdmissionBytes(request);
   if (ReplicationEventExceedsBacklog(event_bytes)) {
     co_return BuiltReply(reply_builder.AppendRejectedError(
@@ -14239,13 +14446,14 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
   const bool source_write =
       !request.replication_origin_ && request.spec_ != nullptr &&
       (request.spec_->flags_ & (kCmdWrite | kCmdDynamicWrite)) != 0 &&
-      g_storage != nullptr && g_storage->ReplicationLogActive();
-  // Keep this wrapper non-coroutine. Reads, standalone requests, and
-  // replica-applied writes need neither publisher admission nor final storage
-  // outcome reconciliation, so they avoid a second coroutine frame.
-  // Stream group reads reserve per concrete attempt, before acquiring their
-  // DB/key holds. Dormant waiters must not retain FULL UNSTARTED guards.
-  if (!source_write || request.kind_ == CommandKind::kXReadGroup) [[likely]] {
+      g_storage != nullptr &&
+      (g_storage->ReplicationLogActive() ||
+       storage::SlotCaptureSource::Active(*g_storage));
+  // Keep this wrapper non-coroutine. Reads, writes without an active
+  // publisher and replica-applied writes avoid a second coroutine frame.
+  // Blocking writes reserve per concrete attempt, before acquiring their
+  // DB/key holds. Dormant waiters must not retain publisher capacity.
+  if (!source_write || (request.spec_->flags_ & kCmdMayBlock)) [[likely]] {
     if (request.cluster_authority_admission_ != nullptr &&
         ClusterRequestIsWrite(request) && !request.replication_origin_) {
       return ExecuteClusterFinalizedCommand(request, reply_builder, client_id,
@@ -14260,24 +14468,39 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
 }  // namespace
 
 Task<absl::Status> RunReplicationAdmittedAttempt(
-    const CommandRequest& request,
-    std::function<Task<absl::Status>()> attempt) {
-  if (request.replication_origin_ || g_storage == nullptr ||
-      !g_storage->ReplicationLogActive()) {
-    co_return co_await attempt();
+    const CommandRequest& request, std::function<Task<absl::Status>()> attempt,
+    BlockingAdmission* cancellation) {
+  if (request.replication_origin_ || !g_storage) co_return co_await attempt();
+  storage::SlotCaptureSource::WriteAdmission slot_credit;
+  if (storage::SlotCaptureSource::Active(*g_storage)) [[unlikely]] {
+    auto admitted = co_await AcquireSlotWriteAdmission(
+        slot_credit, std::span(&request, 1), cancellation);
+    if (!admitted.ok()) co_return admitted;
   }
-  const std::size_t event_bytes = ReplicationEventAdmissionBytes(request);
-  if (ReplicationEventExceedsBacklog(event_bytes)) {
-    co_return absl::ResourceExhaustedError(
-        "replication event exceeds repl-backlog-size");
+  std::optional<ReplicationPublisherAdmission> admission;
+  if (g_storage->ReplicationLogActive()) {
+    const std::size_t event_bytes = ReplicationEventAdmissionBytes(request);
+    if (ReplicationEventExceedsBacklog(event_bytes)) {
+      co_return absl::ResourceExhaustedError(
+          "replication event exceeds repl-backlog-size");
+    }
+    auto granted = co_await AcquireReplicationPublisherAdmission(
+        RequestArgumentBytes(request), &request, nullptr, cancellation);
+    if (!granted.ok()) co_return granted.status();
+    admission.emplace(std::move(*granted));
   }
-  auto admission = co_await AcquireReplicationPublisherAdmission(
-      RequestArgumentBytes(request), &request);
-  if (!admission.ok()) co_return admission.status();
-  absl::Status result = co_await attempt();
-  absl::Status released =
-      co_await ReleaseReplicationPublisherAdmission(*admission);
-  co_return released.ok() ? result : released;
+  // A terminal wake can race the last grant or the cross-worker join.
+  // Skip the mutation but release every token through the same path.
+  absl::Status result;
+  if (cancellation && !cancellation->BeginAttempt())
+    result = absl::CancelledError("blocking admission cancelled");
+  else
+    result = co_await attempt();
+  if (admission) {
+    auto released = co_await ReleaseReplicationPublisherAdmission(*admission);
+    if (!released.ok()) co_return released;
+  }
+  co_return result;
 }
 
 bool CommandWriteAdmissionIsCurrent(const CommandRequest& request) noexcept {

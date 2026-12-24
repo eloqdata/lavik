@@ -25,6 +25,7 @@
 #include "lavik/metrics.h"
 #include "lavik/object_store/database_archive.h"
 #include "lavik/replication_command.h"
+#include "slot_capture.h"
 #include "tx_commit_test_hook.h"
 
 namespace lavik::storage {
@@ -932,6 +933,7 @@ bool StorageEngine::Impl::EnqueueTxCommit(std::uint64_t txid,
       .txid_ = txid,
       .writes_ = std::move(writes),
   });
+  ++store.tx_commit_accepted_;
   // Pending counts track queue-owned receipts so shutdown drains exactly the
   // work whose ownership has transferred to the background coordinator.
   auto& counters = tx_commit_counters_[store.worker_->id()];
@@ -1234,6 +1236,9 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
       if (batch_status.ok()) batch_status = flushed;
     }
     if (outcome.ok() && !batch_status.ok()) outcome = batch_status;
+    // Grouped decisions can finish out of order within this batch. Only
+    // its end advances a contiguous durability prefix.
+    store->tx_commit_completed_ += count;
     // Local grouped successors wait for the decision, not merely its last
     // data/header flush. Wake after outcome publication, also when a failed
     // CommitTxWrites poisoned the decision while unwinding its guard.
@@ -1248,6 +1253,10 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     bool discard_uncommitted_absent, TxUndoLog* retained_prefix,
     bool grouped_root_only) {
   WorkerStore& store = CurrentStore();
+  // Full rollback revokes the complete participant even without an undo
+  // journal. Command-local rollback has no suffix until its first write.
+  if (store.slot_capture_ && !compensation) [[unlikely]]
+    store.slot_capture_->Rollback(txid);
   co_await store.store_state_mutex_.Lock();
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   std::vector<RecordIndex::WriteGuard> index_writes;
@@ -1261,6 +1270,9 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     co_return absl::OkStatus();
   }
   TxUndoLog undo = std::move(found->second);
+  const bool rewind_capture =
+      store.slot_capture_ && compensation && !undo.entries_.empty();
+  if (rewind_capture) store.slot_capture_->Rollback(txid, undo.capture_prefix_);
   // A pull-based restore isolates only its suffix. Return the retained prefix
   // to this already allocated map slot before any awaited rollback work;
   // inserting a new journal on an OOM abort path would itself require memory.
@@ -1436,10 +1448,10 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     if (applied_live != restored_live) {
       if (restored_live) {
         ++partition.live_key_count_[entry.db_id_];
-        ++store.live_key_count_[entry.db_id_];
+        if (!partition.indexes_.hidden_) ++store.live_key_count_[entry.db_id_];
       } else {
         --partition.live_key_count_[entry.db_id_];
-        --store.live_key_count_[entry.db_id_];
+        if (!partition.indexes_.hidden_) --store.live_key_count_[entry.db_id_];
       }
     }
     const bool applied_expiring = applied_live && applied.expire_at_ms_ != 0;
@@ -1560,6 +1572,16 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       }
     }
   }
+  // A collection ingest restores dataset_changes_ to its saved prefix
+  // itself. Other EXEC/Lua commands leave both appends and compensations
+  // in the durable receipt. Exclude only that suffix at capture commit.
+  if (rewind_capture && !retained_prefix && store.slot_capture_) {
+    if (compensation->dataset_changes_ < undo.changes_before_)
+      store.slot_capture_->state_->Fail(SlotCaptureState::Failure::kGap);
+    else
+      compensation->slot_rollback_changes_ +=
+          compensation->dataset_changes_ - undo.changes_before_;
+  }
   auto cleared = co_await ClearGroupedUndoSlots(store, undo);
   if (!cleared.ok()) {
     store.write_failed_ = true;
@@ -1593,7 +1615,7 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     }
     if (applied.kind() == RecordKind::kValue) {
       --partition.live_key_count_[entry->db_id_];
-      --store.live_key_count_[entry->db_id_];
+      if (!partition.indexes_.hidden_) --store.live_key_count_[entry->db_id_];
       if (applied.expire_at_ms_ != 0)
         --partition.expiring_key_count_[entry->db_id_];
     }
@@ -1996,8 +2018,8 @@ StorageEngine::Impl::WriteExtentValueLocked(
     absl::StatusOr<ReservedBlock> reserved =
         absl::UnknownError("allocation not dispatched");
     if (shutdown_metadata) {
-      // Only the final system-state certificate uses this bounded allocation
-      // after foreground admission closes. It cannot reopen a record stream,
+      // System-state certificates and slot import decisions need bounded
+      // allocation. They cannot reopen a record stream,
       // wait for defrag, or start allocator prefetch behind the shutdown drain.
       store.store_state_mutex_.Unlock(*store.worker_);
       reserved =
@@ -2255,6 +2277,9 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     co_return absl::FailedPreconditionError(
         "storage writer is stopped after an IO failure");
   }
+  const bool importing = tx && tx->txid_ && tx->txid_ == partition.import_txid_;
+  if (partition.indexes_.hidden_ != importing) [[unlikely]]
+    co_return absl::FailedPreconditionError("business write to imported slot");
   const auto activation = EnsureDatabaseIndexes(store, db_id);
   if (!activation.ok()) co_return activation;
   const auto value_bytes =
@@ -2287,7 +2312,18 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
   }
   std::optional<ExplicitWriteRoot> replica_write_root;
   std::optional<std::uint64_t> replica_mutation_sequence;
-  if (replica_loading_.load(std::memory_order_acquire)) [[unlikely]] {
+  if (importing) [[unlikely]] {
+    // This receipt is private to the owner currently holding replica_apply.
+    // An import never increments the worker's visible key or expiration stats.
+    replica_mutation_sequence = partition.import_sequence_;
+    replica_write_root.emplace(ExplicitWriteRoot{
+        .index_ = &partition.indexes_[db_id],
+        .live_key_count_ = &partition.live_key_count_[db_id],
+        .expiring_key_count_ = &partition.expiring_key_count_[db_id],
+        .replication_epoch_ = partition.replication_epoch_,
+        .db_epoch_ = DbEpoch(db_id),
+        .importing_ = true});
+  } else if (replica_loading_.load(std::memory_order_acquire)) [[unlikely]] {
     auto* sync = partition.replica_sync_.get();
     if (sync == nullptr || !sync->command_sequence_.has_value()) {
       co_return absl::FailedPreconditionError(
@@ -2465,6 +2501,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     partition.mutation_sequence_ =
         std::max(partition.mutation_sequence_, mutation_sequence);
   }
+  if (importing) co_return status;
   if (status.ok() && tx != nullptr) {
     ++tx->dataset_changes_;
     const auto previous_capacity = tx->expiration_effects_.capacity();
@@ -2549,8 +2586,8 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
 
 void StorageEngine::Impl::InvalidateFullSyncSession(WorkerStore& store,
                                                     std::uint64_t session_id) {
-  auto session = store.fullsync_sessions_.find(session_id);
-  if (session != store.fullsync_sessions_.end()) {
+  auto session = store.ScanSessions().find(session_id);
+  if (session != store.ScanSessions().end()) {
     session->second.db_epoch_invalidated_ = true;
   }
   store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
@@ -2587,8 +2624,8 @@ bool StorageEngine::Impl::TryConsumeFullSyncCoverageCredit(
     // the physical-span slice that a later scanner/ACK needs to allocate the
     // arena. The separate control allowance remains available for a bounded
     // number of post-fence identities in an otherwise empty DB.
-    auto session = store.fullsync_sessions_.find(session_id);
-    if (session == store.fullsync_sessions_.end() ||
+    auto session = store.ScanSessions().find(session_id);
+    if (session == store.ScanSessions().end() ||
         session->second.db_epoch_invalidated_ ||
         session->second.available_memory_bytes_ < kArenaFixedBytes ||
         bytes > session->second.available_memory_bytes_ - kArenaFixedBytes) {
@@ -2613,8 +2650,8 @@ bool StorageEngine::Impl::TryConsumeFullSyncCoverageCredit(
 bool StorageEngine::Impl::TryConsumeFullSyncCredit(
     WorkerStore& store, std::uint64_t session_id,
     WorkerStore::FullSyncCapture& capture, std::size_t bytes) {
-  auto session = store.fullsync_sessions_.find(session_id);
-  if (session == store.fullsync_sessions_.end() ||
+  auto session = store.ScanSessions().find(session_id);
+  if (session == store.ScanSessions().end() ||
       session->second.db_epoch_invalidated_ ||
       bytes > session->second.available_memory_bytes_ ||
       bytes > std::numeric_limits<std::size_t>::max() -
@@ -2650,8 +2687,8 @@ void StorageEngine::Impl::RestoreFullSyncCoverageCredit(
     WorkerStore& store, std::uint64_t session_id,
     WorkerStore::FullSyncCapture& capture) {
   if (capture.memory_credit_bytes_ == 0) return;
-  auto session = store.fullsync_sessions_.find(session_id);
-  assert(session != store.fullsync_sessions_.end());
+  auto session = store.ScanSessions().find(session_id);
+  assert(session != store.ScanSessions().end());
   assert(session->second.available_memory_bytes_ <=
          session->second.reserved_memory_bytes_);
   assert(capture.memory_credit_bytes_ <=
@@ -2715,8 +2752,8 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
     WorkerStore::FullSyncCapture& capture, const SnapshotRecord& record,
     const Digest& digest,
     std::shared_ptr<const ReplicationCommandAppend> command) {
-  const auto active_session = store.fullsync_sessions_.find(session_id);
-  if (active_session == store.fullsync_sessions_.end() ||
+  const auto active_session = store.ScanSessions().find(session_id);
+  if (active_session == store.ScanSessions().end() ||
       active_session->second.db_epoch_invalidated_) {
     return;
   }
@@ -2761,7 +2798,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
     latest_by_key.erase(found);
   }
   if (!replacing) {
-    auto session = store.fullsync_sessions_.find(session_id);
+    auto session = store.ScanSessions().find(session_id);
     std::size_t credit = kFullSyncReplacementMetadataBytes;
     if (record.key_.size() >
         (std::numeric_limits<std::size_t>::max() - credit) / 2) {
@@ -2769,7 +2806,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
       return;
     }
     credit += record.key_.size() * 2;
-    if (session == store.fullsync_sessions_.end() ||
+    if (session == store.ScanSessions().end() ||
         credit > std::numeric_limits<std::size_t>::max() -
                      session->second.publish_queue_bytes_ ||
         credit > std::numeric_limits<std::size_t>::max() -
@@ -2893,6 +2930,10 @@ void StorageEngine::Impl::PublishCommittedFullSyncEffects(
     TxShardWrites* shard) {
   if (shard == nullptr) return;
   WorkerStore& store = CurrentStore();
+  // This is the participant-local decision under the command key locks.
+  // The asynchronous physical commit can run later on another worker.
+  if (store.slot_capture_) [[unlikely]]
+    store.slot_capture_->Commit(*shard);
   for (const TxShardWrites::FullSyncEffect& effect : shard->fullsync_effects_) {
     auto& partition = PartitionFor(store, effect.partition_id_);
     for (std::uint64_t session_id : effect.session_ids_) {
@@ -3110,6 +3151,24 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
                  : &PartitionForKey(store, request.key_));
   assert(request.known_partition_ == nullptr || request.key_indirect_ ||
          request.known_partition_->id_ == RedisSlot(request.key_));
+  const auto entry_epoch =
+      partition_ptr ? partition_ptr->replication_epoch_ : 0;
+  auto import_conflict = [&] {
+    if (!partition_ptr || request.for_defrag_) return false;
+    if (slot_paused_.load(std::memory_order_acquire) &&
+        slot_gate_.Contains(partition_ptr->id_))
+      return true;
+    const bool importing =
+        (request.explicit_root_ && request.explicit_root_->importing_) ||
+        (auxiliary && txid && txid == partition_ptr->import_txid_);
+    return partition_ptr->indexes_.hidden_ != importing ||
+           (importing && import_retiring_.load()) ||
+           partition_ptr->replication_epoch_ != entry_epoch;
+  };
+  if (import_conflict()) [[unlikely]]
+    co_return absl::FailedPreconditionError("partition unavailable for write");
+  WorkerStore::PartitionStore::MutationGuard mutation(
+      request.for_defrag_ ? nullptr : partition_ptr);
   if (partition_ptr != nullptr) {
     const auto activation = EnsureDatabaseIndexes(store, request.db_id_);
     if (!activation.ok()) co_return activation;
@@ -3400,6 +3459,7 @@ acquire_active_stream:
       }
       state.staging_slot_ = AcquireStagingSlot(store);
       StagingSlot& staging_state = store.staging_slots_[state.staging_slot_];
+      staging_state.block_id_ = block_id;
       staging_state.write_buffer_id_ = 0;
       staging_state.committed_bytes_ = kBlockHeaderBytes;
       store.staged_records_.erase(block_id);
@@ -3877,6 +3937,11 @@ acquire_active_stream:
     // This is the last no-await cut before the staging buffer and key index can
     // change. An explicit empty precondition is meaningful: rollback uses it to
     // bypass the stale admission inherited from its TxShardWrites receipt.
+    // Acquiring staging space can release the writer lock. A Claim and
+    // even its retirement may have completed while this append waited.
+    if (import_conflict()) [[unlikely]]
+      return absl::FailedPreconditionError(
+          "partition changed before publication");
     const MutationPrecondition* effective_precondition =
         request.mutation_precondition_;
     if (effective_precondition == nullptr && request.tx_ != nullptr) {
@@ -3912,7 +3977,8 @@ acquire_active_stream:
     // WATCH invalidation belongs to the same linearization cut as publication:
     // rejected authority checks must not invalidate it, while an observer must
     // never see the new index value before the watch fingerprint changes.
-    if (index_ptr != nullptr && request.mark_watched_) {
+    if (index_ptr != nullptr && request.mark_watched_ &&
+        !(request.explicit_root_ && request.explicit_root_->importing_)) {
       tx::CurrentTxShard().MarkWatched(request.db_id_,
                                        tx::FingerprintOf(request.digest_));
     }
@@ -4329,6 +4395,10 @@ acquire_active_stream:
     if (request.tx_ != nullptr && request.tx_->collect_undo_ &&
         inserted_entry != nullptr) {
       TxUndoLog& undo = store.tx_undo_[txid];
+      if (store.slot_capture_ && undo.entries_.empty()) [[unlikely]] {
+        undo.capture_prefix_ = store.slot_capture_->PendingCount(txid);
+        undo.changes_before_ = request.tx_->dataset_changes_;
+      }
       const std::optional<std::uint32_t> entry_handle =
           undo.Track(inserted_entry);
       if (!entry_handle.has_value()) {
@@ -4430,6 +4500,25 @@ acquire_active_stream:
     staging_state->record_count_ = updated.record_count_;
     staging_state->max_lsn_ = updated.max_lsn_;
     state.live_bytes_ += append_bytes;
+    // Copy the actual encoded result at the no-suspend publication boundary.
+    // Looking up a key later would race the next overwrite. Compensations,
+    // auxiliary records and physical relocation are not new logical effects.
+    if (store.slot_capture_ && request.replacement_undo_ && txid && !auxiliary)
+        [[unlikely]]
+      store.slot_capture_->Rebase(txid, request.key_, mutation_sequence);
+    if (store.slot_capture_ && partition_ptr && !request.for_defrag_ &&
+        !request.replacement_undo_ && !auxiliary && !request.explicit_root_)
+        [[unlikely]] {
+      const auto bytes =
+          request.external_
+              ? external_payload
+              : std::string_view(reinterpret_cast<const char*>(payload_output),
+                                 payload_bytes);
+      store.slot_capture_->Record(
+          partition_ptr->id_, request.key_, bytes, request.value_type_,
+          logical_size, request.expire_at_ms_, mutation_sequence, txid,
+          request.kind_ == RecordKind::kTombstone, grouped_root);
+    }
     // Queued partial flushes remain queued across later appends. Queue
     // ownership belongs to RequestFlush/the flusher; it does not mean the
     // stream is sealed.
