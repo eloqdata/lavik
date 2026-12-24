@@ -371,6 +371,14 @@ class MetaCommittedFacts {
   virtual bool IsOwnerAssignment(
       std::string_view group_id, std::string_view node_id,
       const MetaAssignmentId& assignment_id) const = 0;
+  // True when this member was committed as away while the Owner served, so its
+  // population can miss writes that the Owner acknowledged. Never true for the
+  // committed Owner. The default means that nothing is known.
+  virtual bool MissedOwnerWrites(std::string_view /*group_id*/,
+                                 std::string_view /*node_id*/,
+                                 const MetaAssignmentId&) const {
+    return false;
+  }
   // True only for the retained historical owner under an exact active
   // uncontrolled target-term fence. Observation admission additionally
   // verifies boot-local self-origin lineage against the authenticated

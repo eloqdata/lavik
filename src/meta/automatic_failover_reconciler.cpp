@@ -47,6 +47,7 @@
 #include "lavik/meta/hash.h"
 #include "lavik/meta/observation_store.h"
 #include "lavik/meta/policy_store.h"
+#include "lavik/meta/replica_absence.h"
 #include "spdlog/spdlog.h"
 
 namespace lavik::meta {
@@ -524,6 +525,11 @@ struct MetaAutomaticFailoverReconciler::Core {
   MetaAutomaticFailoverStateMachine detector_;
   std::map<std::string, Pending, std::less<>> pending_;
   std::vector<std::shared_ptr<std::promise<void>>> waiters_;
+  MetaReplicaAbsenceTracker absence_;
+  // Absence records as last read. Only the leader writes them, so an entry
+  // stays valid until this leader's next proposal for its Group returns.
+  std::map<std::string, std::optional<MetaOperationRecord>, std::less<>>
+      absence_records_;
 
 #if LAVIK_FAULTS_ENABLED
   // Deterministic process-test cuts. They are reset for each leadership run
@@ -713,6 +719,52 @@ void LogStatusEdge(const std::optional<MetaAutomaticFailoverStatus>& before,
       after.accumulated_suspect_ms_, after.effective_threshold_ms_);
 }
 
+// Proposes the next step that brings the Group's absence record in line with
+// what this leader observes; nullopt when nothing is to be done now.
+std::optional<MetaCommand> PlanReplicaAbsence(
+    MetaAutomaticFailoverReconciler::Core& core,
+    const MetaLeaderContext& context, MetaCommittedCursor cursor,
+    const std::string& group_id, const MetaObservationFactsView& facts,
+    std::uint64_t now_steady_ms) {
+  auto record = core.absence_records_.find(group_id);
+  if (record == core.absence_records_.end()) {
+    auto view = context.FailoverPlanningView(
+        cursor, group_id, ReplicaAbsenceOperationId(group_id));
+    if (!view.has_value()) return std::nullopt;
+    record =
+        core.absence_records_.emplace(group_id, std::move(view->operation_))
+            .first;
+  }
+  const auto& operation = record->second;
+  const auto away = core.absence_.Update(
+      group_id, facts, DecodeReplicaAbsence(operation, group_id),
+      context.Observations(), core.options_.now_unix_ms_(), now_steady_ms);
+  if (!away.has_value() || (operation.has_value() &&
+                            (operation->kind_ != kReplicaAbsenceOperationKind ||
+                             IsTerminal(operation->lifecycle_)))) {
+    return std::nullopt;
+  }
+  auto request_id = NextId(core.options_);
+  if (!request_id.ok()) return std::nullopt;
+  if (!operation.has_value()) {
+    SubmitOperation submit;
+    submit.request_id_ = *request_id;
+    submit.operation_id_ = ReplicaAbsenceOperationId(group_id);
+    submit.kind_ = std::string(kReplicaAbsenceOperationKind);
+    submit.intent_ = group_id;
+    submit.intent_hash_ = MetaSha256(submit.intent_);
+    return submit;
+  }
+  spdlog::info("group={} replicas away while the Owner serves: {}", group_id,
+               away->size());
+  TransitionOperationPhase phase;
+  phase.request_id_ = *request_id;
+  phase.operation_id_ = operation->operation_id_;
+  phase.expected_revision_ = operation->revision_;
+  phase.kind_phase_blob_ = EncodeReplicaAbsence(*away);
+  return phase;
+}
+
 std::optional<MetaAutomaticFailoverStatus> FindStatus(
     const std::vector<MetaAutomaticFailoverStatus>& statuses,
     std::string_view group_id) {
@@ -744,6 +796,13 @@ MetaAutomaticFailoverReconciler::MetaAutomaticFailoverReconciler(
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::steady_clock::now().time_since_epoch())
               .count());
+    };
+  }
+  if (!options.now_unix_ms_) {
+    options.now_unix_ms_ = [] {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::system_clock::now().time_since_epoch())
+          .count();
     };
   }
   if (!options.next_id_) {
@@ -780,6 +839,8 @@ void MetaAutomaticFailoverReconciler::Start(MetaLeaderContext& context) {
         core->eligible_since_steady_ms_.reset();
         core->detector_.Clear();
         core->pending_.clear();
+        core->absence_.Clear();
+        core->absence_records_.clear();
 #if LAVIK_FAULTS_ENABLED
         core->test_pause_before_propose_applied_ = false;
 #endif
@@ -831,6 +892,12 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
   auto detection = context->AutomaticDetectionView();
   std::string last_error;
   detail::GroupProposalWindow proposals;
+  // Separate from the window above: recording an absence must never delay a
+  // Begin, not even one of the same Group.
+  detail::GroupProposalWindow absence_proposals;
+  constexpr std::uint64_t kAbsenceIntervalMs = 250;
+  constexpr std::uint64_t kAbsenceRetryMs = 5000;
+  std::uint64_t next_absence_steady_ms = 0;
 
   while (!core->cancelled_ && context->IsCurrent()) {
     // Consume results before reconciling pending identities against the new
@@ -902,6 +969,16 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
           "delay_ms={} uncertain={} detail={}",
           ready->first, Hex(pending.command_.transition_id_), delay,
           pending.uncertain_append_, applied.status().message());
+    }
+    for (const auto& completion : absence_proposals.TakeCompleted()) {
+      // Whatever the outcome, the committed record decides the next step. A
+      // rejection also costs a log entry, so do not repeat it at once.
+      core->absence_records_.erase(completion->group_);
+      const auto& applied = *completion->result_;
+      if (!applied.ok() || applied->verdict_ != MetaAuditVerdict::kAccepted) {
+        next_absence_steady_ms =
+            core->options_.now_steady_ms_() + kAbsenceRetryMs;
+      }
     }
     if (subscribed.subscription_->needs_resync()) {
       subscribed = subscribe();
@@ -1020,6 +1097,12 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
     const auto& automatic = detection.automatic_;
     const auto& lease = detection.lease_;
     bool detection_raced = false;
+    std::optional<MetaObservationFactsView> absence_facts;
+    // Reading a record captures every Group's facts, so a new leader spreads
+    // the first reads over several rounds.
+    int absence_reads = 8;
+    const bool absence_round = now_steady >= next_absence_steady_ms;
+    if (absence_round) next_absence_steady_ms = now_steady + kAbsenceIntervalMs;
     if (detection.lifecycle_ == MetaClusterLifecycle::kCreated &&
         runtime.leader_term_ != 0) {
       for (const MetaAutomaticGroupFacts& group : detection.groups_) {
@@ -1039,11 +1122,14 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
           }
           continue;
         }
-        auto input = BuildInput(
-            detection.cursor_.applied_index(), detection.topology_epoch_,
-            &group.authority_, group, *automatic, *lease, runtime,
-            context->Observations(), now_steady,
-            core->options_.observation_ttl_ms_, warmup_complete);
+        const auto build_input = [&](bool warmed_up) {
+          return BuildInput(detection.cursor_.applied_index(),
+                            detection.topology_epoch_, &group.authority_, group,
+                            *automatic, *lease, runtime,
+                            context->Observations(), now_steady,
+                            core->options_.observation_ttl_ms_, warmed_up);
+        };
+        auto input = build_input(warmup_complete);
         if (!input.ok()) {
           if (last_error != input.status().message()) {
             spdlog::warn("automatic failover evaluation blocked: {}",
@@ -1063,6 +1149,34 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
           continue;
         }
         last_error.clear();
+        // The warmup only holds back a failover. An Owner that already serves
+        // under this leader acknowledges writes that an absent replica misses.
+        auto owner_state = input->owner_serviceability_.state_;
+        if (!warmup_complete) {
+          const auto warmed_up = build_input(true);
+          if (warmed_up.ok()) {
+            owner_state = warmed_up->owner_serviceability_.state_;
+          }
+        }
+        // Every commit, also one of an absence record, leaves the Owner
+        // indeterminate until its next heartbeat. That must not restart the
+        // clocks of its replicas.
+        if (owner_state != MetaOwnerServiceabilityState::kServiceable) {
+          if (owner_state != MetaOwnerServiceabilityState::kIndeterminate) {
+            core->absence_.Reset(group.group_id_);
+          }
+        } else if (absence_round && !absence_proposals.Full() &&
+                   !absence_proposals.Contains(group.group_id_) &&
+                   (core->absence_records_.contains(group.group_id_) ||
+                    absence_reads-- > 0)) {
+          if (!absence_facts) absence_facts = context->ObservationFacts();
+          if (auto command = PlanReplicaAbsence(
+                  *core, *context, detection.cursor_, group.group_id_,
+                  *absence_facts, now_steady)) {
+            absence_proposals.Start(*context, group.group_id_,
+                                    std::move(*command));
+          }
+        }
         if (!update->trigger_now_) {
           LogStatusEdge(FindStatus(before_status, group.group_id_),
                         update->status_);
@@ -1197,6 +1311,7 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
   // Keep the context/admissions alive until every accepted local proposal
   // task returns; a later leader reconstructs any committed Begin from Raft.
   co_await proposals.Drain();
+  co_await absence_proposals.Drain();
 
   ClearAdmissions(core);
   if (core->leader_term_ != 0) {

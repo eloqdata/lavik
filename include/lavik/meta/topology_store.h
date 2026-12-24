@@ -165,6 +165,9 @@ struct MetaObservationGroupFacts {
   bool authority_active_ = false;
   std::optional<MetaFailoverTransition> failover_transition_;
   std::vector<MetaObservationMemberFacts> members_;
+  // Joined from the Group's absence record (replica_absence.h) by the captures
+  // that select or validate a Candidate; empty in every other capture.
+  std::vector<MetaAssignmentId> away_replicas_;
 };
 
 // Derived authority query views; neither is separately persisted.

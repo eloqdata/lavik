@@ -674,18 +674,31 @@ planning. Meta retains no coverage or transfer journal. Before prepare
 authorization, it requires a fresh, authenticated `CandidateRecoveryComplete`
 for this action/deadline whose actual complete vector equals current Candidate
 Progress. A retained already-authorized lossless action never reopens recovery.
-Explicit operator recovery has no historical frontier to compare or gather;
+Operator recovery has no historical frontier to compare or gather;
 it retains its separate unknown-loss authorization over readable local storage.
 The recovery policy is independent of automatic detection; changing only that
 family does not reset SUSPECT. Detailed event ownership and reparent semantics
 belong to [Replication](05-replication.md).
+
+While an owner is Serviceable, the automatic failover reconciler also keeps
+the Group's replica-absence record: the assignments of members that have not
+followed the owner's current session, boot and history for one second. The
+record is the phase blob of one long-running operation per Group, whose id is
+derived from the Group id, so it survives leader changes and Meta restarts and
+is opaque to older members. It changes only when a member starts or stops being
+away. Committed-fact captures join it as `MissedOwnerWrites`. A candidate
+recovered from local data and named by it is known stale; uncontrolled selection
+uses one only if every candidate is, and then first takes the former owner's
+readable population through an operator-recovery action or waits for it for the
+leader-local `--former-owner-wait-ms`. See
+[ADR 0031](../adr/0031-prefer-the-former-owner-over-a-replica-known-to-be-stale.md).
 
 The loss contract matches Redis Cluster's asynchronous replication tier.
 Controlled cutover reaches the old owner's drained frontier and records
 `loss=none`. A newly selected or replacement uncontrolled action records
 `loss=unknown`; an exact healthy action already authorized lossless may retain
 `none` when controlled failover degrades. Unknown-loss cutover proceeds from
-the best eligible observable replica, so writes acknowledged only by the
+the best eligible observable candidate, so writes acknowledged only by the
 unavailable owner may be lost. Controlled failover can still degrade after its
 source fails; independently, the Automatic Failover Detector can begin an
 uncontrolled transition for an exactly unserviceable Owner.

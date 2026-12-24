@@ -52,6 +52,7 @@
 #include "lavik/cluster/control_transport.h"
 #include "lavik/fault_pause.h"
 #include "lavik/meta/automatic_failover_detector.h"
+#include "lavik/meta/candidate_plan.h"
 #include "lavik/meta/cluster_create.h"
 #include "lavik/meta/cluster_create_reconciler.h"
 #include "lavik/meta/cluster_status.h"
@@ -67,6 +68,7 @@
 #include "lavik/meta/population_manifest_store.h"
 #include "lavik/meta/proposal_executor.h"
 #include "lavik/meta/raft.h"
+#include "lavik/meta/replica_absence.h"
 #include "lavik/meta/state_machine.h"
 #include "lavik/numeric_endpoint.h"
 #include "spdlog/spdlog.h"
@@ -399,12 +401,22 @@ std::string BuildClusterHeadReply(
   return encoded.ok() ? std::move(*encoded) : "ERR state_corrupt";
 }
 
+// Wall clock for the VOLATILE observation store (receive time / TTL). The
+// committed side never reads a clock — ApplyCommitted is clock-free by
+// contract; this stamp is only used by the leader-local obs store.
+std::int64_t NowUnixMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
 std::string BuildClusterStatusReply(
     const std::shared_ptr<MetaRaft>& server,
     const std::shared_ptr<MetaStateMachine>& state_machine,
     const std::shared_ptr<MetaDataControlRuntimeStatus>& runtime_status,
     const std::shared_ptr<MetaAutomaticFailoverDiagnosticsRegistry>&
         automatic_failover_diagnostics,
+    const MetaObservationStore& observations,
     std::uint32_t observation_ttl_ms) {
   const auto admitted_term = server->leader_term();
   if (admitted_term < 0) return "ERR not_leader";
@@ -786,6 +798,22 @@ std::string BuildClusterStatusReply(
            .scope_ = "group:" + group.group_id_,
            .detail_ = "authority_or_recent_lease_missing"});
     }
+    if (const auto& transition = source.topology_.failover_transition_;
+        transition.has_value() &&
+        transition->mode_ == MetaFailoverMode::kUncontrolled &&
+        !transition->candidate_action_.has_value()) {
+      const auto facts = state_machine->CapturePromote(group.group_id_).facts_;
+      const auto candidates = observations.LiveCandidateProgressFor(
+          group.group_id_, facts, NowUnixMs());
+      if (!candidates.empty() &&
+          std::ranges::all_of(candidates, [&](const auto& candidate) {
+            return IsKnownStaleCandidate(candidate, facts);
+          })) {
+        status.blockers_.push_back({.code_ = "candidates_missed_writes",
+                                    .scope_ = "group:" + group.group_id_,
+                                    .detail_ = "waiting_for_former_owner"});
+      }
+    }
     status.groups_.push_back(std::move(group));
   }
 
@@ -1074,15 +1102,6 @@ const char* RoleName(MetaNodeRole role) {
 // Observation-surface helpers; see the header's verb reference.
 // ---------------------------------------------------------------------------
 
-// Wall clock for the VOLATILE observation store (receive time / TTL). The
-// committed side never reads a clock — ApplyCommitted is clock-free by
-// contract; this stamp is only used by the leader-local obs store.
-std::int64_t NowUnixMs() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
 // Strict decimal u64 ("0" allowed, no signs/padding games, overflow rejects).
 bool ParseU64(const std::string& text, std::uint64_t& out) {
   if (text.empty()) {
@@ -1189,7 +1208,7 @@ bycorf::Task<std::string> HandleSubmitOp(
   if (kind == kMetaMembershipOperationKind ||
       kind == kMetaClusterCreateOperationKind ||
       kind == kMetaClusterCreateV1GroupOperationKind ||
-      kind == kFailoverOperationKind) {
+      kind == kFailoverOperationKind || kind == kReplicaAbsenceOperationKind) {
     co_return "ERR workflow-owned";
   }
   SubmitOperation command;
@@ -1228,7 +1247,8 @@ bycorf::Task<std::string> HandleCompleteOp(
   if (record->kind_ == kMetaMembershipOperationKind ||
       record->kind_ == kMetaClusterCreateOperationKind ||
       record->kind_ == kMetaClusterCreateV1GroupOperationKind ||
-      record->kind_ == kFailoverOperationKind)
+      record->kind_ == kFailoverOperationKind ||
+      record->kind_ == kReplicaAbsenceOperationKind)
     co_return "ERR workflow-owned";
   if (IsTerminal(record->lifecycle_)) {
     co_return "ERR terminal";
@@ -1260,7 +1280,8 @@ bycorf::Task<std::string> HandleAbortOp(
   if (record->kind_ == kMetaMembershipOperationKind ||
       record->kind_ == kMetaClusterCreateOperationKind ||
       record->kind_ == kMetaClusterCreateV1GroupOperationKind ||
-      record->kind_ == kFailoverOperationKind)
+      record->kind_ == kFailoverOperationKind ||
+      record->kind_ == kReplicaAbsenceOperationKind)
     co_return "ERR workflow-owned";
   if (IsTerminal(record->lifecycle_)) {
     co_return "ERR terminal";
@@ -1368,14 +1389,31 @@ bycorf::Task<std::string> HandlePromote(
   if (!group.has_value()) co_return "ERR promote group-not-found";
   const auto& facts = before.facts_;
   const auto now = NowUnixMs();
-  if (!observations->LiveCandidateProgressFor(group_id, facts, now).empty()) {
+  // While a failover waits for the former Owner, the operator can also accept
+  // one of the Candidates that are known to be stale. Without a transition that
+  // could replace an Owner that still serves.
+  const auto candidates =
+      observations->LiveCandidateProgressFor(group_id, facts, now);
+  const bool accept_stale =
+      group->failover_transition_.has_value() &&
+      std::ranges::contains(candidates, node_id,
+                            &MetaCandidateProgressObs::node_id_) &&
+      std::ranges::all_of(candidates, [&](const auto& candidate) {
+        return IsKnownStaleCandidate(candidate, facts);
+      });
+  if (!accept_stale &&
+      !OperatorRecoveryAllowed(
+          group_id, node_id,
+          facts.AssignmentFor(group_id, node_id).value_or(MetaAssignmentId{}),
+          facts, *observations, now)) {
     co_return "ERR promote eligible-candidate-exists";
   }
   const auto populations =
       observations->LiveCandidateProgressFor(group_id, facts, now, true);
   const auto population =
       std::ranges::find_if(populations, [&](const auto& item) {
-        return item.node_id_ == node_id && item.operator_recovery_;
+        return item.node_id_ == node_id &&
+               item.operator_recovery_ != accept_stale;
       });
   if (population == populations.end())
     co_return "ERR promote no-readable-recovered-population";
@@ -1384,9 +1422,10 @@ bycorf::Task<std::string> HandlePromote(
       .candidate_ = {.node_id_ = node_id,
                      .assignment_id_ = population->assignment_id_,
                      .boot_id_ = population->boot_incarnation_},
-      .domain_ = {},
+      .domain_ = accept_stale ? CandidateCompatibilityDomain(*population)
+                              : MetaFailoverCompatibilityDomain{},
       .authorization_ = std::nullopt,
-      .operator_recovery_ = true,
+      .operator_recovery_ = !accept_stale,
   };
   MetaCommand command;
   if (group->failover_transition_.has_value()) {
@@ -2445,11 +2484,11 @@ bycorf::Task<std::string> DispatchCommand(
     auto reply = std::make_shared<AsyncReply>();
     const absl::Status submitted = proposal_executor.Submit(
         [server, state_machine, data_control_runtime_status,
-         automatic_failover_diagnostics, observation_ttl_ms,
+         automatic_failover_diagnostics, obs_store, observation_ttl_ms,
          cluster_status_service, foreign_executor, reply]() mutable {
           std::string result = BuildClusterStatusReply(
               server, state_machine, data_control_runtime_status,
-              automatic_failover_diagnostics, observation_ttl_ms);
+              automatic_failover_diagnostics, *obs_store, observation_ttl_ms);
           std::size_t retained_bytes = 0;
           if (result.starts_with("OK clusterstatus 1 ")) {
             retained_bytes = result.size() + 1;

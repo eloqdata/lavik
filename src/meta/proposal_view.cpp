@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "lavik/meta/replica_absence.h"
 #include "lavik/meta/state_apply.h"
 #include "spdlog/spdlog.h"
 
@@ -66,6 +67,8 @@ MetaProposalView::CaptureData MetaProposalView::Extract(
           // payloads.
           captured.active_nodes_ = stores.identity_.ActiveNodeIds();
           captured.groups_ = stores.topology_.ObservationFacts();
+          JoinReplicaAbsence(stores.operation_, cmd.group_id_,
+                             captured.groups_);
           if constexpr (std::is_same_v<T, BeginUncontrolledFailover>) {
             if (cmd.trigger_reason_ != MetaAutomaticFailoverReason::kManual) {
               data.automatic_.emplace();

@@ -385,6 +385,7 @@ class MetaAutomaticFailoverReconcilerTest : public ::testing::Test {
     options.now_steady_ms_ = clock ? std::move(clock) : [this] {
       return now_steady_ms_.load(std::memory_order_acquire);
     };
+    options.now_unix_ms_ = [this] { return now_unix_ms_.load(); };
     options.next_id_ = std::move(next_id);
     reconciler_ = std::make_shared<MetaAutomaticFailoverReconciler>(
         executor_, std::move(options));
@@ -734,6 +735,89 @@ class MetaAutomaticFailoverReconcilerTest : public ::testing::Test {
   bool reconciler_block_entered_ = false;
   bool release_reconciler_block_ = false;
 };
+
+TEST_F(MetaAutomaticFailoverReconcilerTest,
+       RecordsReplicaThatIsAwayWhileTheOwnerServes) {
+  const SeedState seed = SeedCluster();
+  const MetaAssignmentId assignment = Bytes<16>(0x42);
+  RegisterNode node;
+  node.node_id_ = Node(2);
+  node.principal_ = "lavik://node/" + node.node_id_;
+  node.endpoints_ = {"10.0.0.2:7000"};
+  node.role_ = MetaNodeRole::kReplica;
+  ASSERT_NO_FATAL_FAILURE(ProposeAccepted(node));
+  const auto stores = machine_->CaptureRecoveryStores().stores_;
+  AssignNodeToGroup assign;
+  assign.group_id_ = "g1";
+  assign.node_id_ = node.node_id_;
+  assign.assignment_id_ = assignment;
+  assign.role_ = MetaNodeRole::kReplica;
+  assign.expected_revision_ = stores.topology_.FindGroup("g1")->revision_;
+  assign.new_topology_epoch_ = stores.topology_.TopologyEpoch() + 1;
+  ASSERT_NO_FATAL_FAILURE(ProposeAccepted(assign));
+
+  std::atomic<int> ids = 0;
+  // The leader's warmup never ends here: it delays failovers, not the record.
+  InstallReconciler(CountingIds(ids), /*grace_ms=*/600'000,
+                    /*observation_ttl_ms=*/600'000);
+  ASSERT_NO_FATAL_FAILURE(StartEligibleTerm());
+  const auto published = PublishOwnerHeartbeat(
+      CaptureFullViewForTest(*machine_), seed,
+      MetaNodeHealthObs{.storage_ready_ = true,
+                        .population_ready_ = true,
+                        .active_groups_ = 1},
+      /*causally_confirm_lease=*/true, now_unix_ms_, now_steady_ms_);
+  ASSERT_TRUE(published.ok()) << published;
+  ASSERT_TRUE(WaitForLeadershipWarmup());
+  std::uint64_t sequence = 2;
+  const auto missed = [&] {
+    now_steady_ms_ += 50;
+    // The Owner keeps up with what the reconciler commits.
+    const auto view = CaptureFullViewForTest(*machine_);
+    EXPECT_TRUE(PublishOwnerFds(view, seed, 5'000).ok());
+    ++sequence;
+    EXPECT_TRUE(ContinueOwnerHeartbeat(view, seed, sequence, sequence - 1,
+                                       5'000, now_unix_ms_, now_steady_ms_)
+                    .ok());
+    return machine_->CapturePromote("g1").facts_.MissedOwnerWrites(
+        "g1", node.node_id_, assignment);
+  };
+  ASSERT_TRUE(WaitUntil(missed));
+
+  // The replica follows this Owner's current history again.
+  const MetaObservationIdentity identity{node.node_id_, Bytes<20>(0x12), 1};
+  ASSERT_TRUE(
+      observations_.AdoptSession(identity, now_unix_ms_, Bytes<20>(0x22)).ok());
+  MetaCandidateProgressObs progress;
+  progress.node_id_ = node.node_id_;
+  progress.boot_incarnation_ = identity.boot_incarnation_;
+  progress.session_generation_ = 1;
+  progress.group_id_ = "g1";
+  progress.assignment_id_ = assignment;
+  progress.group_term_ = 1;
+  progress.replication_history_id_ = Bytes<20>(0x22);
+  progress.source_group_term_ = 1;
+  progress.source_node_id_ = seed.owner_;
+  progress.source_assignment_id_ = seed.owner_assignment_;
+  progress.source_boot_incarnation_ = Bytes<20>(0x11);
+  progress.source_replication_history_id_ = Bytes<20>(0x22);
+  progress.applied_next_lsns_ = {10};
+  progress.storage_ready_ = true;
+  progress.population_ready_ = true;
+  const auto ingested =
+      observations_.Ingest({identity, progress},
+                           machine_->CapturePromote("g1").facts_, now_unix_ms_);
+  ASSERT_TRUE(ingested.ok()) << ingested;
+  ASSERT_TRUE(WaitUntil([&] { return !missed(); }));
+
+  // A steady state costs no further proposals.
+  const int settled = ids;
+  for (int round = 0; round < 40; ++round) {
+    EXPECT_FALSE(missed());
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(ids, settled);
+}
 
 class MetaAutomaticFailoverReconcilerTimeoutTest
     : public MetaAutomaticFailoverReconcilerTest {

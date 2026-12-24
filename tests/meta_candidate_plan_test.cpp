@@ -89,7 +89,13 @@ class PlanFacts final : public MetaCommittedFacts {
     return false;
   }
 
+  bool MissedOwnerWrites(std::string_view, std::string_view node_id,
+                         const MetaAssignmentId&) const override {
+    return missed_.contains(std::string(node_id));
+  }
+
   std::set<std::string> active_;
+  std::set<std::string> missed_;
   std::map<std::string, MetaAssignmentId> assignments_;
 };
 
@@ -275,6 +281,26 @@ TEST(MetaCandidatePlanTest,
   const auto plan =
       UncontrolledCandidatePlanFor("g", facts, store, 1001, failed_action);
   ASSERT_EQ(plan.disposition_, CandidatePlanDisposition::kSelected);
+  ASSERT_TRUE(plan.selected_.has_value());
+  EXPECT_EQ(plan.selected_->node_id_, Node('b'));
+}
+
+TEST(MetaCandidatePlanTest, KnownStaleCandidateIsOnlyTheLastResort) {
+  MetaObservationStore store;
+  PlanFacts facts;
+  // Its own history looks best, but it was away while the Owner served.
+  auto stale = Candidate(Node('a'), 1, {90, 90});
+  stale.recovered_ = true;
+  Admit(store, facts, stale, 1000);
+  facts.missed_ = {Node('a')};
+  auto plan = UncontrolledCandidatePlanFor("g", facts, store, 1001);
+  ASSERT_TRUE(plan.selected_.has_value());
+  EXPECT_EQ(plan.selected_->node_id_, Node('a'));
+
+  auto current = Candidate(Node('b'), 2, {10, 10});
+  current.recovered_ = true;
+  Admit(store, facts, current, 1000);
+  plan = UncontrolledCandidatePlanFor("g", facts, store, 1001);
   ASSERT_TRUE(plan.selected_.has_value());
   EXPECT_EQ(plan.selected_->node_id_, Node('b'));
 }

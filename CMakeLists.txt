@@ -712,6 +712,7 @@ set(LAVIK_META_CORE_SOURCES
   src/meta/membership_reconciler.cpp
   src/meta/observation_store.cpp
   src/meta/observation_facts_view.cpp
+  src/meta/replica_absence.cpp
   src/meta/owner_serviceability.cpp
   src/meta/operation_store.cpp
   src/meta/policy_store.cpp
@@ -1047,6 +1048,7 @@ if (BUILD_TESTING)
     tests/meta_observation_test.cpp
     tests/meta_observation_facts_test.cpp
     tests/meta_proposal_view_test.cpp
+    tests/meta_replica_absence_test.cpp
     tests/meta_owner_serviceability_test.cpp
     tests/meta_sentinel_discovery_test.cpp
     tests/meta_sentinel_server_test.cpp
@@ -1684,7 +1686,8 @@ if (BUILD_TESTING)
                                      before-publish after-publish
                                      before-consume after-consume
                                      incomplete-full eligible-candidate
-                                     promoted-follower)
+                                     promoted-follower stale-replica
+                                     stale-replica-operator)
         string(REPLACE "-" "_" recovery_test_suffix "${recovery_case}")
         add_test(
           NAME meta_integration.gate_population_recovery_${recovery_test_suffix}
