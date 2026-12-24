@@ -576,7 +576,26 @@ void StorageEngine::Impl::ReleaseStagingBuffer(WorkerStore& store,
   }
   state.release_pending_ = false;
   state.in_memory_ = false;
+  RefreshOldestUnflushed(store);
   store.durability_progress_.NotifyAll(*store.worker_);
+}
+
+void StorageEngine::Impl::RefreshOldestUnflushed(WorkerStore& store) noexcept {
+  std::int64_t oldest = 0;
+  for (const StagingSlot& slot : store.staging_slots_) {
+    if (slot.write_buffer_id_ == 0) continue;
+    for (const auto since : {slot.dirty_since_ns_, slot.flushing_since_ns_})
+      if (since != 0 && (oldest == 0 || since < oldest)) oldest = since;
+  }
+  store.oldest_unflushed_ns_ = oldest;
+}
+
+std::uint64_t StorageEngine::Impl::OldestUnflushedMs(
+    const WorkerStore& store) noexcept {
+  if (store.oldest_unflushed_ns_ == 0) return 0;
+  return static_cast<std::uint64_t>(
+      std::max<std::int64_t>(0, SteadyNanos() - store.oldest_unflushed_ns_) /
+      1'000'000);
 }
 
 absl::Status StorageEngine::Impl::MarkRecordDeadLocal(
@@ -3491,6 +3510,22 @@ acquire_active_stream:
           "commit requires durable predecessor prefix");
     }
   }
+  // Maintenance and commit records go ahead: other work waits for them, and
+  // they do not add client writes that a crash could lose.
+  if (options_.unflushed_write_max_ms_ != 0 && !request.for_defrag_ &&
+      request.unlock_writer_while_waiting_ &&
+      request.kind_ != RecordKind::kTxCommit) {
+    while (OldestUnflushedMs(store) >= options_.unflushed_write_max_ms_) {
+      if (store.write_failed_ || RuntimeFailureLatched())
+        co_return absl::FailedPreconditionError(
+            "storage writer is stopped after an IO failure");
+      FlushActiveBlock(store);
+      store.store_state_mutex_.Unlock(*store.worker_);
+      co_await LatencyWaitAwaiter(store.durability_progress_.Wait(),
+                                  LatencyResource::kDurability);
+      co_await store.store_state_mutex_.Lock();
+    }
+  }
   if (trace != nullptr) trace->block_wait_start_ns_ = trace->NowNanos();
   while (!append_ready()) {
     // The gate elects one normal writer per stream. Maintenance can bypass it
@@ -4727,6 +4762,11 @@ acquire_active_stream:
   staging_state->committed_bytes_ = updated.committed_bytes_;
   staging_state->record_count_ = updated.record_count_;
   staging_state->max_lsn_ = updated.max_lsn_;
+  if (staging_state->dirty_since_ns_ == 0) {
+    staging_state->dirty_since_ns_ = SteadyNanos();
+    if (store.oldest_unflushed_ns_ == 0)
+      store.oldest_unflushed_ns_ = staging_state->dirty_since_ns_;
+  }
   state.live_bytes_ += append_bytes;
   // Queued partial flushes remain queued across later appends. Queue ownership
   // belongs to RequestFlush/the flusher; it does not mean the stream is sealed.

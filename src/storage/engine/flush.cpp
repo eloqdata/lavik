@@ -374,6 +374,8 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
             store->active_tx_block_->block_id_ == block_id)
           store->active_tx_block_->committed_bytes_ = padded;
       }
+      staging_state.flushing_since_ns_ =
+          std::exchange(staging_state.dirty_since_ns_, 0);
       ++staging_state.header_sequence_;
       const std::uint8_t slot = HeaderSlot(staging_state.header_sequence_);
 
@@ -592,6 +594,8 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
 
     if (StagingSlot* slot = StagingFor(*store, *state); slot != nullptr) {
       slot->durable_bytes_ = pending->committed_bytes_;
+      slot->flushing_since_ns_ = 0;
+      RefreshOldestUnflushed(*store);
       if (pending->open_archive_marker_) slot->archive_marked_ = true;
     }
     // Later appends may already be visible through the index. Publish only

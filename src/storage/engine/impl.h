@@ -321,6 +321,12 @@ inline std::string EncodeManifest(std::span<const ExtentRef> refs) {
   return output;
 }
 
+inline std::int64_t SteadyNanos() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 // Append/flush metadata survives a temporary return of an active block's
 // write buffer. Only active or still-staged blocks need it; keeping it in a
 // side table avoids charging every allocated block for this state.
@@ -344,6 +350,10 @@ struct StagingSlot {
   // so the header slot needs no field of its own.
   std::uint32_t header_sequence_ = 0;
   std::uint16_t next_free_ = 0;
+  // Steady-clock nanoseconds of the oldest record that no flush has taken yet
+  // and of the oldest one in the running flush. Zero means there is none.
+  std::int64_t dirty_since_ns_ = 0;
+  std::int64_t flushing_since_ns_ = 0;
 };
 
 inline constexpr std::uint16_t kUnownedBlock =
@@ -2100,6 +2110,8 @@ class StorageEngine::Impl {
     // stable as the table grows, since heap fallback buffers are unbounded.
     std::deque<StagingSlot> staging_slots_{1};
     std::uint16_t free_staging_slot_ = 0;
+    // Minimum over the staging slots, zero if all are clean.
+    std::int64_t oldest_unflushed_ns_ = 0;
     // Serializes this store's index, active append block, staging state, and
     // block accounting. Release it across block allocation and long I/O;
     // callers that do so must revalidate any state observed before the wait.
@@ -5020,6 +5032,8 @@ class StorageEngine::Impl {
   // Pause at most one append stream if outstanding returns fall short of
   // demand.
   void YieldOneWriteBuffer(WorkerStore& store, std::size_t demand);
+  static void RefreshOldestUnflushed(WorkerStore& store) noexcept;
+  static std::uint64_t OldestUnflushedMs(const WorkerStore& store) noexcept;
   void SealActiveBlocks(WorkerStore& store);
 
   // Make the active block's tail durable without retiring it. The block stays

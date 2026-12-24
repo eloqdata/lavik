@@ -345,6 +345,10 @@ int main(int argc, char** argv) {
                  "Maximum age of a partial write block before flush")
       ->capture_default_str()
       ->check(CLI::PositiveNumber);
+  app.add_option("--unflushed-write-max-ms", options.unflushed_write_max_ms_,
+                 "Let writes wait while the oldest unflushed write of the "
+                 "worker is older than this (0 disables)")
+      ->capture_default_str();
   app.add_option("--flush-size-kb", flush_size_kb,
                  "Dirty-byte flush trigger and defrag record-read chunk size "
                  "in KiB (does not delay "

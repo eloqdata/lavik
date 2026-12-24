@@ -704,11 +704,19 @@ is emitted. After a latched runtime storage failure withdraws readiness,
 | `tx_commit_queue_peak` | gauge | `tx_commit_queue_peak_worker_<id>`: largest depth on that worker since engine startup (Prometheus label `worker`) |
 | `tx_commit_queue_high_watermark` | gauge | `tx_commit_queue_high_watermark`: per-worker receipt threshold |
 | `dirty_staging_bytes` | gauge, bytes | `storage_dirty_staging_bytes`: committed staging bytes not yet durable |
+| `oldest_unflushed_seconds` | gauge, seconds | `storage_oldest_unflushed_ms` divided by 1000: age of the oldest of these bytes over all workers, zero if there are none |
 | `flushes_pending` | gauge | `storage_flushes_pending`: active per-worker flush runners, not queued blocks or I/Os |
 | `tx_commits_pending` | gauge | `storage_tx_commits_pending`: unfinished commit chains, including dequeued in-flight work |
 | `durability_failed` | gauge, 0/1 | `storage_durability_failed`: terminal durability failure, latched until engine restart |
 | `durability_pending` | gauge, 0/1 | `storage_durability_pending`: dirty bytes, flush runners, or commits remain |
 | `expiration_pause_count` | gauge | `storage_expiration_pause_count`: current nested pause depth, not cumulative events |
+
+`oldest_unflushed_seconds` shows how much a crash of the server or the machine
+can lose right now: acknowledged writes up to this age. It stays near the sum of
+`--flush-max-ms` and the time of one flush while the device keeps up, and grows
+when it does not. Alert on it when the loss window matters. A transaction is
+only safe after its commit record, which is a second flush, so its age can be
+the sum of two such times; `tx_commits_pending` counts the ones in between.
 
 A quiescent `durability_pending=0` certifies successful completion only when
 `durability_failed=0` too. Retrying capacity exhaustion remains pending without

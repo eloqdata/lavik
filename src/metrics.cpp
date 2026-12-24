@@ -715,7 +715,7 @@ std::array<CommandText, kCommandKindCount> g_command_text;
 std::array<WaitText, 2> g_wait_text;
 std::vector<std::string> g_worker_text;
 std::vector<std::string> g_worker_labels;
-std::array<std::string, 36> g_storage_diagnostic_text;
+std::array<std::string, 37> g_storage_diagnostic_text;
 void AppendStorageDiagnostics(
     const storage::StorageDiagnosticsSnapshot& diagnostics, MetricText* output);
 
@@ -906,6 +906,10 @@ void AppendStorageDiagnostics(
          "Committed staging bytes not yet durable, including queued and "
          "in-flight flushes.",
          durability.dirty_staging_bytes_);
+  append("oldest_unflushed_seconds", "gauge",
+         "Age of the oldest committed staging bytes not yet durable. A crash "
+         "of the server loses acknowledged writes at least this old.",
+         static_cast<double>(durability.oldest_unflushed_ms_) / 1000.0);
   append("flushes_pending", "gauge",
          "Active per-worker flush runners sampled conservatively; not queued "
          "blocks or I/Os.",

@@ -110,8 +110,13 @@ Task<StorageDurabilityStats> StorageEngine::Impl::DurabilityStats() const {
   StorageDurabilityStats result;
   UpdateDurabilityPending(result);
   for (unsigned target = 0; target < worker_count_; ++target) {
-    result.dirty_staging_bytes_ += co_await bycorf::SubmitTo(
-        target, [this] { return LocalDirtyStagingBytes(); });
+    const auto [dirty, oldest_ms] = co_await bycorf::SubmitTo(target, [this] {
+      return std::pair(LocalDirtyStagingBytes(),
+                       OldestUnflushedMs(CurrentStore()));
+    });
+    result.dirty_staging_bytes_ += dirty;
+    result.oldest_unflushed_ms_ =
+        std::max(result.oldest_unflushed_ms_, oldest_ms);
   }
   UpdateDurabilityPending(result);
   co_return result;
@@ -130,6 +135,7 @@ Task<StorageDiagnosticsSnapshot> StorageEngine::Impl::CollectDiagnostics(
     std::uint64_t string_run_fallbacks = 0;
     std::uint64_t shared_bytes = 0;
     std::uint64_t shared_peak_bytes = 0;
+    std::uint64_t oldest_unflushed_ms = 0;
     std::optional<std::uint64_t> dirty_bytes;
   };
 
@@ -196,6 +202,7 @@ Task<StorageDiagnosticsSnapshot> StorageEngine::Impl::CollectDiagnostics(
             .backpressured_ = log.capacity_backpressured_,
         };
       }
+      local.oldest_unflushed_ms = OldestUnflushedMs(store);
       // The common small-store path keeps its single callback. Only a
       // large historical slot table needs a separately scheduled coroutine.
       if (store.staging_slots_.size() <= kDiagnosticSlotsPerBatch)
@@ -231,6 +238,9 @@ Task<StorageDiagnosticsSnapshot> StorageEngine::Impl::CollectDiagnostics(
     result.string_run_fallbacks_ += observation.string_run_fallbacks;
     result.shared_read_bytes_ += observation.shared_bytes;
     result.shared_read_peak_bytes_ += observation.shared_peak_bytes;
+    result.durability_.oldest_unflushed_ms_ =
+        std::max(result.durability_.oldest_unflushed_ms_,
+                 observation.oldest_unflushed_ms);
     if (observation.dirty_bytes.has_value()) {
       result.durability_.dirty_staging_bytes_ += *observation.dirty_bytes;
     } else {
