@@ -2449,7 +2449,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
       }
       if (write_ok) {
         write_status =
-            co_await bycorf::Fdatasync(*store.worker_, store.files_[file_id]);
+            co_await SyncStorageFile(*store.worker_, store.files_[file_id]);
       }
       if (write_status.ok()) {
         auto written = co_await WriteStorageBuffer(
@@ -2466,7 +2466,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
       }
       if (write_status.ok()) {
         write_status =
-            co_await bycorf::Fdatasync(*store.worker_, store.files_[file_id]);
+            co_await SyncStorageFile(*store.worker_, store.files_[file_id]);
       }
       if (write_status.ok() && options_.dependency_block_flush_) {
         // The extent is still private and pinned. A referencing record or

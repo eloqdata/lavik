@@ -463,6 +463,24 @@ and a blocker code when blocked. The `triggering` state records that a Begin is
 being submitted. These fields are leader-local diagnostics: they contain no
 Policy document, identity, or version and do not independently make the
 cluster unready.
+
+The blocker `node_storage_stalled` with detail `oldest_device_write_ms=N` names
+a Data node on which a device write or sync has not completed for at least two
+seconds. Such a node still answers and renews its lease, so its Group stays
+READY and keeps its Owner, but writes stop once their buffers are full. By
+default Meta takes no action. Start the Data nodes with
+`--storage-stall-unready-ms N` to let a node report `storage_unready` while a
+write is older than N milliseconds. It then loses its lease, and automatic
+failover replaces it after the usual suspicion interval, with the usual possible
+loss of recent writes. The suspicion begins with the reason `storage_unready`;
+once the last lease is over, `heartbeat_expired` replaces it, which also stands
+for a lease that was not renewed. Reads on the node stop too. The option has no
+effect in a Group without another member. If the Group has replicas but none is
+eligible, it stays without an Owner even after the device answers, until a
+Candidate becomes eligible; a clean restart of the former Owner makes it one.
+Choose N well above the longest pause of a healthy device, for example 10000.
+The node reports ready again as soon as the device answers. A read that hangs
+while no write is pending is not detected.
 Supplying `--tls-ca`, `--tls-cert`, and `--tls-key` together enables mTLS for
 every TCP connection, with the address verified against the server
 certificate's IP SAN. These credentials can accompany a Unix seed and secure

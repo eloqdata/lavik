@@ -59,6 +59,7 @@
 #include "lavik/metrics.h"
 #include "lavik/numeric_endpoint.h"
 #include "lavik/replication.h"
+#include "lavik/storage/device_writes.h"
 #include "spdlog/spdlog.h"
 
 namespace lavik::cluster {
@@ -2568,6 +2569,28 @@ struct MetaControlClientService::Impl {
       heartbeat.health.population_ready =
           readiness->has_value() && !population.recovered_;
       heartbeat.health.summary = population.failure_reason_;
+      const std::uint64_t oldest_write_ms = storage::OldestDeviceWriteMs();
+      if (oldest_write_ms >= storage::kDeviceStallMs) {
+        heartbeat.health.summary =
+            absl::StrCat(control::kStorageStalledSummary, oldest_write_ms,
+                         heartbeat.health.summary.empty() ? "" : "; ",
+                         heartbeat.health.summary);
+      }
+      // Unlike a failed request, a slow one can still complete. The next
+      // heartbeat then reports ready again. A Group without another member
+      // keeps its Owner: nobody could take over, and Meta does not select a
+      // fenced Owner again before it restarts.
+      if (options_.storage_stall_unready_ms_ != 0 &&
+          oldest_write_ms >= options_.storage_stall_unready_ms_ &&
+          std::none_of(state->desired_->local.groups.begin(),
+                       state->desired_->local.groups.end(),
+                       [&](const control::WireDesiredGroup& group) {
+                         return group.members.size() == 1 &&
+                                group.members.front().node_id ==
+                                    options_.node_id_;
+                       })) {
+        heartbeat.health.storage_ready = false;
+      }
       const bool local_is_committed_owner =
           MetaLeaseChallengeRotation::IsCommittedOwner(
               state->desired_->local.groups, options_.node_id_);
@@ -2651,8 +2674,11 @@ struct MetaControlClientService::Impl {
                              .source_history_id = {},
                              .applied_next_lsns = {},
                              .operator_recovery = true}};
-            heartbeat.health.summary =
-                "rebuild-required: operator recovery available";
+            // Keep a stall visible; the flag itself is typed.
+            if (oldest_write_ms < storage::kDeviceStallMs) {
+              heartbeat.health.summary =
+                  "rebuild-required: operator recovery available";
+            }
           }
         }
       }

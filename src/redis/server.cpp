@@ -81,6 +81,7 @@
 #include "lavik/resp_buffer_budget.h"
 #include "lavik/session.h"
 #include "lavik/slowlog.h"
+#include "lavik/storage/device_writes.h"
 #include "lavik/storage/engine.h"
 #include "lavik/tx/tx_shard.h"
 #include "lavik/version.h"
@@ -1195,6 +1196,7 @@ Task<absl::Status> RedisService::MonitorRuntimeHealth(Worker& worker) {
   bool storage_failure_handled = false;
   bool replication_quiesce_handled = false;
   bool requests_aborted = false;
+  bool device_stall_logged = false;
   while (!worker.stop_requested()) {
     if (!requests_aborted && abort_requests_.load(std::memory_order_acquire)) {
       RetireClientConnections();
@@ -1209,6 +1211,18 @@ Task<absl::Status> RedisService::MonitorRuntimeHealth(Worker& worker) {
       replication_quiesce_handled = true;
     }
     RefreshMemoryStats();
+    const std::uint64_t oldest_write_ms = storage::OldestDeviceWriteMs();
+    if (!device_stall_logged && oldest_write_ms >= storage::kDeviceStallMs) {
+      device_stall_logged = true;
+      spdlog::warn(
+          "a device write has not completed for {} ms; writes wait until the "
+          "storage device answers",
+          oldest_write_ms);
+    } else if (device_stall_logged &&
+               oldest_write_ms < storage::kDeviceStallMs / 2) {
+      device_stall_logged = false;
+      spdlog::info("the storage device completes writes again");
+    }
     if (!storage_failure_handled && !ShutdownRequested() &&
         storage_->RuntimeFailureLatched()) {
       storage_failure_handled = true;
@@ -2483,6 +2497,7 @@ int RunServer(ServerOptions options) {
             .node_id_ = options.node_id_,
             .request_worker_count_ = options.shard_count_,
             .control_worker_id_ = options.shard_count_,
+            .storage_stall_unready_ms_ = options.storage_stall_unready_ms_,
             .tls_context_ =
                 options.tls_replication_ ? tls_client_context : nullptr,
             .service_ = service_declaration,

@@ -891,7 +891,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
        ++file_id) {
     if (!cleared_header_files[file_id]) continue;
     auto synced =
-        co_await bycorf::Fdatasync(*store.worker_, store.files_[file_id]);
+        co_await SyncStorageFile(*store.worker_, store.files_[file_id]);
     if (!synced.ok()) co_return synced;
   }
   co_return absl::OkStatus();

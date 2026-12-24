@@ -39,6 +39,7 @@
 #include "lavik/latency_diagnostics.h"
 #include "lavik/memory.h"
 #include "lavik/replication.h"
+#include "lavik/storage/device_writes.h"
 #include "lavik/storage/engine.h"
 
 namespace lavik {
@@ -914,6 +915,9 @@ void AppendStorageDiagnostics(
          "Unfinished transaction commit chains, including dequeued in-flight "
          "batches.",
          durability.tx_commits_pending_);
+  append("oldest_device_write_ms", "gauge",
+         "Age of the oldest device write or sync that has not completed.",
+         storage::OldestDeviceWriteMs());
   append("durability_failed", "gauge",
          "Terminal storage durability failure, latched until engine restart.",
          durability.failed_ ? 1 : 0);
