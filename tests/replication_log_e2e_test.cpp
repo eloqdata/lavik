@@ -343,18 +343,49 @@ class ReplicationLogService final : public bycorf::Service {
       if (!status.ok()) co_return status;
       auto pending = storage_->PeekFullSyncPublishItems(session_id, 8);
       if (!pending.ok()) co_return pending.status();
-      Check(pending->size() == 3 && (*pending)[0].command_ != nullptr &&
-                (*pending)[1].record_.has_value() &&
-                (*pending)[1].record_->kind_ ==
-                    lavik::storage::SnapshotRecord::Kind::kDelete &&
-                (*pending)[2].command_ != nullptr,
+      using RecordKind = lavik::storage::SnapshotRecord::Kind;
+      Check(pending->size() == 3 && (*pending)[1].record_.has_value() &&
+                (*pending)[1].record_->kind_ == RecordKind::kDelete,
             "scanned-key deletion left the FIFO and reordered a type change");
-      const auto& hash_effect = (*pending)[0].command_->args_;
-      Check(hash_effect == std::vector<std::string>(
-                               {std::string(lavik::kReplicatedExecCommand), "2",
-                                "0", "4", "HSET", key, "pending", "value", "0",
-                                "2", "PERSIST", key}),
-            "FULL capture lost the hash persistence companion");
+      if (acknowledge_baseline) {
+        Check((*pending)[0].command_ != nullptr &&
+                  (*pending)[2].command_ != nullptr,
+              "a key with an acknowledged first copy lost its commands");
+        const auto& hash_effect = (*pending)[0].command_->args_;
+        Check(hash_effect == std::vector<std::string>(
+                                 {std::string(lavik::kReplicatedExecCommand),
+                                  "2", "0", "4", "HSET", key, "pending",
+                                  "value", "0", "2", "PERSIST", key}),
+              "FULL capture lost the hash persistence companion");
+      } else {
+        // The FIFO may be sent before the first copy. A command would then run
+        // on a missing key, and the target would skip the first copy.
+        for (std::size_t index : {0U, 2U})
+          Check((*pending)[index].command_ == nullptr &&
+                    (*pending)[index].record_.has_value() &&
+                    (*pending)[index].record_->kind_ == RecordKind::kValue,
+                "a command overtook the first copy of its key");
+        auto latest = co_await storage_->MaterializeFullSyncPublishRecord(
+            session_id, partition_id, *(*pending)[2].record_);
+        if (!latest.ok()) co_return latest.status();
+        Check(latest->value_type_ == lavik::storage::ValueType::kList &&
+                  latest->logical_size_ == 1 &&
+                  latest->mutation_sequence_ >
+                      baseline->records_[0].mutation_sequence_,
+              "the after-image is not newer than the first copy");
+        storage_->ReleaseFullSyncValue(session_id, partition_id,
+                                       latest->source_id_);
+        // Once the target has the first copy, commands are safe again.
+        storage_->AcknowledgePartitionSnapshotRecords(session_id, partition_id,
+                                                      baseline->records_);
+        std::vector<std::string> next{"LPUSH", key, "second"};
+        status = co_await ExecuteClientCommand(kDb, std::move(next), ":2\r\n");
+        if (!status.ok()) co_return status;
+        pending = storage_->PeekFullSyncPublishItems(session_id, 8);
+        if (!pending.ok()) co_return pending.status();
+        Check(pending->size() == 4 && (*pending)[3].command_ != nullptr,
+              "an acknowledged first copy did not enable commands");
+      }
       auto overrides = co_await storage_->ReadPartitionFullSyncOverrides(
           session_id, partition_id, 8);
       if (!overrides.ok()) co_return overrides.status();
