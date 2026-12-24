@@ -160,13 +160,13 @@ population activation and catalog readiness.
 Promotion first fences and drains replica applies while database admission is
 still open. It then closes and drains that admission before taking the Function
 guard, capturing the current `CatalogDurabilityToken`, crossing the storage
-durability barrier, and committing `PromotionBase`. The gate-before-Function-
-guard order matches FUNCTION/FCALL locking; with database admission closed, no
-new catalog mutation can enter before capture. If the catalog token does not
-still match at commit, preparation fails. Later primary Function mutations
-advance the catalog generation while preserving the base. Recovery accepts a
-catalog in the same system-state lineage only when it is not older than the
-base token.
+durability barrier, and committing `PromotionBase`. The
+gate-before-Function-guard order matches the locking of FUNCTION commands; with
+database admission closed, no new catalog mutation can enter before capture. If
+the catalog token does not still match at commit, preparation fails. Later
+primary Function mutations advance the catalog generation while preserving the
+base. Recovery accepts a catalog in the same system-state lineage only when it
+is not older than the base token.
 
 No transition identity or pre/post digest exists. Same-boot duplicate
 suppression belongs to replication history and next-event cursors; a restart

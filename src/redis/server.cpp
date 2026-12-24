@@ -1414,8 +1414,8 @@ class StreamStallRef {
 // Watchdog for one streamed reply. shutdown() rather than close: it fails
 // the parked write immediately without releasing the descriptor out from
 // under the pending io_uring operation, and the serve loop's normal
-// teardown then reopens the gate and closes the socket. `ctx` belongs to the
-// serving frame, which outlives the reply: read it only while `done_` is unset.
+// teardown then closes the socket. `ctx` belongs to the serving frame, which
+// outlives the reply: read it only while `done_` is unset.
 Task<absl::Status> BreakStalledStream(StreamStallRef state,
                                       const ConnectionContext& ctx) {
   while (!state->done_) {

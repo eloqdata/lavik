@@ -519,10 +519,10 @@ auto ReplicationManager::ReplicationGroup::SetUpstream(
     if (!waited.ok()) co_return waited;
   }
 
-  // FUNCTION and FCALL take database admission before the Function guard.
-  // Close and drain that admission first so promotion cannot hold the guard
-  // while waiting for a command that is itself waiting for the guard. Once
-  // the gates are closed, no new catalog user can enter before token capture.
+  // FUNCTION takes database admission before the Function guard. Close and
+  // drain that admission first so promotion cannot hold the guard while waiting
+  // for a command that is itself waiting for the guard. Once the gates are
+  // closed, no new catalog user can enter before token capture.
   std::unique_ptr<FunctionCatalogOperationGuard> promotion_catalog_guard;
   if (!upstream.has_value()) {
     promotion_catalog_guard = co_await AcquireFunctionCatalogOperation();
