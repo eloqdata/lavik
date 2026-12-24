@@ -307,6 +307,10 @@ Task<absl::Status> StorageEngine::Impl::DetachDbLocal(WorkerStore& store,
     (void)session_id;
     session.db_epoch_invalidated_ = true;
     session.publish_queue_.clear();
+    for (auto& queued_records : session.queued_records_) {
+      queued_records.clear();
+      queued_records.rehash(0);
+    }
     session.publish_queue_bytes_ = 0;
     session.publisher_admitted_bytes_ = 0;
     session.publisher_admitted_items_ = 0;
