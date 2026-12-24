@@ -422,8 +422,9 @@ void VerifyExpirationConfig(RespClient& client, std::uint16_t port) {
       {"active-expiration-map-steps-per-cycle", "256", "512"},
       {"active-expiration-deletes-per-cycle", "64", "8"},
       {"active-expiration-index-maintenance-steps-per-cycle", "256", "128"},
+      {"active-expiration-max-backlog-factor", "16", "4"},
   };
-  std::string defaults = "*8";
+  std::string defaults = "*10";
   for (const auto& setting : settings) {
     defaults += ConfigPair(setting.name, setting.initial).substr(2);
   }
@@ -458,10 +459,46 @@ void VerifyExpirationConfig(RespClient& client, std::uint16_t port) {
            "+OK", "restore expiration config");
   }
   Expect(other.Command({"CONFIG", "GET", "active-expiration-*"}),
-         "%4" + defaults.substr(2), "expiration wildcard RESP3");
+         "%5" + defaults.substr(3), "expiration wildcard RESP3");
   Expect(
       client.Command({"config", "set", "ACTIVE-EXPIRATION-INTERVAL-MS", "10"}),
       "+OK", "case-insensitive expiration SET");
+}
+
+// Fixed budgets remove at most deletes-per-cycle keys per interval and worker.
+// A backlog must raise them, and the factor 1 must keep them fixed.
+void VerifyExpirationBacklog(RespClient& client) {
+  constexpr int kKeys = 4000;
+  constexpr std::string_view kFactor = "active-expiration-max-backlog-factor";
+  const auto configure = [&](std::string_view name, std::string_view value) {
+    Expect(client.Command({"CONFIG", "SET", name, value}), "+OK",
+           "expiration backlog config");
+  };
+  Expect(client.Command({"SELECT", "9"}), "+OK", "backlog database");
+  configure("active-expiration-interval-ms", "100");
+  configure("active-expiration-map-steps-per-cycle", "262144");
+  configure("active-expiration-deletes-per-cycle", "4");
+  configure(kFactor, "1");
+  for (int i = 0; i < kKeys; ++i) {
+    Expect(
+        client.Command({"SET", "backlog:" + std::to_string(i), "v", "PX", "1"}),
+        "+OK", "backlog key");
+  }
+  std::this_thread::sleep_for(3s);
+  if (IntegerReply(client.Command({"DBSIZE"}), "backlog size") < kKeys / 2)
+    Fail("factor 1 exceeded the configured expiration budget");
+  configure(kFactor, "64");
+  const auto deadline = std::chrono::steady_clock::now() + 20s;
+  while (IntegerReply(client.Command({"DBSIZE"}), "backlog size") != 0) {
+    if (std::chrono::steady_clock::now() >= deadline)
+      Fail("an expiration backlog did not raise the budgets");
+    std::this_thread::sleep_for(50ms);
+  }
+  configure("active-expiration-interval-ms", "10");
+  configure("active-expiration-map-steps-per-cycle", "256");
+  configure("active-expiration-deletes-per-cycle", "64");
+  configure(kFactor, "16");
+  Expect(client.Command({"SELECT", "0"}), "+OK", "default database");
 }
 
 class ExpirationAuthorityService final : public bycorf::Service {
@@ -564,8 +601,9 @@ void VerifyDeferredExpirationAuthority(const std::string& data_path) {
   // a live UINT32_MAX interval would intentionally leave a very long sleep.
   using Key = lavik::storage::ActiveExpirationConfigKey;
   constexpr std::uint64_t maximum = std::numeric_limits<std::uint32_t>::max();
-  for (Key key : {Key::kIntervalMs, Key::kMapStepsPerCycle,
-                  Key::kDeletesPerCycle, Key::kIndexMaintenanceStepsPerCycle}) {
+  for (Key key :
+       {Key::kIntervalMs, Key::kMapStepsPerCycle, Key::kDeletesPerCycle,
+        Key::kIndexMaintenanceStepsPerCycle, Key::kMaxBacklogFactor}) {
     const auto initial = storage.ActiveExpirationConfigValue(key);
     if (!storage.ConfigureActiveExpiration(key, maximum).ok() ||
         storage.ActiveExpirationConfigValue(key) != maximum) {
@@ -630,6 +668,7 @@ int main(int argc, char** argv) {
       RespClient client = Connect(port);
       Expect(client.Command({"PING"}), "+PONG", "PING");
       VerifyExpirationConfig(client, port);
+      VerifyExpirationBacklog(client);
 
       Expect(client.Command({"SET", "conditional", "old"}), "+OK",
              "initial SET");

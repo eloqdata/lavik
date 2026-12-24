@@ -5452,6 +5452,7 @@ class StorageEngine::Impl {
   std::atomic<std::uint32_t> active_expiration_deletes_per_cycle_{64};
   std::atomic<std::uint32_t>
       active_expiration_index_maintenance_steps_per_cycle_{256};
+  std::atomic<std::uint32_t> active_expiration_max_backlog_factor_{16};
   // Background tasks that settle accounting through cross-worker hops
   // (retired-record settlement, detached-index reclaim, a tomb raider
   // round). A frame parked on such a hop is registered with the remote

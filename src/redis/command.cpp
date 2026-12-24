@@ -1409,6 +1409,8 @@ constexpr std::string_view kActiveExpirationDeletesConfig =
     "active-expiration-deletes-per-cycle";
 constexpr std::string_view kActiveExpirationIndexMaintenanceStepsConfig =
     "active-expiration-index-maintenance-steps-per-cycle";
+constexpr std::string_view kActiveExpirationMaxBacklogFactorConfig =
+    "active-expiration-max-backlog-factor";
 constexpr std::string_view kShutdownCheckpointConfig = "shutdown-checkpoint";
 constexpr std::string_view kForegroundBudgetConfig = "foreground-budget-us";
 constexpr std::string_view kBackgroundBudgetConfig = "background-budget-us";
@@ -1448,6 +1450,7 @@ enum class RuntimeConfigKey : std::uint8_t {
   kActiveExpirationMapSteps,
   kActiveExpirationDeletes,
   kActiveExpirationIndexMaintenanceSteps,
+  kActiveExpirationMaxBacklogFactor,
   kShutdownCheckpoint,
   kForegroundBudget,
   kBackgroundBudget,
@@ -1529,6 +1532,9 @@ constexpr std::array kRuntimeConfigs{
     RuntimeConfigDescriptor{
         kActiveExpirationIndexMaintenanceStepsConfig,
         RuntimeConfigKey::kActiveExpirationIndexMaintenanceSteps},
+    RuntimeConfigDescriptor{
+        kActiveExpirationMaxBacklogFactorConfig,
+        RuntimeConfigKey::kActiveExpirationMaxBacklogFactor},
     RuntimeConfigDescriptor{kShutdownCheckpointConfig,
                             RuntimeConfigKey::kShutdownCheckpoint},
     RuntimeConfigDescriptor{kForegroundBudgetConfig,
@@ -1570,6 +1576,8 @@ std::optional<storage::ActiveExpirationConfigKey> ActiveExpirationKey(
       return Key::kDeletesPerCycle;
     case RuntimeConfigKey::kActiveExpirationIndexMaintenanceSteps:
       return Key::kIndexMaintenanceStepsPerCycle;
+    case RuntimeConfigKey::kActiveExpirationMaxBacklogFactor:
+      return Key::kMaxBacklogFactor;
     default:
       return std::nullopt;
   }
@@ -1729,6 +1737,7 @@ Task<CommandReply> ExecuteConfig(const CommandRequest& request,
         case RuntimeConfigKey::kActiveExpirationMapSteps:
         case RuntimeConfigKey::kActiveExpirationDeletes:
         case RuntimeConfigKey::kActiveExpirationIndexMaintenanceSteps:
+        case RuntimeConfigKey::kActiveExpirationMaxBacklogFactor:
           return std::to_string(g_storage->ActiveExpirationConfigValue(
               *ActiveExpirationKey(key)));
         case RuntimeConfigKey::kShutdownCheckpoint:

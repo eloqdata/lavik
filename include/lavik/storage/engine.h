@@ -163,6 +163,9 @@ enum class ActiveExpirationConfigKey : std::uint8_t {
   kMapStepsPerCycle,
   kDeletesPerCycle,
   kIndexMaintenanceStepsPerCycle,
+  // Upper bound for the multiple of the scan and deletion budgets that a worker
+  // may use while expired keys wait. One keeps the budgets fixed.
+  kMaxBacklogFactor,
 };
 
 enum class DefragConfigAction : std::uint8_t {
