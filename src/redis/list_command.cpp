@@ -179,6 +179,7 @@ struct SingleShardListOutcome {
   absl::Status status_;
   std::string key_;
   std::vector<std::string> values_;
+  bool changed_ = true;
 };
 
 Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
@@ -267,15 +268,17 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
       co_return SingleShardListOutcome(std::move(committed));
     }
     (void)co_await g_storage->FinishTxLocal(writes);
-    if (replication != nullptr) {
+    if (replication != nullptr && result->changed_) {
       replication->SetCommandArgs(
           EncodeListMoveEffects(db_id, source, destination, source_left,
                                 destination_left, result->values_.front()));
       replication->SetFinalExpirations(
           std::span<const storage::TxShardWrites>(&writes, 1));
     }
-    co_return SingleShardListOutcome(absl::OkStatus(), {},
-                                     std::move(result->values_));
+    SingleShardListOutcome outcome(absl::OkStatus(), {},
+                                   std::move(result->values_));
+    outcome.changed_ = result->changed_;
+    co_return outcome;
   }
 
   const std::uint64_t txid = storage::StorageEngine::AllocateWriteTxid();
@@ -717,7 +720,9 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
       replication.SetCommandArgs(
           EncodeListPopEffect(outcome.key_, pop_left, outcome.values_.size()));
     }
-    replication.Commit();
+    // Moving the only element of a List within it changes nothing. A pop and a
+    // push would remove the key and its TTL on the replica.
+    if (outcome.changed_) replication.Commit();
     for (std::size_t arg : key_args) {
       NotifyListBlockingKey(request, args[arg]);
     }
@@ -842,7 +847,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
       co_return BuiltReply(AppendStorageError(reply_builder, moved.status()));
     }
     if (moved->values_.empty() && unavailable != nullptr) *unavailable = true;
-    if (!moved->values_.empty()) replication.Commit();
+    if (!moved->values_.empty() && moved->changed_) replication.Commit();
     co_return BuiltReply(
         moved->values_.empty()
             ? NullReply(reply_builder)
