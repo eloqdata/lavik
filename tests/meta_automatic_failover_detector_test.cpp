@@ -73,28 +73,6 @@ MetaAutomaticFailoverStatus Diagnostic(
 }
 
 TEST(MetaAutomaticFailoverStateMachineTest,
-     SlotMoveReservationClearsEvenALatchedTrigger) {
-  MetaAutomaticFailoverStateMachine detector;
-  auto input = UnserviceableInput();
-  ASSERT_TRUE(detector.Advance(input, 100).ok());
-  ASSERT_TRUE(detector.Advance(input, 1100)->trigger_now_);
-  input.slot_move_reserved_ = true;
-  const auto blocked = detector.Advance(input, 1200);
-  ASSERT_TRUE(blocked.ok());
-  EXPECT_FALSE(blocked->trigger_now_);
-  EXPECT_EQ(blocked->status_.state_, MetaAutomaticFailoverState::kBlocked);
-  EXPECT_EQ(blocked->status_.blocker_,
-            MetaAutomaticFailoverBlocker::kSlotMoveReserved);
-  EXPECT_EQ(MetaAutomaticFailoverBlockerName(blocked->status_.blocker_),
-            "slot_move_reserved");
-  EXPECT_EQ(blocked->status_.accumulated_suspect_ms_, 0);
-  input.slot_move_reserved_ = false;
-  EXPECT_FALSE(detector.Advance(input, 7000)->trigger_now_);
-  EXPECT_FALSE(detector.Advance(input, 7999)->trigger_now_);
-  EXPECT_TRUE(detector.Advance(input, 8000)->trigger_now_);
-}
-
-TEST(MetaAutomaticFailoverStateMachineTest,
      DeferredTriggerPreservesDebounceUntilCommittedCutIsConfirmed) {
   MetaAutomaticFailoverStateMachine detector;
   const auto input = UnserviceableInput();

@@ -539,12 +539,13 @@ The candidate's source boot, assignment, and history are independent fields;
 only equal source lineages and equal population anchors/flow dimensions form a
 comparison domain.
 
-During provisioning, Meta requires every Group whose slot coverage changes
-to be grantless. Once the cluster is `Created`, a new `SetSlotMap` can only
-replay the installed map at the current topology epoch. Fencing both Groups
-cannot authorize a replacement. A Meta slot move reservation leaves slot
-ownership, population manifests and Data grants unchanged. It sends no
-copy or cutover directive. There is no operator migration command.
+A committed slot-map cut cannot reuse an existing grant. Meta rejects a slot
+ownership change while any affected source or destination
+group still has an active grant. The controller must fence all affected
+groups, commit the complete replacement map, and then activate fresh
+authorities. This committed-state precondition complements the per-session
+Fence/FDS drain: a source that has not consumed the replacement can never keep
+an old lease while the destination begins serving the same slot.
 
 The authority guard publishes session, lease identities, and revocation
 generation as one immutable snapshot, independently of committed topology.

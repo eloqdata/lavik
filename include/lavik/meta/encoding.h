@@ -22,8 +22,8 @@
 // Wire conventions:
 //   - Fixed-width integers (u8/u16/u32/u64) are little-endian.
 //   - Every committed envelope starts with a u16 format version; its owning
-//     module declares and validates the exact marker. The operation store
-//     and its exports also support v2 for slot move retention metadata.
+//     module declares and validates the exact marker. All current pre-release
+//     formats use v1, with no compatibility promise for earlier v1 layouts.
 //   - Variable-length byte strings carry a u32 length prefix; readers always
 //     enforce a caller-supplied cap, and the cap check precedes the bounds
 //     check so an over-cap prefix fails even on a truncated buffer.
@@ -109,8 +109,9 @@ inline constexpr std::uint64_t kMaxMetaUncompactedWalBytes = 1ull
 // ---------------------------------------------------------------------------
 
 // Shared v1 marker for stores, records, exports, and aggregate envelopes.
-// A module can accept additional explicitly versioned envelopes. Equal
-// markers do not promise compatibility with earlier development layouts.
+// Module-specific markers also stay at v1 until release. Equal markers do not
+// promise compatibility with earlier development layouts; incompatible data
+// directories must be recreated.
 inline constexpr std::uint16_t kMetaFormatVersion = 1;
 
 // ---------------------------------------------------------------------------

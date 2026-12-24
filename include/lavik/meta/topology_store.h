@@ -51,9 +51,8 @@
 //     referenced group must exist. Partial coverage is legal (unassigned
 //     slots have no owner); an empty range list clears the map. Whether a
 //     changed slot owner is covered by active Group authority is checked by
-//     MetaStateApply. Provisioning requires affected Groups to be fenced.
-//     A Created cluster permits only exact replay of a new SetSlotMap.
-//     Historical tag 7 has separate replay rules in MetaStateApply.
+//     MetaStateApply, which rejects the transition until every affected group
+//     is fenced.
 //   - Each Group owns one term and owner plus its authority-active state.
 //     BeginGroupTerm fences and advances the term; ActivateAuthority changes
 //     owner and installs authority together. Aggregate epoch, membership and
@@ -208,9 +207,6 @@ struct MetaAutomaticGroupFacts {
   std::optional<MetaAssignmentId> owner_assignment_;
   MetaGroupAuthorityView authority_;
   std::optional<MetaFailoverTransitionRef> transition_;
-  // Joined from the operation journal at the same committed index.
-  bool slot_move_reserved_ = false;
-  std::uint64_t last_released_move_seq_ = 0;
 };
 
 class MetaTopologyStore {

@@ -129,12 +129,6 @@ MetaAutomaticDetectionView MetaStateMachine::CaptureAutomaticDetectionView()
     view.lifecycle_ = stores_.topology_.ClusterLifecycle().state_;
     view.topology_epoch_ = stores_.topology_.TopologyEpoch();
     view.groups_ = stores_.topology_.AutomaticDetectionFacts();
-    for (auto& group : view.groups_) {
-      group.slot_move_reserved_ =
-          stores_.operation_.GroupReserved(group.group_id_);
-      group.last_released_move_seq_ =
-          stores_.operation_.LastReleasedMoveSeq(group.group_id_);
-    }
     automatic = stores_.policy_.CurrentVersion(
         std::string(kAutomaticUncontrolledFailoverPolicyId));
     lease =

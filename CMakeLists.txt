@@ -721,7 +721,6 @@ set(LAVIK_META_CORE_SOURCES
   src/meta/proposal_executor.cpp
   src/meta/proposal_view.cpp
   src/meta/failover_views.cpp
-  src/meta/slot_move.cpp
   src/meta/state_apply.cpp
   src/meta/state_machine.cpp
   src/meta/topology_store.cpp
@@ -1054,7 +1053,6 @@ if (BUILD_TESTING)
     tests/meta_sentinel_discovery_test.cpp
     tests/meta_sentinel_server_test.cpp
     tests/meta_security_test.cpp
-    tests/meta_slot_move_apply_test.cpp
     tests/meta_state_machine_test.cpp
     tests/meta_stores_test.cpp
   )

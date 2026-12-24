@@ -51,6 +51,16 @@ policy must allow `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
 CPU instruction-set and [glibc requirements](#runtime-library-requirements)
 remain separate constraints.
 
+### Coroutine frame memory
+
+`--coroutine-frame-pool-mib` sets the coroutine arena capacity for each
+Bycorf worker at startup. The default is 8 MiB per worker. The same setting
+is available as the `coroutine-frame-pool-mib` configuration directive.
+Budget another 12.5% for allocator metadata. For example, 16 workers using
+the default reserve about 144 MiB for these arenas and their metadata once
+all workers have allocated frames. Frames that do not fit can use the heap.
+This budget is separate from the registered storage buffers.
+
 ### io_uring storage buffers and memlock
 
 `--registered-buffer-mb-per-worker` sets each data worker's storage-buffer pool
@@ -629,9 +639,13 @@ allowlist rules. The CTest labels are `cluster-model`,
 
 ## Continuous integration
 
-The [CI workflow](../../.github/workflows/ci.yml) runs on pushes to `main`, pull
-requests, and manual dispatch. Formatting and CI-runner regression checks run
-independently. AMD64 and ARM64 each build the complete software test runtime
+The [CI workflow](../../.github/workflows/ci.yml) runs on pull requests, manual
+dispatch, and pushes to `main` and numeric `major.minor` maintenance branches
+such as `0.8`. A merge triggers a fresh run on the resulting branch commit.
+Maintenance branch pushes do not publish nightly packages.
+
+Formatting and CI-runner regression checks run independently.
+AMD64 and ARM64 each build the complete software test runtime
 once, then distribute it to six isolated runners of the same architecture.
 All registered CTest, native large-List/Hash, >1 GiB RDB, and vendored Valkey TCL
 coverage runs on both architectures; there is no separate reduced PR tier.

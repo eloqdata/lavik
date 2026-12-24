@@ -194,6 +194,8 @@ constexpr ConfigOption kScalarOptions[] = {
     ScalarOption<&ServerOptions::recv_buffer_count_>("recv-buffers-per-worker",
                                                      true),
     ScalarOption<&ServerOptions::slowlog_max_len_>("slowlog-max-len", true),
+    ScalarOption<&ServerOptions::coroutine_frame_pool_mib_>(
+        "coroutine-frame-pool-mib"),
     ScalarOption<&ServerOptions::foreground_budget_us_>("foreground-budget-us"),
     ScalarOption<&ServerOptions::background_budget_us_>("background-budget-us"),
     ScalarOption<&ServerOptions::spdk_max_completions_per_poll_>(
@@ -680,6 +682,10 @@ absl::Status ApplyRedisConfigDirective(
 }
 
 absl::Status ValidateServerOptions(const ServerOptions& options) {
+  if (!bycorf::IsValidCoroutineFramePoolMiB(
+          options.coroutine_frame_pool_mib_)) {
+    return absl::InvalidArgumentError("invalid coroutine-frame-pool-mib");
+  }
   if (options.replication_options_.redis_export_disk_backlog_size_ <
       8ULL * 1024 * 1024)
     return absl::InvalidArgumentError(

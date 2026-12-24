@@ -45,8 +45,7 @@ MetaProposalView::CaptureData MetaProposalView::Extract(
                              RetireMetaMember, SetGroupReplicationState,
                              SetAuditPolicy, PutPopulationManifest,
                              PrunePopulationManifest, CommitDirectiveResult,
-                             PruneTerminalReceipts, AbortControlledFailover,
-                             BeginMove, AbortMove>) {
+                             PruneTerminalReceipts, AbortControlledFailover>) {
           // These commands have no committed business reads in admission hooks.
           // AbortControlledFailover's full recovery simulation is separate.
         } else if constexpr (kOneOf<T, TransitionOperationPhase,
@@ -72,10 +71,6 @@ MetaProposalView::CaptureData MetaProposalView::Extract(
           if constexpr (std::is_same_v<T, BeginUncontrolledFailover>) {
             if (cmd.trigger_reason_ != MetaAutomaticFailoverReason::kManual) {
               data.automatic_.emplace();
-              data.automatic_->slot_move_reserved_ =
-                  stores.operation_.GroupReserved(cmd.group_id_);
-              data.automatic_->last_released_move_seq_ =
-                  stores.operation_.LastReleasedMoveSeq(cmd.group_id_);
               data.automatic_->topology_epoch_ =
                   stores.topology_.TopologyEpoch();
               // Typed getters parse JSON. Extract raw current documents so

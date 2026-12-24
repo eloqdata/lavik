@@ -383,10 +383,12 @@ struct Host {
     service.emplace(storage, memory);
     auto& server = service->server;
     server.AddService(&*service);
-    status = server.Start({.thread_count_ = workers,
-                           .pin_workers_ = false,
-                           .recv_buffer_count_ = 0,
-                           .busy_loop_ = options.busy_loop});
+    bycorf::ServerOptions runtime;
+    runtime.thread_count_ = workers;
+    runtime.pin_workers_ = false;
+    runtime.recv_buffer_count_ = 0;
+    runtime.busy_loop_ = options.busy_loop;
+    status = server.Start(runtime);
     if (!status.ok()) return status;
     for (auto& ready : service->ready) {
       auto future = ready.get_future();
