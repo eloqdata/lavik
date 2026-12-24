@@ -1106,6 +1106,7 @@ struct CheckpointShardResult {
 
 struct CheckpointIndexCapacity {
   std::uint64_t entry_count_ = 0;
+  std::uint64_t mutation_sequence_ = 0;
   std::uint16_t partition_id_ = 0;
   std::uint16_t shard_id_ = 0;
   std::uint8_t db_id_ = 0;
