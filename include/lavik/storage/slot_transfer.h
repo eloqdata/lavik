@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <functional>
 
 #include "lavik/storage/slot_barrier.h"
@@ -95,6 +96,16 @@ class SlotTransfer {
       StorageEngine& engine, const SlotTransferSession& session, unsigned flow,
       const Exchange& exchange);
 
+  // Send a bounded window on a dedicated authenticated TCP/TLS stream.
+  // The caller owns the socket until return and reconnects on error. A
+  // failed window retains its unacknowledged prefix for exact replay.
+  // Zero means the source currently has nothing to send. Timeout measures
+  // missing ACK progress, excluding locally imposed bandwidth waits.
+  static bycorf::Task<absl::StatusOr<std::size_t>> SendWindow(
+      StorageEngine& engine, const SlotTransferSession& session, unsigned flow,
+      bycorf::TcpStream& stream,
+      std::chrono::milliseconds timeout = std::chrono::minutes(10));
+
   // Target worker zero demultiplexes source flows and routes each complete
   // event to the destination slot owner. Incoming bytes remain borrowed.
   static bycorf::Task<absl::StatusOr<std::string>> Receive(
@@ -143,6 +154,10 @@ class SlotTransfer {
       const SlotSeal* target = nullptr);
 
  private:
+  static bycorf::Task<absl::StatusOr<std::size_t>> Send(
+      StorageEngine& engine, const SlotTransferSession& session, unsigned flow,
+      const Exchange* exchange, bycorf::TcpStream* stream,
+      std::chrono::milliseconds timeout);
   static bycorf::Task<absl::Status> Pause(StorageEngine&,
                                           const SlotTransferSession&,
                                           std::uint64_t, const SlotSeal*,

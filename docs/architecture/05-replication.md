@@ -963,70 +963,91 @@ A [claimed slot move](08-meta-control-plane.md) authorizes an internal
 storage capture for a subset of the source's DB0 slots. Worker zero checks
 the local assignment, boot, history, ownership and manifest. It closes
 [command admission](02-request-serving.md) for the claimed slots and drains
-their in-flight requests and expiration work. It then installs a filtered
-RDB snapshot and a change queue on every source worker. Other slots remain
-available, including those on the same worker.
-The cut uses one monotonic pause deadline. Contended system, replica and
-storage locks cause a retry. A failed cut reopens admission before draining
-any partially installed snapshot. Each selected partition's mutation
-sequence is the inclusive snapshot boundary. Its before-image and queue
-are installed together before writes resume.
+their in-flight requests and expiration work. One monotonic deadline covers
+installation of the source cut and owner-local change queues. Contended
+system, replica and storage locks cause a retry. Other slots remain available,
+including those on the same worker. The cut records each selected partition's
+mutation sequence at admission. The offer binds the capture strategy for the
+life of this attempt.
 
-Each worker scans its selected DB0 partitions in slot order. A partition
-hands off when the reader has drained its before-images and the receiver
-has acknowledged every baseline record for that slot. Its queued deltas
-can then pass writes waiting on later partitions. A bounded burst of
-deltas between baseline reads keeps the rest of the scan moving. Each
-flow sends `SnapshotEnd` after its last partition, including an empty flow.
+The default rolling scan shares native FULL's partition reader, key coverage,
+replacement lookup and large-value pins. Each worker scans only its selected
+DB0 partitions in slot order and owns a private registry for the current
+partition. The native subscriber registry and replication history remain
+independent. A partition enters scanning after preceding writes settle. This
+also applies when an empty partition can be skipped.
 
-Each frame carries a monotonic, exclusive handoff boundary for its flow.
-The receiver accepts a baseline record only at that boundary and a delta
-only below it. The boundary reaches 16384 at the end of the scan. A late
-baseline therefore cannot overwrite a slot with applied deltas. The offer
-and packets identify the same frame format.
+- A commit in an unstarted partition is included in the later scan.
+- During a scan, an uncovered key has at most one pending replacement. The
+  reader resolves the latest version under the key lock. A stale ACK cannot
+  remove a newer replacement. A covered key's subsequent effects enter the
+  ordered queue behind its admitted baseline page.
+- A same-slot transaction publishes one indivisible event at its local
+  decision. Its complete after-images can establish coverage for unseen
+  participants. A command rollback releases only effects and charges since
+  its checkpoint. An aborted transaction publishes nothing.
+- Once the partition's scan, replacements and value streams are acknowledged,
+  the worker releases its coverage budget and advances to the next selected
+  partition. Bounded bursts of ready events let the scan progress under load.
 
-Flow positions count post-cut events in delivery order. Every selected
-event reserves one position, and eligible events fill those positions in
-commit order within each slot. Only unrelated events can form a `Skip`
-without key data. Snapshot frames keep the current position. Positions
-and acknowledgements are independent of native replication and `WAIT`.
-Only the outstanding frame can advance a flow. Retries return the same
-frame until acknowledgement.
+Every frame carries the exclusive partition boundary for its flow. The
+receiver accepts a baseline only at that boundary. A rolling scan may also
+tail keys there, subject to the hidden index's version and coverage checks.
+The optional fixed-cut reader uses filtered RDB before-images, applies the
+admission sequence as a snapshot upper bound and sends deltas only below the
+boundary. Both modes finish at 16384 and send SnapshotEnd even on empty flows.
 
-A selected event carries complete after-images with absolute expiry times
-or deletes. A same-slot transaction publishes one indivisible event at
-the local decision. Rolling back a command discards only the effects and
-byte charges since its undo checkpoint. Aborting the transaction discards
-the whole event.
-
-Grouped roots are local references. Snapshot reads materialize portable
-logical values. At a transaction decision the source resolves only the
-final grouped image for each changed key under participant ownership.
-Failure to preserve a complete image invalidates the migration while the
-original client write keeps its normal commit semantics.
+Only ordered effects and filtered runs consume flow positions. A Skip
+represents an unrelated run without business data. Snapshots and coalesced
+replacements retain the current position. A standalone point update on an
+existing grouped Hash or Set can send the committed field edit. The hidden
+receiver verifies the predecessor, version, absolute expiry and resulting
+cardinality around a local storage transaction. Other effects carry logical
+after-images with absolute expiry or deletes. Grouped transaction effects
+resolve the final image under participant ownership. An unsupported image
+or exhausted budget fails the attempt while the client write retains its
+ordinary commit semantics. Migration ACKs never contribute to Redis WAIT.
 
 ### Slot transfer and final cut
 
 The controller supplies both ends with an identical offer derived from the
 Claim and capture cut, including boot identities, native histories, storage
 sets, slot coverage and resource limits. The internal transfer adapter
-borrows an authenticated Data connection. A length-prefixed fragment binds
+borrows an authenticated Data connection. The first slot transfer format
+uses the eight bytes `LSLOT1\0\0` in the offer digest input and at the start
+of every fragment. The offer binds the scan mode separately. An unknown
+format or a different offer is rejected before changing receiver state.
+Native replication has its own versioning. A length-prefixed fragment binds
 the offer digest, flow, frame number, event length, offset, event digest
 and at most 64 KiB of payload. The ACK echoes the SHA-256 digest of this
-fragment. Exact retries within the current or most recently completed
-frame reuse the ACK. Gaps, conflicting fragments and failed apply invalidate
-the receiving attempt. The receiver applies a whole event on the destination
-partition owner before acknowledging its final fragment. The two sides
-may have different worker counts.
+fragment. The receiver applies in order on the destination partition owner
+before confirming a complete event. The two sides can have different worker
+counts. Gaps, conflicting fragments and failed apply invalidate the attempt.
 
-The capture and receiver bound queued changes, reassembly and snapshot
-volume. A complete event must fit the approved staging limit. Source flows
-share the approved send rate equally. Each flow can send one fragment
-immediately and charges its full length-prefixed size before each attempt,
-including retransmissions. Only a complete frame ACK advances the source
-position. Losing an unsealed process requires a fresh Claim and baseline.
-A grant or installed identity change requires the controller to cancel the
-session.
+Native ONLINE, FULL and slot transfer share exact reads and scatter/gather
+writes. The source flow owns a bounded window of immutable events. The TCP
+sender and ACK reader run concurrently on the owner. A fragment ACK returns
+network credit. The source retires an ordered window only after the writes
+and matching ACKs complete. A single-event exchange adapter uses the same
+framing and rate limiter. Approved bandwidth is divided equally among
+source flows. Every length-prefixed attempt, including a retry, is charged.
+
+After a disconnect the same live process can resend the unconfirmed window.
+The target retains bounded fragment fingerprints and returns the original
+ACK on an exact retry without reapplying data, charging logical volume or
+advancing its digest twice. Losing an unsealed process requires a fresh Claim
+and baseline. Cancellation interrupts an active TCP stream and joins its
+reader before releasing the window. The progress deadline excludes local
+pacing only when no transmitted fragment awaits an ACK. A durable source stop
+also bounds the remaining transfer wait and stays fenced on timeout. A grant
+or installed identity change requires the controller to cancel the session.
+
+A rolling scan frames pinned values with FULL's Begin, Chunk and Commit
+records. A single stream stays contiguous until Commit. The source pin
+survives retries and the target validates metadata, order, byte count and
+collection decoding before the final decision. A collection baseline can
+exceed the staging limit through bounded page writes. Ordinary strings and
+complete transaction after-images must still fit their respective budgets.
 
 Native replication and migration use the same publisher capacity rule.
 Migration accounts for in-flight write estimates and retained effects

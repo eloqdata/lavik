@@ -781,6 +781,8 @@ struct TxUndoLog {
 struct ReplicaCollectionStage;
 
 struct ReplicaValueStage {
+  // Fixed by the validated receiver, never by a field in a wire record.
+  bool importing_ = false;
   std::uint8_t db_id_ = 0;
   std::uint64_t db_epoch_ = 0;
   std::uint64_t mutation_sequence_ = 0;
@@ -796,8 +798,8 @@ struct ReplicaValueStage {
   std::string value_;
   // Collection frames are decoded and persisted page by page. The separate
   // state owns their transaction/key hold and must be explicitly settled
-  // before this stage is destroyed; ordinary String/Stream framing is
-  // unchanged.
+  // before this stage is destroyed. Streams use the ordered collection
+  // decoder. Plain strings retain their entire encoded bytes.
   std::shared_ptr<ReplicaCollectionStage> collection_;
   // The staged key/value survives multiple received frames, so its
   // conservative reservation becomes retained ownership until commit, abort,
@@ -1968,6 +1970,29 @@ class StorageEngine::Impl {
     // invalid synchronously with the local epoch detach, including sessions
     // whose current partition has not yet installed a capture map.
     absl::flat_hash_map<std::uint64_t, FullSyncSessionState> fullsync_sessions_;
+
+    // A scoped scanner borrows the FULL algorithms, never the native
+    // subscriber registry. Native admission, online history and WAIT must
+    // not observe it. FULL export and scoped capture exclude one another.
+    // Only the current partition needs a coverage map on each worker.
+    // The arena and container control allowance are shared by native
+    // and selected coverage accounting for one active partition DB.
+    static constexpr std::size_t kScanFixedBytes =
+        ScanHashMapEntryArena::kSmallSpanAdmissionBytes + 64 * 1024;
+    struct SelectedScan {
+      std::uint16_t slot_ = kLogicalStorageShards;
+      decltype(fullsync_sessions_) sessions_;
+      decltype(PartitionStore::fullsync_subscribers_) captures_;
+    };
+    std::unique_ptr<SelectedScan> selected_scan_;
+    auto& ScanSessions() {
+      return selected_scan_ ? selected_scan_->sessions_ : fullsync_sessions_;
+    }
+    auto& ScanCaptures(PartitionStore& partition) {
+      return selected_scan_ && selected_scan_->slot_ == partition.id_
+                 ? selected_scan_->captures_
+                 : partition.fullsync_subscribers_;
+    }
     // Stable worker-lifetime notification used by admission waiters. Session
     // objects themselves may be erased on disconnect, so waiters must never
     // suspend on a notification owned by one session.
@@ -2465,7 +2490,8 @@ class StorageEngine::Impl {
       const MutationPrecondition* mutation_precondition = nullptr,
       HashGroupMutationPlan* prepared = nullptr,
       bool* retry_exclusive = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr,
+      const HashOperation* projection = nullptr);
 
   // The plan contains complete changed ordered pages, not an append-only
   // mutation log. Null previous creates/promotes a collection; the adapter
@@ -3006,6 +3032,14 @@ class StorageEngine::Impl {
   void PublishCommittedFullSyncEffects(TxShardWrites* shard);
   Task<bool> ResolveCapturedGroups(TxShardWrites& shard, bool locked);
   Task<absl::Status> FinishCapturedTx(TxShardWrites& shard);
+  // Replica apply gate held, claim verified. Replay only the typed field
+  // edit against a proven hidden predecessor. Never dispatch a Redis command.
+  Task<absl::Status> ApplyImportHash(WorkerStore& store,
+                                     WorkerStore::PartitionStore& partition,
+                                     const SnapshotRecord& edit);
+  Task<absl::Status> FinishImportTransaction(WorkerStore& store,
+                                             TxShardWrites& writes,
+                                             absl::Status status, bool changed);
   Task<absl::Status> WriteImportValueLocked(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       TxShardWrites& writes, const SnapshotRecord& record);
@@ -3466,6 +3500,13 @@ class StorageEngine::Impl {
   Task<absl::Status> ApplyReplicaRecordsLocked(
       std::uint64_t session_id, std::uint16_t partition_id,
       std::uint64_t replication_epoch, std::span<const SnapshotRecord> records);
+  // Caller holds the owner's replica apply gate and has verified the
+  // session or hidden import capability. Only a completed ordinary value
+  // returns a materialized record. Collections commit inside the decoder.
+  Task<absl::Status> StageReplicaValue(
+      WorkerStore& store, WorkerStore::PartitionStore& partition,
+      const SnapshotRecord& record, bool importing,
+      std::optional<SnapshotRecord>& materialized);
   Task<absl::Status> BeginReplicaCollection(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       ReplicaValueStage& stage);
@@ -3584,6 +3625,7 @@ class StorageEngine::Impl {
   friend class WriteBufferTestPeer;
   friend class SlotImportTestPeer;
   friend class SlotCaptureSource;
+  friend struct SlotCaptureFlow;
   friend class SlotTransfer;
   friend class RedisExportBufferTestPeer;
   friend class StorageEngine::RemoteReadAwaitable;

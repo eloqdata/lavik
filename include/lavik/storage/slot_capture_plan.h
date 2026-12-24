@@ -32,6 +32,10 @@ struct SlotCapturePlan {
   std::uint64_t max_write_pause_ms_ = 0;
   std::uint64_t max_batch_bytes_ = 0;
   std::uint64_t max_clock_skew_ms_ = 0;
+  // FULL coverage is the migration default. A fixed cut is useful for
+  // callers that explicitly require the original point-in-time images.
+  // The capture choice is immutable and bound to the transfer identity.
+  bool rolling_snapshot_ = true;
   bool operator==(const SlotCapturePlan&) const = default;
 };
 

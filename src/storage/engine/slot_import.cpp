@@ -22,6 +22,7 @@
 #include "impl.h"
 #include "lavik/storage/detail/ordered_compact_codec.h"
 #include "slot_transfer.h"
+#include "slot_wire.h"
 
 namespace lavik::storage {
 namespace {
@@ -124,6 +125,18 @@ Task<absl::Status> StorageEngine::Impl::VisitImportLocal(
   co_await store.replica_apply_mutex_.Lock();
   UnlockGuard replica(&store.replica_apply_mutex_, store.worker_);
   if (step == ImportStep::kDrain && !positions.empty()) {
+    // A disconnected stream may still own a key and an undecided
+    // collection transaction. Roll it back before detaching its root.
+    // AbortReplicaValueStage takes the store lock itself.
+    for (auto i : positions) {
+      auto& p = PartitionFor(store, m.claim_.slots_[i]);
+      if (!p.replica_value_stage_) continue;
+      if (!p.replica_value_stage_->importing_ || !p.import_id_ ||
+          *p.import_id_ != m.claim_.id_)
+        co_return Conflict();
+      auto aborted = co_await AbortReplicaValueStage(store, p);
+      if (!aborted.ok()) co_return aborted;
+    }
     auto flushed = co_await FlushAcceptedPrefixLocal(store);
     if (!flushed.ok()) co_return flushed;
   }
@@ -653,16 +666,82 @@ Task<absl::Status> StorageEngine::ApplyImportBatch(
     changed = true;
   }
   writer.Unlock();
+  co_return co_await e.FinishImportTransaction(store, tx, status, changed);
+}
+
+Task<absl::Status> StorageEngine::Impl::ApplyImportHash(
+    WorkerStore& store, WorkerStore::PartitionStore& p,
+    const SnapshotRecord& edit) {
+  slot_wire::Reader input{edit.value_};
+  std::uint64_t remove;
+  std::string field, value;
+  if (edit.kind_ != SnapshotRecord::Kind::kValue || !edit.logical_size_ ||
+      edit.logical_size_ > UINT32_MAX ||
+      !ValidRecordKeySize(edit.key_.size()) ||
+      (edit.value_type_ != ValueType::kHash &&
+       edit.value_type_ != ValueType::kSet) ||
+      !input.U(remove) || remove > 1 || !input.Blob(field) ||
+      (!remove && edit.value_type_ == ValueType::kHash && !input.Blob(value)) ||
+      !input.bytes.empty())
+    co_return absl::DataLossError("malformed slot field edit");
+
+  const auto digest = ComputeDigest(edit.key_);
+  {
+    // The receiver owns the replica gate through validation and commit.
+    // No business path can mutate this physical index while it is hidden.
+    co_await store.store_state_mutex_.Lock();
+    UnlockGuard writer(&store.store_state_mutex_, store.worker_);
+    auto* index = p.indexes_.Physical(0);
+    if (!index || !p.indexes_.hidden_ || !p.import_id_ || p.import_txid_)
+      co_return absl::DataLossError("missing slot field edit predecessor");
+    const auto prior =
+        co_await FindVerifiedEntry(store, *index, digest, edit.key_);
+    if (!prior.ok()) co_return prior.status();
+    if (!*prior || (*prior)->value_.kind() != RecordKind::kValue ||
+        (*prior)->value_.value_type() != edit.value_type_ ||
+        MaterializeIndexLocation(**prior).expire_at_ms_ != edit.expire_at_ms_ ||
+        (*prior)->value_.mutation_sequence_ >= edit.mutation_sequence_)
+      co_return absl::DataLossError("invalid slot field edit predecessor");
+  }
+
+  // Apply the source decision, even if the target wall clock has crossed
+  // its absolute TTL. Expiration is evaluated again on activation.
+  HashOperation op;
+  op.kind_ = remove ? HashOperationKind::kDelete : HashOperationKind::kSet;
+  op.now_ms_ = 1;
+  op.fields_.push_back(field);
+  // The shared Hash/Set writer expects one value per inserted field.
+  // SADD omits its implicit empty value from the wire.
+  if (!remove) op.values_.push_back(value);
+  TxShardWrites tx;
+  const auto txid = StorageEngine::AllocateWriteTxid();
+  InitializeTxWrites(txid, std::span(&tx, 1), MutationPrecondition{});
+  tx.collect_undo_ = true;
+  p.import_txid_ = txid;
+  p.import_sequence_ = edit.mutation_sequence_;
+  absl::Cleanup clear = [&] { p.import_txid_ = p.import_sequence_ = 0; };
+  auto applied = co_await ExecuteHashLikeLocked(0, edit.key_, digest, op,
+                                                edit.value_type_, &tx);
+  auto status = applied.status();
+  if (applied.ok() &&
+      (!applied->changed_ || applied->length_ != edit.logical_size_))
+    status = absl::DataLossError("slot field edit result mismatch");
+  co_return co_await FinishImportTransaction(store, tx, status, true);
+}
+
+Task<absl::Status> StorageEngine::Impl::FinishImportTransaction(
+    WorkerStore& store, TxShardWrites& tx, absl::Status status, bool changed) {
+  const auto txid = tx.txid_;
   if (!status.ok()) {
     if (tx.grouped_decision_) tx.grouped_decision_->FailPending();
-    auto rolled = co_await e.RollbackTxLocal(txid, nullptr, true);
+    auto rolled = co_await RollbackTxLocal(txid, nullptr, true);
     if (!rolled.ok()) {
-      e.LatchRuntimeFailure(store);
+      LatchRuntimeFailure(store);
       co_return rolled;
     }
     for (const auto& receipt : tx.retirements_) {
       if (!receipt.aborted_auxiliary_) continue;
-      auto dead = co_await e.MarkRecordDead(
+      auto dead = co_await MarkRecordDead(
           RetiredRecord{.block_id_ = receipt.block_id_,
                         .allocation_epoch_ = receipt.allocation_epoch_,
                         .total_disk_bytes_ = receipt.total_disk_bytes_,
@@ -680,8 +759,8 @@ Task<absl::Status> StorageEngine::ApplyImportBatch(
   if (!changed) co_return absl::OkStatus();
   std::vector<TxShardWrites*> shards{&tx};
   status = co_await CommitTxWrites(txid, std::move(shards));
-  if (status.ok()) status = co_await e.DiscardTxUndoLocal(txid);
-  if (!status.ok()) e.LatchRuntimeFailure(store);
+  if (status.ok()) status = co_await DiscardTxUndoLocal(txid);
+  if (!status.ok()) LatchRuntimeFailure(store);
   co_return status;
 }
 

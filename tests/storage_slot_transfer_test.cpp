@@ -23,6 +23,7 @@
 #include <fstream>
 #include <map>
 
+#include "../src/net/transfer/stream.h"
 #include "../src/storage/engine/impl.h"
 #include "../src/storage/engine/slot_wire.h"
 #include "absl/cleanup/cleanup.h"
@@ -104,6 +105,8 @@ SlotCapturePlan Plan() {
   };
   for (unsigned slot = 8000; slot <= 8191; ++slot) claim.slots_.push_back(slot);
   SlotCapturePlan plan;
+  // These tests assert exact pre-cut images and every intermediate write.
+  plan.rolling_snapshot_ = false;
   plan.claim_ = std::move(claim);
   plan.source_assignment_[0] = 7;
   for (unsigned slot = 0; slot < 8192; ++slot) plan.source_owned_.set(slot);
@@ -188,9 +191,13 @@ Task<absl::Status> Put(StorageEngine& s, const std::string& key,
 enum class Action {
   kInit,
   kPacedCancel,
+  kAckTimeout,
+  kAckCancel,
   kPacedRetry,
   kSend,
   kSendDense,
+  kSendRolling,
+  kAbortCollection,
   kReceiveDense,
   kReceive,
   kCrashStop,
@@ -296,6 +303,7 @@ class TransferService final : public bycorf::Service {
   }
   void SaveOffer(const SlotTransferSession& s) {
     Writer w;
+    w.U(s.plan_.rolling_snapshot_);
     w.U(s.plan_.staging_bytes_);
     w.U(s.source_storage_);
     w.U(s.cut_.token_.generation_);
@@ -314,6 +322,9 @@ class TransferService final : public bycorf::Service {
     cut.token_.boot_ = View().boot_;
     cut.token_.history_ = View().history_;
     cut.token_.source_assignment_ = s.plan_.source_assignment_;
+    std::uint64_t rolling = 0;
+    EXPECT_TRUE(r.U(rolling));
+    s.plan_.rolling_snapshot_ = rolling;
     EXPECT_TRUE(r.U(s.plan_.staging_bytes_) && r.U(s.source_storage_) &&
                 r.U(cut.token_.generation_) && r.U(cut.time_ms_) &&
                 r.U(cut.db_epoch_) && r.Positions(cut.baseline_) &&
@@ -584,14 +595,70 @@ class TransferService final : public bycorf::Service {
     co_return status;
   }
 
+  Task<absl::Status> StalledAck(const SlotTransferSession& s) {
+    auto& worker = *bycorf::ThisWorker().self_;
+    bycorf::TcpListener listener;
+    auto port = BindLoopback(worker, listener);
+    if (!port.ok()) co_return port.status();
+    absl::Cleanup close_listener = [&] { (void)listener.Close(); };
+    auto client = co_await bycorf::ConnectTcp(worker, "127.0.0.1", *port, 5s);
+    if (!client.ok()) co_return client.status();
+    absl::Cleanup close = [&] { (void)client->Close(); };
+    auto peer = co_await listener.Accept();
+    if (!peer.ok()) co_return peer.status();
+    bycorf::TcpStream silent(*peer);
+    absl::Cleanup close_peer = [&] { (void)silent.Close(); };
+    const bool cancel = action_ == Action::kAckCancel;
+    std::optional<absl::Status> result;
+    auto send = [&]() -> Task<absl::Status> {
+      auto sent = co_await Transfer::SendWindow(storage_, s, 0, *client,
+                                                cancel ? 5s : 100ms);
+      result = sent.status();
+      co_return absl::OkStatus();
+    };
+    worker.Spawn(send());
+    std::string header(8, 0);
+    auto read = co_await transfer::ReadExact(
+        silent, std::as_writable_bytes(std::span(header)), "no slot data");
+    EXPECT_TRUE(read.ok());
+    auto deadline = std::chrono::steady_clock::now() + 2s;
+    absl::Status status;
+    if (cancel) status = co_await Source::Cancel(storage_, s.cut_.token_);
+    while (!result) {
+      if (std::chrono::steady_clock::now() >= deadline) std::_Exit(64);
+      (co_await bycorf::SleepFor(worker, 1ms)).IgnoreError();
+    }
+    if (cancel) {
+      EXPECT_TRUE(absl::IsCancelled(*result)) << *result;
+      co_return status;
+    }
+    EXPECT_TRUE(absl::IsDeadlineExceeded(*result)) << *result;
+    auto p = Source::Progress(storage_, s.cut_.token_, 0);
+    if (!p.ok()) co_return p.status();
+    EXPECT_EQ(p->acknowledged_frame_, 0u);
+    EXPECT_EQ(p->inflight_frames_, 1u);
+    co_return co_await Source::Cancel(storage_, s.cut_.token_);
+  }
+
   Task<absl::Status> PacedSend() {
     auto& e = storage_;
     auto s = Offer();
     s.source_storage_ = e.StorageSetId();
-    s.plan_.bytes_per_second_ = action_ == Action::kPacedCancel ? 1 : 2 * kMiB;
+    s.plan_.bytes_per_second_ =
+        action_ == Action::kPacedCancel || action_ == Action::kAckTimeout
+            ? 1
+            : 2 * kMiB;
+    if (action_ == Action::kAckTimeout) {
+      // The first fragment goes out immediately. The missing ACK must
+      // time out even while the second fragment is locally rate-limited.
+      auto put = co_await Put(e, Key(8000), std::string(100000, 'm'));
+      if (!put.ok()) co_return put;
+    }
     auto cut = co_await Source::Begin(e, s.plan_, View());
     if (!cut.ok()) co_return cut.status();
     s.cut_ = *cut;
+    if (action_ == Action::kAckTimeout || action_ == Action::kAckCancel)
+      co_return co_await StalledAck(s);
     if (action_ == Action::kPacedCancel) co_return co_await CancelPacedRetry(s);
 
     Transfer::Exchange ack =
@@ -655,10 +722,130 @@ class TransferService final : public bycorf::Service {
     co_return co_await Source::Cancel(e, cut->token_);
   }
 
+  // Retain the packet stream for a separate target process. On the first
+  // connection accept twelve complete events before dropping every ACK.
+  // A stop-and-wait sender cannot make it to the twelfth packet.
+  Task<absl::Status> Window(const SlotTransferSession& s, Writer& spool,
+                            unsigned packets, bool disconnect) {
+    auto& worker = *bycorf::ThisWorker().self_;
+    bycorf::TcpListener listener;
+    auto port = BindLoopback(worker, listener);
+    if (!port.ok()) co_return port.status();
+    absl::Cleanup close_listener = [&] { (void)listener.Close(); };
+    auto client = co_await bycorf::ConnectTcp(worker, "127.0.0.1", *port, 5s);
+    if (!client.ok()) co_return client.status();
+    absl::Cleanup close = [&] { (void)client->Close(); };
+    auto peer = co_await listener.Accept();
+    if (!peer.ok()) co_return peer.status();
+    bycorf::TcpStream server(*peer);
+    absl::Status received;
+    bool done = false;
+    bycorf::AsyncNotification wait;
+    auto read = [&]() -> Task<absl::Status> {
+      absl::Cleanup finish = [&] {
+        (void)server.Close();
+        done = true;
+        wait.NotifyAll(worker);
+      };
+      for (unsigned i = 0; i < packets; ++i) {
+        std::string header(8, 0);
+        received = co_await transfer::ReadExact(
+            server, std::as_writable_bytes(std::span(header)),
+            "truncated packet size");
+        if (!received.ok()) break;
+        std::uint64_t size;
+        if (!Reader{header}.U(size) || size < 136 ||
+            size > 136 + Transfer::kFragmentBytes) {
+          received = absl::DataLossError("bad packet size");
+          break;
+        }
+        std::string packet(size, 0);
+        received = co_await transfer::ReadExact(
+            server, std::as_writable_bytes(std::span(packet)),
+            "truncated packet");
+        if (!received.ok()) break;
+        spool.Blob(packet);
+        if (disconnect) continue;
+        received =
+            co_await server.WriteAll(std::as_bytes(std::span(packet)).last(32));
+        if (!received.ok()) break;
+      }
+      co_return absl::OkStatus();
+    };
+    worker.Spawn(read());
+    auto sent = co_await Transfer::SendWindow(storage_, s, 0, *client, 2s);
+    if (!sent.ok()) client->Abort();
+    while (!done) co_await wait.Wait();
+    if (!received.ok()) co_return received;
+    if (disconnect) {
+      EXPECT_FALSE(sent.ok());
+      EXPECT_FALSE(absl::IsDeadlineExceeded(sent.status()));
+    } else {
+      if (!sent.ok()) co_return sent.status();
+      EXPECT_EQ(*sent, packets == 12 ? 12u : 1u);
+    }
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> Pipeline(const SlotTransferSession& s, Writer& spool) {
+    auto& e = storage_;
+    const auto tag = "{" + Key(8000) + "}wire";
+    for (unsigned i = 0; i < 12; ++i) {
+      auto status = co_await Put(e, tag + std::to_string(i), "selected");
+      if (!status.ok()) co_return status;
+    }
+    const auto& token = s.cut_.token_;
+    auto start = Source::Progress(e, token, 0);
+    if (!start.ok()) co_return start.status();
+    const auto offset = spool.bytes.size();
+    auto st = co_await Window(s, spool, 12, true);
+    if (!st.ok()) co_return st;
+    auto lost = Source::Progress(e, token, 0);
+    if (!lost.ok()) co_return lost.status();
+    EXPECT_EQ(lost->inflight_frames_, 12u);
+    EXPECT_EQ(lost->acknowledged_frame_, start->acknowledged_frame_);
+    EXPECT_EQ(lost->retained_bytes_, start->retained_bytes_);
+    auto retry = spool.bytes.size();
+    st = co_await Window(s, spool, 12, false);
+    if (!st.ok()) co_return st;
+    EXPECT_EQ(spool.bytes.substr(offset, retry - offset),
+              spool.bytes.substr(retry));
+    auto acked = Source::Progress(e, token, 0);
+    if (!acked.ok()) co_return acked.status();
+    EXPECT_EQ(acked->inflight_frames_, 0u);
+    EXPECT_EQ(acked->retained_bytes_, 0u);
+    EXPECT_EQ(acked->sent_bytes_ - start->sent_bytes_,
+              spool.bytes.size() - offset);
+    EXPECT_EQ(acked->acknowledged_frame_, start->acknowledged_frame_ + 12);
+    // Even a one-frame window must replay unchanged. A newer write
+    // arriving during reconnect belongs to the next window.
+    st = co_await Put(e, tag, "before");
+    if (!st.ok()) co_return st;
+    const auto single = spool.bytes.size();
+    st = co_await Window(s, spool, 1, true);
+    if (!st.ok()) co_return st;
+    st = co_await Put(e, tag, "after");
+    if (!st.ok()) co_return st;
+    const auto resend = spool.bytes.size();
+    st = co_await Window(s, spool, 1, false);
+    if (!st.ok()) co_return st;
+    EXPECT_EQ(spool.bytes.substr(single, resend - single),
+              spool.bytes.substr(resend));
+    st = co_await Window(s, spool, 1, false);
+    if (!st.ok()) co_return st;
+
+    // One event spans more than the sixteen network credits.
+    st = co_await Put(e, tag, std::string(20 * Transfer::kFragmentBytes, 'w'));
+    if (!st.ok()) co_return st;
+    co_return co_await Window(s, spool, 21, false);
+  }
+
   Task<absl::Status> Send() {
     auto& e = storage_;
     auto s = Offer();
     s.source_storage_ = e.StorageSetId();
+    const bool rolling = action_ == Action::kSendRolling;
+    s.plan_.rolling_snapshot_ = rolling;
     const bool dense = action_ == Action::kSendDense;
     absl::Status status;
     if (dense) {
@@ -668,6 +855,23 @@ class TransferService final : public bycorf::Service {
       status = co_await Put(e, "{" + Key(8000) + "}x", "old");
     } else {
       status = co_await Values('a');
+      if (rolling && status.ok()) {
+        // The encoded hash exceeds both staging and log limits. Both
+        // ends must make progress with only one chunk admitted at a time.
+        unsigned next = 0;
+        auto page = [&]() -> Task<absl::StatusOr<CollectionPage>> {
+          CollectionPage p;
+          p.value_type_ = ValueType::kHash;
+          for (unsigned j = 0; j < 96; ++j, ++next)
+            p.fields_.push_back({std::to_string(next), std::string(900, 'v')});
+          p.done_ = next == 4800;
+          co_return p;
+        };
+        auto put = co_await e.RestoreCollectionValue(
+            0, "{" + Key(8000) + "}large", ValueType::kHash, 0, true, 4800,
+            page);
+        if (!put.ok()) co_return put.status();
+      }
     }
     if (!status.ok()) co_return status;
     status = co_await bycorf::SubmitTaskTo(1, [&]() -> Task<absl::Status> {
@@ -687,8 +891,11 @@ class TransferService final : public bycorf::Service {
     // 8000 should cross as soon as that partition's baseline is complete.
     status = co_await Put(e, recreated, "intermediate");
     if (!status.ok()) co_return status;
-    status = co_await Transaction();
-    if (!status.ok()) co_return status;
+    bool submitted = !rolling;
+    if (submitted) {
+      status = co_await Transaction();
+      if (!status.ok()) co_return status;
+    }
     bool early = false;
     Writer w;
     bool lost = false;
@@ -706,10 +913,17 @@ class TransferService final : public bycorf::Service {
         if (flow == 0 && !early) {
           auto frame = co_await Source::Peek(e, s.cut_.token_, flow);
           if (!frame.ok()) co_return frame.status();
+          if (!submitted && *frame &&
+              (*frame)->kind_ == SlotCaptureKind::kSnapshot) {
+            // The transaction takes ownership of the as-yet unseen y.
+            auto write = co_await Transaction();
+            if (!write.ok()) co_return write;
+            submitted = true;
+          }
           if (*frame && (*frame)->kind_ == SlotCaptureKind::kDelta) {
             EXPECT_NE((*frame)->txid_, 0u);
             EXPECT_EQ((*frame)->records_.size(), 2u);
-            EXPECT_EQ((*frame)->snapshot_limit_, 8002u);
+            EXPECT_EQ((*frame)->snapshot_limit_, rolling ? 8000u : 8002u);
             Transfer::Exchange lose = [&](std::string_view packet)
                 -> Task<absl::StatusOr<std::string>> {
               w.Blob(packet);
@@ -738,6 +952,58 @@ class TransferService final : public bycorf::Service {
     status = co_await pump(0);
     if (!status.ok()) co_return status;
     EXPECT_TRUE(early);
+    if (rolling) {
+      status = co_await Pipeline(s, w);
+      if (!status.ok()) co_return status;
+      // A full after-image here would overflow the approved log by
+      // itself. The target has the predecessor, so a field edit suffices.
+      auto key = "{" + Key(8000) + "}large";
+      HashOperation op;
+      op.kind_ = HashOperationKind::kSet;
+      op.fields_.push_back("371");
+      op.values_.push_back("updated");
+      auto changed = co_await e.ExecuteHash(0, key, op);
+      if (!changed.ok()) co_return changed.status();
+      EXPECT_TRUE(changed->changed_);
+      auto edit = co_await Source::Peek(e, s.cut_.token_, 0);
+      if (!edit.ok()) co_return edit.status();
+      if (!*edit || (*edit)->kind_ != SlotCaptureKind::kHashEdit)
+        co_return absl::InternalError("missing hash field projection");
+      const auto offset = w.bytes.size();
+      status = co_await pump(0);
+      if (!status.ok()) co_return status;
+      EXPECT_LT(w.bytes.size() - offset, 512u);
+
+      // A successful NX, HDEL, SADD and SREM must each publish a single
+      // effect. The receiver checks cardinality after each one, even if
+      // the two operations on a given key cancel each other out.
+      const auto set_key = "{" + Key(8000) + "}" +
+                           std::to_string(static_cast<int>(ValueType::kSet));
+      for (bool hash : {true, false}) {
+        for (bool remove : {false, true}) {
+          HashOperation point;
+          point.fields_.push_back("temporary");
+          point.kind_ =
+              hash ? HashOperationKind::kSetIfAbsent : HashOperationKind::kSet;
+          if (remove)
+            point.kind_ = HashOperationKind::kDelete;
+          else
+            point.values_.push_back(hash ? "one" : "");
+          auto result = co_await (hash ? e.ExecuteHash(0, key, point)
+                                       : e.ExecuteSet(0, set_key, point));
+          if (!result.ok()) co_return result.status();
+          EXPECT_TRUE(result->changed_);
+          auto effect = co_await Source::Peek(e, s.cut_.token_, 0);
+          if (!effect.ok()) co_return effect.status();
+          if (!*effect || (*effect)->kind_ != SlotCaptureKind::kHashEdit)
+            co_return absl::InternalError("missing field projection");
+          const auto before = w.bytes.size();
+          status = co_await pump(0);
+          if (!status.ok()) co_return status;
+          EXPECT_LT(w.bytes.size() - before, 512u);
+        }
+      }
+    }
     if (dense) {
       // Grow the moving slot through deltas after its baseline. This
       // isolates seal accounting from the snapshot's dirty-key map.
@@ -889,10 +1155,12 @@ class TransferService final : public bycorf::Service {
   Task<absl::Status> Exercise() {
     auto& e = storage_;
     auto active = Key(9000);
-    if (action_ == Action::kPacedCancel || action_ == Action::kPacedRetry)
+    if (action_ == Action::kPacedCancel || action_ == Action::kPacedRetry ||
+        action_ == Action::kAckTimeout || action_ == Action::kAckCancel)
       co_return co_await PacedSend();
     if (action_ == Action::kCrashSourceStop || action_ == Action::kInit ||
-        action_ == Action::kSend || action_ == Action::kSendDense) {
+        action_ == Action::kSend || action_ == Action::kSendRolling ||
+        action_ == Action::kSendDense) {
       auto cat = co_await e.CommitFunctionCatalog("catalog");
       if (!cat.ok()) co_return cat.status();
       if (action_ != Action::kInit) co_return co_await Send();
@@ -1066,9 +1334,23 @@ class TransferService final : public bycorf::Service {
     int count = 0;
     while (!r.bytes.empty()) {
       std::string bytes;
-      if (!r.Blob(bytes)) co_return absl::DataLossError("truncated test spool");
+      if (!r.Blob(bytes) || bytes.size() < 136)
+        co_return absl::DataLossError("truncated test spool");
       if (!count++) {
+        // Pin the wire bytes independently of the sender and decoder.
+        // An unknown format with an otherwise correct digest must leave
+        // the active session able to accept the original first fragment.
+        EXPECT_EQ(std::string_view(bytes).substr(0, 8),
+                  std::string_view("LSLOT1\0\0", 8));
         auto other = bytes;
+        other[5] = '?';
+        other.resize(other.size() - 32);
+        Writer unknown;
+        unknown.Fixed(SlotHash(other));
+        other += unknown.bytes;
+        auto rejected = co_await Transfer::Receive(e, other);
+        EXPECT_TRUE(absl::IsFailedPrecondition(rejected.status()));
+        other = bytes;
         other[8] ^= 1;
         EXPECT_FALSE((co_await Transfer::Receive(e, other)).ok());
         if (action_ == Action::kBadPacket || action_ == Action::kGap) {
@@ -1096,12 +1378,38 @@ class TransferService final : public bycorf::Service {
       auto retry = co_await Transfer::Receive(e, bytes);
       if (!retry.ok()) co_return retry.status();
       EXPECT_EQ(*retry, *ack);
+      if (action_ == Action::kAbortCollection) {
+        // Disconnect after the first complete collection chunk. The
+        // receiver owns an undecided transaction and its key lock here.
+        Reader packet{bytes};
+        std::uint64_t number, total, offset, part;
+        packet.bytes.remove_prefix(48);
+        if (!packet.U(number) || !packet.U(total) || !packet.U(offset))
+          co_return absl::DataLossError("truncated stream test header");
+        if (!offset && total >= 56) {
+          packet.bytes.remove_prefix(32 + 48);
+          if (packet.U(part))
+            abort_at_ =
+                part == static_cast<unsigned>(SnapshotRecord::Kind::kValueChunk)
+                    ? number
+                    : 0;
+        }
+        if (abort_at_ == number && offset + bytes.size() - 136 == total) {
+          auto status = co_await Transfer::Abort(e, s.plan_.claim_, {}, 50);
+          if (!status.ok()) co_return status;
+          EXPECT_FALSE(e.SlotTransferPaused());
+          EXPECT_EQ(e.LocalSize(0), 1u);
+          auto updated = co_await Put(e, active, "after-abort");
+          co_return updated;
+        }
+      }
       if (count == 2) {
         if (action_ == Action::kCrashReceiving) std::_Exit(86);
         auto status = co_await Put(e, active, "200");
         if (!status.ok()) co_return status;
       }
     }
+    EXPECT_NE(action_, Action::kAbortCollection);
     EXPECT_GT(count, 12);
     auto absent = co_await e.Get(0, "{" + Key(8000) + "}str");
     EXPECT_TRUE(absl::IsNotFound(absent.status()));
@@ -1135,6 +1443,30 @@ class TransferService final : public bycorf::Service {
     // stored migration receipt or get rolled back by recovery.
     auto durable = co_await e.MakeDurable(*SampleB(), {});
     if (!durable.ok()) co_return durable;
+    if (s.plan_.rolling_snapshot_) {
+      auto large = co_await SlotImportTestPeer::ReadHidden(
+          e, "{" + Key(8000) + "}large");
+      if (!large.ok()) co_return large.status();
+      EXPECT_GT(large->encoded_.size(), s.plan_.staging_bytes_);
+      auto hash = DecodeHashValue(large->encoded_);
+      if (!hash.ok()) co_return hash.status();
+      EXPECT_EQ(hash->entries_.size(), 4800u);
+      bool updated = false;
+      for (const auto& field : hash->entries_) {
+        if (field.field_ == "371") {
+          EXPECT_EQ(field.value_, "updated");
+          updated = true;
+        } else if (field.value_ != std::string(900, 'v')) {
+          co_return absl::DataLossError("large hash field changed");
+        }
+      }
+      EXPECT_TRUE(updated);
+      auto key = "{" + Key(8000) + "}wire";
+      auto wire = co_await SlotImportTestPeer::ReadHidden(e, key);
+      if (!wire.ok()) co_return wire.status();
+      EXPECT_TRUE(wire->encoded_ ==
+                  std::string(20 * Transfer::kFragmentBytes, 'w'));
+    }
     auto checked = co_await CheckImportedValues(dense);
     if (!checked.ok()) co_return checked;
     EXPECT_EQ(target->source_, sealed->source_);
@@ -1157,6 +1489,7 @@ class TransferService final : public bycorf::Service {
     EXPECT_FALSE(Transfer::Evidence(s, &*sealed, &*target).ok());
     co_return absl::OkStatus();
   }
+  std::uint64_t abort_at_ = 0;
   bool retried_ = false;
   std::string path_;
 
@@ -1239,9 +1572,10 @@ class SlotTransferTest : public testing::Test {
           auto off =
               (action == Action::kCrashSourceStop ||
                action == Action::kRestartSourceStop ||
-               action == Action::kSend || action == Action::kSendDense ||
-               action == Action::kPacedCancel ||
-               action == Action::kPacedRetry || action == Action::kRestartA)
+               action == Action::kSend || action == Action::kSendRolling ||
+               action == Action::kSendDense || action == Action::kPacedCancel ||
+               action == Action::kPacedRetry || action == Action::kAckCancel ||
+               action == Action::kAckTimeout || action == Action::kRestartA)
                   ? 2
                   : 0;
           RunChild({files_[off], files_[off + 1]}, action, files_[0]);
@@ -1252,6 +1586,26 @@ class SlotTransferTest : public testing::Test {
   std::vector<std::string> files_;
 };
 
+TEST_F(SlotTransferTest, WindowTimeoutPreservesUnconfirmedFrame) {
+  Boot(Action::kInit);
+  Boot(Action::kAckTimeout);
+}
+TEST_F(SlotTransferTest, WindowCancelJoinsBlockedAckReader) {
+  Boot(Action::kInit);
+  Boot(Action::kAckCancel);
+}
+TEST_F(SlotTransferTest, RollingAbortDiscardsPartialCollection) {
+  Boot(Action::kInit);
+  Boot(Action::kSendRolling);
+  Boot(Action::kAbortCollection);
+}
+TEST_F(SlotTransferTest, RollingSnapshotTransactionAllTypesAndRecovery) {
+  Boot(Action::kInit);
+  Boot(Action::kSendRolling);
+  Boot(Action::kReceive);
+  Boot(Action::kRestartB);
+  Boot(Action::kRestartA);
+}
 TEST_F(SlotTransferTest, SnapshotAllTypesDeltasIdempotentSealAndRecovery) {
   Boot(Action::kInit);
   Boot(Action::kSend);

@@ -905,7 +905,11 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   TraceSpanScope lookup_scope(operation.diagnostics_, TraceStage::kLookup);
 
-  auto* index = partition.indexes_.Get(db_id);
+  // A scoped receiver transaction is the only handle to a hidden
+  // predecessor. Ordinary lookups remain filtered even during page I/O.
+  const bool importing = tx && tx->txid_ && partition.import_txid_ == tx->txid_;
+  auto* index = importing ? partition.indexes_.Physical(db_id)
+                          : partition.indexes_.Get(db_id);
   auto* found = index ? index->Find(digest, key) : nullptr;
   if (found != nullptr && !found->key_complete()) [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, *index, digest, key);
@@ -1882,7 +1886,7 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
                                      changed_groups.end()),
         result.length_, value_type, expire_at_ms, tx, replication,
         mutation_precondition, grouped_plan ? &*grouped_plan : nullptr,
-        retry_exclusive, operation.diagnostics_);
+        retry_exclusive, operation.diagnostics_, &operation);
     if (!written.ok()) co_return written;
     co_return result;
   }

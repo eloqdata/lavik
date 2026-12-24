@@ -17,6 +17,7 @@
 #include <charconv>
 
 #include "../impl.h"
+#include "../slot_capture.h"
 #include "absl/container/inlined_vector.h"
 #include "dependency_guard.h"
 #include "lavik/error_detail.h"
@@ -139,7 +140,7 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedHashMutationLocked(
     ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
     HashGroupMutationPlan* prepared, bool* retry_exclusive,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, const HashOperation* projection) {
   if (retry_exclusive) *retry_exclusive = false;
   const bool prepared_publication = retry_exclusive != nullptr;
   const auto needs_x = [&]() {
@@ -763,8 +764,11 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedHashMutationLocked(
       }
       LAVIK_MAYBE_CRASH_AT("group-batch-durable-before-outer-decision");
     } else {
-      if (store.slot_capture_) [[unlikely]]
+      if (store.slot_capture_) [[unlikely]] {
+        if (previous && projection)
+          store.slot_capture_->ProjectHash(standalone.txid_, *projection);
         co_await ResolveCapturedGroups(standalone, true);
+      }
       PublishCommittedFullSyncEffects(&standalone);
       std::vector<TxShardWrites> receipts;
       receipts.push_back(std::move(standalone));

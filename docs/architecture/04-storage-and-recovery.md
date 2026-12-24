@@ -1412,14 +1412,17 @@ excludes both forms of debt until they actually reach the cold-free state.
 
 ### Source slot capture
 
-[Slot migration capture](05-replication.md#slot-migration-source) reuses the
-owner-local RDB before-image map and block pins only for selected partitions.
-The map and its reader belong exclusively to the capture. Physical relocation
-and transaction compensation generate no tail events. A disk-full expiration
-that retires a key without appending a tombstone still preserves the pre-cut
-value and publishes the logical delete. While capture is active the storage
-engine excludes target imports, public RDB snapshots, FULL, DB and partition
-resets and catalog replacement. Capture leaves the system root unchanged.
+[Slot migration capture](05-replication.md#slot-migration-source) defaults
+to FULL's worker-local DB0 scan, coverage accounting, replacement map and
+immutable value pins for the selected partition. Each source worker keeps
+these in an isolated session and releases them at partition handoff. An
+explicit fixed-cut capture instead owns a filtered RDB before-image map.
+Physical relocation and transaction compensation generate no tail events.
+Expiration, including disk-full retirement, follows the same coverage rules
+as a foreground delete. Capture excludes target imports, public RDB snapshots,
+native FULL, DB and partition resets and catalog replacement. The source
+system root remains unchanged until a durable stop.
+
 Cancellation revokes the token under the system state lock, releases the
 lock and then drains readers and pins on each owner. An EXEC that owns a
 key needed by a reader can therefore finish a catalog request. The capture
@@ -1443,7 +1446,11 @@ candidate records. The receiver applies a complete same-slot event in one
 local transaction, with a direct append for a single inline String or
 tombstone. It rebuilds grouped Strings, Hashes, Sets, Lists, Sorted Sets
 and Streams from logical values using destination allocations. It retains
-absolute deadlines, Stream groups, consumers and pending entries. Neither
+absolute deadlines, Stream groups, consumers and pending entries. The
+streaming collection decoder holds a private transaction across chunks.
+Each page binds its source sequence to the claimed hidden partition under
+the owner lock. Commit settles the whole collection. Retirement rolls back
+any unfinished stream before detaching the partition. Neither
 a physical source address nor the source DB epoch becomes part of a target
 root. DB0 and unrelated partitions keep their current epochs.
 The same physical index remains reachable by storage maintenance

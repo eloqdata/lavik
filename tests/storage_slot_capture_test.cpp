@@ -122,6 +122,8 @@ SlotCapturePlan Plan() {
   };
   for (unsigned slot = 8000; slot <= 8191; ++slot) claim.slots_.push_back(slot);
   SlotCapturePlan plan;
+  // These tests assert exact pre-cut images and every intermediate write.
+  plan.rolling_snapshot_ = false;
   plan.claim_ = std::move(claim);
   plan.source_assignment_[0] = 7;
   for (unsigned slot = 0; slot < 8192; ++slot) plan.source_owned_.set(slot);
@@ -155,6 +157,7 @@ enum class Action {
   kTransaction,
   kTransactionDuringScan,
   kInterleave,
+  kRolling,
   kLargeBaseline,
   kOversized,
   kOwners,
@@ -177,9 +180,9 @@ Task<absl::Status> Put(StorageEngine& s, const std::string& key,
 
 // An in-process consumer observes the same retry and whole-frame boundaries
 // that a transport must implement. Indices advance only after a matching Ack.
-Task<absl::StatusOr<Source::Frame>> Take(StorageEngine& s,
-                                         const SlotCaptureToken& token,
-                                         Kind kind, unsigned flow = 0) {
+Task<absl::StatusOr<std::unique_ptr<SlotCaptureFrame>>> Take(
+    StorageEngine& s, const SlotCaptureToken& token, Kind kind,
+    unsigned flow = 0) {
   auto frame = co_await Source::Peek(s, token, flow);
   if (!frame.ok()) co_return frame.status();
   if (!*frame || (*frame)->kind_ != kind)
@@ -194,10 +197,11 @@ Task<absl::StatusOr<Source::Frame>> Take(StorageEngine& s,
   auto retry = co_await Source::Peek(s, token, flow);
   if (!retry.ok()) co_return retry.status();
   EXPECT_EQ(*frame, *retry);
+  auto copy = std::make_unique<SlotCaptureFrame>(**frame);
   auto ack = Source::Ack(s, token, flow, number);
   if (!ack.ok()) co_return ack;
   EXPECT_TRUE(Source::Ack(s, token, flow, number).ok());
-  co_return *frame;
+  co_return copy;
 }
 
 template <class Ready>
@@ -789,7 +793,118 @@ class CaptureService final : public bycorf::Service {
   }
 #endif
 
+  Task<absl::Status> Rolling() {
+    auto& s = storage_;
+    auto plan = Plan();
+    plan.rolling_snapshot_ = true;
+    plan.claim_.slots_ = {8000, 8002};
+    plan.log_bytes_ = 8192;
+    const auto tag = "{" + Key(8000) + "}";
+    const auto cold = Key(8002);
+    const auto fresh = tag + "fresh";
+    constexpr unsigned keys = 160;
+    for (unsigned i = 0; i < keys; ++i) {
+      auto st = co_await Put(s, tag + std::to_string(i), "old");
+      if (!st.ok()) co_return st;
+    }
+    auto cut = co_await Source::Begin(s, plan, View());
+    if (!cut.ok()) co_return cut.status();
+    const auto& token = cut->token_;
+    EXPECT_FALSE(s.BeginFullSyncSession(91).ok());
+    EXPECT_FALSE(s.BeginRdbSnapshot(92, 1).ok());
+    for (unsigned i = 1; i <= 12; ++i) {
+      auto st = co_await Put(s, cold, std::string(1024, 'a' + i));
+      if (!st.ok()) co_return st;
+    }
+    auto first = co_await Take(s, token, Kind::kSnapshot);
+    if (!first.ok()) co_return first.status();
+    auto hot = (*first)->records_.front().key_;
+    for (unsigned i = 1; i <= 12; ++i) {
+      auto st = co_await Put(s, fresh, std::string(1024, 'a' + i));
+      if (!st.ok()) co_return st;
+    }
+    auto progress = Source::Progress(s, token, 0);
+    if (!progress.ok()) co_return progress.status();
+    EXPECT_EQ(progress->retained_bytes_, 0u);
+    auto st = co_await Put(s, hot, "updated");
+    if (!st.ok()) co_return st;
+    // Cross the scan cursor in one decision. The unseen key already
+    // owns an override, which this transaction must supersede.
+    const auto unseen = tag + "unseen";
+    st = co_await Put(s, unseen, "before");
+    if (!st.ok()) co_return st;
+    const auto txid = StorageEngine::AllocateWriteTxid();
+    TxShardWrites tx;
+    s.InitializeTxWrites(txid, std::span(&tx, 1));
+    tx.collect_undo_ = true;
+    for (const auto& key : {hot, unseen}) {
+      auto set =
+          co_await s.SetLocked(0, key, ComputeDigest(key), "together", {}, &tx);
+      if (!set.ok()) co_return set.status();
+    }
+    st = co_await s.FinishTxLocal(tx, false);
+    if (!st.ok()) co_return st;
+    std::vector<TxShardWrites*> shards{&tx};
+    st = co_await s.CommitTxWrites(txid, std::move(shards));
+    if (!st.ok()) co_return st;
+    unsigned snapshots = 1, replacements = 0, deltas = 0, later = 0;
+    for (;;) {
+      auto next = co_await Source::Peek(s, token, 0);
+      if (!next.ok()) co_return next.status();
+      if (!*next) break;
+      const auto kind = (*next)->kind_;
+      if (kind == Kind::kDelta) {
+        const auto& r = (*next)->records_.front();
+        EXPECT_EQ(r.key_, hot);
+        if (!deltas) {
+          EXPECT_EQ(r.value_, "updated");
+        } else {
+          EXPECT_EQ((*next)->txid_, txid);
+          EXPECT_EQ((*next)->records_.size(), 2u);
+          EXPECT_EQ((*next)->records_.back().key_, unseen);
+          EXPECT_EQ((*next)->records_.back().value_, "together");
+          EXPECT_EQ(r.value_, "together");
+        }
+        EXPECT_LT(snapshots, keys);
+        EXPECT_EQ((*next)->snapshot_limit_, 8000);
+        ++deltas;
+      } else if (kind == Kind::kReplacement) {
+        const auto& r = (*next)->records_.front();
+        EXPECT_EQ(r.key_, fresh);
+        // The ACK for a stale override cannot remove its successor.
+        if (!replacements) {
+          EXPECT_EQ(r.value_, std::string(1024, 'm'));
+          st = co_await Put(s, fresh, "newer");
+          if (!st.ok()) co_return st;
+        } else {
+          EXPECT_EQ(r.value_, "newer");
+        }
+        ++replacements;
+      } else if (kind == Kind::kSnapshot) {
+        const auto& r = (*next)->records_.front();
+        if (r.key_ == cold) {
+          EXPECT_EQ(r.value_, std::string(1024, 'm'));
+          ++later;
+        } else {
+          EXPECT_EQ(r.value_, "old");
+          ++snapshots;
+        }
+      }
+      auto read = co_await Take(s, token, kind);
+      if (!read.ok()) co_return read.status();
+    }
+    EXPECT_EQ(snapshots, keys);
+    EXPECT_EQ(replacements, 2u);
+    EXPECT_EQ(deltas, 2u);
+    EXPECT_EQ(later, 1u);
+    st = co_await Source::Cancel(s, token);
+    if (!st.ok()) co_return st;
+    EXPECT_TRUE(s.BeginRdbSnapshot(93, 1).ok());
+    co_return co_await s.EndRdbSnapshot(93);
+  }
+
   Task<absl::Status> Exercise() {
+    if (action_ == Action::kRolling) co_return co_await Rolling();
     auto& s = storage_;
     auto plan = Plan();
     auto view = View();
@@ -1060,6 +1175,7 @@ class CaptureService final : public bycorf::Service {
     } else if (action_ == Action::kCancel) {
       auto held = co_await Source::Peek(s, token, 0);
       if (!held.ok()) co_return held.status();
+      const auto number = (*held)->number_;
       status = co_await Source::Cancel(s, token);
       if (!status.ok()) co_return status;
       status = co_await Source::Cancel(s, token);
@@ -1071,7 +1187,7 @@ class CaptureService final : public bycorf::Service {
       ++plan.claim_.id_.operation_id_[0];
       auto next = co_await Source::Begin(s, plan, view);
       if (!next.ok()) co_return next.status();
-      EXPECT_FALSE(Source::Ack(s, token, 0, (*held)->number_).ok());
+      EXPECT_FALSE(Source::Ack(s, token, 0, number).ok());
       status = co_await Source::Cancel(s, token);
       EXPECT_FALSE(status.ok());
       EXPECT_TRUE(Source::Progress(s, next->token_, 0).ok());
@@ -1216,6 +1332,9 @@ TEST_F(SlotCaptureTest, OverwriteDeleteRecreateAndUnrelatedGap) {
 }
 TEST_F(SlotCaptureTest, CommitIsOneFrameRollbackIsInvisible) {
   Boot(Action::kTransaction);
+}
+TEST_F(SlotCaptureTest, RollingSnapshotCoalescesAndTailsInsideOneSlot) {
+  Boot(Action::kRolling);
 }
 TEST_F(SlotCaptureTest, HotSlotReleasesCreditBeforeColdSnapshotCompletes) {
   Boot(Action::kInterleave);

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <optional>
 
+#include "../../net/transfer/batch_limits.h"
 #include "impl.h"
 #include "lavik/fault_pause.h"
 #include "lavik/memory.h"
@@ -1939,8 +1940,8 @@ StorageEngine::Impl::ReadReplicationLog(ReplicationLogCursor next,
       }
       const std::size_t emitted_bytes =
           sizeof(ReplicationFrameHeader) + header.payload_bytes_;
-      if (!batch.frames_.empty() && (batch.frames_.size() >= max_frames ||
-                                     total_bytes + emitted_bytes > max_bytes)) {
+      const transfer::BatchLimits limits{max_bytes, max_frames};
+      if (!limits.CanAppend(batch.frames_.size(), total_bytes, emitted_bytes)) {
         batch.at_tail_ = batch.next_.lsn_ > tail_lsn;
         co_return batch;
       }

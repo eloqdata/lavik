@@ -83,6 +83,27 @@ struct SlotCaptureFlow {
 
   std::shared_ptr<SlotCaptureState> state_;
   unsigned worker_ = 0;
+  // Non-owning, valid only on the flow worker while the flow is installed.
+  StorageEngine* engine_ = nullptr;
+  std::size_t next_slot_ = 0;
+  std::uint64_t scan_cursor_ = 0;
+  bool scan_done_ = false;
+  bool read_replacement_ = false;
+  // A page may mark several keys baseline-inflight. Keep it charged and
+  // ahead of their ordered effects until its last record is acknowledged.
+  std::deque<std::unique_ptr<Buffered>> baseline_page_;
+  // A pinned version survives through the Commit ACK. Only the current
+  // chunk is materialized, and Peek retries borrow that immutable chunk.
+  std::unique_ptr<Buffered> value_stream_;
+  std::uint64_t stream_step_ = 0;
+  bool scanning_ = false;
+  // Standalone Hash and Set updates borrow the validated operation only
+  // through publication. Outer transactions still carry full after-images.
+  void ProjectHash(std::uint64_t txid, const HashOperation& operation);
+  bool Folding(std::uint16_t slot) const;
+  bool Fold(std::uint16_t slot, std::span<const SnapshotRecord> records);
+  bycorf::Task<absl::StatusOr<std::unique_ptr<Buffered>>> ReadBaseline();
+  void EndScan();
   RdbSnapshotCursor cursor_;
   SlotCaptureProgress progress_;
   bool reading_ = false;
@@ -91,18 +112,34 @@ struct SlotCaptureFlow {
   std::optional<std::uint64_t> final_position_;
   SlotDigest session_{};
   SlotTransferProgress sent_;
-  std::shared_ptr<Buffered> outstanding_;
+  // The front is the only acknowledgeable frame. A failed connection
+  // leaves every unconfirmed item in this same immutable delivery order.
+  std::deque<std::unique_ptr<Buffered>> outstanding_;
+  std::optional<SlotTransferSession> offer_;
+  bycorf::TcpStream* channel_ = nullptr;
+  bool watching_ = false;
+  // Local pacing is exempt only when no fragment already awaits an ACK.
+  bool waiting_ack_ = false;
+  bool timed_out_ = false;
+  std::optional<transfer::StallWatchdog> watchdog_;
+  std::pair<std::uint64_t, std::uint64_t> last_ack_{};
+  std::uint64_t ack_generation_ = 0;
+  std::chrono::steady_clock::time_point pause_deadline_ =
+      std::chrono::steady_clock::time_point::max();
+  absl::Status Acknowledge(StorageEngine& engine, const SlotCaptureToken& token,
+                           std::uint64_t number);
   // Each published selected event reserves one position, including while
   // its partition is still scanning. Assign the payload at delivery so an
   // unfinished slot cannot block a handed-off slot or turn into a Skip.
   std::deque<std::uint64_t> positions_;
-  using Events = std::list<std::shared_ptr<Buffered>>;
+  using Events = std::list<std::unique_ptr<Buffered>>;
   Events ready_;
   std::map<std::uint16_t, Events> deferred_;
   std::uint16_t snapshot_limit_ = 0;
+  static constexpr unsigned kMaxDeltaBurst = 8;
   unsigned delta_burst_ = 0;
 
-  std::unordered_map<std::uint64_t, std::shared_ptr<Buffered>> pending_;
+  std::unordered_map<std::uint64_t, std::unique_ptr<Buffered>> pending_;
   std::chrono::steady_clock::time_point next_send_{};
 
   // Dirty-map entries and block lists are held until their partition
@@ -130,7 +167,7 @@ struct SlotCaptureFlow {
   std::size_t PendingCount(std::uint64_t txid) const;
   void Rollback(std::uint64_t txid, std::size_t keep = 0);
   void Release(std::size_t bytes);
-  void Publish(std::shared_ptr<Buffered> frame);
+  void Publish(std::unique_ptr<Buffered> frame);
   absl::Status Check(const SlotCaptureToken& token, unsigned owner) const;
 };
 

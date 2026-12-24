@@ -210,7 +210,9 @@ absl::Status StorageEngine::Impl::BeginRdbSnapshot(
     return absl::InvalidArgumentError("invalid RDB snapshot cut");
   }
   WorkerStore& store = CurrentStore();
-  if (store.rdb_snapshot_.has_value()) {
+  if ((store.slot_capture_ &&
+       store.slot_capture_->state_->plan_.rolling_snapshot_) ||
+      store.rdb_snapshot_.has_value()) {
     return absl::FailedPreconditionError(
         "an RDB snapshot is already active on this worker");
   }

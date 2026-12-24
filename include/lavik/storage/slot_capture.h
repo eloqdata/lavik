@@ -50,13 +50,22 @@ struct SlotCaptureCut {
   unsigned flows_ = 0;
   std::uint64_t db_epoch_ = 0;
   std::uint64_t time_ms_ = 0;
-  // Parallel to the approved slots. Each value is the last mutation
-  // sequence covered by the snapshot, including on an empty slot.
+  // Per-slot mutation sequence at admission. A fixed snapshot ends there.
+  // A rolling scan can also cover newer writes before its first key read.
   std::vector<std::uint64_t> baseline_;
   bool operator==(const SlotCaptureCut&) const = default;
 };
 
-enum class SlotCaptureKind { kSnapshot, kSnapshotEnd, kDelta, kSkip, kEndCut };
+enum class SlotCaptureKind {
+  kSnapshot,
+  kSnapshotEnd,
+  kDelta,
+  kSkip,
+  kEndCut,
+  kReplacement,
+  // Deterministic Hash or Set field edit on a covered predecessor.
+  kHashEdit
+};
 
 // One source worker owns each flow. Frame numbers start at one.
 // The half-open interval [first, next) counts post-cut events in delivery
@@ -68,7 +77,7 @@ struct SlotCaptureFrame {
   unsigned flow_ = 0;
   std::uint64_t number_ = 0;
   // This flow has finished all selected partitions below this slot.
-  // Snapshot records are at the boundary and deltas strictly below it.
+  // Only a rolling scan may also publish covered keys at this boundary.
   std::uint16_t snapshot_limit_ = 0;
   std::uint64_t first_ = 0;
   std::uint64_t next_ = 0;
@@ -84,6 +93,11 @@ struct SlotCaptureProgress {
   std::uint64_t acknowledged_position_ = 0;
   std::uint64_t produced_position_ = 0;
   std::uint64_t retained_bytes_ = 0;
+  // In-flight deltas are included in retained_bytes_, not additional
+  // backlog. Transmission counters include all retry attempts.
+  std::uint64_t inflight_frames_ = 0;
+  std::uint64_t inflight_bytes_ = 0;
+  std::uint64_t sent_bytes_ = 0;
   std::size_t pending_transactions_ = 0;
   // Session-wide publisher credits and cumulative waits. These never
   // contribute to the native replication backlog or WAIT.
@@ -126,9 +140,10 @@ class SlotCaptureSource {
 
   // Call on the flow owner. An empty pointer means temporarily caught up.
   // Retries before Ack return the same immutable frame, including its number.
-  // The caller releases the frame after consumption and before requesting
-  // more data. Only one read may be in flight per flow.
-  using Frame = std::shared_ptr<const SlotCaptureFrame>;
+  // The owner lends the current frame until Ack or Cancel. Copy any
+  // metadata needed beyond that point. Only one consumer may drive a
+  // flow, including its transport, and no borrow may cross workers.
+  using Frame = const SlotCaptureFrame*;
   static bycorf::Task<absl::StatusOr<Frame>> Peek(StorageEngine& engine,
                                                   const SlotCaptureToken& token,
                                                   unsigned flow);

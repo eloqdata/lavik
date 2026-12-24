@@ -19,9 +19,11 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 
+#include "../../net/transfer/stream.h"
 #include "absl/cleanup/cleanup.h"
 #include "bycorf/net/tcp_stream.h"
 #include "impl.h"
@@ -33,12 +35,21 @@ namespace lavik::storage {
 namespace {
 
 using Kind = SlotCaptureKind;
+using Part = SnapshotRecord::Kind;
+
+bool IsStream(Part part) {
+  return part == Part::kValueBegin || part == Part::kValueChunk ||
+         part == Part::kValueCommit;
+}
 using slot_wire::Reader;
 using slot_wire::Writer;
-// Bind the interleaved frame layout to the offer as well as each packet.
-// A peer expecting a snapshot-only prefix cannot join this session.
-constexpr std::uint64_t kMagic = 0x32544f4c534cULL;
-constexpr std::size_t kHeaderBytes = 5 * 8 + 64;
+
+// v0.8.0 had no slot transfer protocol. Use the same eight bytes (including
+// both trailing zeros) in the offer digest and every fragment. Scan mode
+// is bound separately in the offer and never inferred from the magic.
+using SlotMagic = std::array<std::uint8_t, 8>;
+constexpr SlotMagic kMagic{"LSLOT1"};
+constexpr std::size_t kHeaderBytes = kMagic.size() + 4 * 8 + 64;
 constexpr std::size_t kFragment = SlotTransfer::kFragmentBytes;
 constexpr std::size_t kLengthBytes = sizeof(std::uint64_t);
 
@@ -117,6 +128,10 @@ std::string Encode(const SlotCaptureFrame& item) {
     w.U(r.logical_size_);
     w.Blob(r.key_);
     w.Blob(r.value_);
+    if (IsStream(r.kind_)) {
+      w.U(r.chunk_index_);
+      w.U(r.chunk_count_);
+    }
   }
   return std::move(w.bytes);
 }
@@ -136,16 +151,22 @@ absl::StatusOr<SlotCaptureFrame> Decode(const SlotTransferSession& s,
       item.snapshot_limit_ > kLogicalStorageShards ||
       (item.snapshot_limit_ != kLogicalStorageShards &&
        item.snapshot_limit_ % s.cut_.flows_ != flow) ||
-      count > reader.bytes.size() / 64 || item.kind_ > Kind::kEndCut ||
+      count > reader.bytes.size() / 64 || item.kind_ > Kind::kHashEdit ||
       f.ended_ || item.first_ != f.next_)
     return BadPacket();
   const bool snapshot = item.kind_ == Kind::kSnapshot;
-  if (snapshot || item.kind_ == Kind::kSnapshotEnd) {
-    if (f.snapshot_done_ || count != (snapshot ? 1u : 0u) ||
-        item.next_ != f.next_ || item.txid_ ||
-        (!snapshot && item.snapshot_limit_ != kLogicalStorageShards))
+  const bool rolling = s.plan_.rolling_snapshot_;
+  const bool replacement = item.kind_ == Kind::kReplacement;
+  const bool baseline = snapshot || replacement;
+  if (baseline || item.kind_ == Kind::kSnapshotEnd) {
+    if ((replacement && !rolling) || f.snapshot_done_ ||
+        count != (baseline ? 1u : 0u) || item.next_ != f.next_ || item.txid_ ||
+        (!baseline && item.snapshot_limit_ != kLogicalStorageShards))
       return BadPacket();
-  } else if (item.kind_ == Kind::kDelta) {
+  } else if (item.kind_ == Kind::kDelta || item.kind_ == Kind::kHashEdit) {
+    if (item.kind_ == Kind::kHashEdit &&
+        (!rolling || count != 1 || !item.txid_))
+      return BadPacket();
     if (!count || (!item.txid_ && count != 1) || f.next_ == UINT64_MAX ||
         item.next_ != f.next_ + 1)
       return BadPacket();
@@ -155,6 +176,10 @@ absl::StatusOr<SlotCaptureFrame> Decode(const SlotTransferSession& s,
                 item.next_ == f.next_))) {
     return BadPacket();
   }
+  if (f.stream_kind_ &&
+      (*f.stream_kind_ != item.kind_ ||
+       item.snapshot_limit_ != f.snapshot_limit_ || count != 1))
+    return BadPacket();
   std::optional<std::uint16_t> participant;
   const auto& slots = s.plan_.claim_.slots_;
   for (std::uint64_t n = 0; n < count; ++n) {
@@ -163,20 +188,32 @@ absl::StatusOr<SlotCaptureFrame> Decode(const SlotTransferSession& s,
         !reader.U(r.mutation_sequence_) || !reader.U(r.expire_at_ms_) ||
         !reader.U(r.value_type_) || !reader.U(r.logical_size_) ||
         !reader.Blob(r.key_) || !reader.Blob(r.value_) ||
-        r.db_epoch_ != s.cut_.db_epoch_ || !r.mutation_sequence_ ||
-        (r.kind_ != SnapshotRecord::Kind::kValue &&
-         (snapshot || r.kind_ != SnapshotRecord::Kind::kDelete)))
+        r.db_epoch_ != s.cut_.db_epoch_ || !r.mutation_sequence_)
       return BadPacket();
+    if (IsStream(r.kind_)) {
+      if (!rolling || !baseline || !reader.U(r.chunk_index_) ||
+          !reader.U(r.chunk_count_) ||
+          (r.kind_ == Part::kValueBegin ? (f.stream_kind_ || r.chunk_index_)
+                                        : !f.stream_kind_))
+        return BadPacket();
+    } else if (f.stream_kind_ || (r.kind_ != Part::kValue &&
+                                  (snapshot || r.kind_ != Part::kDelete))) {
+      return BadPacket();
+    }
     const auto slot = RedisSlot(r.key_);
     auto it = std::lower_bound(slots.begin(), slots.end(), slot);
-    // The exclusive handoff boundary only advances. Once any delta for
-    // a slot is accepted a late baseline can never overwrite that slot.
+    // A fixed cut has a single sequence boundary. A rolling scan may
+    // observe a later version, but a delta or replacement must always
+    // be newer than admission. Check same-partition coverage at apply.
     if (it == slots.end() || *it != slot || slot % s.cut_.flows_ != flow ||
-        (snapshot ? slot != item.snapshot_limit_
-                  : slot >= item.snapshot_limit_) ||
         (participant && *participant != slot) ||
-        snapshot !=
-            (r.mutation_sequence_ <= s.cut_.baseline_[it - slots.begin()]))
+        (baseline ? slot != item.snapshot_limit_
+                  : slot > item.snapshot_limit_ ||
+                        (!rolling && slot == item.snapshot_limit_)))
+      return BadPacket();
+    const auto cut = s.cut_.baseline_[it - slots.begin()];
+    if (snapshot ? (!rolling && r.mutation_sequence_ > cut)
+                 : r.mutation_sequence_ <= cut)
       return BadPacket();
     participant = slot;
     item.records_.push_back(std::move(r));
@@ -208,7 +245,7 @@ SlotDigest SlotTransfer::Identity(const SlotTransferSession& s) {
   const auto& c = s.cut_;
   const auto& id = c.token_.id_;
   Writer w;
-  w.U(kMagic);
+  w.Fixed(kMagic);
   w.Fixed(id.cluster_root_);
   w.U(id.genesis_commit_index_);
   w.Fixed(id.operation_id_);
@@ -241,6 +278,7 @@ SlotDigest SlotTransfer::Identity(const SlotTransferSession& s) {
   w.U(s.plan_.log_bytes_);
   w.U(s.plan_.bytes_per_second_);
   w.U(s.plan_.max_write_pause_ms_);
+  w.U(s.plan_.rolling_snapshot_);
   w.U(s.plan_.claim_.slots_.size());
   for (auto slot : s.plan_.claim_.slots_) w.U(slot);
   w.Positions(c.baseline_);
@@ -320,88 +358,356 @@ Task<absl::Status> SlotTransfer::Attach(StorageEngine& engine,
   co_return absl::OkStatus();
 }
 
+namespace {
+
+std::uint64_t EncodedSize(const SlotCaptureFrame& item) {
+  std::uint64_t bytes = 6 * sizeof(std::uint64_t);
+  for (const auto& r : item.records_)
+    bytes += (IsStream(r.kind_) ? 80 : 64) + r.key_.size() + r.value_.size();
+  return bytes;
+}
+
+// Only extend a fresh window from an already admitted page or a contiguous
+// run of ready events. Never speculate across an override, a pinned value,
+// a skip, a partition handoff or an outstanding retry.
+void FillWindow(SlotCaptureFlow& flow) {
+  auto& frames = flow.outstanding_;
+  if (frames.size() != 1 || flow.value_stream_) return;
+  auto& first = *frames.front();
+  const bool snapshot = first.kind_ == Kind::kSnapshot;
+  if (!snapshot && first.kind_ != Kind::kDelta &&
+      first.kind_ != Kind::kHashEdit)
+    return;
+  std::size_t limit = kSlotWindowFrames;
+  if (!snapshot && !flow.progress_.snapshot_complete_)
+    limit = SlotCaptureFlow::kMaxDeltaBurst - flow.delta_burst_;
+  const transfer::BatchLimits limits{kSlotWindowBytes, limit};
+  auto bytes = EncodedSize(first);
+  while (frames.size() < limit && bytes < kSlotWindowBytes &&
+         frames.back()->number_ != UINT64_MAX) {
+    auto& last = *frames.back();
+    if (snapshot) {
+      if (flow.baseline_page_.empty() ||
+          flow.baseline_page_.front()->records_.front().source_id_)
+        break;
+    } else if (flow.ready_.empty() || flow.positions_.size() <= frames.size() ||
+               flow.positions_[frames.size()] != last.next_) {
+      break;
+    }
+    auto& next = snapshot ? flow.baseline_page_.front() : flow.ready_.front();
+    const auto size = EncodedSize(*next);
+    if (!limits.CanAppend(frames.size(), bytes, size)) break;
+    next->first_ = last.next_;
+    next->next_ = last.next_ + !snapshot;
+    next->number_ = last.number_ + 1;
+    next->flow_ = first.flow_;
+    next->snapshot_limit_ = first.snapshot_limit_;
+    bytes += size;
+    frames.push_back(std::move(next));
+    if (snapshot)
+      flow.baseline_page_.pop_front();
+    else
+      flow.ready_.pop_front();
+  }
+}
+
+// A single worker-local timer can span successive windows. It never owns
+// the socket. The sender revokes the pointer after joining its reader.
+Task<absl::Status> WatchChannel(std::weak_ptr<SlotCaptureFlow> weak) {
+  for (;;) {
+    auto wait = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
+                                          std::chrono::milliseconds(2));
+    auto flow = weak.lock();
+    if (!flow) co_return absl::OkStatus();
+    if (flow->channel_) {
+      const auto now = Clock::now();
+      flow->timed_out_ = now >= flow->pause_deadline_ ||
+                         ((!flow->pacing_ || flow->waiting_ack_) &&
+                          flow->watchdog_->Stalled(0, false, now));
+      if (wait.ok() && !flow->timed_out_ && flow->state_->Status().ok())
+        continue;
+      flow->channel_->Abort();
+    }
+    flow->watching_ = false;
+    co_return absl::OkStatus();
+  }
+}
+
+// The reader may finish before WriteAllV resumes. A matching ACK releases
+// only fragment credit. The caller retires frames after both halves join,
+// so a failed batch can replay its entire immutable window.
+struct SendChannel {
+  struct Expected {
+    SlotDigest digest;
+    std::uint64_t number;
+    std::uint64_t offset;
+  };
+  static constexpr std::size_t kPackets = 16;
+  SlotCaptureFlow& flow;
+  bycorf::TcpStream& stream;
+  bycorf::Worker& worker;
+  std::deque<Expected> expected;
+  std::vector<std::string> packets;
+  transfer::FrameBatch batch{kPackets};
+  std::array<Writer, kPackets> lengths;
+  std::vector<Expected> pending;
+  bycorf::AsyncNotification changed;
+  absl::Status failure;
+  bool done = false;
+  bool joined = false;
+
+  SendChannel(SlotCaptureFlow& owner, bycorf::TcpStream& socket)
+      : flow(owner), stream(socket), worker(*bycorf::ThisWorker().self_) {}
+
+  Task<absl::Status> ReadAcks() {
+    while (failure.ok()) {
+      if (expected.empty()) {
+        if (done) break;
+        co_await changed.Wait();
+        continue;
+      }
+      SlotDigest ack;
+      auto read = co_await transfer::ReadExact(
+          stream, std::as_writable_bytes(std::span(ack)),
+          "slot ACK stream disconnected");
+      if (!read.ok() || ack != expected.front().digest) {
+        failure = read.ok() ? BadPacket() : read;
+        stream.Abort();
+        break;
+      }
+      const auto cursor =
+          std::pair(expected.front().number, expected.front().offset);
+      if (cursor > flow.last_ack_) {
+        flow.last_ack_ = cursor;
+        flow.watchdog_->Observe(0, ++flow.ack_generation_, Clock::now());
+      }
+      expected.pop_front();
+      flow.waiting_ack_ = !expected.empty();
+      changed.NotifyAll(worker);
+    }
+    joined = true;
+    changed.NotifyAll(worker);
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> Flush() {
+    if (!failure.ok() || pending.empty()) co_return failure;
+    while (expected.size() + pending.size() > kPackets) {
+      co_await changed.Wait();
+      if (!failure.ok()) co_return failure;
+    }
+    if (auto check = flow.state_->Status(); !check.ok()) co_return check;
+    for (std::size_t i = 0; i < packets.size(); ++i) {
+      lengths[i].bytes.clear();
+      lengths[i].U(packets[i].size());
+      batch.Append(lengths[i].bytes, packets[i]);
+      expected.push_back(pending[i]);
+    }
+    flow.waiting_ack_ = true;
+    changed.NotifyAll(worker);
+    flow.progress_.sent_bytes_ += batch.bytes();
+    auto write = co_await batch.Write(stream);
+    batch.Reset();
+    pending.clear();
+    packets.clear();
+    co_return failure.ok() ? write : failure;
+  }
+
+  Task<absl::Status> Finish(absl::Status status) {
+    if (status.ok()) status = co_await Flush();
+    if (!status.ok()) {
+      if (failure.ok()) failure = status;
+      stream.Abort();
+    }
+    done = true;
+    changed.NotifyAll(worker);
+    while (!joined) co_await changed.Wait();
+    if (flow.timed_out_)
+      co_return absl::DeadlineExceededError("slot transfer stalled");
+    if (auto check = flow.state_->Status(); !check.ok()) co_return check;
+    co_return failure;
+  }
+};
+
+}  // namespace
+
 Task<absl::StatusOr<bool>> SlotTransfer::SendNext(StorageEngine& engine,
                                                   const SlotTransferSession& s,
                                                   unsigned flow,
                                                   const Exchange& exchange) {
+  if (!exchange) co_return Stale();
+  auto sent = co_await Send(engine, s, flow, &exchange, nullptr, {});
+  if (!sent.ok()) co_return sent.status();
+  co_return *sent != 0;
+}
+
+Task<absl::StatusOr<std::size_t>> SlotTransfer::SendWindow(
+    StorageEngine& engine, const SlotTransferSession& s, unsigned flow,
+    bycorf::TcpStream& stream, std::chrono::milliseconds timeout) {
+  if (timeout <= std::chrono::milliseconds::zero() ||
+      timeout > std::chrono::duration_cast<std::chrono::milliseconds>(
+                    Clock::duration::max()))
+    co_return absl::InvalidArgumentError("invalid slot ACK timeout");
+  co_return co_await Send(engine, s, flow, nullptr, &stream, timeout);
+}
+
+Task<absl::StatusOr<std::size_t>> SlotTransfer::Send(
+    StorageEngine& engine, const SlotTransferSession& s, unsigned flow,
+    const Exchange* exchange, bycorf::TcpStream* stream,
+    std::chrono::milliseconds timeout) {
   auto& e = *engine.impl_;
   auto local = e.CurrentStore().slot_capture_;
-  if (!local || !ValidSlotSession(s) || !exchange ||
-      e.storage_set_id_ != s.source_storage_ ||
-      s.plan_ != local->state_->plan_ || s.cut_ != local->state_->cut_ ||
-      local->sending_ || local->worker_ != flow)
+  if (!local || local->sending_ || local->worker_ != flow ||
+      e.storage_set_id_ != s.source_storage_)
     co_return Stale();
-  const auto identity = Identity(s);
-  if (local->session_ != SlotDigest{} && local->session_ != identity)
-    co_return Stale();
-  local->session_ = identity;
-  local->sending_ = true;
-  absl::Cleanup done = [&] { local->sending_ = false; };
-  auto frame = co_await SlotCaptureSource::Peek(engine, s.cut_.token_, flow);
-  if (!frame.ok()) co_return frame.status();
-  if (!*frame) co_return false;
-  const auto& item = **frame;
-  if (item.number_ != local->sent_.number_ + 1 ||
-      item.first_ != local->sent_.next_)
-    co_return BadPacket();
-  std::uint64_t size = 6 * sizeof(std::uint64_t);
-  for (const auto& r : item.records_)
-    size += 64 + r.key_.size() + r.value_.size();
-  if (size > s.plan_.staging_bytes_)
-    co_return absl::ResourceExhaustedError(
-        "slot event exceeds receiver budget");
-  auto admitted = TryReserveMemory(2 * size + 2 * kFragment);
-  if (!admitted)
-    co_return absl::ResourceExhaustedError("slot sender admission failed");
-  const auto bytes = Encode(item);
-  const auto digest = SlotHash(bytes);
-  for (std::size_t offset = 0; offset < bytes.size(); offset += kFragment) {
-    if (auto status = local->state_->Status(); !status.ok()) co_return status;
-    Writer packet;
-    packet.U(kMagic);
-    packet.Fixed(identity);
-    packet.U(flow);
-    packet.U(item.number_);
-    packet.U(bytes.size());
-    packet.U(offset);
-    packet.Fixed(digest);
-    packet.bytes.append(bytes, offset, kFragment);
-    const auto fingerprint = SlotHash(packet.bytes);
-    packet.Fixed(fingerprint);
-
-    // Charge every attempt before handing it to the transport. A missing
-    // ACK leaves the frame outstanding and the flow's deadline intact.
-    // Never bank idle time for a burst of fragments on reconnect.
-    auto now = Clock::now();
-    if (now < local->next_send_) {
-      local->pacing_ = true;
-      absl::Cleanup paced = [&] { local->pacing_ = false; };
-      do {
-        // Bound cancellation latency even at one byte per second.
-        auto wait = co_await bycorf::SleepFor(
-            *bycorf::ThisWorker().self_,
-            std::min<Clock::duration>(std::chrono::milliseconds(5),
-                                      local->next_send_ - now));
-        if (!wait.ok()) co_return wait;
-        if (auto status = local->state_->Status(); !status.ok())
-          co_return status;
-        now = Clock::now();
-      } while (now < local->next_send_);
-    }
-    const auto delay = FragmentDelay(s, packet.bytes.size());
-    local->next_send_ = now > Clock::time_point::max() - delay
-                            ? Clock::time_point::max()
-                            : now + delay;
-    auto ack = co_await exchange(packet.bytes);
-    if (!ack.ok()) co_return ack.status();
-    if (*ack != AckBytes(fingerprint)) co_return BadPacket();
+  if (local->offer_) {
+    if (*local->offer_ != s) co_return Stale();
+  } else {
+    if (!ValidSlotSession(s) || s.plan_ != local->state_->plan_ ||
+        s.cut_ != local->state_->cut_)
+      co_return Stale();
+    const auto identity = Identity(s);
+    if (local->session_ != SlotDigest{} && local->session_ != identity)
+      co_return Stale();
+    local->session_ = identity;
+    local->offer_ = s;
   }
-  // Transport fragments can be retried in full. No source offset moves
-  // until the target has also acknowledged the logical event decision.
-  auto ack = SlotCaptureSource::Ack(engine, s.cut_.token_, flow, item.number_);
-  if (!ack.ok()) co_return ack;
-  Advance(local->sent_, item, digest);
-  co_return true;
+  const auto& offer = *local->offer_;
+  local->sending_ = true;
+  absl::Cleanup done = [&] {
+    local->sending_ = false;
+    local->waiting_ack_ = false;
+    local->channel_ = nullptr;
+  };
+  // A single outstanding event can also be a complete failed window.
+  // Do not extend it with writes that arrived while reconnecting.
+  const bool retry = !local->outstanding_.empty();
+  auto frame =
+      co_await SlotCaptureSource::Peek(engine, offer.cut_.token_, flow);
+  if (!frame.ok()) co_return frame.status();
+  if (!*frame) co_return 0;
+  if (stream && !retry) FillWindow(*local);
+  const std::size_t count = stream ? local->outstanding_.size() : 1;
+  if ((*frame)->number_ != local->sent_.number_ + 1 ||
+      (*frame)->first_ != local->sent_.next_)
+    co_return BadPacket();
+
+  const auto reserve =
+      stream ? SendChannel::kPackets * (kHeaderBytes + kFragment + 64) : 0;
+  auto memory = TryReserveMemory(reserve + count * sizeof(SlotDigest));
+  if (!memory)
+    co_return absl::ResourceExhaustedError("slot send window admission failed");
+  std::optional<SendChannel> channel;
+  if (stream) {
+    if (!local->watchdog_) local->watchdog_.emplace(1, Clock::now(), timeout);
+    local->timed_out_ = false;
+    local->channel_ = stream;
+    channel.emplace(*local, *stream);
+    channel->worker.Spawn(channel->ReadAcks());
+    if (!local->watching_) {
+      local->watching_ = true;
+      channel->worker.Spawn(WatchChannel(local));
+    }
+  }
+
+  std::vector<SlotDigest> digests;
+  digests.reserve(count);
+  auto transmit = [&](const SlotCaptureFrame& item) -> Task<absl::Status> {
+    const auto size = EncodedSize(item);
+    if (size > offer.plan_.staging_bytes_)
+      co_return absl::ResourceExhaustedError(
+          "slot event exceeds receiver budget");
+    auto admitted = TryReserveMemory(2 * size + 2 * kFragment);
+    if (!admitted)
+      co_return absl::ResourceExhaustedError("slot sender admission failed");
+    const auto bytes = Encode(item);
+    const auto digest = SlotHash(bytes);
+    digests.push_back(digest);
+    for (std::size_t offset = 0; offset < bytes.size(); offset += kFragment) {
+      if (auto check = local->state_->Status(); !check.ok()) co_return check;
+      // Flush every eligible batch before sleeping. Time spent waiting
+      // for credit cannot be accumulated to send an oversized burst.
+      if (channel && Clock::now() < local->next_send_ &&
+          !channel->pending.empty()) {
+        auto flushed = co_await channel->Flush();
+        if (!flushed.ok()) co_return flushed;
+      }
+      auto now = Clock::now();
+      if (now < local->next_send_) {
+        local->pacing_ = true;
+        const auto start = now;
+        absl::Cleanup paced = [&] {
+          local->pacing_ = false;
+          if (channel && channel->expected.empty())
+            local->watchdog_->Exclude(start, Clock::now());
+        };
+        do {
+          auto wait = co_await bycorf::SleepFor(
+              *bycorf::ThisWorker().self_,
+              std::min<Clock::duration>(std::chrono::milliseconds(5),
+                                        local->next_send_ - now));
+          if (!wait.ok()) co_return wait;
+          if (auto check = local->state_->Status(); !check.ok())
+            co_return check;
+          if (channel && !channel->failure.ok()) co_return channel->failure;
+          now = Clock::now();
+          if (now >= local->pause_deadline_)
+            co_return absl::DeadlineExceededError("slot pause exhausted");
+        } while (now < local->next_send_);
+      }
+      if (now >= local->pause_deadline_)
+        co_return absl::DeadlineExceededError("slot pause exhausted");
+      Writer packet;
+      packet.Fixed(kMagic);
+      packet.Fixed(local->session_);
+      packet.U(flow);
+      packet.U(item.number_);
+      packet.U(bytes.size());
+      packet.U(offset);
+      packet.Fixed(digest);
+      packet.bytes.append(bytes, offset, kFragment);
+      const auto fingerprint = SlotHash(packet.bytes);
+      packet.Fixed(fingerprint);
+      const auto delay = FragmentDelay(offer, packet.bytes.size());
+      now = Clock::now();
+      local->next_send_ = now > Clock::time_point::max() - delay
+                              ? Clock::time_point::max()
+                              : now + delay;
+      if (channel) {
+        channel->pending.push_back({fingerprint, item.number_, offset});
+        channel->packets.push_back(std::move(packet.bytes));
+        if (channel->pending.size() == SendChannel::kPackets) {
+          auto flushed = co_await channel->Flush();
+          if (!flushed.ok()) co_return flushed;
+        }
+      } else {
+        local->progress_.sent_bytes_ += packet.bytes.size() + kLengthBytes;
+        auto ack = co_await (*exchange)(packet.bytes);
+        if (!ack.ok()) co_return ack.status();
+        if (*ack != AckBytes(fingerprint)) co_return BadPacket();
+      }
+    }
+    co_return absl::OkStatus();
+  };
+
+  absl::Status status;
+  for (std::size_t i = 0; i < count; ++i) {
+    status = co_await transmit(*local->outstanding_[i]);
+    if (!status.ok()) break;
+  }
+  if (channel) status = co_await channel->Finish(status);
+  if (!status.ok()) co_return status;
+  auto check = SlotCaptureSource::Progress(engine, offer.cut_.token_, flow);
+  if (!check.ok()) co_return check.status();
+  // All writes and reads have joined. No retry can use a partial chain.
+  for (const auto& digest : digests) {
+    const auto& item = *local->outstanding_.front();
+    Advance(local->sent_, item, digest);
+    status = local->Acknowledge(engine, offer.cut_.token_, item.number_);
+    if (!status.ok()) co_return status;
+  }
+  local->watchdog_.reset();
+  co_return count;
 }
 
 Task<absl::StatusOr<std::string>> SlotTransfer::Receive(
@@ -413,10 +719,11 @@ Task<absl::StatusOr<std::string>> SlotTransfer::Receive(
       e.RuntimeFailureLatched() || e.slot_paused_.load())
     co_return Stale();
   Reader r{packet};
-  std::uint64_t magic, number, total, offset;
+  SlotMagic magic;
+  std::uint64_t number, total, offset;
   unsigned flow;
   SlotDigest identity, digest;
-  if (!r.U(magic) || magic != kMagic || !r.Fixed(identity) ||
+  if (!r.Fixed(magic) || magic != kMagic || !r.Fixed(identity) ||
       identity != state->identity_)
     co_return Stale();
   // An old connection cannot poison a new session. A malformed packet
@@ -429,7 +736,7 @@ Task<absl::StatusOr<std::string>> SlotTransfer::Receive(
       !r.U(total) || !total || !r.U(offset) || offset >= total ||
       offset % kFragment || !r.Fixed(digest) ||
       total > state->session_.plan_.staging_bytes_ ||
-      r.bytes.size() != std::min<std::uint64_t>(total - offset, kFragment) + 32)
+      r.bytes.size() != transfer::FragmentSize(total, offset, kFragment) + 32)
     co_return fail();
   const auto fingerprint = SlotHash(packet.substr(0, packet.size() - 32));
   const auto payload = r.bytes.substr(0, r.bytes.size() - 32);
@@ -439,10 +746,20 @@ Task<absl::StatusOr<std::string>> SlotTransfer::Receive(
     co_return absl::UnavailableError("slot transfer apply in progress");
   const bool partial = f.total_ != 0 && !f.bytes_.empty();
   const auto chunk = offset / kFragment;
-  if (number == f.number_ || (partial && offset < f.bytes_.size())) {
-    if (number != f.number_ + static_cast<unsigned>(partial) ||
-        total != f.total_ || f.digest_ != digest || chunk >= f.chunks_.size() ||
-        f.chunks_[chunk] != fingerprint)
+  if (number <= f.number_) {
+    // An ACK can disappear after later events have already applied. Never
+    // re-run the decoder, consume a budget or extend the chain on replay.
+    const auto age = f.number_ - number;
+    if (age >= f.receipts_.size()) co_return fail();
+    const auto& old = f.receipts_[f.receipts_.size() - 1 - age];
+    if (old.number_ != number || old.total_ != total || old.digest_ != digest ||
+        chunk >= old.chunks_.size() || old.chunks_[chunk] != fingerprint)
+      co_return fail();
+    co_return AckBytes(fingerprint);
+  }
+  if (partial && offset < f.bytes_.size()) {
+    if (number != f.number_ + 1 || total != f.total_ || f.digest_ != digest ||
+        chunk >= f.chunks_.size() || f.chunks_[chunk] != fingerprint)
       co_return fail();
     co_return AckBytes(fingerprint);
   }
@@ -470,7 +787,7 @@ Task<absl::StatusOr<std::string>> SlotTransfer::Receive(
   if (SlotHash(f.bytes_) != digest) co_return fail();
   auto item = Decode(state->session_, f, flow);
   if (!item.ok()) co_return fail();
-  if (item->kind_ == Kind::kSnapshot) {
+  if (item->kind_ == Kind::kSnapshot || item->kind_ == Kind::kReplacement) {
     if (total >
         state->session_.plan_.max_batch_bytes_ - state->baseline_bytes_) {
       state->failed_ = true;
@@ -482,6 +799,27 @@ Task<absl::StatusOr<std::string>> SlotTransfer::Receive(
   f.busy_ = true;
   absl::Cleanup clear = [&] { f.busy_ = false; };
   if (!item->records_.empty()) {
+    const auto& head = item->records_.front();
+    const auto part = head.kind_;
+    if (part == Part::kValueBegin) {
+      // The decoder streams collection pages. Ordinary values, as in FULL,
+      // additionally retain the entire encoded string until Commit.
+      const auto limit = state->session_.plan_.staging_bytes_;
+      const auto value =
+          head.value_type_ == ValueType::kString ? head.logical_size_ : 0;
+      const auto overhead = head.key_.size() + 4096;
+      if (overhead > limit - state->retained_ ||
+          value > limit - state->retained_ - overhead ||
+          std::min<std::uint64_t>(head.logical_size_,
+                                  kReplicationTransferBytes) >
+              limit - state->retained_ - overhead - value) {
+        state->failed_ = true;
+        co_return absl::ResourceExhaustedError(
+            "slot stream exceeds staging limit");
+      }
+      f.stream_bytes_ = value + overhead;
+      state->retained_ += f.stream_bytes_;
+    }
     auto manifest = e.system_state_.slot_import_;
     if (!manifest || manifest->phase_ != SlotImportPhase::kImporting ||
         manifest->claim_ != state->session_.plan_.claim_)
@@ -490,10 +828,63 @@ Task<absl::StatusOr<std::string>> SlotTransfer::Receive(
     const auto slot = RedisSlot(item->records_.front().key_);
     auto pos =
         std::lower_bound(slots.begin(), slots.end(), slot) - slots.begin();
-    auto apply = [&engine, &manifest, &item, slot, pos] {
-      return engine.ApplyImportBatch(manifest->claim_.id_, slot,
-                                     manifest->reserved_epochs_[pos],
-                                     item->records_, true);
+    auto apply = [&engine, &manifest, &item, &state, slot, pos,
+                  part]() -> Task<absl::Status> {
+      // One source flow owns this slot and keeps busy_ set across the
+      // owner hop. No other receiver may change the hidden index during
+      // the coverage check. A multi-key transaction supplies complete
+      // first images for any participants still unseen by the scanner.
+      auto& impl = *engine.impl_;
+      auto& store = impl.CurrentStore();
+      auto& partition = impl.PartitionFor(store, slot);
+      if (state->session_.plan_.rolling_snapshot_ &&
+          slot == item->snapshot_limit_ && part != Part::kValueChunk &&
+          part != Part::kValueCommit) {
+        co_await store.store_state_mutex_.Lock();
+        UnlockGuard writer(&store.store_state_mutex_, store.worker_);
+        auto* index = partition.indexes_.Physical(0);
+        for (const auto& record : item->records_) {
+          bool covered = false;
+          if (index) {
+            auto prior = co_await impl.FindVerifiedEntry(
+                store, *index, ComputeDigest(record.key_), record.key_);
+            if (!prior.ok()) co_return prior.status();
+            covered = *prior != nullptr;
+            if (covered && (*prior)->value_.mutation_sequence_ >=
+                               record.mutation_sequence_)
+              co_return BadPacket();
+          }
+          if ((item->kind_ == Kind::kSnapshot && covered) ||
+              (item->kind_ == Kind::kDelta && !covered &&
+               item->records_.size() == 1))
+            co_return BadPacket();
+        }
+      }
+      if (IsStream(part) || item->kind_ == Kind::kHashEdit) {
+        co_await store.replica_apply_mutex_.Lock();
+        UnlockGuard replica(&store.replica_apply_mutex_, store.worker_);
+        auto valid = engine.ValidateImportTarget(
+            manifest->claim_.id_, slot, manifest->reserved_epochs_[pos]);
+        if (!valid.ok() || !impl.slot_receiver_attached_.load())
+          co_return Stale();
+        if (item->kind_ == Kind::kHashEdit)
+          co_return co_await impl.ApplyImportHash(store, partition,
+                                                  item->records_.front());
+        std::optional<SnapshotRecord> value;
+        auto staged = co_await impl.StageReplicaValue(
+            store, partition, item->records_.front(), true, value);
+        if (!staged.ok()) {
+          auto aborted = co_await impl.AbortReplicaValueStage(store, partition);
+          co_return aborted.ok() ? staged : aborted;
+        }
+        // Collections have their own decision in the shared stream
+        // decoder. Plain strings use the same scoped root as inline data.
+        if (!value) co_return absl::OkStatus();
+        item->records_.front() = std::move(*value);
+      }
+      co_return co_await engine.ApplyImportBatch(
+          manifest->claim_.id_, slot, manifest->reserved_epochs_[pos],
+          item->records_, true);
     };
     absl::Status status;
     const unsigned owner = slot % e.worker_count_;
@@ -505,26 +896,35 @@ Task<absl::StatusOr<std::string>> SlotTransfer::Receive(
       state->failed_ = true;
       co_return status;
     }
+    if (part == Part::kValueBegin) f.stream_kind_ = item->kind_;
+    if (part == Part::kValueCommit) {
+      f.stream_kind_.reset();
+      state->retained_ -= f.stream_bytes_;
+      f.stream_bytes_ = 0;
+    }
   }
   if (state->failed_ || state->closing_) co_return Stale();
   Advance(f, *item, digest);
   std::string{}.swap(f.bytes_);
   state->retained_ -= total;
-  f.charge_.Reset();
+  // Only fingerprints survive apply. The same window cannot contain a
+  // second event beside an oversized one, so its history can retire early.
+  if (total > kSlotWindowBytes ||
+      (!f.receipts_.empty() && f.receipts_.back().total_ > kSlotWindowBytes))
+    f.receipts_.clear();
+  if (f.receipts_.size() == kSlotWindowFrames) f.receipts_.pop_front();
+  f.charge_.Resize(sizeof(SlotReceipt) +
+                   f.chunks_.capacity() * sizeof(SlotDigest));
+  f.receipts_.push_back(
+      {number, total, digest, std::move(f.chunks_), std::move(f.charge_)});
   co_return AckBytes(fingerprint);
 }
 
 namespace {
 
-Task<absl::Status> ReadPacketBytes(bycorf::TcpStream& stream,
-                                   std::span<char> dst) {
-  while (!dst.empty()) {
-    auto n = co_await stream.ReadSome(std::as_writable_bytes(dst));
-    if (!n.ok()) co_return n.status();
-    if (!*n) co_return absl::UnavailableError("slot transfer disconnected");
-    dst = dst.subspan(*n);
-  }
-  co_return absl::OkStatus();
+auto ReadPacketBytes(bycorf::TcpStream& stream, std::span<char> dst) {
+  return transfer::ReadExact(stream, std::as_writable_bytes(dst),
+                             "slot transfer disconnected");
 }
 
 }  // namespace
@@ -535,8 +935,10 @@ Task<absl::StatusOr<std::string>> SlotTransfer::ExchangePacket(
       packet.size() > kHeaderBytes + kFragment + 32)
     co_return BadPacket();
   Writer w;
-  w.Blob(packet);
-  auto sent = co_await stream.WriteAll(std::as_bytes(std::span(w.bytes)));
+  w.U(packet.size());
+  transfer::FrameBatch batch(1);
+  batch.Append(w.bytes, packet);
+  auto sent = co_await batch.Write(stream);
   if (!sent.ok()) co_return sent;
   std::string ack(32, 0);
   auto read = co_await ReadPacketBytes(stream, ack);

@@ -48,12 +48,12 @@ struct StorageEngine::Impl::FullSyncCollection {
   bool released_ = false;
 
   bool Valid(const Impl& engine) const {
-    const auto session = store_->fullsync_sessions_.find(session_id_);
+    const auto session = store_->ScanSessions().find(session_id_);
     const auto& version = saved_.grouped_->version();
     return !cancelled_ && !engine.shutdown_flush_requested_ &&
-           session != store_->fullsync_sessions_.end() &&
+           session != store_->ScanSessions().end() &&
            !session->second.db_epoch_invalidated_ &&
-           partition_->fullsync_subscribers_.contains(session_id_) &&
+           store_->ScanCaptures(*partition_).contains(session_id_) &&
            engine.EffectiveRecordDbEpoch(*partition_, db_id_) ==
                version.db_epoch_ &&
            partition_->replication_epoch_ == version.replication_epoch_ &&
@@ -256,8 +256,8 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
   if (!object.ok()) co_return object.status();
   if (*object == nullptr)
     co_return absl::DataLossError("missing full-sync collection view");
-  auto capture = partition.fullsync_subscribers_.find(session_id);
-  if (capture == partition.fullsync_subscribers_.end())
+  auto capture = store.ScanCaptures(partition).find(session_id);
+  if (capture == store.ScanCaptures(partition).end())
     co_return absl::CancelledError("full-sync collection capture ended");
   if (key.size() > std::numeric_limits<std::size_t>::max() -
                        sizeof(FullSyncCollection) - 128)
@@ -344,9 +344,8 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
   stream->encoder_.emplace(std::move(*encoder));
   stream->encoded_bytes_ = bytes;
   stream->ResetCursor();
-  capture = partition.fullsync_subscribers_.find(session_id);
-  if (!stream->Valid(*this) ||
-      capture == partition.fullsync_subscribers_.end() ||
+  capture = store.ScanCaptures(partition).find(session_id);
+  if (!stream->Valid(*this) || capture == store.ScanCaptures(partition).end() ||
       capture->second.next_pinned_value_id_ == 0)
     co_return absl::CancelledError(
         "full-sync capture ended during collection scan");

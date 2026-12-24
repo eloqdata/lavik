@@ -2355,6 +2355,7 @@ class StorageEngine {
   friend class WriteBufferTestPeer;
   friend class SlotImportTestPeer;
   friend class SlotCaptureSource;
+  friend struct SlotCaptureFlow;
   friend class SlotTransfer;
   // Apply one complete, same-slot transaction to a hidden target partition.
   // The source identifiers and versions are checked before any publication.

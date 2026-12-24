@@ -14,11 +14,13 @@
  * limitations under the License.
  */
 
+#include "../net/transfer/stream.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/cord.h"
 #include "full_sync_stall.h"
 #include "lavik/fault_pause.h"
 #include "replication_internal.h"
+#include "value_stream.h"
 
 #if LAVIK_FAULTS_ENABLED
 #include <fstream>
@@ -656,14 +658,10 @@ Task<absl::StatusOr<std::string>> ReadExact(TcpStream& stream,
   absl::Status reserved = ReserveReplicationString(&result, size);
   if (!reserved.ok()) co_return reserved;
   result.resize(size);
-  std::size_t offset = 0;
-  while (offset < size) {
-    auto read = co_await stream.ReadSome(std::span<std::byte>(
-        reinterpret_cast<std::byte*>(result.data() + offset), size - offset));
-    if (!read.ok()) co_return read.status();
-    if (*read == 0) co_return absl::UnavailableError("replication peer closed");
-    offset += *read;
-  }
+  auto status = co_await transfer::ReadExact(
+      stream, std::as_writable_bytes(std::span(result)),
+      "replication peer closed");
+  if (!status.ok()) co_return status;
   co_return result;
 }
 
@@ -10266,28 +10264,13 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
       }
       const std::uint64_t value_bytes =
           streamed ? record.source_value_bytes_ : record.value_.size();
-      const std::uint64_t chunks =
-          (value_bytes + storage::kReplicationTransferBytes - 1) /
-          storage::kReplicationTransferBytes;
+      const auto chunks = storage::ValueChunkCount(value_bytes);
       if (chunks > std::numeric_limits<std::uint32_t>::max()) {
         co_return absl::ResourceExhaustedError(
             "replication value has too many chunks");
       }
-      std::string logical_size;
-      PutU64(logical_size, record.logical_size_);
-      SnapshotRecord begin{
-          .kind_ = SnapshotRecord::Kind::kValueBegin,
-          .db_id_ = record.db_id_,
-          .db_epoch_ = record.db_epoch_,
-          .mutation_sequence_ = record.mutation_sequence_,
-          .expire_at_ms_ = record.expire_at_ms_,
-          .value_type_ = record.value_type_,
-          .logical_size_ = value_bytes,
-          .chunk_index_ = 0,
-          .chunk_count_ = static_cast<std::uint32_t>(chunks),
-          .key_ = record.key_,
-          .value_ = std::move(logical_size),
-      };
+      auto begin = storage::ValueStreamRecord(
+          record, SnapshotRecord::Kind::kValueBegin, 0);
       sent = co_await send_batch(std::span(&begin, 1));
       if (!sent.ok()) co_return sent;
       for (std::size_t chunk_index = 0; chunk_index < chunks; ++chunk_index) {
@@ -10305,35 +10288,15 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
               offset, std::min(storage::kReplicationTransferBytes,
                                record.value_.size() - offset));
         }
-        SnapshotRecord chunk{
-            .kind_ = SnapshotRecord::Kind::kValueChunk,
-            .db_id_ = record.db_id_,
-            .db_epoch_ = record.db_epoch_,
-            .mutation_sequence_ = record.mutation_sequence_,
-            .expire_at_ms_ = record.expire_at_ms_,
-            .value_type_ = record.value_type_,
-            .logical_size_ = record.logical_size_,
-            .chunk_index_ = static_cast<std::uint32_t>(chunk_index),
-            .chunk_count_ = static_cast<std::uint32_t>(chunks),
-            .key_ = record.key_,
-            .value_ = std::move(chunk_value),
-        };
+        auto chunk = storage::ValueStreamRecord(
+            record, SnapshotRecord::Kind::kValueChunk,
+            static_cast<std::uint32_t>(chunk_index), std::move(chunk_value));
         sent = co_await send_batch(std::span(&chunk, 1));
         if (!sent.ok()) co_return sent;
       }
-      SnapshotRecord commit{
-          .kind_ = SnapshotRecord::Kind::kValueCommit,
-          .db_id_ = record.db_id_,
-          .db_epoch_ = record.db_epoch_,
-          .mutation_sequence_ = record.mutation_sequence_,
-          .expire_at_ms_ = record.expire_at_ms_,
-          .value_type_ = record.value_type_,
-          .logical_size_ = record.logical_size_,
-          .chunk_index_ = static_cast<std::uint32_t>(chunks),
-          .chunk_count_ = static_cast<std::uint32_t>(chunks),
-          .key_ = record.key_,
-          .value_ = {},
-      };
+      auto commit =
+          storage::ValueStreamRecord(record, SnapshotRecord::Kind::kValueCommit,
+                                     static_cast<std::uint32_t>(chunks));
       sent = co_await send_batch(std::span(&commit, 1));
       if (!sent.ok()) co_return sent;
     }
@@ -10441,11 +10404,13 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
         while (command_index < commands.size() &&
                frame_payloads.size() < kBacklogBatchFrames) {
           StreamedFullSyncCommand& encoded = commands[command_index];
-          const std::size_t count =
-              std::min(kFragmentBytes, encoded.payload_bytes_ - command_offset);
+          const std::size_t count = transfer::FragmentSize(
+              encoded.payload_bytes_, command_offset, kFragmentBytes);
           const std::size_t wire_bytes = kWireOverhead + count;
-          if (!frame_payloads.empty() &&
-              wire_bytes > kBacklogBatchBytes - batch_bytes) {
+          constexpr transfer::BatchLimits limits{kBacklogBatchBytes,
+                                                 kBacklogBatchFrames};
+          if (!limits.CanAppend(frame_payloads.size(), batch_bytes,
+                                wire_bytes)) {
             break;
           }
           const bool first = command_offset == 0;
@@ -10505,17 +10470,15 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
           }
         }
 
-        std::vector<iovec> wire_batch;
-        wire_batch.reserve(frame_payloads.size() * 2);
+        transfer::FrameBatch wire_batch(frame_payloads.size());
         for (std::size_t index = 0; index < frame_payloads.size(); ++index) {
-          wire_batch.push_back(iovec{
-              .iov_base = frame_headers.data() + index * kDataFrameHeaderBytes,
-              .iov_len = kDataFrameHeaderBytes});
-          wire_batch.push_back(iovec{.iov_base = frame_payloads[index].data(),
-                                     .iov_len = frame_payloads[index].size()});
+          wire_batch.Append(
+              std::string_view(frame_headers)
+                  .substr(index * kDataFrameHeaderBytes, kDataFrameHeaderBytes),
+              frame_payloads[index]);
         }
         ack_state->changed_.NotifyAll(*bycorf::ThisWorker().self_);
-        absl::Status sent = co_await stream.WriteAllV(wire_batch);
+        absl::Status sent = co_await wire_batch.Write(stream);
         if (!sent.ok()) co_return sent;
         ack_state->observation_->bytes_ += batch_bytes;
         ack_state->observation_->full_items_ += pending_acks.size();
@@ -11544,11 +11507,9 @@ auto ReplicationManager::ReplicationGroup::RunMasterFlowBacklog(
         kDataFrameHeaderBytes + kOnlinePayloadHeaderBytes;
     std::string frame_headers;
     frame_headers.reserve(batch->frames_.size() * kOnlineWireHeaderBytes);
-    std::vector<iovec> wire_batch;
-    wire_batch.reserve(batch->frames_.size() * 2);
+    transfer::FrameBatch wire_batch(batch->frames_.size());
     std::vector<std::uint64_t> pending_acks;
     pending_acks.reserve(batch->frames_.size());
-    std::size_t wire_bytes = 0;
     for (const auto& frame : batch->frames_) {
       if (frame.payload_.size() > kMaxDataFrame - kOnlinePayloadHeaderBytes) {
         co_return absl::ResourceExhaustedError(
@@ -11575,13 +11536,10 @@ auto ReplicationManager::ReplicationGroup::RunMasterFlowBacklog(
     }
     for (std::size_t index = 0; index < batch->frames_.size(); ++index) {
       const auto& frame = batch->frames_[index];
-      wire_batch.push_back(iovec{
-          .iov_base = frame_headers.data() + index * kOnlineWireHeaderBytes,
-          .iov_len = kOnlineWireHeaderBytes});
-      wire_batch.push_back(
-          iovec{.iov_base = const_cast<char*>(frame.payload_.data()),
-                .iov_len = frame.payload_.size()});
-      wire_bytes += kOnlineWireHeaderBytes + frame.payload_.size();
+      wire_batch.Append(
+          std::string_view(frame_headers)
+              .substr(index * kOnlineWireHeaderBytes, kOnlineWireHeaderBytes),
+          frame.payload_);
       const bool last =
           (frame.header_.flags_ &
            static_cast<std::uint8_t>(storage::ReplicationFrameFlag::kLast)) !=
@@ -11595,7 +11553,7 @@ auto ReplicationManager::ReplicationGroup::RunMasterFlowBacklog(
       duplex->expected_acks_.insert(duplex->expected_acks_.end(),
                                     pending_acks.begin(), pending_acks.end());
       duplex->expected_ack_ready_.NotifyAll(*bycorf::ThisWorker().self_);
-      absl::Status sent = co_await stream.WriteAllV(wire_batch);
+      absl::Status sent = co_await wire_batch.Write(stream);
       if (!sent.ok()) {
         sender_status = sent;
         break;
@@ -11604,7 +11562,7 @@ auto ReplicationManager::ReplicationGroup::RunMasterFlowBacklog(
       // have consumed even if its corresponding ACK is lost on disconnect.
       session->SetHighestSentNextLsn(flow_id, batch->next_.lsn_);
       auto& observation = (*session->observation_.flows_)[flow_id];
-      observation.bytes_ += wire_bytes;
+      observation.bytes_ += wire_batch.bytes();
       observation.events_ += pending_acks.size();
     }
     // Keep sending independently from the durable cursor. In particular,

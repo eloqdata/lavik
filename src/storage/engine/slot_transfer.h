@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <deque>
+
+#include "../../net/transfer/progress.h"
 #include "lavik/memory.h"
 #include "lavik/storage/slot_transfer.h"
 
@@ -30,12 +33,30 @@ struct SlotTransferProgress {
   bool ended_ = false;
 };
 
+// Both endpoints agree on the replay horizon via the slot wire version.
+// One oversized event travels alone, irrespective of its fragment count.
+inline constexpr std::size_t kSlotWindowFrames = 32;
+inline constexpr std::size_t kSlotWindowBytes = 2 * 1024 * 1024;
+
+struct SlotReceipt {
+  std::uint64_t number_;
+  std::uint64_t total_;
+  SlotDigest digest_;
+  std::vector<SlotDigest> chunks_;
+  RetainedMemoryCharge charge_;
+};
+
 struct SlotReceiveFlow : SlotTransferProgress {
+  std::deque<SlotReceipt> receipts_;
   std::string bytes_;
   RetainedMemoryCharge charge_;
   SlotDigest digest_{};
   std::vector<SlotDigest> chunks_;
   std::uint64_t total_ = 0;
+  // Worker zero checks stream continuity before dispatch. The partition
+  // owner validates the key, version, count and type against the decoder.
+  std::optional<SlotCaptureKind> stream_kind_;
+  std::uint64_t stream_bytes_ = 0;
   bool busy_ = false;
 };
 
