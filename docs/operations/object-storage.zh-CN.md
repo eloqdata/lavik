@@ -79,6 +79,7 @@ lavik "${archive[@]}" --data-file=lavik.data
 如果服务支持带 `If-Match` 的 PUT（S3 和 Azure Blob 都支持），覆盖元数据页的请求可以安全重试；
 Lavik 在启动时检查这一点。
 如果不支持，没有得到明确答复的覆盖请求与删除一样处理，启动日志会给出提示。
+数据块的写入没有这项检查：Lavik 假定，重试成功几分钟之后，服务不会再执行之前中断的那次请求。
 日志中的 `object storage: … failed` 会写明请求和原因。
 
 ## 原盘重启

@@ -89,8 +89,9 @@ or 504), because it could still take effect later. The overwrite of a metadata
 page is safe to repeat if the service supports `If-Match` for PUT, as S3 and
 Azure Blob do. The server checks this at startup. Without it, an overwrite
 without a clear answer stops the server like a deletion does, and the log says
-so at startup. The log line `object storage: … failed` names the request and
-the cause.
+so at startup. Block data has no such check: the server relies on the service
+not to apply a request that broke off minutes after the repeated one succeeded.
+The log line `object storage: … failed` names the request and the cause.
 
 ## Restart on the same disks
 
