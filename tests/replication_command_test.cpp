@@ -331,6 +331,20 @@ TEST(ReplicationCommandTest, TransactionDeletesOnlyKeysThatItCreatesInPlace) {
     const auto args = publish({{2, earlier}, {2, write}}, {absent, absent});
     EXPECT_EQ(args[4], earlier[0]);
   }
+  EXPECT_EQ(publish({{3, {"COPY", "source", "k", "DB", "2"}}, {2, write}},
+                    {absent, absent})[4],
+            "COPY");
+  // Neither the options of COPY nor a key of another database are this key.
+  for (const lavik::CapturedReplicationCommand& earlier :
+       lavik::CapturedReplicationCommands{
+           {2, {"COPY", "source", "other", "DB", "k", "REPLACE"}},
+           {2, {"COPY", "source", "k", "DB", "3", "REPLACE"}},
+           {3, {"COPY", "k", "other", "REPLACE"}},
+           {3, {"RENAME", "source", "k"}}}) {
+    const auto args = publish({earlier, {2, write}}, {absent});
+    EXPECT_EQ(args[4], "DEL") << earlier.args_[0];
+    EXPECT_EQ(args[5], "k");
+  }
 }
 
 TEST(ReplicationCommandTest, TransferInvalidatesPredecessorUntilExplicitReset) {
