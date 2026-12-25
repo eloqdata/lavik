@@ -1207,12 +1207,14 @@ this read before the next after-image when its session is cancelled. The FIFOs a
 final now, and large values in them are only pinned. Each flow sends the rest of
 its FIFO and then its cut while clients write again. The new writes are in the
 retained backlog, which grows until the target has applied the cut.
-Clients do not wait for a slow target in this phase, with one exception. A large
-value stays pinned until the target has acknowledged it. If a part of it was
-still in a write buffer at the cut, that buffer stays in use for as long. When a
-worker has no other write buffer left (`--storage-write-buffers-per-worker`, five
-by default), writes on this worker wait until the target has acknowledged enough
-of these values, or until the session is dropped.
+A slow target can still hold up writes in this phase in two cases. The first is a
+full backlog with `replication-backlog-backpressure yes`. The second is a lack of
+write buffers: a large value stays pinned until the target has acknowledged it,
+and if a part of it was still in a write buffer at the cut, that buffer stays in
+use for as long. When a worker has no other write buffer left
+(`--storage-write-buffers-per-worker`, five by default), writes on this worker
+wait until the target has acknowledged enough of these values, or until the
+session is dropped.
 Expiration resumes after all source captures stop, and every abort path
 releases the expiration pause and foreground gates. The native stall watchdog
 uses session progress for flows that wait at these all-flow barriers or for the
