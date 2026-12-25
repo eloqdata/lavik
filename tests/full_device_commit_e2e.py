@@ -8,6 +8,7 @@ a refused one is rolled back while the server keeps serving."""
 import argparse
 import concurrent.futures
 import contextlib
+import os
 from pathlib import Path
 import random
 import signal
@@ -25,6 +26,9 @@ VALUE = b"v" * 1000
 REUSE_VALUE_BYTES = (4001, 16000)
 CLIENTS = 64
 KEYS_PER_TRANSACTION = 3
+ROTATED = b"rotated"
+# Each of them is a page of its own, and a rotation writes all pages.
+ROTATED_ELEMENTS = [b"%d" % i + b"e" * 1_000_000 for i in range(4)]
 
 
 class ReplyClient(Client):
@@ -45,7 +49,7 @@ def request(*args):
 
 
 @contextlib.contextmanager
-def server(binary, path, threads=1):
+def server(binary, path, threads=1, **environment):
     port, metrics = free_ports()
     with (path / "server.log").open("a") as log:
         process = subprocess.Popen(
@@ -62,6 +66,7 @@ def server(binary, path, threads=1):
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
+            env={**os.environ, **environment},
         )
     try:
         deadline = time.monotonic() + 60
@@ -259,6 +264,29 @@ def refuse_segmented_writes(port, metrics):
     return available[0]
 
 
+def refuse_list_rotations(port, metrics):
+    """A refused LMOVE gives back the pages that it has already stored.
+
+    Returns whether this binary can inject the refusals.
+    """
+    client = ReplyClient(port)
+    free = metric(metrics, "lavik_storage_available_bytes")
+    for _ in range(80):
+        reply = client.command(b"LMOVE", ROTATED, ROTATED, b"LEFT", b"RIGHT")
+        if reply[:1] != b"-":
+            client.close()
+            return False
+        assert reply.startswith(b"-OOM injected"), reply
+    assert client.command(b"LRANGE", ROTATED, b"0", b"-1") == ROTATED_ELEMENTS
+    # The refused pages take up more than nine blocks.
+    deadline = time.monotonic() + 60
+    while metric(metrics, "lavik_storage_available_bytes") < free - 3 * BLOCK:
+        assert time.monotonic() < deadline, "refused pages keep their space"
+        time.sleep(0.1)
+    client.close()
+    return True
+
+
 def reuse_full_device(port):
     """Fills the device with multi-key writes, deletes everything, writes again.
 
@@ -353,6 +381,24 @@ def main():
         with server(binary, path) as (port, metrics):
             free = refuse_segmented_writes(port, metrics)
         print(f"{free / BLOCK:.0f} blocks were free again after each round")
+    with tempfile.TemporaryDirectory(prefix="lavik-refused-pages-") as directory:
+        path = Path(directory)
+        with (path / "data").open("wb") as data:
+            data.truncate(32 * BLOCK)
+        with server(binary, path) as (port, _):
+            client = ReplyClient(port)
+            assert client.command(b"RPUSH", ROTATED, *ROTATED_ELEMENTS) == b"4"
+            client.close()
+        faults = {
+            "LAVIK_FAIL_GROUP_AUX_KEY": ROTATED.decode(),
+            "LAVIK_FAIL_GROUP_AUX_NTH": "2",
+        }
+        with server(binary, path, **faults) as (port, metrics):
+            checked = refuse_list_rotations(port, metrics)
+        if checked:
+            print("refused LMOVE commands gave back their pages")
+        else:
+            print("skipped the refused LMOVE commands: no fault injection")
     with tempfile.TemporaryDirectory(prefix="lavik-full-reuse-") as directory:
         path = Path(directory)
         with (path / "data").open("wb") as data:
