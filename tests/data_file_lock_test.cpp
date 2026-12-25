@@ -18,6 +18,7 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -91,6 +92,20 @@ TEST_F(DataFileLockTest, WaitsForAWriterWithoutALock) {
   ::close(writer);
   EXPECT_TRUE(DataFileLocks::Acquire({path}, 0ms).ok());
   ::close(reader);
+}
+
+// Nothing has the file open for writing here, so that only the lock itself can
+// keep the second owner out.
+TEST_F(DataFileLockTest, WaitsForALockWithoutAWriter) {
+  const std::string path = Create("a");
+  const int owner = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(owner, 0);
+  ASSERT_EQ(::flock(owner, LOCK_EX | LOCK_NB), 0);
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      DataFileLocks::Acquire({path}, 20ms).status()));
+  ASSERT_EQ(::flock(owner, LOCK_UN), 0);
+  EXPECT_TRUE(DataFileLocks::Acquire({path}, 0ms).ok());
+  ::close(owner);
 }
 
 TEST_F(DataFileLockTest, RejectsAliasesWithoutWaiting) {
