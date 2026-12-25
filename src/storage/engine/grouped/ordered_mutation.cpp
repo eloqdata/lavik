@@ -834,7 +834,9 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedOrderedMutationLocked(
         store.store_state_mutex_.Unlock(*store.worker_);
         const auto capacity = co_await WaitForTxCommitCapacity(diagnostics);
         co_await store.store_state_mutex_.Lock();
-        if (!capacity.ok()) co_return capacity;
+        // The queue owns the decision. A shutdown ends only this wait: the
+        // queued commit still finishes before the final flush.
+        if (!capacity.ok() && DurabilityFailed()) co_return capacity;
       }
     }
   }
