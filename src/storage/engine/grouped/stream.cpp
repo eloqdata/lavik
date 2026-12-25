@@ -164,6 +164,24 @@ struct StorageEngine::Impl::StreamPageAccess {
     }
     co_return std::min(first, size - 1);
   }
+  // Drops the cached pages that hold only messages below `wanted`, the key of a
+  // message, together with their admission. Pages are in key order, so this
+  // stops at the first page that reaches `wanted` and never walks the PEL pages
+  // behind the messages.
+  void ReleaseMessagesBefore(std::string_view wanted) {
+    for (auto page = pages_.begin(); page != pages_.end();) {
+      const auto& rows = page->second.snapshot_.entries_;
+      const auto first = StreamRecordKey(rows.front().value_);
+      const auto last = StreamRecordKey(rows.back().value_);
+      if (!first.ok() || !last.ok() || *last >= wanted) return;
+      if (first->front() == '\1') {
+        page_reservations_.erase(page->first);
+        page = pages_.erase(page);
+      } else {
+        ++page;
+      }
+    }
+  }
   Task<absl::StatusOr<std::optional<std::string>>> Find(
       std::string_view wanted) {
     auto index = co_await Route(wanted);
@@ -1414,7 +1432,6 @@ Task<absl::Status> StorageEngine::Impl::ExecuteGroupedStreamGroupLocked(
     if (access.pending_scan_) {
       auto selected = co_await cache.ScanPending(prefix, *access.pending_scan_);
       if (!selected.ok()) co_return selected.status();
-      std::size_t retained_pages = cache.pages_.size();
       for (const auto& row : *selected) {
         auto payload = StreamRecordPayload(row);
         if (!payload.ok()) co_return payload.status();
@@ -1422,6 +1439,13 @@ Task<absl::Status> StorageEngine::Impl::ExecuteGroupedStreamGroupLocked(
         pending_ids.insert(id);
         if (access.pending_scan_->load_entries_) {
           const auto entry_key = IdKey(std::string_view("\1", 1), id);
+          // ID probes must not accumulate the immutable message bodies while
+          // planning mutations to a separate PEL key range. Rows are in ID
+          // order, so no later probe needs a page before this entry. Drop it
+          // before the next page needs admission: each of them can hold one
+          // large message. The last page stays: it is often used again below,
+          // for the first message or as the neighbour of a changed PEL page.
+          if (access.entry_ids_only_) cache.ReleaseMessagesBefore(entry_key);
           auto entry = co_await cache.Find(entry_key);
           if (!entry.ok()) co_return entry.status();
           if (*entry) {
@@ -1438,24 +1462,6 @@ Task<absl::Status> StorageEngine::Impl::ExecuteGroupedStreamGroupLocked(
                                        // fields are immutable.
               entries.push_back(
                   Record(IdKey(std::string_view("\1", 1), id), value));
-              // ID probes must not accumulate the immutable message bodies
-              // while planning mutations to a separate PEL key range. Rows
-              // are in ID order: later probes can need this page again, but
-              // none before it. Look for those only after a page was loaded.
-              if (cache.pages_.size() == retained_pages) continue;
-              for (auto page = cache.pages_.begin();
-                   page != cache.pages_.end();) {
-                const auto& rows = page->second.snapshot_.entries_;
-                auto first = StreamRecordKey(rows.front().value_),
-                     last = StreamRecordKey(rows.back().value_);
-                if (first.ok() && last.ok() && first->front() == '\1' &&
-                    *last < entry_key) {
-                  cache.page_reservations_.erase(page->first);
-                  page = cache.pages_.erase(page);
-                } else
-                  ++page;
-              }
-              retained_pages = cache.pages_.size();
             } else
               entries.push_back(std::move(**entry));
           }
