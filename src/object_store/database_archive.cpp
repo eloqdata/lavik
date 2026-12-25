@@ -65,18 +65,20 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
                                       const std::vector<std::string>& paths,
                                       const ArchiveOptions& options,
                                       bool reset_devices) {
+  auto status = CheckArchivePaths(paths);
+  if (!status.ok()) return status;
+  // The previous owner can publish CURRENT until it releases its lock. Read
+  // CURRENT only after that: it decides whether the local data may be reset.
+  status = storage.LockDataFiles();
+  if (!status.ok()) return status;
   OfflineNetwork net;
-  auto status = net.Start();
+  status = net.Start();
   if (!status.ok()) return status;
   GenerationCatalog<ArchiveClient> catalog(client_);
   std::string etag;
   auto current = net.Run(catalog.Current(&etag));
   const bool fresh = absl::IsNotFound(current.status());
   if (!fresh && !current.ok()) return current.status();
-  status = CheckArchivePaths(paths);
-  if (!status.ok()) return status;
-  status = storage.LockDataFiles();
-  if (!status.ok()) return status;
   if (fresh) {
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
