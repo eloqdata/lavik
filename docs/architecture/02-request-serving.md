@@ -415,8 +415,8 @@ guard and can temporarily observe the per-worker transition.
 `FunctionCatalog` owns the deeper Function lifecycle. A mutation constructs a
 complete hidden runtime on every worker, verifies identical metadata, commits
 the canonical `FUNCTION DUMP` to storage, and only then swaps the runtime and
-process-global maps. Function invocations, reads, mutations, RDB installation,
-and promotion capture share its guard. Startup restores and validates the
+process-global maps. Function catalog reads, mutations, RDB installation, and
+promotion capture share its guard. Startup restores and validates the
 durable catalog before Redis readiness when one exists; a fresh set starts
 with the canonical empty catalog without allocating a durable root. Full
 ownership, persistence, replay, and failure behavior are described in the
