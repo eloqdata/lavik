@@ -1607,6 +1607,7 @@ auto ReplicationManager::ReplicationGroup::ConsumeRedisCommandStream(
   std::vector<ReplicatedCommand> transaction;
   // Redis drops a replica that sends no ACK for repl-timeout. The PING that
   // asks for one comes after all commands that are still to be applied.
+  // One command that takes longer than that still costs the connection.
   constexpr auto kAckInterval = std::chrono::seconds(1);
   auto last_ack = std::chrono::steady_clock::now();
   while (true) {

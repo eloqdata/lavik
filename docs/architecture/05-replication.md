@@ -1422,8 +1422,12 @@ it again: later writes do not arrive until a new full synchronization starts
 after that command. `INFO replication` then names the command in
 `lavik_redis_source<N>_last_error`. The offset advances only after successful
 apply. While commands arrive, the follower acknowledges the offset every
-second, so a backlog does not cost the connection either. Ordinary commands
-transfer the parser's argument owner into one request retained through
+second, between two commands, so a backlog does not cost the connection either.
+The source can still drop the connection if a single command or transaction
+takes longer than `repl-timeout` to arrive or to apply, for example because its
+database is closed. The follower then reconnects at its offset, and needs a new
+full synchronization only if the source's backlog no longer has it. Ordinary
+commands transfer the parser's argument owner into one request retained through
 source-slot validation and awaited execution. Transaction buffering owns its
 commands independently until `EXEC`. In standalone Redis PSYNC compatibility
 mode, one Lavik process can follow multiple masters of one Redis Cluster; these
