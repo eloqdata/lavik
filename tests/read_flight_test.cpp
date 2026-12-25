@@ -34,7 +34,7 @@ struct Waiter : ReadFlightWaiter {
 };
 struct Pins {
   unsigned normal = 0, quiesced = 0;
-  static void Release(void* context, std::uint64_t, unsigned,
+  static void Release(void* context, std::uint64_t, unsigned, int,
                       bool quiet) noexcept {
     auto& self = *static_cast<Pins*>(context);
     if (quiet)

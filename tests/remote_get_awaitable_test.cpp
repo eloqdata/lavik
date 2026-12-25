@@ -1012,6 +1012,26 @@ TEST_F(RemoteFlightTest, ShortReadAndIoErrorReachEveryConsumer) {
   }
 }
 
+TEST_F(RemoteFlightTest, DeviceErrorIsRememberedWhenThePinIsReleased) {
+  // The owner can free the block as soon as the pin is gone. The mark must not
+  // wait until a consumer runs, and there may be no consumer left.
+  for (const int completion : {-EIO, -ECANCELED}) {
+    for (unsigned consumers = 0; consumers != 3; ++consumers) {
+      auto leader = NewRead();
+      auto* tag = StartFlight(*leader);
+      ASSERT_NE(tag, nullptr);
+      auto follower = NewRead();
+      if (consumers < 2) follower.reset();
+      if (consumers < 1) leader.reset();
+      tag->Complete(worker_, completion, 0);
+      EXPECT_EQ(block_.pin_count(), 0);
+      // A cancelled request says nothing about the medium.
+      EXPECT_EQ(TakeReadFailed(), completion == -EIO)
+          << completion << " with " << consumers << " consumers";
+    }
+  }
+}
+
 TEST_F(RemoteFlightTest, DifferentEpochDoesNotJoin) {
   auto leader = NewRead();
   auto* tag = StartFlight(*leader);
