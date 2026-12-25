@@ -497,8 +497,7 @@ Task<absl::Status> StorageEngine::Impl::TombClaimLocal(
       auto resolved = co_await FindVerifiedEntry(
           store, partition.indexes_[claim.db_id_], claim.digest_, claim.key_);
 #if LAVIK_FAULTS_ENABLED
-      if (tomb_raider_test_hook_) {
-        if (!resolved.ok()) co_return resolved.status();
+      if (resolved.ok() && tomb_raider_test_hook_) {
         const auto hooked = co_await tomb_raider_test_hook_(
             TombRaiderTestPoint::kAfterClaimLookup);
         if (!hooked.ok()) co_return hooked;
@@ -511,6 +510,16 @@ Task<absl::Status> StorageEngine::Impl::TombClaimLocal(
 #endif
       if (!resolved.ok()) {
         if (absl::IsAborted(resolved.status())) {
+          round.cancelled_.store(true, std::memory_order_release);
+          co_return absl::OkStatus();
+        }
+        // The key of an indexed entry can be stored apart from it. See the
+        // sweep for why a transaction block is treated differently.
+        if (claim.transaction_ && !absl::IsCancelled(resolved.status())) {
+          spdlog::warn(
+              "worker[{}] tomb raider cannot look up the key of a value in a "
+              "transaction block, giving up this round: {}",
+              store.worker_->id(), resolved.status().message());
           round.cancelled_.store(true, std::memory_order_release);
           co_return absl::OkStatus();
         }
@@ -733,7 +742,18 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
               round.cancelled_.store(true, std::memory_order_release);
               co_return absl::OkStatus();
             }
-            co_return original.status();
+            if (!snapshot.transaction_ || absl::IsCancelled(original.status()))
+              co_return original.status();
+            // The transaction cleaner leaves this record in place, and the
+            // engine goes on. The value can still need any tombstone, so keep
+            // them all, as for an unreadable transaction block below.
+            spdlog::warn(
+                "worker[{}] tomb raider cannot read the key of a value in "
+                "transaction block {}, giving up this round: {}",
+                store.worker_->id(), snapshot.block_id_,
+                original.status().message());
+            round.cancelled_.store(true, std::memory_order_release);
+            co_return absl::OkStatus();
           }
           if (!TombRaiderRoundValid(round, &store)) co_return absl::OkStatus();
           loaded_key = std::move(*original);
@@ -751,6 +771,7 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
             .db_id_ = record.db_id_,
             .expired_ =
                 record.expire_at_ms_ != 0 && record.expire_at_ms_ <= now_ms,
+            .transaction_ = snapshot.transaction_,
         });
         if (pending[key_owner].size() >= 512) {
           absl::Status flushed = co_await flush_claims(key_owner);
