@@ -1898,6 +1898,20 @@ TEST_F(LoadValueAwaitableTestPeer, ErrorsReleaseResources) {
   }
 }
 
+TEST_F(LoadValueAwaitableTestPeer, PopulationChangeKeepsDeviceReadError) {
+  for (bool database : {false, true}) {
+    SCOPED_TRACE(database);
+    {
+      auto read = Read();
+      ASSERT_NO_FATAL_FAILURE(Complete(read, -EIO));
+      Invalidate(database);
+      EXPECT_TRUE(absl::IsNotFound(read.await_resume().status()));
+    }
+    EXPECT_TRUE(TakeReadFailed());
+    ExpectNoPageLeases();
+  }
+}
+
 TEST_F(LoadValueAwaitableTestPeer, DeviceReadErrorOfExtentIsRemembered) {
   ASSERT_NO_FATAL_FAILURE(InstallUnreadableFile());
   block_.kind_ = BlockKind::kPayloadExtent;
@@ -3277,6 +3291,22 @@ TEST_F(LocalReadFlightTest, EveryWaiterFencesItsPopulationAfterCompletion) {
   ASSERT_NO_FATAL_FAILURE(Drain(follower));
   EXPECT_TRUE(absl::IsNotFound(std::move(leader).TakeResult().status()));
   EXPECT_TRUE(absl::IsNotFound(std::move(follower).TakeResult().status()));
+  ExpectNoPageLeases();
+}
+
+TEST_F(LocalReadFlightTest, PopulationChangeKeepsSharedDeviceReadError) {
+  ASSERT_NO_FATAL_FAILURE(InstallUnreadableFile());
+  auto leader = ReadCoalescedTask();
+  Start(leader);
+  auto follower = ReadCoalescedTask();
+  Start(follower);
+  EXPECT_EQ(Flights().stats().joins, 1);
+  ChangePopulation();
+  ASSERT_NO_FATAL_FAILURE(Drain(leader));
+  ASSERT_NO_FATAL_FAILURE(Drain(follower));
+  EXPECT_TRUE(absl::IsNotFound(std::move(leader).TakeResult().status()));
+  EXPECT_TRUE(absl::IsNotFound(std::move(follower).TakeResult().status()));
+  EXPECT_TRUE(TakeReadFailed());
   ExpectNoPageLeases();
 }
 
