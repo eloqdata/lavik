@@ -1851,6 +1851,9 @@ auto ReplicationManager::ReplicationGroup::RunClusterPromotionPrepare(
       co_return fail_stop(absl::InternalError(*uncertain), "upstream join");
     }
   }
+  // Only now: storage rejects an ordinary replicated write while it is loading,
+  // so an earlier call would make the applies fail that were just joined.
+  storage_->SetReplicaLoading(true);
   while (coordinator_started_) {
     absl::Status waited = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
@@ -2130,7 +2133,6 @@ auto ReplicationManager::ReplicationGroup::
   // A replica-to-syncing transition is not a Redis role change; unlike the
   // native primary entry point it therefore needs this explicit retirement.
   RetireClientConnections();
-  storage_->SetReplicaLoading(true);
   storage_->SetExpirationAuthority(false);
   PublishHeartbeatObservation();
   if (session != nullptr) session->Cancel();
