@@ -120,6 +120,42 @@ def closed_database(binary, root):
         assert [write.result() for write in waiting] == ["OK", 0, [], []]
 
 
+def sleeping_client(binary, root):
+    """A client that sleeps in BLPOP keeps no space in the publisher queue."""
+    root.mkdir()
+    value = "v" * (3 * 512 * 1024)
+    with ExitStack() as stack:
+        source, port, _ = stack.enter_context(
+            process(
+                binary,
+                root / "source",
+                "source",
+                extra=("--replication-publish-queue-mb-per-worker", "1"),
+            )
+        )
+        replica, _, _ = stack.enter_context(
+            process(binary, root / "replica", "replica")
+        )
+        attach(replica, port)
+        wait("replica did not attach", lambda: online(replica))
+
+        pool = stack.enter_context(ThreadPoolExecutor())
+        popped = pool.submit(once, port, "BLPOP", "queue", 0)
+        wait(
+            "BLPOP did not sleep",
+            lambda: "blocked_clients:1\r" in source.call("INFO", "clients") + "\r",
+            10,
+        )
+        # Larger than the queue, so it needs all of the space.
+        assert source.call("SET", "large", value) == "OK"
+        assert not popped.done(), "the write waited for the sleeping client"
+        assert source.call("RPUSH", "queue", value) == 1
+        assert popped.result() == ["queue", value]
+        assert source.call("WAIT", 1, 10000) == 1, "replica stopped"
+        assert once_read(replica, "large") == value
+        assert replica.call("LLEN", "queue") == 0, "replica lost the pop"
+
+
 def once_read(client, key):
     client.call("READONLY")
     return client.call("GET", key)
@@ -132,6 +168,7 @@ def main():
     check(sys.argv[1], root / "flush", flush=True)
     check(sys.argv[1], root / "attach", flush=False)
     closed_database(sys.argv[1], root / "closed")
+    sleeping_client(sys.argv[1], root / "sleeping")
     print("replication gate order: PASS", flush=True)
 
 
