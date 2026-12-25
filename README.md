@@ -347,14 +347,14 @@ structural checks still run but arbitrary payload corruption is not detected.
 Damage to a record header or key can then also rename a key, lose it, or bring
 back an older value or a deleted key. If the damaged record has a CRC, because
 it was written with `--record-crc`, the server refuses to start instead. After
-a start from a shutdown checkpoint, only a read of that record fails. Keys
+a start from a shutdown checkpoint, at most the reads of that record fail. Keys
 longer than 2048 bytes have a record of their own, which every start checks.
 
 A block header has two copies. When the newest one is damaged, startup uses the
 older one, which leaves out the last writes to that 8 MiB block, and logs a
 warning with the file and the offset if it finds such writes. A crash in the
 middle of a header write gives the same warning. After a start from a shutdown
-checkpoint, reads of values in the left-out part fail instead, until a start
+checkpoint, reads of values in the left-out part can fail instead, until a start
 without a checkpoint leaves them out. After such a warning, compare the data
 with a replica or restore a backup.
 
