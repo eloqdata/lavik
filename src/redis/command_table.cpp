@@ -790,9 +790,18 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
     };
   }
   if (spec.kind_ == CommandKind::kSort) {
+    // Skip the operands of each option as ParseSortOptions does. A pattern or a
+    // destination can have the name of an option.
     std::optional<std::size_t> destination;
     for (std::size_t i = 2; i + 1 < args.size(); ++i) {
-      if (EqualsIgnoreCase(args[i], "store")) destination = i + 1;
+      if (EqualsIgnoreCase(args[i], "store")) {
+        destination = ++i;
+      } else if (EqualsIgnoreCase(args[i], "by") ||
+                 EqualsIgnoreCase(args[i], "get")) {
+        ++i;
+      } else if (EqualsIgnoreCase(args[i], "limit")) {
+        i += 2;
+      }
     }
     if (!destination.has_value()) {
       return KeyIndexView{.first_ = 1, .last_ = 1, .step_ = 1};

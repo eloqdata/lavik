@@ -972,6 +972,18 @@ TEST(CommandTableTest, ResolvesSortStoreDestination) {
   EXPECT_EQ(keys->last_, 1);
   EXPECT_EQ(keys->count(), 1);
 
+  // The operand of an option can have the name of an option.
+  const auto last_key = [&](const std::vector<std::string>& command) {
+    const auto view = DetermineKeys(*sort, command);
+    EXPECT_TRUE(view.ok()) << view.status();
+    return view.ok() ? view->last_ : 0;
+  };
+  EXPECT_EQ(last_key({"SORT", "abc", "STORE", "store", "ALPHA"}), 3u);
+  EXPECT_EQ(last_key({"SORT", "abc", "STORE", "get", "STORE", "def"}), 5u);
+  EXPECT_EQ(last_key({"SORT", "abc", "BY", "store", "ALPHA"}), 1u);
+  EXPECT_EQ(last_key({"SORT", "abc", "GET", "store", "DESC"}), 1u);
+  EXPECT_EQ(last_key({"SORT", "abc", "LIMIT", "0", "1", "STORE", "def"}), 6u);
+
   const CommandSpec* sort_ro = FindCommand("sort_ro");
   ASSERT_NE(sort_ro, nullptr);
   keys = DetermineKeys(*sort_ro,
