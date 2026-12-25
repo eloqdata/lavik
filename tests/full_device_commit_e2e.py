@@ -230,6 +230,31 @@ def refuse_stores(port):
     return len(cases)
 
 
+def roll_back_large_value(port, metrics):
+    """EXEC replaces a value of several blocks before a write that is refused.
+
+    Its transaction still commits, so the old value is written again. Returns
+    that value.
+    """
+    client = ReplyClient(port)
+    old = b"o" * 10_000_000
+    assert client.command(b"SET", b"replaced", old) == b"OK"
+    # Leave too little room for the refused value. It uses up what is left, so
+    # the rollback finds only the reserve.
+    number = 0
+    while metric(metrics, "lavik_storage_available_bytes") > BLOCK:
+        fills = [(b"SET", b"fill:%d" % (number + i), b"f" * 4000) for i in range(200)]
+        assert set(client.batch(fills)) == {b"OK"}
+        number += 200
+    write = (b"MSET", b"replaced", b"new", b"refused", b"r" * 40_000_000)
+    reply = client.batch([(b"MULTI",), write, (b"EXEC",)])[-1]
+    assert reply == [b"-ERR out of disk space"], reply
+    assert client.command(b"GET", b"replaced") == old
+    assert client.command(b"EXISTS", b"refused") == b"0"
+    client.close()
+    return old
+
+
 def refuse_segmented_writes(port, metrics):
     """A refused write gives back the segments that it has already stored."""
     client = ReplyClient(port)
@@ -374,6 +399,18 @@ def main():
         with server(binary, path, threads=2) as (port, _):
             refused = refuse_stores(port)
         print(f"{refused} refused STORE commands kept their destination")
+    with tempfile.TemporaryDirectory(prefix="lavik-full-exec-") as directory:
+        path = Path(directory)
+        with (path / "data").open("wb") as data:
+            for _ in range(32):
+                data.write(bytes(BLOCK))
+        with server(binary, path) as (port, metrics):
+            old = roll_back_large_value(port, metrics)
+        with server(binary, path) as (port, _):
+            client = ReplyClient(port)
+            assert client.command(b"GET", b"replaced") == old
+            client.close()
+        print("a refused EXEC command wrote the large old value again")
     with tempfile.TemporaryDirectory(prefix="lavik-full-segments-") as directory:
         path = Path(directory)
         with (path / "data").open("wb") as data:
