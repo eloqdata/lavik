@@ -23,8 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from redis_follower_smoke import H, process
 
 DROP = "close without an answer"
-LATE = "close without an answer, take effect later"
-LATE_SECONDS = 1.0
+LOST = "take effect, close without an answer"
+LATE = "close without an answer, take effect when the test releases it"
 
 # Keys of the archive, after "blocks/<generation>/".
 FRAGMENT = r"^blocks/[^/]+/\d+/\d+/\d+$"
@@ -55,12 +55,14 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         key = unquote(url.path).lstrip("/").partition("/")[2]
         fault = store.take_fault(self.command, key)
-        if fault in (DROP, LATE):
-            if fault == LATE:
+        if fault in (DROP, LOST, LATE):
+            if fault != DROP:
                 assert self.command == "PUT"
-                threading.Timer(
-                    LATE_SECONDS, store.put_late, (key, body, self.headers)
-                ).start()
+                with store.lock:
+                    if fault == LOST:
+                        store.put(key, body, self.headers)
+                    else:
+                        store.held.append((key, body, self.headers))
             self.close_connection = True
             return
         if fault:
@@ -119,7 +121,7 @@ class Store(ThreadingHTTPServer):
         self.objects = {}
         self.faults = []
         self.failed = []
-        self.late = []
+        self.held = []
         self.conditions = True
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -139,9 +141,11 @@ class Store(ThreadingHTTPServer):
         self.objects[key] = body
         return True
 
-    def put_late(self, key, body, headers):
+    def release_late(self):
+        """Apply the held requests. Return each key and if it was stored."""
         with self.lock:
-            self.late.append((key, self.put(key, body, headers)))
+            held, self.held = self.held, []
+            return [(request[0], self.put(*request)) for request in held]
 
     def fail(self, method, pattern, *faults):
         """Fail the next len(faults) requests whose key matches pattern."""
@@ -237,31 +241,22 @@ def late_pages(binary, store, directory):
     store.objects.clear()
     store.faults = []
 
-    def pages():
-        with store.lock:
-            return {k: v for k, v in store.objects.items() if PAGE in k}
-
     with process(binary, directory / "late", "first", extra=arguments) as (
         client,
         _,
         log,
     ):
         assert "cannot use If-Match" not in log.read_text()
-        for index, faults in enumerate(([LATE], [DROP], [LATE, LATE, 503], [DROP])):
-            store.late.clear()
+        for index, faults in enumerate(([LATE], [LOST], [LATE, LATE, 503], [DROP])):
             store.fail("PUT", PAGE, *faults)
             # Each load writes the other one of the two copies of a page.
             for version in range(4):
                 library = LIBRARY.format(index * 4 + version)
                 client.call("FUNCTION", "LOAD", "REPLACE", library)
             assert not store.pending() and len(store.failed) == len(faults)
-            before = pages()
-            deadline = time.monotonic() + 30
-            while len(store.late) < faults.count(LATE):
-                assert time.monotonic() < deadline, store.late
-                time.sleep(0.05)
-            assert not any(stored for _, stored in store.late), store.late
-            assert pages() == before
+            late = store.release_late()
+            assert len(late) == faults.count(LATE), late
+            assert not any(stored for _, stored in late), late
         client.call("SET", "key", "value")
     with process(binary, directory / "late", "second", extra=arguments) as (
         client,
