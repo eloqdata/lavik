@@ -7638,7 +7638,11 @@ Task<EncodedCommandReply> ExecuteExecSequentialSetMulti(
       undo_active = false;
       if (!completed.ok()) co_return EncodeStorageError(completed);
       CaptureReplicationCommand(command, std::move(remove_effect));
-      CaptureReplicationCommand(command, std::move(add_effect));
+      // The destination can hold the member already. A command that wrote
+      // nothing is not published; see SkipReplicationWithoutChange.
+      if (added->changed_) {
+        CaptureReplicationCommand(command, std::move(add_effect));
+      }
       co_return EncodeInteger(1);
     }
 
