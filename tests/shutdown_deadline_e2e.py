@@ -33,7 +33,8 @@ LOOPS = "loops"  # replaced by a count that takes longer than the deadline
 # Each runs in one EXEC, which goes on after a failed command.
 TRANSACTIONS = {
     # The first script writes only after the deadline, and the second one starts
-    # after it. All four writes must be saved together.
+    # after it, when the connection is closed already. That must not fail its
+    # WAIT, which cannot block here. All four writes must be saved together.
     "exec-write": [
         ["SET", "{x}first", "v"],
         [
@@ -43,7 +44,12 @@ TRANSACTIONS = {
             "{x}second",
             LOOPS,
         ],
-        ["EVAL", "redis.call('SET', KEYS[1], 'v')", "1", "{x}third"],
+        [
+            "EVAL",
+            "redis.call('WAIT', 1, 0) redis.call('SET', KEYS[1], 'v')",
+            "1",
+            "{x}third",
+        ],
         ["SET", "{x}last", "v"],
     ],
     # Nothing else in these writes, so the script must not delay the shutdown.

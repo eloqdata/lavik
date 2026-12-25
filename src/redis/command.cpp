@@ -10008,7 +10008,10 @@ Task<CommandReply> ExecuteWait(ConnectionContext& ctx,
   std::unique_ptr<BlockingWaitHandle> blocking_wait;
 
   for (;;) {
-    if (ctx.closing_ || ctx.wait_peer_disconnected_) {
+    // Only a WAIT that can block ends with its connection. In EXEC and scripts
+    // it returns at once, and an error would end the script before its other
+    // writes while EXEC commits the rest.
+    if (allow_blocking && (ctx.closing_ || ctx.wait_peer_disconnected_)) {
       co_return BuiltReply(reply_builder.AppendError(
           CommandErrorReason::kCancelled,
           "ERR WAIT interrupted: client connection or primary role ended"));
@@ -10062,7 +10065,7 @@ Task<CommandReply> ExecuteWait(ConnectionContext& ctx,
     // Capture/count may suspend before a waiter exists. A peer disconnect or
     // connection retirement can therefore miss the registry; persistent
     // flags close that window, including an infinite WAIT with no downstream.
-    if (ctx.closing_ || ctx.wait_peer_disconnected_) {
+    if (allow_blocking && (ctx.closing_ || ctx.wait_peer_disconnected_)) {
       co_return BuiltReply(reply_builder.AppendError(
           CommandErrorReason::kCancelled,
           "ERR WAIT interrupted: client connection or primary role ended"));
