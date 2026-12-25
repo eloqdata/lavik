@@ -462,15 +462,37 @@ class TombRaiderTestPeer {
     if (!status.ok()) co_return status;
 
     // An unreadable block can hold values that need any tombstone. The round
-    // keeps all of them and ends, but it is not a storage failure.
-    SetHook(storage, [](Point point) -> bycorf::Task<absl::Status> {
-      if (point == Point::kTransactionBlockRead)
-        co_return absl::UnknownError("fixture read failure");
-      co_return absl::OkStatus();
+    // keeps all of them and ends, but it is not a storage failure. The cleaner
+    // must not free the block before the sweep has remembered the error.
+    absl::Status cleaner_run =
+        absl::NotFoundError("no transaction block was read");
+    bool freed_during_read = false;
+    const auto epoch = impl->FindBlockState(store, *block)->allocation_epoch_;
+    SetHook(storage, [&](Point point) -> bycorf::Task<absl::Status> {
+      if (point != Point::kTransactionBlockRead) co_return absl::OkStatus();
+      // The sweep can read another transaction block first.
+      const auto image = store.buffers_.maintenance_read_buffer(
+          MaintenanceReadKind::kTombRaider);
+      BlockHeader header;
+      if (!DecodeBlockHeaderPages(std::span<const std::byte, kBlockHeaderBytes>(
+                                      image.data_, kBlockHeaderBytes),
+                                  &header) ||
+          header.allocation_epoch_ != epoch)
+        co_return absl::OkStatus();
+      cleaner_run = co_await impl->RunTxCleaner();
+      freed_during_read = impl->FindBlockState(store, *block) == nullptr;
+      co_return absl::UnknownError("fixture read failure");
     });
     const auto unread = storage.TombRaiderStats();
     status = co_await Run(storage);
     SetHook(storage, {});
+    if (status.ok()) status = cleaner_run;
+    if (status.ok() && freed_during_read)
+      status = absl::FailedPreconditionError(
+          "transaction block was freed while the sweep read it");
+    if (status.ok() && impl->FindBlockState(store, *block)->pin_count() != 0)
+      status = absl::FailedPreconditionError(
+          "failed sweep left a pin on the transaction block");
     if (status.ok() && (storage.TombRaiderStats().rounds_ != unread.rounds_ ||
                         storage.TombRaiderStats().reaped_ != unread.reaped_))
       status = absl::FailedPreconditionError(
