@@ -148,6 +148,9 @@ std::uint64_t StatsCounter(Client& client, const std::string& name) {
 }
 
 TEST(GroupedHashWriteE2e, TransactionCommandsShareCommitBatches) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires a deterministic commit queue pause";
+#endif
   constexpr unsigned kUpdates = 300;
   const std::string large(17000, 'm');
   PrivateDisk disk;
