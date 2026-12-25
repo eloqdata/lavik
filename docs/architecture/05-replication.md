@@ -1337,8 +1337,10 @@ after a disconnect no flow reads its result. A role change takes the session
 from the node before it joins it. It therefore checks after the join whether a
 write failed: a new or removed Owner and candidate recovery then give up the
 ready proof and the cursors, a promotion fail-stops, and a shutdown stores no
-clean proof. Only a standalone `REPLICAOF NO ONE` still promotes such a dataset,
-as the operator asked for.
+clean proof. Only a standalone `REPLICAOF NO ONE` still promotes a dataset after
+a failure during the join, as the operator asked for. After an earlier failure
+the replica has no cursors, and `REPLICAOF NO ONE` is refused until a new full
+sync.
 
 Multi-participant writes carry a binary V1 `LTX1` metadata argument on every
 participant flow. Its little-endian layout is the four-byte magic, transaction
