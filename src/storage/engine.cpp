@@ -984,7 +984,11 @@ TxCommitBatchTotals StorageEngine::TxCommitBatchStats() const {
 
 Task<absl::Status> StorageEngine::RollbackTxLocal(std::uint64_t txid,
                                                   TxShardWrites* compensation) {
-  return impl_->RollbackTxLocal(txid, compensation);
+  auto rolled_back = co_await impl_->RollbackTxLocal(txid, compensation);
+  // As in AbortTxLocal: the undo log is gone, so nobody can finish the
+  // rollback.
+  if (!rolled_back.ok()) impl_->LatchRuntimeFailure(impl_->CurrentStore());
+  co_return rolled_back;
 }
 
 Task<absl::Status> StorageEngine::DiscardTxUndoLocal(std::uint64_t txid) {

@@ -690,8 +690,9 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     const auto rolled_back = co_await RollbackTxLocal(
         writes.txid_, outer != nullptr ? &writes : nullptr, &prefix,
         /*grouped_root_only=*/outer != nullptr);
+    // As in AbortTxLocal: nobody can finish a rollback that has failed.
     if (!rolled_back.ok()) {
-      store.write_failed_ = true;
+      LatchRuntimeFailure(store);
       if (writes.grouped_decision_) writes.grouped_decision_->FailPending();
       status = rolled_back;
     } else if (outer != nullptr) {
@@ -735,7 +736,7 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       const auto discarded = co_await DiscardAbortedAuxiliaries(writes);
       if (!discarded.ok()) {
         status = discarded;
-        store.write_failed_ = true;
+        LatchRuntimeFailure(store);
       }
     }
     // Rollback put the prefix into its existing map slot. Its cached Entry
