@@ -44,22 +44,18 @@ enum class Writers { kNone, kSome, kUnknown };
 
 // Whether anything can still write to a regular file. This includes a request
 // that a killed process left in the kernel, which holds no lock. The kernel
-// grants a read lease only if no writable open file description exists.
-Writers FindWriter(const std::string& path) {
-  // Without O_NONBLOCK, the open waits up to 45 s for a program with a write
-  // lease to give it up.
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-  // The open in TryLock() reports any other error.
-  if (fd < 0) return errno == EWOULDBLOCK ? Writers::kSome : Writers::kNone;
-  // A writer that appears before close() ends the lease would raise SIGIO,
-  // which is fatal by default. SIGURG is not.
+// grants a read lease only if no writable open file description exists, so `fd`
+// must be open for reading only.
+Writers FindWriter(int fd) {
+  // A writer that appears before the lease ends would raise SIGIO, which is
+  // fatal by default. SIGURG is not.
   ::fcntl(fd, F_SETSIG, SIGURG);
+  if (::fcntl(fd, F_SETLEASE, F_RDLCK) == 0) {
+    ::fcntl(fd, F_SETLEASE, F_UNLCK);
+    return Writers::kNone;
+  }
   // Any other error means that this file or user cannot have a lease.
-  const Writers writers = ::fcntl(fd, F_SETLEASE, F_RDLCK) == 0 ? Writers::kNone
-                          : errno == EAGAIN ? Writers::kSome
-                                            : Writers::kUnknown;
-  ::close(fd);
-  return writers;
+  return errno == EAGAIN ? Writers::kSome : Writers::kUnknown;
 }
 
 // The same for a block device, which has no leases. Only its exclusive owner
@@ -76,40 +72,53 @@ Writers FindWritesInFlight(dev_t device) {
 // EBUSY while another owner holds it.
 int TryLock(const std::string& path, const struct stat& info) {
   const bool block_device = S_ISBLK(info.st_mode);
-  // Look before opening the file for writing, which would refuse the lease. An
-  // owner that starts after this takes the lock before it writes. A program
-  // that takes no lock and opens the file after this is not noticed.
-  Writers writers = Writers::kNone;
-  if (!block_device && (writers = FindWriter(path)) == Writers::kSome) {
-    errno = EBUSY;
-    return -1;
-  }
   // Device nodes in different mount namespaces are different inodes, which
   // flock cannot relate. O_EXCL claims the device itself, also against a mount.
-  const int fd = ::open(
-      path.c_str(), O_RDWR | O_CLOEXEC | (block_device ? O_EXCL : O_NONBLOCK));
+  // A regular file is open for reading only, because our own writable
+  // descriptor would refuse the lease. Without O_NONBLOCK, this open waits up
+  // to 45 s for a program with a write lease to give it up.
+  int fd = ::open(
+      path.c_str(),
+      O_CLOEXEC | (block_device ? O_RDWR | O_EXCL : O_RDONLY | O_NONBLOCK));
   if (fd < 0) return -1;
-  if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
-    if (block_device) writers = FindWritesInFlight(info.st_rdev);
-    if (writers == Writers::kUnknown) {
-      spdlog::warn(
-          "cannot check whether a killed process still has writes to data file "
-          "{} in flight",
-          path);
+  int lock_error = ::flock(fd, LOCK_EX | LOCK_NB) == 0 ? 0 : errno;
+  bool can_lease = !block_device;
+  if (lock_error == EBADF) {
+    // NFS gives an exclusive lock only to a writable descriptor.
+    can_lease = false;
+    ::close(fd);
+    fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    lock_error = ::flock(fd, LOCK_EX | LOCK_NB) == 0 ? 0 : errno;
+  }
+  const bool unsupported =
+      lock_error == EOPNOTSUPP || lock_error == ENOSYS || lock_error == ENOLCK;
+  if (lock_error == 0 || unsupported) {
+    // Look for writers only with the lock held. Otherwise another owner could
+    // start and be killed between the two steps, and leave a write behind. A
+    // program that takes no lock and opens the file after this is not noticed.
+    const Writers writers = block_device ? FindWritesInFlight(info.st_rdev)
+                            : can_lease  ? FindWriter(fd)
+                                         : Writers::kUnknown;
+    if (writers != Writers::kSome) {
+      if (unsupported) {
+        spdlog::warn(
+            "cannot lock data file {} ({}); make sure that no other process "
+            "uses it",
+            path, std::strerror(lock_error));
+      }
+      if (writers == Writers::kUnknown) {
+        spdlog::warn(
+            "cannot check whether a killed process still has writes to data "
+            "file {} in flight",
+            path);
+      }
+      return fd;
     }
-    if (writers != Writers::kSome) return fd;
-    errno = EBUSY;
+    lock_error = EBUSY;
   }
-  if (errno == EOPNOTSUPP || errno == ENOSYS || errno == ENOLCK) {
-    spdlog::warn(
-        "cannot lock data file {} ({}); make sure that no other process uses "
-        "it",
-        path, std::strerror(errno));
-    return fd;
-  }
-  const int error = errno;
   ::close(fd);
-  errno = error;
+  errno = lock_error;
   return -1;
 }
 
