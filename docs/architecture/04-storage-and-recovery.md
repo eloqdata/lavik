@@ -1246,10 +1246,11 @@ ready-pool entries therefore have no recoverable header from an earlier life.
 
 A block with a failed device read is not placed in either free pool again while
 the process lives, because values written to it could be accepted and then be
-unreadable. The mark is runtime state: the allocation bit is clear, so recovery
-neither reads nor remembers the block. At most 1% of the blocks of a device, and
-at least one, are held back; beyond that, blocks are reused and the limit is
-logged.
+unreadable. A reader sets the mark before it releases its pin, so the owner sees
+it before it can free the block. The mark is runtime state: the allocation bit
+is clear, so recovery neither reads nor remembers the block. At most 1% of the
+blocks of a device, and at least one, are held back; beyond that, blocks are
+reused and the limit is logged.
 
 A destructive replica reset makes the prior records logically obsolete by
 epoch; it does not make their blocks immediately allocatable. Partial-attempt
@@ -1357,8 +1358,9 @@ The tombstone of a value that expired by itself does not have that bit. Each
 worker captures its blocks' durable and append boundaries, scans their
 unflushed staging tails, and then reads the corresponding disk prefixes. A
 staging scan pins one buffer across key lookups and claim batches, releasing it
-before disk-prefix scanning or retirement waits. A captured tail whose buffer
-was already returned is durable and is scanned from disk instead. The sweep
+before disk-prefix scanning or retirement waits. A disk-prefix read pins its
+block only while the read runs. A captured tail whose buffer was already
+returned is durable and is scanned from disk instead. The sweep
 neither forces a flush nor seals streams; its two ranges cover older values
 that could otherwise survive premature tombstone removal. Runtime block removal
 can precede durable allocation-bitmap retirement, so an absent runtime block

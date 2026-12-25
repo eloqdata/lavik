@@ -883,6 +883,14 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
       // decoding: records may cross chunk boundaries. Subranges retain the
       // original buffer registration and direct-I/O alignment.
       const auto read_bytes = AlignDirect(committed);
+      // Nothing has yielded since the block was found present. The pin keeps it
+      // allocated until every read has ended and a device error is remembered;
+      // otherwise a block with a bad sector could take new values meanwhile.
+      auto* source = FindBlockState(store, snapshot.block_id_);
+      source->PinLocal();
+      absl::Cleanup unpin = [&] {
+        UnpinBlock(store, *source, snapshot.block_id_);
+      };
       for (std::size_t read_offset = 0; read_offset < read_bytes;
            read_offset += kSweepReadChunkBytes) {
         auto part = sweep;
@@ -920,6 +928,9 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
         }
         if (!TombRaiderRoundValid(round, &store)) co_return absl::OkStatus();
       }
+      // The scan can wait for the retirement of this block, which waits for
+      // the pin.
+      std::move(unpin).Invoke();
 #if LAVIK_FAULTS_ENABLED
       if (tomb_raider_test_hook_) {
         const auto hooked = co_await tomb_raider_test_hook_(
