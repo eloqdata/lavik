@@ -715,7 +715,9 @@ std::array<CommandText, kCommandKindCount> g_command_text;
 std::array<WaitText, 2> g_wait_text;
 std::vector<std::string> g_worker_text;
 std::vector<std::string> g_worker_labels;
-std::array<std::string, 34> g_storage_diagnostic_text;
+// One entry for each family that AppendStorageDiagnostics lists. The startup
+// call adds them, so that a new family cannot be written past the end.
+std::vector<std::string> g_storage_diagnostic_text;
 void AppendStorageDiagnostics(
     const storage::StorageDiagnosticsSnapshot& diagnostics, MetricText* output);
 
@@ -775,6 +777,9 @@ void AppendStorageDiagnostics(
   const auto append = [output, &index](std::string_view suffix,
                                        std::string_view type,
                                        std::string_view help, auto value) {
+    if (output == nullptr && index == g_storage_diagnostic_text.size()) {
+      g_storage_diagnostic_text.emplace_back();
+    }
     assert(index < g_storage_diagnostic_text.size());
     auto& prefix = g_storage_diagnostic_text[index++];
     if (output == nullptr) {
@@ -877,8 +882,8 @@ void AppendStorageDiagnostics(
          "Durability fences remaining after commit-batch merging.",
          commits.merged_fences_);
   append("tx_commit_backpressure_waits_total", "counter",
-         "Enqueues encountering their worker's commit queue watermark; not "
-         "wait duration.",
+         "Enqueues that find the commit queue of their transaction at its "
+         "watermark; not wait duration.",
          commits.backpressure_waits_);
   append("tx_commit_retries_total", "counter",
          "Additional commit attempts after foreground capacity exhaustion.",
@@ -897,6 +902,10 @@ void AppendStorageDiagnostics(
          "Committed staging bytes not yet durable, including queued and "
          "in-flight flushes.",
          durability.dirty_staging_bytes_);
+  append("oldest_unflushed_seconds", "gauge",
+         "Age of the oldest committed staging bytes not yet durable. A crash "
+         "of the server can lose acknowledged writes up to this age.",
+         static_cast<double>(durability.oldest_unflushed_ms_) / 1000.0);
   append("flushes_pending", "gauge",
          "Active per-worker flush runners sampled conservatively; not queued "
          "blocks or I/Os.",

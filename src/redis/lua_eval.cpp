@@ -99,6 +99,7 @@ char g_run_control_registry_key;
 char g_function_load_registry_key;
 std::mutex g_active_scripts_mutex;
 std::vector<LuaRunControl*> g_active_scripts;
+bool g_scripts_cancelled = false;  // guarded by g_active_scripts_mutex
 std::atomic<std::uint32_t> g_busy_script_count{0};
 
 // Redis replaces Lua's libc-dependent rand() implementation with the fixed
@@ -409,6 +410,9 @@ int RedisLog(lua_State* state) {
 
 void RegisterActiveScript(LuaRunControl* run) {
   std::lock_guard lock(g_active_scripts_mutex);
+  if (g_scripts_cancelled && !run->replication_origin_) {
+    run->state_.store(LuaRunState::kKillRequested, std::memory_order_release);
+  }
   g_active_scripts.push_back(run);
 }
 
@@ -1896,6 +1900,19 @@ LuaScriptKillResult RequestLuaScriptKill(bool function) {
   if (dirty) return LuaScriptKillResult::kUnkillableWrite;
   return matching ? LuaScriptKillResult::kNotBusy
                   : LuaScriptKillResult::kWrongInvocationKind;
+}
+
+void SetLuaScriptsCancelled(bool cancelled) {
+  std::lock_guard lock(g_active_scripts_mutex);
+  g_scripts_cancelled = cancelled;
+  if (!cancelled) return;
+  for (LuaRunControl* run : g_active_scripts) {
+    if (run->replication_origin_) continue;
+    LuaRunState expected = LuaRunState::kClean;
+    run->state_.compare_exchange_strong(expected, LuaRunState::kKillRequested,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire);
+  }
 }
 
 std::optional<LuaRunningInvocation> SnapshotLuaRunningInvocation() {

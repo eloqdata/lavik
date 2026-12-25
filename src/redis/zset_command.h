@@ -29,7 +29,7 @@ void InitZSetCommandStorage(storage::StorageEngine* engine);
 struct ZSetExecKey {
   storage::Digest digest_;
   std::uint16_t owner_ = 0;
-  std::uint16_t arg_ = 0;
+  std::uint32_t arg_ = 0;
 };
 
 // Captures the command-time population used by bounded negative-count reply

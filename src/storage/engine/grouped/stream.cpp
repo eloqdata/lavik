@@ -1414,14 +1414,15 @@ Task<absl::Status> StorageEngine::Impl::ExecuteGroupedStreamGroupLocked(
     if (access.pending_scan_) {
       auto selected = co_await cache.ScanPending(prefix, *access.pending_scan_);
       if (!selected.ok()) co_return selected.status();
+      std::size_t retained_pages = cache.pages_.size();
       for (const auto& row : *selected) {
         auto payload = StreamRecordPayload(row);
         if (!payload.ok()) co_return payload.status();
         const auto id = ReadId(*payload);
         pending_ids.insert(id);
         if (access.pending_scan_->load_entries_) {
-          auto entry =
-              co_await cache.Find(IdKey(std::string_view("\1", 1), id));
+          const auto entry_key = IdKey(std::string_view("\1", 1), id);
+          auto entry = co_await cache.Find(entry_key);
           if (!entry.ok()) co_return entry.status();
           if (*entry) {
             if (access.entry_ids_only_) {
@@ -1438,19 +1439,23 @@ Task<absl::Status> StorageEngine::Impl::ExecuteGroupedStreamGroupLocked(
               entries.push_back(
                   Record(IdKey(std::string_view("\1", 1), id), value));
               // ID probes must not accumulate the immutable message bodies
-              // while planning mutations to a separate PEL key range.
+              // while planning mutations to a separate PEL key range. Rows
+              // are in ID order: later probes can need this page again, but
+              // none before it. Look for those only after a page was loaded.
+              if (cache.pages_.size() == retained_pages) continue;
               for (auto page = cache.pages_.begin();
                    page != cache.pages_.end();) {
                 const auto& rows = page->second.snapshot_.entries_;
                 auto first = StreamRecordKey(rows.front().value_),
                      last = StreamRecordKey(rows.back().value_);
                 if (first.ok() && last.ok() && first->front() == '\1' &&
-                    last->front() == '\1') {
+                    *last < entry_key) {
                   cache.page_reservations_.erase(page->first);
                   page = cache.pages_.erase(page);
                 } else
                   ++page;
               }
+              retained_pages = cache.pages_.size();
             } else
               entries.push_back(std::move(**entry));
           }

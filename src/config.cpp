@@ -199,6 +199,8 @@ constexpr ConfigOption kScalarOptions[] = {
     ScalarOption<&ServerOptions::spdk_max_completions_per_poll_>(
         "spdk-max-completions-per-poll", true),
     ScalarOption<&ServerOptions::flush_depth_>("flush-depth"),
+    ScalarOption<&ServerOptions::unflushed_write_max_ms_>(
+        "unflushed-write-max-ms", true),
     ScalarOption<&ServerOptions::storage_write_buffer_count_>(
         "storage-write-buffers-per-worker"),
     ScalarOption<&ServerOptions::lua_time_limit_ms_>("lua-time-limit", true),

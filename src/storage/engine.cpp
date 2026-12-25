@@ -29,6 +29,8 @@ absl::Status StorageEngine::Prepare(unsigned worker_count) {
   return impl_->Prepare(worker_count);
 }
 
+absl::Status StorageEngine::LockDataFiles() { return impl_->LockDataFiles(); }
+
 Task<absl::Status> StorageEngine::InitializeWorker(Worker& worker) {
   return impl_->InitializeWorker(worker);
 }
@@ -346,6 +348,21 @@ bool StorageEngine::FullSyncSessionValid(
 
 void StorageEngine::EndFullSyncSession(std::uint64_t session_id) {
   impl_->EndFullSyncSession(session_id);
+}
+
+void StorageEngine::SealFullSyncSession(std::uint64_t session_id) {
+  impl_->SealFullSyncSession(session_id);
+}
+
+Task<absl::Status> StorageEngine::ReadSealedFullSyncRecords(
+    std::uint64_t session_id) {
+  return impl_->ReadSealedFullSyncRecords(session_id);
+}
+
+Task<absl::StatusOr<std::uint64_t>> StorageEngine::MeasureFullSyncValue(
+    std::uint64_t session_id, std::uint16_t partition_id,
+    std::uint64_t source_id) {
+  return impl_->MeasureFullSyncValue(session_id, partition_id, source_id);
 }
 
 absl::StatusOr<PartitionReplicationStart>
@@ -906,10 +923,13 @@ Task<absl::Status> StorageEngine::CommitTxWrites(
 
 absl::Status StorageEngine::ValidateTxCommit(
     std::span<const TxShardWrites> writes) {
+  const auto failed = [](const auto& decision) {
+    return decision != nullptr &&
+           decision->state_.load(std::memory_order_acquire) ==
+               GroupedCommitDecision::State::kFailed;
+  };
   for (const auto& shard : writes) {
-    if (shard.grouped_decision_ != nullptr &&
-        shard.grouped_decision_->state_.load(std::memory_order_acquire) ==
-            GroupedCommitDecision::State::kFailed) {
+    if (failed(shard.grouped_decision_) || failed(shard.grouped_batch_)) {
       return absl::FailedPreconditionError("grouped transaction was abandoned");
     }
   }

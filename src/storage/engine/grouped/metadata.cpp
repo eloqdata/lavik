@@ -176,7 +176,9 @@ Task<absl::Status> StorageEngine::Impl::UpdateGroupedExpirationLocked(
         store.store_state_mutex_.Unlock(*store.worker_);
         const auto capacity = co_await WaitForTxCommitCapacity(diagnostics);
         co_await store.store_state_mutex_.Lock();
-        handoff_status = capacity;
+        // The queue owns the decision. A shutdown ends only this wait: the
+        // queued commit still finishes before the final flush.
+        if (DurabilityFailed()) handoff_status = capacity;
       }
     }
 

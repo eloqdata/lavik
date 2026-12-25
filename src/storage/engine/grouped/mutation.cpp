@@ -724,42 +724,13 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedHashMutationLocked(
       co_return MemoryLimitError("OOM completing grouped publication handoff");
     }
     if (outer_transaction) {
-      // Waiting for this decision before returning the command makes the outer
-      // coordinator's later commit causally depend on the complete auxiliary
-      // batch. The normal outer decision remains the root's publication gate.
-      batch.fences_ = tx->fences_;
-      batch.grouped_predecessor_ = tx->grouped_predecessor_;
-      batch.grouped_dependencies_ = tx->grouped_dependencies_;
-      const bool inject_batch_failure =
-          LAVIK_FAULT_MATCHES("LAVIK_FAIL_GROUP_BATCH_KEY", key);
-      store.store_state_mutex_.Unlock(*store.worker_);
-      absl::Status committed;
-      if (inject_batch_failure) {
-        // Make the failed root observable to cold recovery, rather than merely
-        // testing a process-local staged buffer that disappears on shutdown.
-        for (const auto& fence : batch.fences_) {
-          committed = co_await AwaitRelocationDurable(RelocationDurabilityFence{
-              .block_id_ = fence.block_id_,
-              .allocation_epoch_ = fence.allocation_epoch_,
-              .block_owner_ = fence.block_owner_,
-              .committed_bytes_ = fence.committed_bytes_});
-          if (!committed.ok()) break;
-        }
-        if (committed.ok()) {
-          committed =
-              absl::InternalError("injected grouped batch commit I/O failure");
-        }
-      } else {
-        committed = co_await CommitTxWrites(batch.txid_, {&batch}, nullptr,
-                                            nullptr, nullptr, diagnostics);
-      }
-      co_await store.store_state_mutex_.Lock();
-      if (!committed.ok()) {
+      const auto queued = co_await QueueCommandBatchLocked(
+          store, key, *tx, std::move(batch), diagnostics);
+      if (!queued.ok()) {
         (*decision)->FailPending();
         store.write_failed_ = true;
-        co_return committed;
+        co_return queued;
       }
-      LAVIK_MAYBE_CRASH_AT("group-batch-durable-before-outer-decision");
     } else {
       PublishCommittedFullSyncEffects(&standalone);
       std::vector<TxShardWrites> receipts;
@@ -769,7 +740,9 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedHashMutationLocked(
         store.store_state_mutex_.Unlock(*store.worker_);
         const auto capacity = co_await WaitForTxCommitCapacity(diagnostics);
         co_await store.store_state_mutex_.Lock();
-        if (!capacity.ok()) co_return capacity;
+        // The queue owns the decision. A shutdown ends only this wait: the
+        // queued commit still finishes before the final flush.
+        if (!capacity.ok() && DurabilityFailed()) co_return capacity;
       }
     }
   }

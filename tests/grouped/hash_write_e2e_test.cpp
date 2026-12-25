@@ -140,6 +140,138 @@ TEST(GroupedHashWriteE2e, ConcurrentLocalAndExecWritesRecover) {
   }
 }
 
+std::uint64_t StatsCounter(Client& client, const std::string& name) {
+  const auto info = client.Command({"INFO", "STATS"}).text_;
+  const auto at = info.find(name + ":");
+  Check(at != std::string::npos, "missing counter " + name);
+  return std::stoull(info.substr(at + name.size() + 1));
+}
+
+TEST(GroupedHashWriteE2e, TransactionCommandsShareCommitBatches) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires a deterministic commit queue pause";
+#endif
+  constexpr unsigned kUpdates = 300;
+  const std::string large(17000, 'm');
+  PrivateDisk disk;
+  disk.PreserveOnFailure();
+  const auto check = [&](Client& client) {
+    for (const std::string id : {"exec", "eval"}) {
+      SCOPED_TRACE(id);
+      EXPECT_EQ(client.Command({"HLEN", "hash-" + id}).text_,
+                std::to_string(256 + kUpdates));
+      EXPECT_EQ(client.Command({"SCARD", "set-" + id}).text_,
+                std::to_string(1 + kUpdates));
+      const auto list = client.Command({"LRANGE", "list-" + id, "1", "-1"});
+      ASSERT_EQ(list.items_.size(), kUpdates);
+      for (unsigned i = 0; i < kUpdates; ++i)
+        ASSERT_EQ(list.items_[i].text_, std::to_string(i));
+    }
+  };
+  const std::filesystem::path pause = disk.path() + ".pause";
+  absl::Cleanup release = [&] { std::filesystem::remove(pause); };
+  {
+    ScopedEnvironment gate("LAVIK_TX_COMMIT_TEST_GATE", disk.path().c_str());
+    Server server(disk, 3, {}, {}, false, 2);
+    Client client(server.port());
+    for (const std::string id : {"exec", "eval"}) {
+      Check(client.Command(HashCommand("hash-" + id)).text_ == "256", "Hash");
+      Check(client.Command({"SADD", "set-" + id, large}).text_ == "1", "Set");
+      Check(client.Command({"RPUSH", "list-" + id, large}).text_ == "1",
+            "List");
+    }
+    client.Durable();
+    const auto commits = StatsCounter(client, "tx_commit_batch_transactions");
+    const auto batches = StatsCounter(client, "tx_commit_batches");
+    // No commit can finish while the queues are held, so neither transaction
+    // waits for one of its commands. The keys belong to different workers, so
+    // the decision of the transaction depends on batches of its own worker and
+    // of others.
+    std::ofstream(pause).close();
+    ASSERT_EQ(client.Command({"MULTI"}).text_, "OK");
+    for (unsigned i = 0; i < kUpdates; ++i) {
+      const auto value = std::to_string(i);
+      ASSERT_EQ(client.Command({"HSET", "hash-exec", "n" + value, value}).text_,
+                "QUEUED");
+      ASSERT_EQ(client.Command({"SADD", "set-exec", value}).text_, "QUEUED");
+      ASSERT_EQ(client.Command({"RPUSH", "list-exec", value}).text_, "QUEUED");
+    }
+    ASSERT_EQ(client.Command({"EXEC"}).items_.size(), 3 * kUpdates);
+    ASSERT_EQ(client
+                  .Command({"EVAL",
+                            "for i=0,ARGV[1]-1 do "
+                            "redis.call('HSET',KEYS[1],'n'..i,i) "
+                            "redis.call('SADD',KEYS[2],i) "
+                            "redis.call('RPUSH',KEYS[3],i) end return 1",
+                            "3", "hash-eval", "set-eval", "list-eval",
+                            std::to_string(kUpdates)})
+                  .text_,
+              "1");
+    EXPECT_EQ(StatsCounter(client, "storage_tx_commits_pending"),
+              6 * kUpdates + 2);
+    std::filesystem::remove(pause);
+    client.Durable();
+    EXPECT_EQ(StatsCounter(client, "tx_commit_batch_transactions") - commits,
+              2);
+    // The queues take many commits at once, which share the waits for the disk.
+    EXPECT_LT(StatsCounter(client, "tx_commit_batches") - batches, 20);
+    check(client);
+    // The end of this scope kills the server.
+  }
+  Server recovered(disk, 2);
+  Client client(recovered.port());
+  check(client);
+}
+
+// Each worker's commit queue holds batches of transactions that another worker
+// coordinates, and the reverse. The queues must not wait for each other.
+TEST(GroupedHashWriteE2e, TransactionsAcrossWorkersKeepCommitting) {
+  constexpr unsigned kWriters = 8;
+  constexpr unsigned kUpdates = 40;
+  constexpr unsigned kKeys = 8;
+  const std::string large(17000, 'm');
+  const auto key = [](unsigned writer, unsigned index) {
+    return "cross-" + std::to_string(writer) + "-" +
+           std::to_string(index % kKeys);
+  };
+  PrivateDisk disk;
+  disk.PreserveOnFailure();
+  {
+    Server server(disk, 2);
+    server.PreserveOnFailure();
+    std::vector<std::future<void>> writers;
+    for (unsigned writer = 0; writer < kWriters; ++writer) {
+      writers.push_back(std::async(std::launch::async, [&, writer] {
+        Client client(server.port());
+        for (unsigned i = 0; i < kKeys; ++i)
+          Check(
+              client.Command({"HSET", key(writer, i), "large", large}).text_ ==
+                  "1",
+              "seed Hash");
+        for (unsigned i = 0; i < kUpdates; ++i) {
+          Check(client.Command({"MULTI"}).text_ == "OK", "begin EXEC");
+          for (unsigned j = 0; j < 4; ++j)
+            Check(client.Command({"HSET", key(writer, i + j), "last",
+                                  std::to_string(i)})
+                          .text_ == "QUEUED",
+                  "queue Hash update");
+          Check(client.Command({"EXEC"}).items_.size() == 4, "finish EXEC");
+        }
+        client.Durable();
+      }));
+    }
+    for (auto& writer : writers) writer.get();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  Server recovered(disk, 2);
+  Client client(recovered.port());
+  for (unsigned writer = 0; writer < kWriters; ++writer)
+    for (unsigned j = 0; j < 4; ++j)
+      EXPECT_EQ(
+          client.Command({"HGET", key(writer, kUpdates - 1 + j), "last"}).text_,
+          std::to_string(kUpdates - 1));
+}
+
 HashDiskLayout InspectHashLayout(const PrivateDisk& disk,
                                  std::string_view key) {
   HashDiskLayout result;
@@ -1840,6 +1972,8 @@ void CheckLocalDependencyWakeup(bool hash, bool fail) {
           .kind_,
       ':');
   client.Durable();
+  const auto seed = client.Command({"DUMP", key});
+  ASSERT_EQ(seed.kind_, '$');
   if (fail) gate.Signal("fail");
   gate.Signal("arm");
   const auto predecessor =
@@ -1854,20 +1988,11 @@ void CheckLocalDependencyWakeup(bool hash, bool fail) {
   const auto txid =
       log.substr(start, log.find_first_not_of("0123456789", start) - start);
   const auto registered = "grouped dependency waiter registered txid=" + txid;
-  successor = std::async(std::launch::async, [hash, key, port = server.port()] {
-    Client next(port);
-    Check(next.Command({"MULTI"}).text_ == "OK", "begin successor EXEC");
-    Check(
-        next.Command(hash ? std::vector<std::string>{"HSET", key, "counter",
-                                                     "successor"}
-                          : std::vector<std::string>{"SADD", key, "successor"})
-                .text_ == "QUEUED",
-        "queue successor");
-    auto executed = next.Command({"EXEC"});
-    if (executed.kind_ == '-') return executed;
-    Check(executed.items_.size() == 1, "one successor outcome");
-    return executed.items_[0];
-  });
+  // RESTORE is one of the commands that commit before they reply.
+  successor = std::async(
+      std::launch::async, [key, value = seed.text_, port = server.port()] {
+        return Client(port).Command({"RESTORE", key, "0", value, "REPLACE"});
+      });
   ASSERT_TRUE(gate.WaitForLog(server, registered + " probed=false"))
       << server.Log();
   EXPECT_EQ(successor.wait_for(0s), std::future_status::timeout);
@@ -1882,24 +2007,13 @@ void CheckLocalDependencyWakeup(bool hash, bool fail) {
   const auto reply = successor.get();
   if (fail) {
     EXPECT_EQ(reply.kind_, '-');
-    // The EXEC coordinator reports its now-poisoned outer decision. The
-    // command batch below logs the original predecessor failure separately.
-    EXPECT_NE(reply.text_.find("grouped transaction was abandoned"),
-              std::string::npos)
-        << reply.text_;
     EXPECT_NE(server.Log().find("injected grouped commit failure"),
               std::string::npos);
   } else {
-    EXPECT_EQ(reply.kind_, ':');
-    EXPECT_EQ(reply.text_, hash ? "0" : "1");
+    EXPECT_EQ(reply.text_, "OK");
     client.Durable();
-    EXPECT_EQ(
-        client
-            .Command(
-                hash ? std::vector<std::string>{"HGET", key, "counter"}
-                     : std::vector<std::string>{"SISMEMBER", key, "successor"})
-            .text_,
-        hash ? "successor" : "1");
+    EXPECT_EQ(client.Command({hash ? "HLEN" : "SCARD", key}).text_,
+              hash ? "256" : "1");
   }
 }
 
@@ -1917,7 +2031,7 @@ TEST(GroupedHashWriteE2e, LocalSuccessorWakesOnCommitFailure) {
   for (const bool hash : {true, false}) CheckLocalDependencyWakeup(hash, true);
 }
 
-void CheckLocalPipeline(bool hash, bool fail) {
+void CheckLocalPipeline(bool hash, bool fail, bool exec) {
   SCOPED_TRACE(hash ? "Hash" : "Set");
   PrivateDisk disk;
   disk.PreserveOnFailure();
@@ -1947,21 +2061,25 @@ void CheckLocalPipeline(bool hash, bool fail) {
     ASSERT_TRUE(
         gate.WaitForLog(server, "grouped dependency decision held txid="))
         << server.Log();
-    // These are changed ordinary commands, with no MULTI/EXEC. The predecessor
-    // is held deterministically, so replies prove staging did not await disk.
-    ASSERT_EQ(
-        client
-            .Command(hash ? std::vector<std::string>{"HSET", key, "counter",
-                                                     "second"}
-                          : std::vector<std::string>{"SADD", key, "second"})
-            .text_,
-        hash ? "0" : "1");
-    ASSERT_EQ(
-        client
-            .Command(hash ? std::vector<std::string>{"HDEL", key, "field0"}
-                          : std::vector<std::string>{"SREM", key, "first"})
-            .text_,
-        "1");
+    // The predecessor is held deterministically, so replies prove staging did
+    // not await disk.
+    const auto second =
+        hash ? std::vector<std::string>{"HSET", key, "counter", "second"}
+             : std::vector<std::string>{"SADD", key, "second"};
+    const auto removal = hash ? std::vector<std::string>{"HDEL", key, "field0"}
+                              : std::vector<std::string>{"SREM", key, "first"};
+    if (exec) {
+      ASSERT_EQ(client.Command({"MULTI"}).text_, "OK");
+      ASSERT_EQ(client.Command(second).text_, "QUEUED");
+      ASSERT_EQ(client.Command(removal).text_, "QUEUED");
+      const auto replies = client.Command({"EXEC"});
+      ASSERT_EQ(replies.items_.size(), 2);
+      EXPECT_EQ(replies.items_[0].text_, hash ? "0" : "1");
+      EXPECT_EQ(replies.items_[1].text_, "1");
+    } else {
+      ASSERT_EQ(client.Command(second).text_, hash ? "0" : "1");
+      ASSERT_EQ(client.Command(removal).text_, "1");
+    }
     EXPECT_EQ(
         client
             .Command(hash
@@ -2021,14 +2139,22 @@ TEST(GroupedHashWriteE2e, OrdinarySuccessorsStageBeforePredecessorDecision) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires grouped dependency gate";
 #endif
-  for (const bool hash : {true, false}) CheckLocalPipeline(hash, false);
+  for (const bool hash : {true, false}) CheckLocalPipeline(hash, false, false);
 }
 
 TEST(GroupedHashWriteE2e, FailedPredecessorPreventsSuccessorCommitAndRecovery) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires grouped dependency gate";
 #endif
-  for (const bool hash : {true, false}) CheckLocalPipeline(hash, true);
+  for (const bool hash : {true, false}) CheckLocalPipeline(hash, true, false);
+}
+
+TEST(GroupedHashWriteE2e, ExecSuccessorsStageBeforePredecessorDecision) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires grouped dependency gate";
+#endif
+  for (const bool hash : {true, false})
+    for (const bool fail : {false, true}) CheckLocalPipeline(hash, fail, true);
 }
 
 TEST(GroupedHashWriteE2e, OrderedTypesPipelineAndRecoverOrAbortTogether) {

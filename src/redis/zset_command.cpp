@@ -41,6 +41,7 @@
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/worker.h"
 #include "cluster_gate.h"
+#include "exec_key.h"
 #include "lavik/command_table.h"
 #include "lavik/error_detail.h"
 #include "lavik/glob.h"
@@ -664,30 +665,6 @@ Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
                             absl::StrCat("ERR ", parsed.status().message())));
   }
   const MultiPopShape shape = std::move(*parsed);
-  struct SnapshotAttemptGuard {
-    bool snapshot_active_ = false;
-    bool order_active_ = false;
-    ~SnapshotAttemptGuard() {
-      if (snapshot_active_) EndSnapshotTransaction();
-      if (order_active_) EndReplicationTransactionOrder();
-    }
-  } snapshot_attempt;
-  if (!request.replication_origin_ && request.spec_ != nullptr &&
-      (request.spec_->flags_ & kCmdMayBlock) != 0 &&
-      g_storage->ReplicationLogActive()) {
-    while (!TryBeginReplicationTransactionOrder()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) co_return Built(StorageError(builder, waited));
-    }
-    snapshot_attempt.order_active_ = true;
-    while (!TryBeginSnapshotTransaction()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) co_return Built(StorageError(builder, waited));
-    }
-    snapshot_attempt.snapshot_active_ = true;
-  }
   tx::Transaction transaction(request.latency_trace_);
   for (std::size_t argument : shape.key_args_) {
     transaction.AddKey(
@@ -2205,10 +2182,14 @@ absl::Status ComputeMultiUnchecked(MultiContext* context) {
   const auto redis_aggregate_score = [](double score) {
     return std::isnan(score) ? 0.0 : score;
   };
-  std::map<std::string, double> scores;
+  struct Aggregate {
+    double score_ = 0;
+    std::size_t matches_ = 0;  // Intersected inputs that hold the member.
+  };
+  std::map<std::string, Aggregate> scores;
   const ZSet& first = context->inputs_[context->first_source_];
   for (const Element& element : first) {
-    scores[element.member_] = redis_aggregate_score(
+    scores[element.member_].score_ = redis_aggregate_score(
         element.score_ *
         context->weights_[source_offset(context->first_source_)]);
   }
@@ -2222,27 +2203,30 @@ absl::Status ComputeMultiUnchecked(MultiContext* context) {
   } else if (context->aggregate_ == MultiAggregate::kIntersection) {
     for (std::size_t arg = context->first_source_ + 1;
          arg <= context->last_source_; ++arg) {
-      const ZSet& input = context->inputs_[arg];
-      for (auto it = scores.begin(); it != scores.end();) {
-        const Element* element = Find(input, it->first);
-        if (!element) {
-          it = scores.erase(it);
+      // Inputs are in score order, so look their members up in the map. A
+      // member missing from an earlier input falls behind and stays out.
+      const std::size_t matches = source_offset(arg);
+      for (const Element& element : context->inputs_[arg]) {
+        const auto found = scores.find(element.member_);
+        if (found == scores.end() || found->second.matches_ + 1 != matches)
           continue;
-        }
+        found->second.matches_ = matches;
         // Redis 7.2 applies its historical NaN handling after combining
         // subsequent intersection sources, unlike the union path below.
-        const double weighted =
-            element->score_ * context->weights_[source_offset(arg)];
+        double& score = found->second.score_;
+        const double weighted = element.score_ * context->weights_[matches];
         if (context->score_aggregate_ == ScoreAggregate::kSum)
-          it->second += weighted;
+          score += weighted;
         else if (context->score_aggregate_ == ScoreAggregate::kMin)
-          it->second = std::min(it->second, weighted);
+          score = std::min(score, weighted);
         else
-          it->second = std::max(it->second, weighted);
-        it->second = redis_aggregate_score(it->second);
-        ++it;
+          score = std::max(score, weighted);
+        score = redis_aggregate_score(score);
       }
     }
+    std::erase_if(scores, [&](const auto& entry) {
+      return entry.second.matches_ != source_offset(context->last_source_);
+    });
   } else {
     for (std::size_t arg = context->first_source_ + 1;
          arg <= context->last_source_; ++arg) {
@@ -2252,19 +2236,20 @@ absl::Status ComputeMultiUnchecked(MultiContext* context) {
         auto [it, inserted] = scores.try_emplace(
             element.member_, redis_aggregate_score(weighted));
         if (!inserted) {
+          double& score = it->second.score_;
           if (context->score_aggregate_ == ScoreAggregate::kSum)
-            it->second += weighted;
+            score += weighted;
           else if (context->score_aggregate_ == ScoreAggregate::kMin)
-            it->second = std::min(it->second, weighted);
+            score = std::min(score, weighted);
           else
-            it->second = std::max(it->second, weighted);
-          it->second = redis_aggregate_score(it->second);
+            score = std::max(score, weighted);
+          score = redis_aggregate_score(score);
         }
       }
     }
   }
-  for (auto& [member, score] : scores) {
-    context->output_.push_back(Element{std::move(member), score});
+  for (auto& [member, aggregate] : scores) {
+    context->output_.push_back(Element{std::move(member), aggregate.score_});
   }
   Sort(&context->output_);
   return absl::OkStatus();
@@ -2868,11 +2853,8 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
         builder.outcome()};
   }
 
-  auto find_key = [&](std::size_t argument) -> const ZSetExecKey* {
-    for (const ZSetExecKey& key : locked_keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(locked_keys, argument);
   };
   if ((request.kind_ == CommandKind::kGeoRadius ||
        request.kind_ == CommandKind::kGeoRadiusByMember) &&
@@ -3157,13 +3139,7 @@ Task<EncodedCommandReply> ExecuteZSetMultiPopLocked(
   }
   const MultiPopShape shape = std::move(*parsed);
   for (std::size_t argument : shape.key_args_) {
-    const ZSetExecKey* key = nullptr;
-    for (const ZSetExecKey& candidate : locked_keys) {
-      if (candidate.arg_ == argument) {
-        key = &candidate;
-        break;
-      }
-    }
+    const ZSetExecKey* key = FindExecKey(locked_keys, argument);
     if (key == nullptr) {
       co_return EncodedCommandReply{
           std::string(builder.AppendError("ERR Sorted Set key is missing")),

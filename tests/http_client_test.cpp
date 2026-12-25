@@ -304,6 +304,8 @@ bycorf::Task<absl::Status> CheckPool(bycorf::Worker& worker) {
   if (!absl::IsDeadlineExceeded(expired.status()))
     co_return absl::InternalError(
         "expected a deadline while the HTTP pool was full");
+  if (GetHttpRetry(expired.status()) != HttpRetry::kAlways)
+    co_return absl::InternalError("wrong retry class for a queued request");
 
   constexpr std::string_view ok =
       "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -437,6 +439,9 @@ bycorf::Task<absl::Status> CheckClient(
   reply = co_await SendToPeer(worker, silent, put, {.timeout_ = 100ms});
   if (!absl::IsDeadlineExceeded(reply.status()))
     co_return absl::InternalError("missing stalled upload deadline");
+  // The peer has the request and can still act on it.
+  if (GetHttpRetry(reply.status()) != HttpRetry::kIfRepeatable)
+    co_return absl::InternalError("wrong retry class for an unanswered PUT");
 
   HttpRequest head{.method_ = HttpMethod::kHead, .target_ = "/object"};
   Peer headers{.first = "HTTP/1.1 200 OK\r\nContent-Length: 8192\r\n\r\n"};
@@ -473,6 +478,8 @@ bycorf::Task<absl::Status> CheckClient(
   reply = co_await SendToPeer(worker, headers, get);
   if (!absl::IsDataLoss(reply.status()))
     co_return absl::InternalError("accepted truncated body");
+  if (GetHttpRetry(reply.status()) != HttpRetry::kAlways)
+    co_return absl::InternalError("wrong retry class for a truncated GET");
   Peer ambiguous{.first =
                      "HTTP/1.1 200 OK\r\nContent-Length: "
                      "1\r\nTransfer-Encoding: chunked\r\n\r\n"};
@@ -486,6 +493,12 @@ bycorf::Task<absl::Status> CheckClient(
   reply = co_await client.Send(std::move(invalid));
   if (!absl::IsInvalidArgument(reply.status()))
     co_return absl::InternalError("accepted caller-supplied framing");
+  if (GetHttpRetry(reply.status()) != HttpRetry::kNo)
+    co_return absl::InternalError("wrong retry class for an invalid request");
+  // Nothing listens on the port, so the request was never sent.
+  reply = co_await client.Send(put);
+  if (GetHttpRetry(reply.status()) != HttpRetry::kAlways)
+    co_return absl::InternalError("wrong retry class for a refused connection");
 
   Peer slow{.first = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no",
             .last = "k",

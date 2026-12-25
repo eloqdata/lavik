@@ -41,7 +41,9 @@
 #include "lavik/set_trace.h"
 #include "lavik/storage/buffer_pool.h"
 #include "lavik/storage/collection_page.h"
+#include "lavik/storage/data_file_lock.h"
 #include "lavik/storage/detail/record_location.h"
+#include "lavik/storage/detail/transaction_lease.h"
 #include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
 #include "lavik/storage/packed_values.h"
@@ -71,6 +73,11 @@ struct StorageEngineOptions {
   // durable and replication epoch metadata retain all 16 database slots.
   std::uint8_t database_count_ = kLogicalDatabaseCount;
   std::vector<std::string> data_files_{"lavik.data"};
+  // Locks on data_files_ when the caller already took them. Otherwise the
+  // engine takes them, waiting this long for a previous owner. The wait covers
+  // writes that a killed process left in the kernel; past it, startup fails.
+  std::shared_ptr<const DataFileLocks> data_file_locks_;
+  std::chrono::milliseconds data_file_lock_wait_{10'000};
   // Logically resets every configured device by erasing its fixed metadata
   // before assigning a fresh storage-set identity. Data blocks are left
   // physically intact but become unreachable.
@@ -84,6 +91,9 @@ struct StorageEngineOptions {
   bool shutdown_checkpoint_ = false;
   // Maximum partial-block age before periodic flushing requests submission.
   std::uint32_t flush_max_ms_ = 100;
+  // Client writes wait while the worker's oldest unflushed record is older
+  // than this. Zero never waits for age, only for write buffers.
+  std::uint32_t unflushed_write_max_ms_ = 0;
   // Delay between idle transaction-cleaner checks. Sealed work keeps draining
   // independently, with bounded retries when pins or leases prevent progress.
   // Zero disables online cleaning; runtime CONFIG can change this setting.
@@ -186,6 +196,8 @@ struct DefragTotals {
 // observations rather than a per-command durability barrier.
 struct StorageDurabilityStats {
   std::uint64_t dirty_staging_bytes_ = 0;
+  // Age of the oldest record counted in dirty_staging_bytes_, over all workers.
+  std::uint64_t oldest_unflushed_ms_ = 0;
   // Active per-worker flush runners, not queued blocks or individual I/Os.
   unsigned flushes_pending_ = 0;
   std::uint64_t tx_commits_pending_ = 0;
@@ -735,6 +747,10 @@ struct FullSyncPublishItem {
 };
 
 struct FullSyncPublishQueueInfo {
+  std::size_t queued_items_ = 0;
+  // The part of `queued_items_` that has to be read before it can be sent.
+  std::size_t queued_records_ = 0;
+  // Includes the credit of replacements that are still outside the queue.
   std::size_t queued_bytes_ = 0;
   std::size_t admitted_bytes_ = 0;
   std::size_t capacity_bytes_ = 0;
@@ -1359,8 +1375,12 @@ struct TxShardWrites {
   std::vector<IndirectKeyCache> indirect_keys_;
   std::uint64_t txid_ = 0;  // input: stamped into every record written
   // All shards share one lease. A Tx block may be cleaned only after the last
-  // receipt is destroyed, so no participant can append another record.
-  std::shared_ptr<void> transaction_lease_;
+  // receipt is destroyed, so no participant can append another record. The
+  // staged commit record holds it as well until its flush completes.
+  std::shared_ptr<TransactionLease> transaction_lease_;
+  // Transactions whose records this one replaced before their commit record was
+  // durable. This commit record must not become durable before theirs.
+  std::vector<TransactionPredecessor> predecessors_;
   // Client transactions carry the same final mutation check on every shard.
   // It is deliberately not consulted for the later durability-only commit
   // record: each keyspace publication already linearized under this check.
@@ -1439,6 +1459,9 @@ struct TxShardWrites {
   // predecessors use admitted, shared links across command-batch receipts.
   std::shared_ptr<GroupedCommitDecision> grouped_predecessor_;
   std::shared_ptr<GroupedCommitDependency> grouped_dependencies_;
+  // The newest command batch of this transaction in the owner's commit queue.
+  // Each batch depends on the one before it, so this decision covers them all.
+  std::shared_ptr<GroupedCommitDecision> grouped_batch_;
   // A pull-based collection restore shares one uncommitted command decision
   // across all its page writes. Only its owner may commit this borrowed batch
   // at complete EOF; ordinary grouped commands leave the pointer null.
@@ -1457,6 +1480,9 @@ class StorageEngine {
   // per-worker state. It does not create, extend, truncate, or preallocate a
   // configured file; the parallel data-block scan begins in InitializeWorker.
   absl::Status Prepare(unsigned worker_count);
+  // Takes the data-file locks unless they are already held. Prepare does this
+  // itself; a caller that reads the files earlier must call it first.
+  absl::Status LockDataFiles();
   // Decodes the system manifest for physical restore, verifying its root
   // generation and returning the catalog extents in durable order.
   static absl::StatusOr<std::vector<ExtentRef>> SystemCatalogExtents(
@@ -1668,6 +1694,15 @@ class StorageEngine {
       std::uint64_t session_id);
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
+  // Ends the capture of writes on the current worker. The queue stays, but
+  // nothing can join it any more. Call it while no write is admitted.
+  void SealFullSyncSession(std::uint64_t session_id);
+  // Reads the after-images that the queue of a sealed session refers to, and
+  // keeps them for MaterializeFullSyncPublishRecord. Commands carry their own
+  // data. Once this returns, writes can be admitted again although the queue
+  // has not been sent.
+  bycorf::Task<absl::Status> ReadSealedFullSyncRecords(
+      std::uint64_t session_id);
 
   // Source-side full-sync primitives. A partition scans one DB at a time;
   // only that DB owns a temporary ScanHashMap<KeyPhase>. Writes to an unseen
@@ -1698,12 +1733,20 @@ class StorageEngine {
   ReadPartitionFullSyncOverrides(
       std::uint64_t session_id, std::uint16_t partition_id, std::size_t count,
       std::size_t max_bytes = kReplicationTransferBytes);
+  // Reads the newest value of the record at the front of the queue, or returns
+  // the one that was read when the session was sealed. A value that has to be
+  // streamed is only pinned: call MeasureFullSyncValue before sending it.
   bycorf::Task<absl::StatusOr<SnapshotRecord>> MaterializeFullSyncPublishRecord(
       std::uint64_t session_id, std::uint16_t partition_id,
       const SnapshotRecord& requested);
   bycorf::Task<absl::StatusOr<std::string>> ReadFullSyncValueChunk(
       std::uint64_t session_id, std::uint16_t partition_id,
       std::uint64_t source_id, std::uint64_t offset, std::size_t max_bytes);
+  // Returns the wire length of a pinned value. The first call for a collection
+  // reads the whole value. Writes to its key may go on meanwhile.
+  bycorf::Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncValue(
+      std::uint64_t session_id, std::uint16_t partition_id,
+      std::uint64_t source_id);
   void ReleaseFullSyncValue(std::uint64_t session_id,
                             std::uint16_t partition_id,
                             std::uint64_t source_id);

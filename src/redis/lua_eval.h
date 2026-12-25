@@ -162,6 +162,11 @@ void ReplaceStoredLuaFunctionCatalog(std::vector<LuaFunctionLibrary> libraries);
 std::vector<LuaFunctionLibrary> SnapshotLuaFunctionLibraries();
 
 LuaScriptKillResult RequestLuaScriptKill(bool function);
+// While set, client scripts end with the SCRIPT KILL error, those that start
+// later included. A script that already wrote runs on, because ending it would
+// commit part of its writes.
+// Callable from any thread.
+void SetLuaScriptsCancelled(bool cancelled);
 std::optional<LuaRunningInvocation> SnapshotLuaRunningInvocation();
 bool LuaScriptsBusy();
 void SetLuaScriptBusyThresholdMs(std::uint64_t milliseconds);

@@ -30,6 +30,7 @@
 
 #include "../embedded/reply_builder.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/hash/hash.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -69,6 +70,31 @@ struct LockedKey {
   unsigned owner_ = 0;
   tx::LockMode mode_ = tx::LockMode::kShared;
 };
+
+struct LockedKeyHash {
+  using is_transparent = void;
+  std::size_t operator()(const LockedKey& key) const {
+    return absl::HashOf(std::string_view(key.name_));
+  }
+  std::size_t operator()(std::string_view name) const {
+    return absl::HashOf(name);
+  }
+};
+
+struct LockedKeyEqual {
+  using is_transparent = void;
+  bool operator()(const LockedKey& left, const LockedKey& right) const {
+    return left.name_ == right.name_;
+  }
+  bool operator()(const LockedKey& key, std::string_view name) const {
+    return key.name_ == name;
+  }
+};
+
+// BY and GET patterns lock one key per element, and every element looks its
+// key up again. Adding a key invalidates pointers returned by FindLockedKey.
+using LockedKeys =
+    absl::flat_hash_set<LockedKey, LockedKeyHash, LockedKeyEqual>;
 
 struct SortSource {
   RetainedMemoryCharge retained_charge_;
@@ -180,26 +206,24 @@ std::string_view AppendSortError(Builder& builder, const absl::Status& status) {
                              status.message());
 }
 
-const LockedKey* FindLockedKey(std::span<const LockedKey> keys,
-                               std::string_view name) {
-  for (const LockedKey& key : keys) {
-    if (key.name_ == name) return &key;
-  }
-  return nullptr;
+const LockedKey* FindLockedKey(const LockedKeys& keys, std::string_view name) {
+  const auto found = keys.find(name);
+  return found == keys.end() ? nullptr : &*found;
 }
 
-void AddLockedKey(std::vector<LockedKey>* keys, std::string_view name,
-                  tx::LockMode mode) {
-  for (LockedKey& key : *keys) {
-    if (key.name_ == name) {
-      if (mode == tx::LockMode::kExclusive) key.mode_ = mode;
-      return;
-    }
+void AddLockedKey(LockedKeys* keys, std::string_view name, tx::LockMode mode) {
+  const auto found = keys->find(name);
+  if (found == keys->end()) {
+    keys->insert(LockedKey{.name_ = std::string(name),
+                           .digest_ = storage::ComputeDigest(name),
+                           .owner_ = g_storage->OwnerForKey(name),
+                           .mode_ = mode});
+  } else if (mode == tx::LockMode::kExclusive && found->mode_ != mode) {
+    LockedKey upgraded = *found;
+    upgraded.mode_ = mode;
+    keys->erase(found);
+    keys->insert(std::move(upgraded));
   }
-  keys->push_back(LockedKey{.name_ = std::string(name),
-                            .digest_ = storage::ComputeDigest(name),
-                            .owner_ = g_storage->OwnerForKey(name),
-                            .mode_ = mode});
 }
 
 Task<absl::Status> HoldSortLocks(void*, const tx::ShardSlice&) {
@@ -325,7 +349,7 @@ std::vector<std::string> CollectPatternKeys(
 
 Task<absl::StatusOr<std::optional<std::string>>> ReadPatternReferenceLocked(
     std::uint8_t db_id, const PatternReference& reference,
-    std::span<const LockedKey> keys, OnlineLatencyTrace* diagnostics) {
+    const LockedKeys& keys, OnlineLatencyTrace* diagnostics) {
   const LockedKey* key = FindLockedKey(keys, reference.key_);
   if (key == nullptr) {
     co_return absl::FailedPreconditionError(
@@ -371,8 +395,8 @@ Task<absl::StatusOr<std::optional<std::string>>> ReadPatternReferenceLocked(
 // populate the cache. Sort items borrow comparisons instead of owning copies.
 Task<absl::StatusOr<const std::string*>> LookupPatternValue(
     std::uint8_t db_id, std::string_view pattern, std::string_view substitute,
-    std::span<const LockedKey> keys, PatternCache* cache,
-    RetainedMemoryCharge* charge, OnlineLatencyTrace* diagnostics) {
+    const LockedKeys& keys, PatternCache* cache, RetainedMemoryCharge* charge,
+    OnlineLatencyTrace* diagnostics) {
   auto reference = ResolvePattern(pattern, substitute);
   if (!reference.has_value()) co_return nullptr;
   auto cache_key = std::make_pair(reference->key_, reference->field_);
@@ -398,8 +422,7 @@ Task<absl::StatusOr<const std::string*>> LookupPatternValue(
 
 Task<absl::StatusOr<SortProduct>> BuildSortProduct(
     const CommandRequest& request, const SortOptions& options,
-    SortSource source, std::span<const LockedKey> keys,
-    bool deterministic_set_order) {
+    SortSource source, const LockedKeys& keys, bool deterministic_set_order) {
   SortProduct product;
   PatternCache cache;
   bool dont_sort = options.dont_sort_;
@@ -635,7 +658,7 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
     co_return Built(AppendSortError(reply_builder, options.status()));
   }
 
-  std::vector<LockedKey> keys;
+  LockedKeys keys;
   AddLockedKey(&keys, request.args_[1], tx::LockMode::kShared);
   if (options->store_arg_.has_value()) {
     AddLockedKey(&keys, request.args_[*options->store_arg_],
@@ -644,9 +667,10 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
 
   for (;;) {
     tx::Transaction transaction(request.latency_trace_);
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-      transaction.AddKey(keys[i].owner_, request.db_id_, keys[i].digest_, i,
-                         keys[i].mode_, storage::RedisSlot(keys[i].name_));
+    std::uint32_t index = 0;
+    for (const LockedKey& key : keys) {
+      transaction.AddKey(key.owner_, request.db_id_, key.digest_, index++,
+                         key.mode_, storage::RedisSlot(key.name_));
     }
     transaction.Seal();
     std::unique_ptr<ReplicationTransactionGuard> replication;
@@ -676,7 +700,7 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
     bool expanded = false;
     for (const std::string& pattern_key :
          CollectPatternKeys(*options, source->elements_)) {
-      if (FindLockedKey(keys, pattern_key) == nullptr) {
+      if (!keys.contains(pattern_key)) {
         AddLockedKey(&keys, pattern_key, tx::LockMode::kShared);
         expanded = true;
       }
@@ -794,7 +818,7 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
   }
   auto options = ParseSortOptions(request);
   if (!options.ok()) co_return EncodeSortError(options.status());
-  std::vector<LockedKey> keys;
+  LockedKeys keys;
   keys.reserve(exec_keys.size());
   for (const SortExecKey& key : exec_keys) {
     if (key.arg_ == 0) {
@@ -815,7 +839,7 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
   if (!source.ok()) co_return EncodeSortError(source.status());
   for (const std::string& pattern_key :
        CollectPatternKeys(*options, source->elements_)) {
-    if (FindLockedKey(keys, pattern_key) == nullptr) {
+    if (!keys.contains(pattern_key)) {
       if (request.kind_ == CommandKind::kSortRo &&
           request.exclusive_db_access_) {
         AddLockedKey(&keys, pattern_key, tx::LockMode::kShared);

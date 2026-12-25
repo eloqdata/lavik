@@ -76,6 +76,12 @@ absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
 
 namespace {
 
+// Matches the poll of a grouped decision that completes on another worker.
+constexpr auto kTxPredecessorPoll = std::chrono::microseconds(50);
+constexpr auto kTxPredecessorPollMax = std::chrono::microseconds(1000);
+// Nobody waits for the space of these versions, except on a full device.
+constexpr auto kJoinedRetirementPollMax = std::chrono::microseconds(10'000);
+
 // String page IDs are one-based and changed pages are ordered. Unchanged
 // bytes come from the previous version, including the TTL-only case.
 absl::Status ValidatePinnedPages(std::span<const OrderedGroupSnapshot> pages,
@@ -570,7 +576,26 @@ void StorageEngine::Impl::ReleaseStagingBuffer(WorkerStore& store,
   }
   state.release_pending_ = false;
   state.in_memory_ = false;
+  RefreshOldestUnflushed(store);
   store.durability_progress_.NotifyAll(*store.worker_);
+}
+
+void StorageEngine::Impl::RefreshOldestUnflushed(WorkerStore& store) noexcept {
+  std::int64_t oldest = 0;
+  for (const StagingSlot& slot : store.staging_slots_) {
+    if (slot.write_buffer_id_ == 0) continue;
+    for (const auto since : {slot.dirty_since_ns_, slot.flushing_since_ns_})
+      if (since != 0 && (oldest == 0 || since < oldest)) oldest = since;
+  }
+  store.oldest_unflushed_ns_ = oldest;
+}
+
+std::uint64_t StorageEngine::Impl::OldestUnflushedMs(
+    const WorkerStore& store) noexcept {
+  if (store.oldest_unflushed_ns_ == 0) return 0;
+  return static_cast<std::uint64_t>(
+      std::max<std::int64_t>(0, SteadyNanos() - store.oldest_unflushed_ns_) /
+      1'000'000);
 }
 
 absl::Status StorageEngine::Impl::MarkRecordDeadLocal(
@@ -659,6 +684,24 @@ Task<absl::Status> StorageEngine::Impl::CommitTxWrites(
       }
     }
   } dependency_guard{shards};
+  // A predecessor appended by the same drain needs no wait when this record can
+  // extend its block. Requires a flush when two of them are in distinct blocks.
+  const auto follow_in_block = [&](std::uint64_t predecessor) {
+    if (!deferred_batch) return false;
+    const auto found = deferred_batch->decisions_.find(predecessor);
+    if (found == deferred_batch->decisions_.end()) return false;
+    auto& prefix = deferred_batch->append_prefix_;
+    const auto& fence = found->second;
+    if (prefix && (prefix->block_id_ != fence.block_id_ ||
+                   prefix->allocation_epoch_ != fence.allocation_epoch_ ||
+                   prefix->block_owner_ != fence.block_owner_)) {
+      deferred_batch->flush_required_ = true;
+      return false;
+    }
+    if (!prefix || prefix->committed_bytes_ < fence.committed_bytes_)
+      prefix = fence;
+    return true;
+  };
   // The commit record must land strictly after every tagged data record is
   // durable: recovery treats "commit without data" as impossible, and
   // "data without commit" as an aborted transaction.
@@ -682,8 +725,10 @@ Task<absl::Status> StorageEngine::Impl::CommitTxWrites(
     // earlier queue receipts; command-local batches can wait on the owner's
     // separate drain. Already-appended local predecessors can share a block's
     // recoverable prefix; defer their wait to the actual append boundary.
-    auto predecessor = shard->grouped_predecessor_;
+    auto predecessor = shard->grouped_batch_;
+    auto first_predecessor = shard->grouped_predecessor_;
     auto next_predecessor = shard->grouped_dependencies_;
+    if (!predecessor) predecessor = std::move(first_predecessor);
     while (predecessor) {
       for (;;) {
         const auto state = predecessor->state_.load(std::memory_order_acquire);
@@ -692,24 +737,11 @@ Task<absl::Status> StorageEngine::Impl::CommitTxWrites(
             CurrentStore().write_failed_ || RuntimeFailureLatched())
           co_return absl::FailedPreconditionError(
               "prior grouped transaction did not commit");
-        if (deferred_batch) {
-          const auto found = deferred_batch->decisions_.find(predecessor.get());
-          if (found != deferred_batch->decisions_.end()) {
-            auto& prefix = deferred_batch->append_prefix_;
-            const auto& fence = found->second;
-            if (prefix &&
-                (prefix->block_id_ != fence.block_id_ ||
-                 prefix->allocation_epoch_ != fence.allocation_epoch_ ||
-                 prefix->block_owner_ != fence.block_owner_)) {
-              deferred_batch->flush_required_ = true;
-              dependency_guard.completed_ = true;
-              co_return absl::AbortedError(
-                  "commit predecessors span physical blocks");
-            }
-            if (!prefix || prefix->committed_bytes_ < fence.committed_bytes_)
-              prefix = fence;
-            break;
-          }
+        if (follow_in_block(predecessor->txid_)) break;
+        if (deferred_batch && deferred_batch->flush_required_) {
+          dependency_guard.completed_ = true;
+          co_return absl::AbortedError(
+              "commit predecessors span physical blocks");
         }
         if (CurrentStore().worker_->stop_requested())
           co_return absl::CancelledError(
@@ -730,28 +762,59 @@ Task<absl::Status> StorageEngine::Impl::CommitTxWrites(
           if (!waited.ok()) co_return waited;
         }
       }
-      if (next_predecessor) {
+      predecessor = std::move(first_predecessor);
+      if (!predecessor && next_predecessor) {
         predecessor = next_predecessor->decision_;
         next_predecessor = next_predecessor->next_;
-      } else {
-        predecessor.reset();
       }
     }
     if (commit_receipt == nullptr) commit_receipt = shard;
     for (const TxShardWrites::Fence& fence : shard->fences_) {
       TraceSpanScope durability(diagnostics, TraceStage::kDurabilityWait);
-      absl::Status durable =
-          co_await AwaitRelocationDurable(RelocationDurabilityFence{
-              .block_id_ = fence.block_id_,
-              .allocation_epoch_ = fence.allocation_epoch_,
-              .block_owner_ = fence.block_owner_,
-              .committed_bytes_ = fence.committed_bytes_,
-          });
+      RelocationDurabilityFence awaited{
+          .block_id_ = fence.block_id_,
+          .allocation_epoch_ = fence.allocation_epoch_,
+          .block_owner_ = fence.block_owner_,
+          .committed_bytes_ = fence.committed_bytes_,
+      };
+      if (deferred_batch) {
+        auto& pending = deferred_batch->data_fences_;
+        const auto found = std::find_if(
+            pending.begin(), pending.end(), [&](const auto& candidate) {
+              return candidate.block_id_ == fence.block_id_ &&
+                     candidate.allocation_epoch_ == fence.allocation_epoch_ &&
+                     candidate.block_owner_ == fence.block_owner_;
+            });
+        if (found == pending.end()) continue;
+        awaited = *found;
+        pending.erase(found);
+      }
+      absl::Status durable = co_await AwaitRelocationDurable(awaited);
       if (!durable.ok()) {
         // No commit: recovery aborts the transaction. The routed
         // retirements never fire, so the superseded copies stay accounted —
         // a leak on an already fail-stopped path, never a loss.
         co_return durable;
+      }
+    }
+    // The replaced record may belong to a transaction that a crash can still
+    // drop. Committing first would keep this half of it.
+    for (const TransactionPredecessor& predecessor : shard->predecessors_) {
+      while (!predecessor.Settled() && !follow_in_block(predecessor.txid_)) {
+        if (deferred_batch && deferred_batch->flush_required_) {
+          dependency_guard.completed_ = true;
+          co_return absl::AbortedError(
+              "commit predecessors span physical blocks");
+        }
+        if (CurrentStore().write_failed_ || DurabilityFailed())
+          co_return absl::FailedPreconditionError(
+              "prior transaction did not commit");
+        if (CurrentStore().worker_->stop_requested())
+          co_return absl::CancelledError("worker stopped before commit");
+        TraceSpanScope durability(diagnostics, TraceStage::kDurabilityWait);
+        const auto waited = co_await bycorf::SleepFor(*CurrentStore().worker_,
+                                                      kTxPredecessorPoll);
+        if (!waited.ok()) co_return waited;
       }
     }
     for (const TxShardWrites::Retired& retired : shard->retirements_) {
@@ -824,6 +887,19 @@ Task<absl::Status> StorageEngine::Impl::CommitTxWrites(
     }
     co_return written;
   }
+  // The flush that makes this record durable settles the transaction. Shards
+  // can own the lease through different receipts; hold each of them.
+  auto& commit_leases =
+      store.staged_records_[commit_location.block_id()].commit_leases_;
+  for (const TxShardWrites* shard : shards) {
+    if (shard == nullptr || !shard->transaction_lease_ ||
+        shard->transaction_lease_->txid_ != txid)
+      continue;
+    const auto& lease = shard->transaction_lease_;
+    if (commit_leases.empty() || lease.owner_before(commit_leases.back()) ||
+        commit_leases.back().owner_before(lease))
+      commit_leases.push_back(lease);
+  }
   std::uint64_t dataset_changes = 0;
   LAVIK_FAULT_INJECT({
     TraceTxCommitForTest(txid, "appended");
@@ -893,6 +969,8 @@ Task<absl::Status> StorageEngine::Impl::CommitTxWrites(
 namespace {
 
 constexpr std::size_t kTxCommitBatchSize = 256;
+// Receipts that a drain appends before it lets the worker serve requests.
+constexpr std::size_t kTxCommitYieldInterval = 64;
 constexpr auto kTxCommitRetryDelay = std::chrono::milliseconds(100);
 
 void MergeTxCommitFence(std::vector<RelocationDurabilityFence>* merged,
@@ -917,7 +995,8 @@ void MergeTxCommitFence(std::vector<RelocationDurabilityFence>* merged,
 }  // namespace
 
 bool StorageEngine::Impl::EnqueueTxCommit(std::uint64_t txid,
-                                          std::vector<TxShardWrites> writes) {
+                                          std::vector<TxShardWrites> writes,
+                                          bool command_batch) {
   assert(txid != 0);
   for (auto& shard : writes) shard.diagnostics_ = nullptr;
 #ifndef NDEBUG
@@ -928,15 +1007,61 @@ bool StorageEngine::Impl::EnqueueTxCommit(std::uint64_t txid,
   }
 #endif
   WorkerStore& store = CurrentStore();
-  store.tx_commit_queue_.push_back(WorkerStore::PendingTxCommit{
+  WorkerStore::PendingTxCommit pending{
       .txid_ = txid,
       .writes_ = std::move(writes),
-  });
+      .origin_ = store.worker_->id(),
+      .command_batch_ = command_batch,
+  };
   // Pending counts track queue-owned receipts so shutdown drains exactly the
-  // work whose ownership has transferred to the background coordinator.
+  // work whose ownership has transferred to the background coordinator. The
+  // count stays here when another worker commits, so a zero sum is final.
+  tx_commit_counters_[pending.origin_].active_.fetch_add(
+      1, std::memory_order_release);
+  const unsigned target = TxCommitQueueFor(pending.writes_);
+  if (target != pending.origin_)
+    store.worker_->Spawn(ForwardTxCommit(target, std::move(pending)));
+  else
+    PushTxCommit(store, std::move(pending));
+  if (tx_commit_counters_[target].depth_.load(std::memory_order_relaxed) <
+      kTxCommitQueueHighWatermark) {
+    return true;
+  }
+  tx_commit_backpressure_waits_.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
+unsigned StorageEngine::Impl::TxCommitQueueFor(
+    std::span<const TxShardWrites> writes) const {
+  const unsigned local = bycorf::ThisWorker().id_;
+  int chain = TransactionLease::kNoChain;
+  for (const TxShardWrites& shard : writes) {
+    // Successors of this decision wait for a notification on this worker.
+    if (shard.grouped_decision_ != nullptr &&
+        shard.grouped_decision_->completion_owner_ == local)
+      return local;
+    if (shard.transaction_lease_)
+      chain = shard.transaction_lease_->chain_.load(std::memory_order_relaxed);
+  }
+  // A chain over contended keys stays in one queue, also when that is full. If
+  // it alternated between queues, each step would need a flush and none of them
+  // would ever get empty again.
+  return chain == TransactionLease::kNoChain ? local : chain;
+}
+
+Task<absl::Status> StorageEngine::Impl::ForwardTxCommit(
+    unsigned target, WorkerStore::PendingTxCommit pending) {
+  co_await bycorf::SubmitTo(target, [this, target, &pending] {
+    PushTxCommit(*stores_[target], std::move(pending));
+    return true;
+  });
+  co_return absl::OkStatus();
+}
+
+void StorageEngine::Impl::PushTxCommit(WorkerStore& store,
+                                       WorkerStore::PendingTxCommit pending) {
+  store.tx_commit_queue_.push_back(std::move(pending));
   auto& counters = tx_commit_counters_[store.worker_->id()];
-  counters.active_.store(counters.active_.load(std::memory_order_relaxed) + 1,
-                         std::memory_order_release);
   const auto depth = store.tx_commit_queue_.size();
   counters.depth_.store(depth, std::memory_order_relaxed);
   if (depth > counters.peak_.load(std::memory_order_relaxed))
@@ -948,21 +1073,99 @@ bool StorageEngine::Impl::EnqueueTxCommit(std::uint64_t txid,
     store.tx_commit_runner_ = true;
     store.worker_->Spawn(std::move(runner));
   }
-  if (store.tx_commit_queue_.size() < kTxCommitQueueHighWatermark) {
-    return true;
+}
+
+std::uint64_t StorageEngine::Impl::UnmetTxPredecessor(
+    const WorkerStore::PendingTxCommit& pending,
+    const absl::flat_hash_set<std::uint64_t>& selected) {
+  for (const TxShardWrites& shard : pending.writes_) {
+    for (const TransactionPredecessor& predecessor : shard.predecessors_)
+      if (!predecessor.Settled() && !selected.contains(predecessor.txid_))
+        return predecessor.txid_;
+    const auto unmet = [&](const GroupedCommitDecision* decision) {
+      return decision != nullptr &&
+             decision->state_.load(std::memory_order_acquire) ==
+                 GroupedCommitDecision::State::kPending &&
+             !selected.contains(decision->txid_);
+    };
+    if (unmet(shard.grouped_batch_.get())) return shard.grouped_batch_->txid_;
+    const auto* decision = shard.grouped_predecessor_.get();
+    const auto* next = shard.grouped_dependencies_.get();
+    while (decision != nullptr) {
+      if (unmet(decision)) return decision->txid_;
+      decision = next != nullptr ? next->decision_.get() : nullptr;
+      if (next != nullptr) next = next->next_.get();
+    }
   }
-  tx_commit_backpressure_waits_.fetch_add(1, std::memory_order_relaxed);
-  return false;
+  return 0;
+}
+
+std::vector<StorageEngine::Impl::WorkerStore::PendingTxCommit>
+StorageEngine::Impl::TakeReadyTxCommits(WorkerStore& store) const {
+  auto& queue = store.tx_commit_queue_;
+  // A queue with receipts of other workers replaces theirs and has one flush at
+  // a time.
+  const bool shared =
+      std::any_of(queue.begin(), queue.end(), [&](const auto& pending) {
+        return pending.origin_ != store.worker_->id();
+      });
+  const std::size_t limit = kTxCommitBatchSize * (shared ? worker_count_ : 1);
+  std::vector<WorkerStore::PendingTxCommit> batch;
+  batch.reserve(std::min(limit, queue.size()));
+  absl::flat_hash_set<std::uint64_t> selected;
+  // Receipts from other workers can arrive before their predecessors. Selecting
+  // one makes those that waited for it candidates again.
+  absl::flat_hash_map<std::uint64_t, std::vector<WorkerStore::PendingTxCommit>>
+      blocked;
+  std::vector<WorkerStore::PendingTxCommit> candidates;
+  for (std::size_t left = queue.size(); left != 0 && batch.size() < limit;
+       --left) {
+    candidates.push_back(std::move(queue.front()));
+    queue.pop_front();
+    while (!candidates.empty() && batch.size() < limit) {
+      auto pending = std::move(candidates.back());
+      candidates.pop_back();
+      const auto unmet =
+          DurabilityFailed() ? 0 : UnmetTxPredecessor(pending, selected);
+      if (unmet != 0) {
+        blocked[unmet].push_back(std::move(pending));
+        continue;
+      }
+      if (auto waiting = blocked.extract(pending.txid_); !waiting.empty())
+        for (auto& successor : waiting.mapped())
+          candidates.push_back(std::move(successor));
+      selected.insert(pending.txid_);
+      batch.push_back(std::move(pending));
+    }
+  }
+  for (auto& pending : candidates) queue.push_back(std::move(pending));
+  for (auto& [predecessor, waiting] : blocked)
+    for (auto& pending : waiting) queue.push_back(std::move(pending));
+  return batch;
 }
 
 Task<absl::Status> StorageEngine::Impl::WaitForTxCommitCapacity(
     OnlineLatencyTrace* diagnostics) {
   TraceSpanScope wait(diagnostics, TraceStage::kCommitQueueWait);
   WorkerStore& store = CurrentStore();
-  while (store.tx_commit_queue_.size() >= kTxCommitQueueHighWatermark) {
+  // The receipt may have gone to the queue of another worker, which notifies
+  // its own worker only.
+  const auto full = [](const TxCommitCounters& counters) {
+    return counters.depth_.load(std::memory_order_relaxed) >=
+           kTxCommitQueueHighWatermark;
+  };
+  auto poll = kTxPredecessorPoll;
+  while (std::any_of(tx_commit_counters_.begin(), tx_commit_counters_.end(),
+                     full)) {
     if (shutdown_started_.load(std::memory_order_acquire) || DurabilityFailed())
       co_return absl::UnavailableError("transaction commit queue is stopping");
-    co_await store.tx_commit_capacity_.Wait();
+    if (full(tx_commit_counters_[store.worker_->id()])) {
+      co_await store.tx_commit_capacity_.Wait();
+      continue;
+    }
+    const auto waited = co_await bycorf::SleepFor(*store.worker_, poll);
+    if (!waited.ok()) co_return waited;
+    poll = std::min(2 * poll, kTxPredecessorPollMax);
   }
   co_return absl::OkStatus();
 }
@@ -983,13 +1186,19 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
     // or terminal failure. Grouped decisions also finish their durability
     // wait before release. Retaining the other receipt metadata must not let
     // an unrelated later transaction keep these blocks' writer leases alive.
-    for (TxShardWrites& shard : pending.writes_)
+    // The staged commit record keeps the lease until its flush completes.
+    for (TxShardWrites& shard : pending.writes_) {
+      if (!status.ok() && shard.transaction_lease_)
+        store->failed_tx_leases_.push_back(std::move(shard.transaction_lease_));
       shard.transaction_lease_.reset();
-    const auto active = counters.active_.load(std::memory_order_relaxed);
+    }
+    [[maybe_unused]] const auto active =
+        tx_commit_counters_[pending.origin_].active_.fetch_sub(
+            1, std::memory_order_release);
     assert(active != 0);
-    counters.active_.store(active - 1, std::memory_order_release);
     store->durability_progress_.NotifyAll(*store->worker_);
   };
+  auto predecessor_poll = kTxPredecessorPoll;
   while (!store->tx_commit_queue_.empty()) {
     LAVIK_FAULT_INJECT(
         while (TxCommitTestGate(".pause") &&
@@ -998,21 +1207,39 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
               *store->worker_, std::chrono::milliseconds(1));
           if (!waited.ok()) break;
         });
-    std::vector<WorkerStore::PendingTxCommit> batch;
-    const std::size_t count =
-        std::min(kTxCommitBatchSize, store->tx_commit_queue_.size());
-    batch.reserve(count);
-    for (std::size_t index = 0; index < count; ++index) {
-      batch.push_back(std::move(store->tx_commit_queue_.front()));
-      store->tx_commit_queue_.pop_front();
-    }
+    LAVIK_FAULT_INJECT({
+      // Stands for a disk that needs this long for the flushes of one batch.
+      if (TxCommitTestGate(".slow")) {
+        const auto waited = co_await bycorf::SleepFor(
+            *store->worker_, std::chrono::milliseconds(700));
+        (void)waited;
+      }
+    });
+    std::vector<WorkerStore::PendingTxCommit> batch =
+        TakeReadyTxCommits(*store);
+    const std::size_t count = batch.size();
     counters.depth_.store(store->tx_commit_queue_.size(),
                           std::memory_order_relaxed);
     if (store->tx_commit_queue_.size() < kTxCommitQueueHighWatermark) {
       store->tx_commit_capacity_.NotifyAll(*store->worker_);
     }
+    if (count == 0) {
+      const auto waited =
+          co_await bycorf::SleepFor(*store->worker_, predecessor_poll);
+      if (!waited.ok()) {
+        outcome = waited;
+        break;
+      }
+      predecessor_poll = std::min(2 * predecessor_poll, kTxPredecessorPollMax);
+      continue;
+    }
+    predecessor_poll = kTxPredecessorPoll;
     tx_commit_batches_.fetch_add(1, std::memory_order_relaxed);
-    tx_commit_batch_transactions_.fetch_add(count, std::memory_order_relaxed);
+    tx_commit_batch_transactions_.fetch_add(
+        std::count_if(
+            batch.begin(), batch.end(),
+            [](const auto& pending) { return !pending.command_batch_; }),
+        std::memory_order_relaxed);
 
     // Transactions sharing a participant's active transaction block also
     // share a durability frontier. Trigger every unique frontier before
@@ -1039,8 +1266,8 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
     // Preserve the original one-transaction path exactly: opportunistic
     // batching must not add a dispatch round trip to an idle connection's
     // durability latency. With backlog, pre-arm every unique block so their
-    // flushes overlap; each transaction below still awaits only its own
-    // fences, never the slowest unrelated fence in the batch.
+    // flushes overlap. The decisions below share one flush, so awaiting each
+    // block once for the whole batch delays none of them.
     if (batch_status.ok() && batch.size() > 1) {
       for (const RelocationDurabilityFence& fence : fences) {
         if (fence.block_owner_ >= worker_count_) {
@@ -1086,15 +1313,17 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
     std::vector<RelocationDurabilityFence> decision_fences;
     std::vector<WorkerStore::PendingTxCommit*> deferred_pending;
     DeferredCommitBatch deferred_batch;
+    deferred_batch.data_fences_ = std::move(fences);
     const bool has_predecessors =
         std::any_of(batch.begin(), batch.end(), [](const auto& pending) {
           return std::any_of(pending.writes_.begin(), pending.writes_.end(),
                              [](const auto& shard) {
-                               return shard.grouped_predecessor_ != nullptr;
+                               return shard.grouped_predecessor_ != nullptr ||
+                                      shard.grouped_batch_ != nullptr ||
+                                      !shard.predecessors_.empty();
                              });
         });
     if (defer_decisions) {
-      decision_fences.reserve(batch.size());
       deferred_pending.reserve(batch.size());
       if (has_predecessors) deferred_batch.decisions_.reserve(batch.size());
     }
@@ -1143,7 +1372,10 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
       store->durability_progress_.NotifyAll(*store->worker_);
       co_return decisions_durable;
     };
+    std::size_t processed = 0;
     for (WorkerStore::PendingTxCommit& pending : batch) {
+      if (++processed % kTxCommitYieldInterval == 0)
+        co_await bycorf::Yield(*store->worker_);
       if (batch_status.ok() && DurabilityFailed())
         batch_status =
             absl::FailedPreconditionError("transaction durability has failed");
@@ -1210,13 +1442,18 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
             finish(pending, committed);
             batch_status = committed;
           } else if (defer_decisions) {
-            decision_fences.push_back(decision);
+            // Appends of one drain grow a block, so its last one covers it.
+            if (decision_fences.empty() ||
+                decision_fences.back().block_id_ != decision.block_id_ ||
+                decision_fences.back().allocation_epoch_ !=
+                    decision.allocation_epoch_)
+              decision_fences.push_back(decision);
+            else
+              decision_fences.back() = decision;
             deferred_pending.push_back(&pending);
             if (has_predecessors)
-              for (const auto& shard : pending.writes_)
-                if (shard.grouped_decision_)
-                  deferred_batch.decisions_.insert_or_assign(
-                      shard.grouped_decision_.get(), decision);
+              deferred_batch.decisions_.insert_or_assign(pending.txid_,
+                                                         decision);
           } else {
             finish(pending, absl::OkStatus());
           }
@@ -1715,6 +1952,44 @@ Task<absl::Status> StorageEngine::Impl::MarkRetiredRecordsDead(
     }
   }
   store->retired_record_spare_.Offer(staged_records);
+  co_return absl::OkStatus();
+}
+
+Task<absl::Status> StorageEngine::Impl::SettleJoinedRetirements(
+    WorkerStore* store) {
+  struct SettlementGuard {
+    std::atomic<std::uint32_t>* active_;
+    bool* running_;
+    ~SettlementGuard() {
+      *running_ = false;
+      active_->fetch_sub(1, std::memory_order_acq_rel);
+    }
+  } settlement{&active_settlements_, &store->joined_retirement_runner_};
+  auto poll = kTxPredecessorPoll;
+  while (!store->joined_retirements_.empty()) {
+    std::vector<RetiredRecord> records;
+    std::erase_if(store->joined_retirements_, [&](JoinedRetirements& joined) {
+      if (!joined.transaction_.Settled()) return false;
+      records.insert(records.end(),
+                     std::make_move_iterator(joined.records_.begin()),
+                     std::make_move_iterator(joined.records_.end()));
+      return true;
+    });
+    if (!records.empty()) {
+      active_settlements_.fetch_add(1, std::memory_order_acq_rel);
+      const auto dead =
+          co_await MarkRetiredRecordsDead(store, {}, std::move(records));
+      if (!dead.ok()) co_return dead;
+      poll = kTxPredecessorPoll;
+      continue;
+    }
+    // Without a commit the pages stay charged, like the versions that the
+    // transaction itself replaced. Recovery may need them.
+    if (store->write_failed_ || DurabilityFailed()) co_return absl::OkStatus();
+    const auto waited = co_await bycorf::SleepFor(*store->worker_, poll);
+    if (!waited.ok()) co_return waited;
+    poll = std::min(2 * poll, kJoinedRetirementPollMax);
+  }
   co_return absl::OkStatus();
 }
 
@@ -2717,7 +2992,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
     std::shared_ptr<const ReplicationCommandAppend> command) {
   const auto active_session = store.fullsync_sessions_.find(session_id);
   if (active_session == store.fullsync_sessions_.end() ||
-      active_session->second.db_epoch_invalidated_) {
+      !active_session->second.Capturing()) {
     return;
   }
   const auto db_phase = capture.db_phases_[record.db_id_];
@@ -2729,7 +3004,15 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
       db_phase == WorkerStore::FullSyncCapture::DbPhase::kTailing ||
       phase != nullptr;
   if (has_ordered_base) {
-    if (command != nullptr) {
+    // The first copy of this key was read, but it may still wait behind this
+    // FIFO. The target would run a command without it, keep the result under
+    // the newer sequence, and then skip the first copy as older. An after-image
+    // does not need the first copy.
+    const bool first_copy_pending =
+        phase != nullptr &&
+        phase->value_ ==
+            WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight;
+    if (command != nullptr && !first_copy_pending) {
       (void)TryEnqueueFullSyncCommand(store, session_id, std::move(command));
     } else {
       // Once this key has a baseline, every later effect shares its FIFO,
@@ -2802,7 +3085,7 @@ bool StorageEngine::Impl::TryEnqueueFullSyncCommand(
                 kReplicationPublisherItemMetadataBytes);
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_ || command == nullptr ||
+      !session->second.Capturing() || command == nullptr ||
       command->args_.empty()) {
     return false;
   }
@@ -2850,10 +3133,25 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
     const SnapshotRecord& record) {
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_) {
+      !session->second.Capturing()) {
     return false;
   }
   auto& state = session->second;
+  auto& queued_records = state.queued_records_[record.db_id_];
+  if (auto queued = queued_records.find(record.key_);
+      queued != queued_records.end()) {
+    // Commands for this key between the two effects stay correct: the target
+    // skips a command whose sequence the record already covers.
+    queued->second.mutation_sequence_ = record.mutation_sequence_;
+    return true;
+  }
+  // The charge below covers the item, its lookup entry at the lowest load
+  // factor after growth, and both copies of the key.
+  static_assert(sizeof(WorkerStore::FullSyncSessionState::PendingCommand) +
+                    2 * (sizeof(WorkerStore::FullSyncSessionState::
+                                    QueuedRecordMap::value_type) +
+                         1) <=
+                kFullSyncReplacementMetadataBytes);
   std::size_t logical_bytes = kFullSyncReplacementMetadataBytes;
   if (record.key_.size() >
           (std::numeric_limits<std::size_t>::max() - logical_bytes) / 2 ||
@@ -2886,7 +3184,20 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
       .record_ = record,
   };
   state.publish_queue_.push_back_prepared(std::move(pending));
+  queued_records.emplace(
+      record.key_,
+      WorkerStore::FullSyncSessionState::QueuedRecord{
+          .id_ = id, .mutation_sequence_ = record.mutation_sequence_});
   return true;
+}
+
+void StorageEngine::Impl::EraseQueuedFullSyncRecord(
+    WorkerStore::FullSyncSessionState& session, std::uint8_t db_id,
+    WorkerStore::FullSyncSessionState::QueuedRecordMap::iterator queued) {
+  auto& queued_records = session.queued_records_[db_id];
+  queued_records.erase(queued);
+  // The items that paid for a grown table are gone.
+  if (queued_records.empty()) queued_records.rehash(0);
 }
 
 void StorageEngine::Impl::PublishCommittedFullSyncEffects(
@@ -3076,24 +3387,28 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
     co_return absl::Status(absl::StatusCode::kInvalidArgument,
                            "inline string length mismatch");
   }
-  const std::size_t record_header_bytes =
-      RecordHeaderBytes(request.key_.size(), request.key_indirect_, txid != 0,
-                        request.expire_at_ms_ != 0, auxiliary);
-  const std::size_t total_disk_bytes =
-      AlignRecord(record_header_bytes + payload_bytes);
-  if (total_disk_bytes > kStorageBlockBytes - kBlockHeaderBytes ||
-      total_disk_bytes > options_.buffers_.write_buffer_bytes_) {
-    co_return absl::Status(absl::StatusCode::kOutOfRange,
-                           "record payload does not fit an inline block");
-  }
-
-  const std::size_t append_bytes =
-      total_disk_bytes + (batch ? batch->disk_bytes_ : 0);
-  if (append_bytes < total_disk_bytes ||
-      append_bytes > kStorageBlockBytes - kBlockHeaderBytes ||
-      append_bytes > options_.buffers_.write_buffer_bytes_)
-    co_return absl::OutOfRangeError(
-        "prepared group batch exceeds append capacity");
+  std::size_t record_header_bytes = 0;
+  std::size_t total_disk_bytes = 0;
+  std::size_t append_bytes = 0;
+  // Runs again when this record joins a transaction, whose ID it then carries.
+  const auto size_record = [&]() -> absl::Status {
+    record_header_bytes =
+        RecordHeaderBytes(request.key_.size(), request.key_indirect_, txid != 0,
+                          request.expire_at_ms_ != 0, auxiliary);
+    total_disk_bytes = AlignRecord(record_header_bytes + payload_bytes);
+    if (total_disk_bytes > kStorageBlockBytes - kBlockHeaderBytes ||
+        total_disk_bytes > options_.buffers_.write_buffer_bytes_)
+      return absl::OutOfRangeError(
+          "record payload does not fit an inline block");
+    append_bytes = total_disk_bytes + (batch ? batch->disk_bytes_ : 0);
+    if (append_bytes < total_disk_bytes ||
+        append_bytes > kStorageBlockBytes - kBlockHeaderBytes ||
+        append_bytes > options_.buffers_.write_buffer_bytes_)
+      return absl::OutOfRangeError(
+          "prepared group batch exceeds append capacity");
+    return absl::OkStatus();
+  };
+  if (const auto sized = size_record(); !sized.ok()) co_return sized;
 
   // Logical partitions route keys, but physical append streams are per
   // worker. This keeps foreground writes local and bounds active 8 MiB
@@ -3121,16 +3436,18 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
           : (partition_ptr == nullptr
                  ? nullptr
                  : &partition_ptr->indexes_[request.db_id_]);
-  const bool transaction_append = txid != 0;
+  bool transaction_append = txid != 0;
+  // Held by an ordinary write that joined the transaction it overwrites.
+  std::shared_ptr<TransactionLease> joined_lease;
   if (transaction_append &&
       (request.tx_ == nullptr || !request.tx_->transaction_lease_)) {
     co_return absl::InvalidArgumentError(
         "transaction record has no writer lease");
   }
-  const BlockKind append_block_kind =
-      request.indirect_key_record_ ? BlockKind::kIndirectKeys
-      : transaction_append         ? BlockKind::kTransaction
-                                   : BlockKind::kRecords;
+  BlockKind append_block_kind = request.indirect_key_record_
+                                    ? BlockKind::kIndirectKeys
+                                : transaction_append ? BlockKind::kTransaction
+                                                     : BlockKind::kRecords;
   LAVIK_FAULT_INJECT(
       if (!request.for_defrag_ && !request.key_.empty() &&
           LAVIK_FAULT_MATCHES("LAVIK_RECORD_WRITE_PAUSE_KEY", request.key_)) {
@@ -3222,6 +3539,22 @@ acquire_active_stream:
       deferred_batch->flush_required_ = true;
       co_return absl::AbortedError(
           "commit requires durable predecessor prefix");
+    }
+  }
+  // Maintenance and commit records go ahead: other work waits for them, and
+  // they do not add client writes that a crash could lose.
+  if (options_.unflushed_write_max_ms_ != 0 && !request.for_defrag_ &&
+      request.unlock_writer_while_waiting_ &&
+      request.kind_ != RecordKind::kTxCommit) {
+    while (OldestUnflushedMs(store) >= options_.unflushed_write_max_ms_) {
+      if (store.write_failed_ || RuntimeFailureLatched())
+        co_return absl::FailedPreconditionError(
+            "storage writer is stopped after an IO failure");
+      FlushActiveBlock(store);
+      store.store_state_mutex_.Unlock(*store.worker_);
+      co_await LatencyWaitAwaiter(store.durability_progress_.Wait(),
+                                  LatencyResource::kDurability);
+      co_await store.store_state_mutex_.Lock();
     }
   }
   if (trace != nullptr) trace->block_wait_start_ns_ = trace->NowNanos();
@@ -3665,6 +3998,34 @@ acquire_active_stream:
                    ? std::nullopt
                    : std::optional<RecordLocation>(
                          MaterializeIndexLocation(*previous_entry));
+    if (previous && previous->tx_tagged() && !request.for_defrag_) {
+      auto [writer, lease] = PendingTxWriterLocal(store, *previous);
+      if (request.tx_ != nullptr) {
+        auto& predecessors = request.tx_->predecessors_;
+        if (lease && lease != request.tx_->transaction_lease_ &&
+            (predecessors.empty() || predecessors.back().txid_ != writer)) {
+          predecessors.push_back({.txid_ = writer, .lease_ = lease});
+          // This worker runs every command on the key, so commit on another
+          // one.
+          if (request.tx_->transaction_lease_)
+            request.tx_->transaction_lease_->JoinChain(
+                *lease, (store.worker_->id() + 1) % worker_count_);
+        }
+      } else if (lease && lease != joined_lease &&
+                 request.replacement_undo_ == nullptr) {
+        // A crash can still drop that transaction. An ordinary record would
+        // survive and keep its effect on this key without the other keys, so
+        // write this one as part of the transaction: recovery keeps both or
+        // none.
+        joined_lease = std::move(lease);
+        txid = writer;
+        transaction_append = true;
+        append_block_kind = BlockKind::kTransaction;
+        allocation_mutex = &store.active_tx_block_allocation_mutex_;
+        if (const auto sized = size_record(); !sized.ok()) return sized;
+        return Publication::kRetry;
+      }
+    }
     const ExtentManifest previous_extents = ExtentsFor(store, previous_entry);
     const ExtentManifest retired_value_extents = ExtentsNotReferencedBy(
         previous_extents, request.external_ ? extents : nullptr);
@@ -3803,8 +4164,13 @@ acquire_active_stream:
       // Capacity is admitted before the first staged byte. All later routing
       // consists only of moves/copies into these preallocated receipt vectors.
       if (request.tx_ != nullptr) {
-        request.tx_->retirements_.reserve(request.tx_->retirements_.size() +
-                                          grouped_retirements->size() + 1);
+        // The list spans every command of the transaction. Grow it in steps,
+        // because reserve() may allocate no more than it is asked for, and then
+        // each command would copy the receipts of all commands before it.
+        auto& receipts = request.tx_->retirements_;
+        const auto needed = receipts.size() + grouped_retirements->size() + 1;
+        if (needed > receipts.capacity())
+          receipts.reserve(std::max(needed, 2 * receipts.capacity()));
       } else {
         if (commit_retirements == nullptr)
           commit_retirements = std::make_unique<std::vector<RetiredRecord>>();
@@ -4130,17 +4496,19 @@ acquire_active_stream:
       NoteTxRecordLocal(
           store, updated.block_id_, updated.allocation_epoch_, txid,
           location.total_disk_bytes(), request.kind_ == RecordKind::kTxCommit,
-          request.tx_,
+          joined_lease ? joined_lease : request.tx_->transaction_lease_,
           request.kind_ == RecordKind::kTxCommit
               ? static_cast<std::uint32_t>(location.record_offset() +
                                            location.total_disk_bytes())
               : 0,
-          request.group_ != nullptr ? request.group_->batch_txid_ : 0);
+          request.group_ != nullptr ? request.group_->batch_txid_ : 0,
+          index_ptr != nullptr ? record_offset : 0);
     }
     if (batch) {
       for (const auto& page : batch->records_)
         NoteTxRecordLocal(store, updated.block_id_, updated.allocation_epoch_,
-                          txid, page.disk_bytes_, false, request.tx_, 0, 0);
+                          txid, page.disk_bytes_, false,
+                          request.tx_->transaction_lease_);
     }
     const bool was_live =
         previous.has_value() && previous->kind() == RecordKind::kValue;
@@ -4317,7 +4685,21 @@ acquire_active_stream:
     }
     if (commit_retirements != nullptr && !commit_retirements->empty()) {
       auto& staged = store.staged_records_[updated.block_id_];
-      if (staged.publication_retirements_.empty()) {
+      if (joined_lease) {
+        // The replaced root belongs to the joined transaction and shares its
+        // fate with this record. Its pages do not: the version before the
+        // transaction uses the unchanged ones too, and recovery returns to that
+        // version if the transaction does not commit.
+        if (staged.joined_retirements_.empty() ||
+            staged.joined_retirements_.back().transaction_.txid_ != txid)
+          staged.joined_retirements_.push_back(
+              {.transaction_ = {.txid_ = txid, .lease_ = joined_lease},
+               .records_ = {}});
+        auto& records = staged.joined_retirements_.back().records_;
+        records.insert(records.end(),
+                       std::make_move_iterator(commit_retirements->begin()),
+                       std::make_move_iterator(commit_retirements->end()));
+      } else if (staged.publication_retirements_.empty()) {
         staged.publication_retirements_ = std::move(*commit_retirements);
       } else {
         staged.publication_retirements_.insert(
@@ -4429,6 +4811,11 @@ acquire_active_stream:
     staging_state->committed_bytes_ = updated.committed_bytes_;
     staging_state->record_count_ = updated.record_count_;
     staging_state->max_lsn_ = updated.max_lsn_;
+    if (staging_state->dirty_since_ns_ == 0) {
+      staging_state->dirty_since_ns_ = SteadyNanos();
+      if (store.oldest_unflushed_ns_ == 0)
+        store.oldest_unflushed_ns_ = staging_state->dirty_since_ns_;
+    }
     state.live_bytes_ += append_bytes;
     // Queued partial flushes remain queued across later appends. Queue
     // ownership belongs to RequestFlush/the flusher; it does not mean the

@@ -282,6 +282,15 @@ absl::Status InitializeAddedDeviceMetadata(
 
 }  // namespace
 
+absl::Status StorageEngine::Impl::LockDataFiles() {
+  if (options_.data_file_locks_ != nullptr) return absl::OkStatus();
+  auto locks = DataFileLocks::Acquire(options_.data_files_,
+                                      options_.data_file_lock_wait_);
+  if (!locks.ok()) return locks.status();
+  options_.data_file_locks_ = *std::move(locks);
+  return absl::OkStatus();
+}
+
 absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   // Cross-owner recovery tests must retain their tagged source until the
   // client explicitly enables cleaning. Pausing after the listener opens can
@@ -341,6 +350,10 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         "alignment (",
         direct_io_alignment, " bytes) and at most 8 MiB"));
   }
+
+  // Nothing above depends on file contents. Everything below does.
+  absl::Status locked = LockDataFiles();
+  if (!locked.ok()) return locked;
 
   // Bootstrap reads borrow worker zero's maintenance image before workers or
   // registered pools exist. That exact allocation remains with the worker for
@@ -1299,17 +1312,27 @@ absl::Status StorageEngine::Impl::FlushForShutdown() {
         "storage durability failure forbids a clean-shutdown checkpoint");
   }
   // Shutdown must not certify a population while acknowledged transactions
-  // still lack durable decisions. A bounded wait fails closed on timeout.
-  const auto commit_deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (ActiveTxCommits() != 0 &&
-         std::chrono::steady_clock::now() < commit_deadline) {
+  // still lack durable decisions. On a slow disk a full queue can need many
+  // flushes, and older write buffers can go ahead of the first one. The wait
+  // therefore fails closed only when for a while no commit finishes and no
+  // flush makes progress.
+  constexpr auto kCommitStallLimit = std::chrono::seconds(5);
+  auto active = ActiveTxCommits();
+  auto flushed = flush_progress_.load(std::memory_order_relaxed);
+  auto stall_deadline = std::chrono::steady_clock::now() + kCommitStallLimit;
+  while (active != 0 && std::chrono::steady_clock::now() < stall_deadline) {
     if (DurabilityFailed())
       return absl::FailedPreconditionError(
           "transaction durability failed during shutdown");
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto remaining = ActiveTxCommits();
+    const auto progress = flush_progress_.load(std::memory_order_relaxed);
+    if (remaining < active || progress != flushed)
+      stall_deadline = std::chrono::steady_clock::now() + kCommitStallLimit;
+    active = remaining;
+    flushed = progress;
   }
-  if (ActiveTxCommits() != 0) {
+  if (active != 0) {
     return absl::DeadlineExceededError(
         "transaction commits did not drain for shutdown");
   }
