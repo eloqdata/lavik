@@ -11421,8 +11421,9 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
   // queue still refers to while no write can change it, then use only an
   // owner-local barrier (no network round trip) to prove every flow has
   // done the same. Post-reopen writes now enter the retained backlog only.
-  absl::Status read =
-      co_await storage_->ReadSealedFullSyncRecords(session->id_);
+  // All clients wait here, so do not read on for a target that is gone.
+  absl::Status read = co_await storage_->ReadSealedFullSyncRecords(
+      session->id_, [&session] { return session->cancelled(); });
   if (!read.ok()) {
     cleanup();
     co_return read;

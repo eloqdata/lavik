@@ -1678,9 +1678,10 @@ class StorageEngine {
   // Reads the after-images that the queue of a sealed session refers to, and
   // keeps them for MaterializeFullSyncPublishRecord. Commands carry their own
   // data. Once this returns, writes can be admitted again although the queue
-  // has not been sent.
+  // has not been sent. `cancelled` is asked before each read, because all
+  // clients wait for this call.
   bycorf::Task<absl::Status> ReadSealedFullSyncRecords(
-      std::uint64_t session_id);
+      std::uint64_t session_id, std::function<bool()> cancelled = {});
 
   // Source-side full-sync primitives. A partition scans one DB at a time;
   // only that DB owns a temporary ScanHashMap<KeyPhase>. Writes to an unseen

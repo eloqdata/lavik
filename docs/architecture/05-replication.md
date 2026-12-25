@@ -1202,7 +1202,8 @@ At the final cut, the source closes and drains snapshot-transaction admission,
 closes and drains command database gates, quiesces active expiration on every
 worker, drains replacement queues, stops capture on every flow, fences each
 shared backlog, pins each returned stable cursor, reads the after-images that
-the session FIFOs still refer to, and reopens foreground admission. The FIFOs are
+the session FIFOs still refer to, and reopens foreground admission. A flow stops
+this read before the next after-image when its session is cancelled. The FIFOs are
 final now, and large values in them are only pinned. Each flow sends the rest of
 its FIFO and then its cut while clients write again, so a slow target does not
 hold them up. Those writes are in the retained backlog, which grows until the

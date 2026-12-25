@@ -353,8 +353,8 @@ void StorageEngine::SealFullSyncSession(std::uint64_t session_id) {
 }
 
 Task<absl::Status> StorageEngine::ReadSealedFullSyncRecords(
-    std::uint64_t session_id) {
-  return impl_->ReadSealedFullSyncRecords(session_id);
+    std::uint64_t session_id, std::function<bool()> cancelled) {
+  return impl_->ReadSealedFullSyncRecords(session_id, std::move(cancelled));
 }
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::MeasureFullSyncValue(

@@ -3275,7 +3275,8 @@ class StorageEngine::Impl {
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
   void SealFullSyncSession(std::uint64_t session_id);
-  Task<absl::Status> ReadSealedFullSyncRecords(std::uint64_t session_id);
+  Task<absl::Status> ReadSealedFullSyncRecords(std::uint64_t session_id,
+                                               std::function<bool()> cancelled);
   Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncValue(
       std::uint64_t session_id, std::uint16_t partition_id,
       std::uint64_t source_id);

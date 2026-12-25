@@ -706,7 +706,7 @@ void StorageEngine::Impl::SealFullSyncSession(std::uint64_t session_id) {
 }
 
 Task<absl::Status> StorageEngine::Impl::ReadSealedFullSyncRecords(
-    std::uint64_t session_id) {
+    std::uint64_t session_id, std::function<bool()> cancelled) {
   WorkerStore& store = CurrentStore();
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() || !session->second.sealed_ ||
@@ -722,6 +722,10 @@ Task<absl::Status> StorageEngine::Impl::ReadSealedFullSyncRecords(
     }
   }
   for (const SnapshotRecord& record : requested) {
+    if (cancelled && cancelled()) {
+      co_return absl::CancelledError(
+          "full-sync session cancelled while reading its queue");
+    }
     auto read = co_await ReadQueuedFullSyncRecord(session_id, record);
     if (!read.ok()) co_return read.status();
     session = store.fullsync_sessions_.find(session_id);

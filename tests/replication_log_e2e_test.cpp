@@ -759,6 +759,51 @@ class ReplicationLogService final : public bycorf::Service {
     co_return co_await storage_->DisableReplicationLog();
   }
 
+  // All clients wait while the queue is read at the cut. A session that ends
+  // during that time must not read the rest.
+  bycorf::Task<absl::Status> ExerciseCancelledSealedRead() {
+    constexpr std::uint64_t kSession = 855;
+    constexpr std::uint8_t kDb = 0;
+    const std::vector<std::string> keys{"cancelled-1{cut}", "cancelled-2{cut}",
+                                        "cancelled-3{cut}"};
+    const auto partition_id = lavik::storage::RedisSlot(keys.front());
+    auto status = co_await storage_->EnableReplicationLog(kSession, 32 * kMiB);
+    if (!status.ok()) co_return status;
+    auto session = storage_->BeginFullSyncSession(kSession);
+    if (!session.ok()) co_return session.status();
+    auto start = storage_->BeginPartitionReplication(kSession, partition_id, 1);
+    if (!start.ok()) co_return start.status();
+    auto skipped = storage_->TrySkipEmptyPartitionDbReplication(
+        kSession, partition_id, kDb);
+    if (!skipped.ok()) co_return skipped.status();
+    Check(*skipped, "cancelled read fixture partition is not empty");
+    status = storage_->CompletePartitionReplication(kSession, partition_id);
+    if (!status.ok()) co_return status;
+    for (const std::string& key : keys) {
+      auto written = co_await storage_->Set(kDb, key, "cut", {});
+      if (!written.ok()) co_return written.status();
+    }
+
+    storage_->SealFullSyncSession(kSession);
+    int checks = 0;
+    status = co_await storage_->ReadSealedFullSyncRecords(
+        kSession, [&checks] { return ++checks > 1; });
+    Check(absl::IsCancelled(status) && checks == 2,
+          "a cancelled session went on reading its queue");
+    auto info = storage_->GetFullSyncPublishQueueInfo(kSession);
+    if (!info.ok()) co_return info.status();
+    Check(info->queued_records_ == keys.size() - 1,
+          "a cancelled session did not stop after the record it was reading");
+
+    storage_->EndPartitionReplication(kSession, partition_id);
+    storage_->EndFullSyncSession(kSession);
+    for (const std::string& key : keys) {
+      auto removed = co_await storage_->Delete(kDb, key);
+      if (!removed.ok()) co_return removed.status();
+    }
+    co_return co_await storage_->DisableReplicationLog();
+  }
+
   bycorf::Task<absl::Status> ExerciseSharedHistoryQuota() {
     auto history = std::make_shared<lavik::ReplicationHistory>(8 * kMiB);
     auto reset = history->Reset("parent", 2);
@@ -5075,6 +5120,8 @@ class ReplicationLogService final : public bycorf::Service {
     status = co_await ExerciseQueuedAfterImageCoalescing();
     if (!status.ok()) co_return status;
     status = co_await ExerciseSealedPublishQueue();
+    if (!status.ok()) co_return status;
+    status = co_await ExerciseCancelledSealedRead();
     if (!status.ok()) co_return status;
     status = co_await ExerciseEmptyFullSyncDbs();
     if (!status.ok()) co_return status;
