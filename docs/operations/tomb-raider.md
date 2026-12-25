@@ -44,6 +44,9 @@ starts in off mode.
 
 A tombstone of a key that was deleted before its TTL ended stays until one day
 after that deadline, in case the system clock is ahead.
+This extra day ends early when the server restarts after the deadline and scans
+the records, because recovery then treats the deleted value as expired. A
+restart from a shutdown checkpoint keeps the extra day.
 
 ## Population availability
 
