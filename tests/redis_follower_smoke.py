@@ -610,7 +610,6 @@ def exercise(lavik, redis, root):
                     lambda: int(tomb_stats(target)["tomb_raider_reaped"])
                     > reaped_before,
                 )
-            assert target.call("GET", "reaped-delete") is None
             assert source.call("MULTI") == "OK"
             assert source.call("SET", "tx-a", "a") == "QUEUED"
             assert source.call("SET", "tx-b", "b") == "QUEUED"
@@ -620,6 +619,8 @@ def exercise(lavik, redis, root):
                 10,
                 lambda: target.call("MGET", "tx-a", "tx-b") == ["a", "b"],
             )
+            # The transaction follows the DEL, so that one is applied as well.
+            assert target.call("GET", "reaped-delete") is None
             reject(target, ("REPLICAOF", "127.0.0.1", native_port), "ERR")
             reject(target, ("REPLICAOF", "127.0.0.1", H.free_port()), "ERR")
             assert target.call("GET", "baseline") == "db15"
