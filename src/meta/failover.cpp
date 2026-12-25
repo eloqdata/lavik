@@ -609,18 +609,20 @@ absl::Status ValidateFailoverTransition(
             .has_value()) {
       return Invalid("failover candidate action has reported failure");
     }
-    if (ExactCandidateProgress(degrade->group_id_, action, facts, observations,
-                               proposal_now_unix_ms,
-                               /*action_is_committed=*/true)
-            .ok() ||
-        ExactCandidatePrepared(*transition, action, facts, observations,
-                               proposal_now_unix_ms)
-            .ok()) {
-      return absl::OkStatus();
+    // An authorized candidate reports no progress while it prepares, and its
+    // heartbeats can be late. Its unbroken session is what the action needs;
+    // the cutover still requires a fresh Prepared.
+    const auto session =
+        observations.SessionStateFor(action.candidate_.node_id_);
+    if (!session.has_value() || !session->connected_ ||
+        session->current_boot_id_ != action.candidate_.boot_id_ ||
+        session->disconnected_boot_id_ ==
+            std::optional(action.candidate_.boot_id_)) {
+      return Invalid(
+          "controlled failover retained candidate was disconnected or "
+          "replaced");
     }
-    return Invalid(
-        "controlled failover retained candidate observations are "
-        "stale or inexact");
+    return absl::OkStatus();
   }
 
   if (const auto* commit = std::get_if<CommitControlledFailover>(&command)) {

@@ -1265,6 +1265,52 @@ TEST(MetaFailoverReconcilerPlannerTest,
 }
 
 TEST(MetaFailoverReconcilerPlannerTest,
+     DegradeRetainsAuthorizedCandidateThatReportsNoRole) {
+  // While the candidate prepares, its heartbeats carry no role or are late.
+  for (const bool late : {false, true}) {
+    SCOPED_TRACE(late);
+    Fixture fixture;
+    ASSERT_NO_FATAL_FAILURE(AuthorizeControlled(fixture));
+    const auto authorized = fixture.Transition().candidate_action_;
+    const std::int64_t now = late ? kLateUnixMs : 1'013;
+    if (!late) {
+      const auto preparing = fixture.observations.ReplaceHeartbeat(
+          {fixture.candidate, fixture.candidate_boot, 1},
+          {.storage_ready_ = true,
+           .population_ready_ = true,
+           .active_groups_ = 1},
+          std::nullopt, std::nullopt, fixture.CurrentFailoverProjection(),
+          meta::StoredFactsTestAdapter(fixture.stores), now);
+      ASSERT_TRUE(preparing.candidate_status_.ok())
+          << preparing.candidate_status_;
+    }
+    // The Owner crashed and is back with another boot.
+    fixture.ReportOwner(now, Bytes<20>(0x35), 2);
+
+    auto planned = PlanAt(fixture, now, 0xba);
+    ASSERT_TRUE(planned.ok()) << planned.status();
+    ASSERT_TRUE(planned->has_value());
+    const auto* degrade =
+        std::get_if<meta::DegradeControlledFailover>(&**planned);
+    ASSERT_NE(degrade, nullptr);
+    EXPECT_TRUE(degrade->retain_candidate_action_);
+    const auto valid = meta::ValidateFailoverProposal(
+        **planned,
+        meta::MetaProposalView::FromStores(
+            **planned, fixture.stores,
+            {fixture.next_index - 1, fixture.next_index - 1}),
+        fixture.observations, now);
+    EXPECT_TRUE(valid.ok()) << valid;
+    fixture.Accept(**planned);
+    EXPECT_EQ(fixture.Transition().candidate_action_, authorized);
+
+    planned = PlanAt(fixture, now, 0xbb);
+    ASSERT_TRUE(planned.ok()) << planned.status();
+    EXPECT_FALSE(planned->has_value());
+  }
+}
+
+TEST(MetaFailoverReconcilerPlannerTest,
      ControlledDeadlineWinsOverSimultaneousPreparedCommit) {
   Fixture fixture;
   BeginControlled(fixture, 0xb4, 1'014);

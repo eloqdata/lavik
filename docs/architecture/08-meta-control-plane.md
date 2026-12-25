@@ -350,17 +350,17 @@ Nine typed commands are the complete durable transition language:
 `AbortControlledFailover`, `DegradeControlledFailover`,
 `CommitControlledFailover`, and `CommitUncontrolledFailover`. Controlled Begin
 preserves the current owner, term, and grant while installing a candidate;
-uncontrolled Begin atomically advances to the target term, fences authority,
-and a manual Begin may install a candidate. An automatic Begin is always
+uncontrolled Begin atomically advances to the target term, fences authority, and
+a manual Begin may install a candidate. An automatic Begin is always
 candidate-less, leaving selection and any replacement entirely to the durable
 uncontrolled executor. Degrade performs that same fence, terminates the
-controlled operation, and retains only an already lossless-authorized healthy
-candidate. Data treats this retained controlled-to-uncontrolled projection as
-the same attempt only when its transition/action, candidate, source lineage,
-and population anchors are exact; it updates the fenced term context in place
-so an already prepared child history survives. Candidate replacement is legal
-only while uncontrolled and always starts unauthorized. Authorization is
-action-scoped and monotonic.
+controlled operation, and retains only an already lossless-authorized candidate
+that has neither failed nor lost its session. Data treats this retained
+controlled-to-uncontrolled projection as the same attempt only when its
+transition/action, candidate, source lineage, and population anchors are exact;
+it updates the fenced term context in place so an already prepared child history
+survives. Candidate replacement is legal only while uncontrolled and always
+starts unauthorized. Authorization is action-scoped and monotonic.
 
 Manual and automatic entry share `BeginUncontrolledFailover`; there is no
 parallel automatic transition format. A manual Begin records `manual` and zero
@@ -662,12 +662,13 @@ through an operator-recovery action or waits for it for the leader-local
 The loss contract matches Redis Cluster's asynchronous replication tier.
 Controlled cutover reaches the old owner's drained frontier and records
 `loss=none`. A newly selected or replacement uncontrolled action records
-`loss=unknown`; an exact healthy action already authorized lossless may retain
-`none` when controlled failover degrades. Unknown-loss cutover proceeds from
-the best eligible observable candidate, so writes acknowledged only by the
-unavailable owner may be lost. Controlled failover can still degrade after its
-source fails; independently, the Automatic Failover Detector can begin an
-uncontrolled transition for an exactly unserviceable Owner.
+`loss=unknown`; an action already authorized lossless keeps `none` when
+controlled failover degrades, unless its Candidate failed or lost its session.
+Unknown-loss cutover proceeds from the best eligible observable candidate, so
+writes acknowledged only by the unavailable owner may be lost. Controlled
+failover can still degrade after its source fails; independently, the Automatic
+Failover Detector can begin an uncontrolled transition for an exactly
+unserviceable Owner.
 
 Owner Serviceability is one pure classification over a self-contained cut: the
 committed Owner, assignment, and Group Term; the current

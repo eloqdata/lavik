@@ -496,11 +496,15 @@ absl::StatusOr<std::optional<MetaCommand>> PlanControlledTransition(
       group.group_id_, transition, facts, observations, context);
   if (source == SourceAvailability::kUnavailable ||
       source == SourceAvailability::kReplaced) {
+    // An authorized candidate has given up its replica history and cannot be
+    // selected again. While it prepares it reports no role, and its heartbeats
+    // can be late, so only a failure or the end of its session drops it.
+    const auto& action = *transition.candidate_action_;
     const bool retain =
-        candidate.availability_ == CandidateAvailability::kHealthy &&
-        transition.candidate_action_->authorization_.has_value() &&
-        transition.candidate_action_->authorization_->loss_if_cutover_ ==
-            MetaFailoverLoss::kNone;
+        !candidate.explicit_failure_ &&
+        observations.SessionStateFor(action.candidate_.node_id_).has_value() &&
+        action.authorization_.has_value() &&
+        action.authorization_->loss_if_cutover_ == MetaFailoverLoss::kNone;
     auto request_id = NextId(context);
     if (!request_id.ok()) return request_id.status();
     DegradeControlledFailover command;
