@@ -1938,6 +1938,26 @@ TEST_F(TxCleanerPipelineTestPeer, DefragRetriesARefusedRead) {
   EXPECT_TRUE(PumpUntil([&] { return WritersIgnoreDefrag(); }));
   promotion_scan_result_ = absl::OkStatus();
   EXPECT_TRUE(PumpUntil([&] { return DefragIdle(); }));
+  EXPECT_FALSE(WritersIgnoreDefrag());
+}
+
+TEST_F(TxCleanerPipelineTestPeer, WritersWaitForDefragAfterARefusedRead) {
+  promotion_scan_result_ = absl::UnavailableError("fixture device is busy");
+  pause_promotion_scan_ = true;
+  QueueDefrag();
+  ASSERT_TRUE(PumpUntil([&] { return promotion_scans_ == 1; }));
+  // The device refuses the first read and accepts the second, which is slow.
+  ResumePromotionScan();
+  pause_promotion_scan_ = true;
+  ASSERT_TRUE(PumpUntil([&] { return promotion_scans_ == 2; }));
+  promotion_scan_result_ = absl::OkStatus();
+  const auto slow =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+  EXPECT_TRUE(
+      PumpUntil([&] { return std::chrono::steady_clock::now() >= slow; }));
+  EXPECT_FALSE(WritersIgnoreDefrag());
+  ResumePromotionScan();
+  EXPECT_TRUE(PumpUntil([&] { return DefragIdle(); }));
 }
 
 TEST_F(TxCleanerPipelineTestPeer, DefragDoesNotRetryOtherReadErrors) {

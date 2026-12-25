@@ -5720,6 +5720,10 @@ class StorageEngine::Impl {
   // Since when defrag passes find no free block, or zero. Any returned block
   // resets it.
   std::atomic<std::chrono::steady_clock::rep> defrag_starved_since_{0};
+  // The first and the last time that a busy device refused a read of a defrag
+  // pass. A pass that succeeds and any returned block reset the first to zero.
+  std::atomic<std::chrono::steady_clock::rep> defrag_refused_since_{0};
+  std::atomic<std::chrono::steady_clock::rep> defrag_refused_until_{0};
 #if LAVIK_FAULTS_ENABLED
   // Synchronous owner-side injection after a staging-release pin snapshot.
   // Models a remote unpin without OS scheduling; absent in production builds.

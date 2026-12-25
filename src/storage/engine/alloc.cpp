@@ -591,6 +591,7 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     if (!QuarantineLocal(device_index, allocator, block_id))
       allocator.cold_free_.push_back(block_id);
   defrag_starved_since_.store(0, std::memory_order_release);
+  defrag_refused_since_.store(0, std::memory_order_release);
   co_return absl::OkStatus();
 }
 

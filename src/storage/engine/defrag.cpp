@@ -422,16 +422,26 @@ void StorageEngine::Impl::RequestDefrag(WorkerStore& store) {
   store.worker_->SpawnBackground(WakeQueuedDefrags(device_index));
 }
 
-// Only a returned block can help a pass that found none, or whose reads the
-// device refuses. Writers must not wait for such passes: without a free block,
-// the device would never refuse a write.
+// Only a returned block can help a pass that found none. Writers must not wait
+// for such passes, nor for those whose reads the device keeps refusing: without
+// a free block, the device would never refuse a write.
 bool StorageEngine::Impl::DefragStarved() const noexcept {
-  constexpr auto kPatience = std::chrono::milliseconds(100);
-  const std::chrono::steady_clock::duration since{
+  using std::chrono::steady_clock;
+  constexpr steady_clock::duration kPatience = std::chrono::milliseconds(100);
+  const steady_clock::duration since{
       defrag_starved_since_.load(std::memory_order_acquire)};
-  return since.count() != 0 &&
-         std::chrono::steady_clock::now().time_since_epoch() - since >=
-             kPatience;
+  if (since.count() != 0 &&
+      steady_clock::now().time_since_epoch() - since >= kPatience) {
+    return true;
+  }
+  // The pass after a refusal can read its block and take longer than this, so
+  // the time since the last refusal does not count.
+  const steady_clock::duration refused_since{
+      defrag_refused_since_.load(std::memory_order_acquire)};
+  const steady_clock::duration refused_until{
+      defrag_refused_until_.load(std::memory_order_acquire)};
+  return refused_since.count() != 0 &&
+         refused_until - refused_since >= kPatience;
 }
 
 void StorageEngine::Impl::FinishDefragPass(WorkerStore& store, bool starved) {
@@ -476,16 +486,19 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
   // A busy device can refuse a read (EAGAIN). Neither this pass nor one without
   // a free block has made room, and nothing else might queue the block again,
   // because its remaining records may never change.
-  const bool starved = status.code() == absl::StatusCode::kResourceExhausted ||
-                       absl::IsUnavailable(status);
+  const bool refused = absl::IsUnavailable(status);
+  const bool starved =
+      refused || status.code() == absl::StatusCode::kResourceExhausted;
   std::uint32_t block_sleep_ms =
       defrag_config_.block_sleep_ms_.load(std::memory_order_acquire);
+  if (status.ok()) defrag_refused_since_.store(0, std::memory_order_release);
   if (starved) {
+    const std::chrono::steady_clock::rep now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     std::chrono::steady_clock::rep not_starved = 0;
-    defrag_starved_since_.compare_exchange_strong(
-        not_starved,
-        std::chrono::steady_clock::now().time_since_epoch().count(),
-        std::memory_order_acq_rel);
+    (refused ? defrag_refused_since_ : defrag_starved_since_)
+        .compare_exchange_strong(not_starved, now, std::memory_order_acq_rel);
+    if (refused) defrag_refused_until_.store(now, std::memory_order_release);
     MaybeQueueDefrag(*store, candidate);
     // Each attempt reads the whole block again.
     constexpr std::uint32_t kStarvedSleepMs = 10;
