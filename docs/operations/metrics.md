@@ -666,7 +666,7 @@ measures block count, allocated device bytes, or retained metadata heap.
 ### Transaction and durability diagnostics
 
 INFO and Prometheus share `StorageEngine::CollectDiagnostics()`. The following
-names have the prefix `lavik_storage_`. A ready process exports 23 process-wide
+names have the prefix `lavik_storage_`. A ready process exports 22 process-wide
 series and one queue peak per worker, including zero values. Idle pending gauges
 return to zero. Counters and queue peaks retain their history. Before startup readiness, only `lavik_server_ready`
 is emitted. After a latched runtime storage failure withdraws readiness on a
