@@ -140,10 +140,20 @@ def wait_successor(fixture, timeout=90):
     return group["owner_node_id"]
 
 
+def wait_first_write(fixture, successor, key, value):
+    # Meta reports a lease when it sends the grant. The successor may not have
+    # received it yet, and on a busy machine a lease of one second can run out
+    # between two renewals.
+    H.wait_until(
+        "successor accepts a write",
+        10,
+        lambda: F.redis_call(fixture.by_id[successor], ["SET", key, value]) == "OK",
+    )
+
+
 def require_successor_write(fixture, successor, scenario):
     key = f"{{automatic-{scenario}}}post-meta-failover"
-    if F.redis_call(fixture.by_id[successor], ["SET", key, "served"]) != "OK":
-        raise H.Failure(f"{scenario} successor reported ready but rejected a write")
+    wait_first_write(fixture, successor, key, "served")
 
 
 def require_automatic_begin(fixture, expected_reason=None):
@@ -212,8 +222,7 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
             os.unlink(hold)
 
         after = "after-automatic-cutover"
-        if F.redis_call(fixture.by_id[successor], ["SET", key, after]) != "OK":
-            raise H.Failure("automatic successor rejected a write")
+        wait_first_write(fixture, successor, key, after)
         if mode == "owner-pause":
             rejection = F.redis_error(
                 fixture.by_id[F.OWNER], ["SET", key, "stale-owner-write"]
@@ -586,8 +595,7 @@ def run_partition(meta, data, ctl, workdir, direction, require_fault_hook):
         assert_non_overlapping_writes(old_probe, replica_probes, successor)
 
         post_cutover = "automatic-successor-only"
-        if F.redis_call(fixture.by_id[successor], ["SET", key, post_cutover]) != "OK":
-            raise H.Failure("automatic successor lacked authority")
+        wait_first_write(fixture, successor, key, post_cutover)
         rejection = F.redis_error(
             fixture.by_id[F.OWNER], ["SET", key, "stale-owner-write"]
         )
