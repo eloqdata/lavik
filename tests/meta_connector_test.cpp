@@ -359,6 +359,30 @@ TEST(MetaConnector, SilentPeerIsDialedAfterTheOthers) {
       }).ok());
 }
 
+TEST(MetaConnector, SilentPeerIsRecognizedAtItsOtherAddress) {
+  // The seed reaches member 1 at an address that the member does not advertise.
+  Listener seed_address, leader, follower;
+  ASSERT_TRUE(seed_address.Open());
+  ASSERT_TRUE(leader.Open());
+  ASSERT_TRUE(follower.Open());
+  MetaControlEndpoint seed = seed_address.Endpoint();
+  std::vector learned{leader.Endpoint(), follower.Endpoint(), seed};
+  learned[0].server_id_ = 1;
+  learned[1].server_id_ = 2;
+  std::atomic<bool> stopping{false};
+  EXPECT_TRUE(
+      RunScenario([&](bycorf::Worker& worker) -> bycorf::Task<absl::Status> {
+        lavik::cluster::detail::MetaConnectSchedule schedule;
+        schedule.Refresh(learned);
+        seed.server_id_ = 1;
+        schedule.PeerWentSilent(seed);
+        auto connected = co_await schedule.Connect(worker, stopping, nullptr);
+        if (!connected.ok()) co_return connected.status();
+        EXPECT_EQ(schedule.Endpoint((*connected)->index_), learned[1]);
+        co_return absl::OkStatus();
+      }).ok());
+}
+
 TEST(MetaConnector, StopDuringDeferredFollowerRetryCompletesPromptly) {
   Listener dead, follower;
   ASSERT_TRUE(dead.Open(true));

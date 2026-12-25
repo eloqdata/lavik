@@ -2925,7 +2925,8 @@ struct MetaControlClientService::Impl {
 
   bycorf::Task<detail::MetaSessionRunResult> RunSession(
       bycorf::Worker& worker, const MetaControlEndpoint& endpoint,
-      bool* valid_heartbeat_ack, bool* follower, bycorf::TcpStream& stream) {
+      bool* valid_heartbeat_ack, bool* follower, std::uint32_t* server_id,
+      bycorf::TcpStream& stream) {
     // Watchdogs can close the transport while cleanup awaits data workers.
     // Keep its storage alive through every session user, and close on early
     // handshake/redirect returns as well as the established-session path.
@@ -3065,6 +3066,7 @@ struct MetaControlClientService::Impl {
         hello->session_progress_timeout_ms == 0) {
       co_return absl::InvalidArgumentError("invalid accepted ServerHello");
     }
+    *server_id = hello->meta_server_id;
     directory_ = std::move(next_directory);
     const auto progress_timeout =
         std::min(std::chrono::milliseconds(hello->session_progress_timeout_ms),
@@ -3494,8 +3496,11 @@ bycorf::Task<absl::Status> MetaControlClientService::Run(
       bool follower = false;
       const MetaControlEndpoint endpoint =
           schedule.Endpoint((*connected)->index_);
-      const detail::MetaSessionRunResult session = co_await impl_->RunSession(
-          worker, endpoint, &valid_ack, &follower, (*connected)->stream_);
+      // A seed has no id until its Hello names the member behind it.
+      std::uint32_t server_id = endpoint.server_id_;
+      const detail::MetaSessionRunResult session =
+          co_await impl_->RunSession(worker, endpoint, &valid_ack, &follower,
+                                     &server_id, (*connected)->stream_);
       const absl::Status& reported = session.report_status();
       if (impl_->service_incompatible_) {
         run_status = reported;
@@ -3528,7 +3533,9 @@ bycorf::Task<absl::Status> MetaControlClientService::Run(
         // The last leader hint may name the member that just went silent, so
         // take that hint before moving the member back.
         schedule.Refresh(impl_->directory_.Candidates());
-        schedule.PeerWentSilent(endpoint);
+        MetaControlEndpoint silent = endpoint;
+        silent.server_id_ = server_id;
+        schedule.PeerWentSilent(silent);
       }
     }
     if (impl_->stopping_.load(std::memory_order_acquire) ||
