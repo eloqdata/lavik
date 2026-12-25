@@ -679,10 +679,10 @@ Task<absl::Status> StorageEngine::Impl::PromoteTxBlockLocal(
   }
   // Any other error comes from this block's own bytes or from a key they name.
   // It says nothing about the other blocks or about new writes, so it must not
-  // end the round.
+  // end the round. That includes Aborted: a damaged header of a separately
+  // stored key is reported that way, because it does not match its location.
   const bool scan_failed = !promoted.ok() && !absl::IsCancelled(promoted) &&
                            !absl::IsFailedPrecondition(promoted) &&
-                           !absl::IsAborted(promoted) &&
                            !absl::IsResourceExhausted(promoted) &&
                            !store.write_failed_ && !RuntimeFailureLatched();
   std::vector<RelocationDurabilityFence> fences;

@@ -324,6 +324,17 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     };
   }
 
+  // The scan of the first block fails; the records of the second one move.
+  void FailScanOfFirstBlock(absl::Status error) {
+    storage_.impl_->tx_promotion_scan_for_test_ =
+        [this, error = std::move(error)]() -> Task<absl::Status> {
+      ++promotion_scans_;
+      if (promotion_blocks_[0].defragging_) co_return error;
+      storage_.impl_->DropTaggedRecordLocal(Store(0), 2, 7, 1024);
+      co_return absl::OkStatus();
+    };
+  }
+
   std::size_t ReclaimedBlocks() const {
     return storage_.impl_->device_allocators_[0]->cold_free_.size();
   }
@@ -1664,6 +1675,19 @@ TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockDoesNotStopOthersOrWrites) {
   EXPECT_EQ(promotion_scans_, 2);
   EXPECT_EQ(TxBlocks(), 2);
   EXPECT_EQ(PrepareWrite(), absl::OkStatus());
+}
+
+TEST_F(TxCleanerPipelineTestPeer, BlockNamingDamagedKeyDoesNotStopRetirement) {
+  ASSERT_TRUE(storage_.ConfigureTxCleanerCooldown(0).ok());
+  PreparePromotionWithSpaceForOne();
+  // Loading a separately stored key with a damaged header reports this.
+  FailScanOfFirstBlock(
+      absl::AbortedError("record does not match in-memory location"));
+
+  EXPECT_EQ(CleanerRound(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+  EXPECT_EQ(ReclaimedBlocks(), 1);
+  EXPECT_EQ(TxBlocks(), 1);
 }
 
 TEST_F(TxCleanerPipelineTestPeer, UnreadableBacklogIsPolledSlowly) {
