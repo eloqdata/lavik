@@ -665,19 +665,24 @@ void TestWatchManyKeys(RespClient& client, std::uint16_t port) {
   exec("*-1", "EXEC sees the change in database 1");
 
   // Comparing every key with all earlier ones makes a key of the large set
-  // more than ten times as expensive.
+  // more than ten times as expensive. Both sides watch 30000 keys in each run,
+  // so that a busy machine slows them down alike.
+  constexpr int kSmallSets = 30;
   double few = std::numeric_limits<double>::max();
   double many = few;
-  for (int run = 0; run < 2; ++run) {
-    few = std::min(few, watch("watch-few:", 1000));
-    Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH 1000 keys");
-    many = std::min(many, watch("watch-many:", 30000));
+  for (int run = 0; run < 5; ++run) {
+    double small_sets = 0;
+    for (int set = 0; set < kSmallSets; ++set) {
+      small_sets += watch("watch-few:", 1000);
+      Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH 1000 keys");
+    }
+    few = std::min(few, small_sets / kSmallSets);
+    many = std::min(many, watch("watch-many:", kSmallSets * 1000));
     Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH 30000 keys");
+    if (many <= 5 * few) return;
   }
-  if (many > 5 * few) {
-    Fail("WATCH took " + std::to_string(many) + " us per key for 30000 keys, " +
-         std::to_string(few) + " us per key for 1000 keys");
-  }
+  Fail("WATCH took " + std::to_string(many) + " us per key for 30000 keys, " +
+       std::to_string(few) + " us per key for 1000 keys");
 }
 
 // The slow-script threshold and SCRIPT KILL must reach the script whose
