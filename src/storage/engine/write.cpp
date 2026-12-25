@@ -2921,8 +2921,13 @@ void StorageEngine::Impl::EraseQueuedFullSyncRecord(
     WorkerStore::FullSyncSessionState::QueuedRecordMap::iterator queued) {
   auto& queued_records = session.queued_records_[db_id];
   queued_records.erase(queued);
-  // The items that paid for a grown table are gone.
-  if (queued_records.empty()) queued_records.rehash(0);
+  // The items that paid for a grown table are gone. A write load that never
+  // stops keeps some entries, so do not wait until the table is empty. The
+  // charge of an item covers two slots of the table, and up to four can be in
+  // use here. A higher limit would resize the table for single keys that come
+  // and go.
+  if (queued_records.size() <= queued_records.capacity() / 4)
+    queued_records.rehash(0);
 }
 
 void StorageEngine::Impl::PublishCommittedFullSyncEffects(
