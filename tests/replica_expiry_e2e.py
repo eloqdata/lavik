@@ -348,19 +348,22 @@ def exercise_elapsed(primary, replica):
 
 def exercise_live(primary, replica):
     """A command that changes nothing, then PERSIST: the replica keeps the key."""
-    commands = {
-        "list": ("LREM", "{}", "0", "missing"),
-        "hash": ("HSETNX", "{}", "f", "2"),
-        "set": ("SREM", "{}", "missing"),
-        "zset": ("ZREM", "{}", "missing"),
-    }
+    commands = [
+        ("list", ("LREM", "{}", "0", "missing")),
+        ("hash", ("HSETNX", "{}", "f", "2")),
+        ("set", ("SREM", "{}", "missing")),
+        ("zset", ("ZREM", "{}", "missing")),
+        # Changes only its source.
+        ("set", ("SMOVE", "{}2", "{}", "a")),
+    ]
     script = "redis.call(unpack(ARGV)); return redis.call('PERSIST', KEYS[1])"
     keys = []
-    for kind, command in commands.items():
+    for i, (kind, command) in enumerate(commands):
         for mode in ("multi", "script"):
-            key = f"k:live:{mode}:{kind}"
-            keys.append(key)
-            primary.call(*fill(SEEDS[kind], key))
+            key = f"k:live:{mode}:{kind}:{i}"
+            keys += [key, key + "2"]
+            for name in (key, key + "2"):
+                primary.call(*fill(SEEDS[kind], name))
             primary.call("PEXPIRE", key, 600000)
             if mode == "multi":
                 primary.call("MULTI")
@@ -368,7 +371,9 @@ def exercise_live(primary, replica):
                 primary.call("PERSIST", key)
                 primary.call("EXEC")
             else:
-                primary.call("EVAL", script, 1, key, *fill(command, key))
+                primary.call(
+                    "EVAL", script, 2, key, key + "2", *fill(command, key)
+                )
     synchronized(primary, replica, "live")
     compare(primary, replica, keys, "no change before PERSIST")
     primary.call("DEL", *keys)
