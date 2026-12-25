@@ -31,6 +31,8 @@ FRAGMENT = r"^blocks/[^/]+/\d+/\d+/\d+$"
 MARKER = "/wal/"
 PAGE = "/meta/"
 LISTING = "^$"
+# Added to the key of a request with If-Match.
+CONDITIONAL = " if-match"
 LIBRARY = "#!lua name=lib\nredis.register_function('f', function() return {} end)"
 
 
@@ -54,7 +56,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         url = urlsplit(self.path)
         key = unquote(url.path).lstrip("/").partition("/")[2]
-        fault = store.take_fault(self.command, key)
+        condition = CONDITIONAL if self.headers.get("If-Match") else ""
+        fault = store.take_fault(self.command, key + condition)
         if fault in (DROP, LOST, LATE):
             if fault != DROP:
                 assert self.command == "PUT"
@@ -268,6 +271,71 @@ def late_pages(binary, store, directory):
     print("late: no page went back to an earlier version")
 
 
+def interrupted_check(binary, store, directory):
+    """A start that fails at the check for If-Match can be repeated safely."""
+    arguments = [
+        "--object-store=s3",
+        f"--object-endpoint=http://127.0.0.1:{store.server_port}",
+        "--object-region=us-east-1",
+        "--object-container=check",
+    ]
+    store.objects.clear()
+    store.conditions = False
+    for fault in (429, LATE):
+        store.fail("PUT", CONDITIONAL, fault)
+        started = False
+        try:
+            with process(binary, directory / "check", "refused", extra=arguments):
+                started = True
+        except AssertionError:
+            pass  # The server exits before it is ready.
+        assert not started and not store.pending(), store.failed
+        # --load-rdb-replace works only as long as this key does not exist.
+        assert "CURRENT" not in store.objects
+    with process(binary, directory / "check", "started", extra=arguments) as (
+        client,
+        _,
+        log,
+    ):
+        assert "cannot use If-Match" in log.read_text()
+        assert client.call("SET", "key", "value") == "OK"
+        # The service ignores the condition, so the request is stored now. It
+        # must not belong to the archive.
+        [(key, stored)] = store.release_late()
+        assert stored and not key.startswith("blocks/"), key
+    print("check: a failed start left nothing in the archive")
+
+
+def refused_check(binary, store, directory):
+    """Access rules for the keys of the archive alone do not stop the server."""
+    arguments = [
+        "--object-store=s3",
+        f"--object-endpoint=http://127.0.0.1:{store.server_port}",
+        "--object-region=us-east-1",
+        "--object-container=rules",
+    ]
+    store.objects.clear()
+    store.conditions = True
+    store.fail("PUT", "^probe/", 403)
+    with process(binary, directory / "rules", "first", extra=arguments) as (
+        client,
+        _,
+        log,
+    ):
+        assert not store.pending()
+        assert "cannot use If-Match" in log.read_text()
+        assert client.call("SET", "key", "value") == "OK"
+    assert "CURRENT" in store.objects
+    with process(binary, directory / "rules", "second", extra=arguments) as (
+        client,
+        _,
+        log,
+    ):
+        assert "cannot use If-Match" not in log.read_text()
+        assert client.call("GET", "key") == "value"
+    print("check: the server started without access to probe/")
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     os.environ["AWS_ACCESS_KEY_ID"] = "test"
@@ -293,6 +361,8 @@ def main():
             binary, store, directory, "forbidden", [("PUT", FRAGMENT, 403)], "HTTP 403"
         )
         late_pages(binary, store, directory)
+        interrupted_check(binary, store, directory)
+        refused_check(binary, store, directory)
         # These keys are used again. A second request is not safe while the
         # first one may still arrive. For a page this holds only if the service
         # ignores If-Match.

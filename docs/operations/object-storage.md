@@ -74,8 +74,12 @@ On first startup Lavik uploads the existing committed blocks and metadata
 before publishing `CURRENT` and serving requests. In the bucket or container,
 `CURRENT` holds a UUID, `generation/<uuid>` describes the disk layout, and
 `blocks/<uuid>/` holds the archived data and metadata. Lavik maintains these
-keys, including deletion when a local block is retired. This archive tracks
-the database as it changes; it provides no point-in-time history.
+keys, including deletion when a local block is retired. Each start also writes a
+small object under `probe/` and deletes it again. If one stays behind after a
+failed start, you can delete it. If your access rules name single prefixes, allow
+`probe/` as well; otherwise Lavik starts, but works as with a service that does
+not support `If-Match`, see below. This archive tracks the database as it
+changes; it provides no point-in-time history.
 
 ## When the service fails
 

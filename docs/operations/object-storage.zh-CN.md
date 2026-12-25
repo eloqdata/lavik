@@ -68,7 +68,9 @@ lavik "${archive[@]}" --data-file=lavik.data
 首次启用时，Lavik 会先上传本地已提交的块和元数据，发布 `CURRENT` 后才提供服务。
 打开 bucket 或 container 可以看到：`CURRENT` 保存当前 generation 的 UUID，
 `generation/<uuid>` 记录设备布局，`blocks/<uuid>/` 存放数据和元数据。
-本地回收块时，Lavik 也会删除对应的远端对象。归档跟随数据库更新，不保留可供选择的历史恢复点。
+本地回收块时，Lavik 也会删除对应的远端对象。每次启动还会在 `probe/` 下写入一个小对象，随后删除；
+如果启动失败后有残留，可以手动删除。如果访问策略按前缀授权，请同时允许 `probe/`；
+否则 Lavik 仍能启动，但会按服务不支持 `If-Match` 处理，见下文。归档跟随数据库更新，不保留可供选择的历史恢复点。
 
 ## 对象存储出错时
 

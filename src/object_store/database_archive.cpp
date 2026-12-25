@@ -164,26 +164,32 @@ void DatabaseArchive::SetPageVersion(const std::string& key,
   page_versions_.insert_or_assign(key, std::move(etag));
 }
 bycorf::Task<absl::Status> DatabaseArchive::ProbeConditionalPut(
-    std::string page_key) {
-  std::string version;
-  auto page = co_await client_.Get(page_key, &version);
-  if (!page.ok()) co_return page.status();
-  // The current version must be accepted and a tag that no version has must be
-  // refused. Both write the bytes that are there already.
-  auto match = co_await client_.Put(page_key, *page, version);
-  auto mismatch = co_await client_.Put(page_key, *page, "\"no-such-version\"");
-  conditional_put_ =
-      match.ok() && absl::IsFailedPrecondition(mismatch.status());
+    std::string key) {
+  constexpr std::string_view kContents = "if-match";
+  auto version = co_await client_.Put(key, kContents);
+  // Access rules that cover only the keys of the archive refuse this object.
+  // That must not stop a server that can write its archive.
+  absl::Status match = version.status(), mismatch = version.status();
+  if (version.ok()) {
+    // The current version must be accepted and a tag that no version has must
+    // be refused.
+    match = (co_await client_.Put(key, kContents, *version)).status();
+    mismatch =
+        (co_await client_.Put(key, kContents, "\"no-such-version\"")).status();
+    // Nothing reads the object, so one that stays behind does no harm.
+    (co_await client_.Delete(key)).IgnoreError();
+  }
+  conditional_put_ = match.ok() && absl::IsFailedPrecondition(mismatch);
   if (conditional_put_) co_return absl::OkStatus();
-  // Only an attempt that may still be running is a reason not to start.
-  for (const auto& put : {match.status(), mismatch.status()})
+  // A transient failure does not answer the question.
+  for (const auto& put : {match, mismatch})
     if (net::GetHttpRetry(put) != net::HttpRetry::kNo) co_return put;
   // The answers show if the service lacks If-Match or, say, a permission.
   spdlog::warn(
       "object storage: cannot use If-Match for PUT (answer to the current "
       "version: {}, to a wrong one: {}); the server stops writing if the PUT "
       "of a metadata page gets no answer",
-      match.status().ToString(), mismatch.status().ToString());
+      match.ToString(), mismatch.ToString());
   co_return absl::OkStatus();
 }
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
@@ -252,6 +258,14 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
   }
+  auto run = GenerationId::Random();
+  if (!run.ok()) return run.status();
+  run_id_ = run->str();
+  // An unanswered request of this check can take effect after a later start has
+  // written new data, so it must not use a key of the archive. Check before the
+  // first CURRENT is published: --load-rdb-replace cannot be repeated after it.
+  status = net.Run(ProbeConditionalPut(absl::StrCat("probe/", run_id_)));
+  if (!status.ok()) return status;
   if (!matches || state->stamp.phase == ArchivePhase::kDetached) {
     // WAL covers writes made with this generation attached. Keep the old
     // binding until the full local baseline has been published.
@@ -269,14 +283,6 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     status = Reconcile(net, client_, *current, *local, *disks);
     if (!status.ok()) return status;
   }
-  status = net.Run(ProbeConditionalPut(
-      PageKey(*current, anchor.label.device_id_,
-              MetadataPageSlotOffset(kEpochMetadataOffset, /*page_index=*/0,
-                                     /*slot=*/0))));
-  if (!status.ok()) return status;
-  auto run = GenerationId::Random();
-  if (!run.ok()) return run.status();
-  run_id_ = run->str();
   generation_.emplace(*std::move(current));
   return absl::OkStatus();
 }

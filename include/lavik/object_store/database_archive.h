@@ -47,8 +47,9 @@ class DatabaseArchive {
 
  private:
   bycorf::Task<absl::Status> Flush(storage::RecordBlockFlush flush) const;
-  // Finds out whether the service honors If-Match on PUT.
-  bycorf::Task<absl::Status> ProbeConditionalPut(std::string page_key);
+  // Finds out whether the service honors If-Match on PUT, with a temporary
+  // object at key.
+  bycorf::Task<absl::Status> ProbeConditionalPut(std::string key);
   std::string PageVersion(const std::string& key) const;
   void SetPageVersion(const std::string& key, std::string etag) const;
 
