@@ -1367,14 +1367,15 @@ bycorf::Task<absl::Status> BitOpReadCallback(void* opaque,
 
 bycorf::Task<absl::Status> WriteBitOpDestination(BitOpContext* context,
                                                  const storage::Digest& digest,
-                                                 storage::TxShardWrites* tx) {
+                                                 storage::TxShardWrites* tx,
+                                                 std::uint64_t now_ms) {
   const auto& request = *context->request_;
   const storage::MutationPrecondition* mutation_precondition =
       tx == nullptr ? &context->mutation_precondition_ : nullptr;
   if (context->output_.empty()) {
     auto deleted = co_await g_storage->DeleteLocked(
         request.db_id_, request.args_[2], digest, tx, nullptr,
-        mutation_precondition, request.latency_trace_);
+        mutation_precondition, request.latency_trace_, now_ms);
     co_return deleted.ok() ? absl::OkStatus() : deleted.status();
   }
   auto detail =
@@ -1391,7 +1392,8 @@ bycorf::Task<absl::Status> BitOpWriteCallback(void* opaque,
   auto* context = static_cast<BitOpContext*>(opaque);
   for (const tx::TxKey& key : slice.keys_) {
     if (key.arg_index_ == 2) {
-      co_return co_await WriteBitOpDestination(context, key.digest_, nullptr);
+      co_return co_await WriteBitOpDestination(context, key.digest_, nullptr,
+                                               slice.now_ms_);
     }
   }
   co_return absl::OkStatus();
@@ -1407,7 +1409,8 @@ bycorf::Task<absl::Status> BitOpSingleShardCallback(
   if (!prepared.ok()) co_return prepared;
   for (const tx::TxKey& key : slice.keys_) {
     if (key.arg_index_ == 2) {
-      co_return co_await WriteBitOpDestination(context, key.digest_, nullptr);
+      co_return co_await WriteBitOpDestination(context, key.digest_, nullptr,
+                                               slice.now_ms_);
     }
   }
   co_return absl::InternalError("BITOP destination key routing is incomplete");
@@ -1625,9 +1628,10 @@ bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
   const StringExecKey* destination = find_key(2);
   if (destination == nullptr)
     co_return EncodeCommandError("ERR BITOP destination key is missing");
-  auto write = [&context, destination, &tx_writes]() {
+  auto write = [&context, &request, destination, &tx_writes]() {
     return WriteBitOpDestination(&context, destination->digest_,
-                                 &tx_writes[destination->owner_]);
+                                 &tx_writes[destination->owner_],
+                                 request.now_ms_);
   };
   absl::Status status;
   if (destination->owner_ == bycorf::ThisWorker().id_) {

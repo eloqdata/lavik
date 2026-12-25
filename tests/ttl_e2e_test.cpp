@@ -369,6 +369,15 @@ void VerifyOneTimePerTransaction(RespClient& client) {
          "$2\r\nvw", "script outlives its key's TTL");
   Expect(client.Command({"GET", "script-time"}), "$-1",
          "script key keeps its deadline");
+  // An empty result deletes the destination, which still exists here.
+  const std::string bitop =
+      "redis.call('SET', KEYS[1], 'v', 'PX', 20) " + std::string(kSpin) +
+      " redis.call('BITOP', 'OR', KEYS[1], KEYS[2])"
+      " redis.call('APPEND', KEYS[1], 'w') return redis.call('GET', KEYS[1])";
+  Expect(client.Command(
+             {"EVAL", bitop, "2", "bitop-time", "bitop-missing", rounds}),
+         "$1\r\nw", "BITOP deletes a key that outlived its TTL");
+  Expect(client.Command({"DEL", "bitop-time"}), ":1", "BITOP cleanup");
 
   Expect(client.Command({"MULTI"}), "+OK", "MULTI");
   Expect(client.Command({"SET", "exec-time", "v", "PX", "20"}), "+QUEUED",
