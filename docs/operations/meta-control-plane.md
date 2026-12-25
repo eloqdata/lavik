@@ -801,14 +801,20 @@ reads alone do not prove that its updated progress has reached Meta.
 
 If the candidate is confirmed unavailable while the old owner is still usable,
 Meta aborts the controlled operation immediately and service remains on the old
-owner. The absolute deadline also aborts the controlled operation. If the
-source remains unavailable beyond the observation grace, or its boot/history
+owner. A disconnect, a reported failure, or no heartbeat for the observation TTL
+(600 ms with the default Raft timing) counts as unavailable, also while the
+candidate prepares. The old owner refuses writes with `TRYAGAIN` until the
+operation ends. The absolute deadline also aborts the controlled operation. If
+the source remains unavailable beyond the observation grace, or its boot/history
 is definitely replaced, Meta records the controlled request as aborted, fences
 the old authority, and continues the same Group transition in uncontrolled
 mode. An uncontrolled candidate failure selects a fresh action instead of
 waiting for that process to restart when an eligible replacement exists;
-otherwise Meta clears the failed action and waits with no candidate. A Meta
-leader change temporarily waits for fresh boot-scoped observations, then
+otherwise Meta clears the failed action and waits with no candidate. In this
+mode late heartbeats do not end the action of a candidate that already prepares.
+Meta waits until its session ends, which a silent candidate reaches ten seconds
+after the observation TTL. A Meta leader change temporarily waits for fresh
+boot-scoped observations, then
 resumes from the committed Group transition. The warmup covers the configured
 election upper bound plus a ten-second reconnect allowance for older Data
 binaries (and is never shorter than the observation TTL). Current Data retries
