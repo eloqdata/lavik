@@ -10301,6 +10301,9 @@ Task<CommandReply> ExecuteExecBody(
                              CommandErrorReasonForStatus(keys.status()));
       continue;
     }
+    // A script without keys and XGROUP or XINFO HELP lock nothing and run as
+    // keyless commands. The database gate below still covers them.
+    if (keys->empty()) continue;
     const bool write = ExecCommandMayWrite(cmd);
     std::uint32_t slot = 0;
     if (cmd.kind_ == CommandKind::kCopy) {
@@ -10924,9 +10927,15 @@ Task<CommandReply> ExecuteExecBody(
     const bool contains_eval =
         std::any_of(queued.begin(), queued.end(), IsLuaInvocationCommand);
     // Cancelling one of several writing commands commits the EXEC in part.
+    // A script without keys cannot write.
     const bool several_writes =
         contains_eval &&
-        std::count_if(queued.begin(), queued.end(), ExecCommandMayWrite) > 1;
+        std::count_if(queued.begin(), queued.end(),
+                      [&](const CommandRequest& command) {
+                        return ExecCommandMayWrite(command) &&
+                               !(IsLuaInvocationCommand(command) &&
+                                 cmd_keys[&command - queued.data()].empty());
+                      }) > 1;
     if (owners.size() == 1 && !contains_eval) {
       std::unique_ptr<ReplicationTransactionGuard> replication;
       if (replication_request != nullptr) {

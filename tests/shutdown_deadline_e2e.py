@@ -52,9 +52,16 @@ TRANSACTIONS = {
         ],
         ["SET", "{x}last", "v"],
     ],
+    # A script without keys cannot write, so it must not delay the shutdown.
+    "exec-keyless": [["SET", "{x}first", "v"], ["EVAL", ENDLESS, "0"]],
     # Nothing else in these writes, so the script must not delay the shutdown.
     "exec-read": [["GET", "{x}first"], ["EVAL", ENDLESS, "1", "{x}second"]],
     "exec-script": [["EVAL", ENDLESS, "1", "{x}first"]],
+}
+# Every other key of a transaction must be absent after the restart.
+SAVED = {
+    "exec-write": ("{x}first", "{x}second", "{x}third", "{x}last"),
+    "exec-keyless": ("{x}first",),
 }
 
 
@@ -127,8 +134,8 @@ def check(binary, path, case):
         written = b"v" if case == "write-script" else None
         for key in ("{w}first", "{w}last"):
             assert command(client, "GET", key) == written
-        written = b"v" if case == "exec-write" else None
         for key in ("{x}first", "{x}second", "{x}third", "{x}last"):
+            written = b"v" if key in SAVED.get(case, ()) else None
             assert command(client, "GET", key) == written, key
 
 
