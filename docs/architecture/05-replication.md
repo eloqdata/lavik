@@ -797,6 +797,11 @@ next control handshake.
 A command of a transaction or script that changes nothing is not published. It
 could fail on an expired value of the target, and the leading `DEL` relies on
 the first published in-place command to be one that wrote.
+A command that fails and is rolled back inside a transaction or script is not
+published either. The source also drops the expiration effects of its writes and
+of the writes that restore its keys. Otherwise a restored key would look like
+one that the next in-place command creates, and the leading `DEL` would remove
+its value on the target.
 A transaction or script that deletes an expired key leaves it to active
 expiration.
 
