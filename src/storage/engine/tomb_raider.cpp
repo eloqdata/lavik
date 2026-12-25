@@ -1129,9 +1129,8 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
       // Once the block is gone, its old values need no tombstones. The records
       // that moved were current, so no tombstone of this round guards them. A
       // block that stays, for example because of a reader, is swept as usual.
-      auto cleaned = co_await CleanBlockLocked(store, snapshot.block_id_,
-                                               MaintenanceReadKind::kTombRaider,
-                                               /*stop_on_shutdown=*/true);
+      auto cleaned = co_await CleanBlockLocked(
+          store, snapshot.block_id_, MaintenanceReadKind::kTombRaider, &round);
       if (cleaned.ok()) {
         RecordDefragMetric(DefragMetricResult::kSuccess);
       } else if (!absl::IsCancelled(cleaned) && !absl::IsUnavailable(cleaned)) {

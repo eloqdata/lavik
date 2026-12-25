@@ -103,6 +103,7 @@ class WriteBufferTestPeer {
     kFullDeviceMixedKeys,
     kFullDeviceSwitchedOff,
     kCompactionPause,
+    kCompactionCancel,
     kFileLock,
   };
 
@@ -1173,7 +1174,9 @@ class WriteBufferTestPeer {
   }
 
   /// A round that compacts must pause after a block that it rewrote and freed.
-  static Task<absl::Status> RunCompactionPause(StorageEngine& storage) {
+  /// If a full sync begins, it must not even finish the block.
+  static Task<absl::Status> RunCompaction(StorageEngine& storage,
+                                          Scenario scenario) {
     auto& impl = *storage.impl_;
     auto& store = impl.CurrentStore();
     auto status = co_await storage.CompleteStorageStartup();
@@ -1212,6 +1215,34 @@ class WriteBufferTestPeer {
           owned.committed_bytes_ > kBlockHeaderBytes)
         ++blocks;
     });
+
+    if (scenario == Scenario::kCompactionCancel) {
+      // Suspends the pass after each record.
+      impl.defrag_config_.record_sleep_us_.store(1000);
+      bool round_ended = false;
+      std::optional<absl::Status> full_sync;
+      const auto begin_full_sync = [&]() -> Task<absl::Status> {
+        while (!state->defragging_ && !round_ended)
+          co_await bycorf::Yield(*store.worker_);
+        const auto token = co_await impl.BeginPopulationChange(1);
+        absl::Status cancelled = token.status();
+        if (token.ok())
+          cancelled = co_await impl.CancelPopulationChange(*token);
+        full_sync = cancelled;
+        co_return cancelled;
+      };
+      store.worker_->SpawnBackground(begin_full_sync());
+      status = co_await impl.RunTombRaider(/*compact=*/true);
+      round_ended = true;
+      while (!full_sync) co_await bycorf::Yield(*store.worker_);
+      if (!status.ok()) co_return status;
+      if (!full_sync->ok()) co_return *full_sync;
+      state = impl.FindBlockState(store, block_id);
+      if (state == nullptr || state->allocation_epoch_ != epoch ||
+          state->defragging_)
+        co_return absl::InternalError("the full sync waited for the block");
+      co_return absl::OkStatus();
+    }
 
     constexpr auto kPause = std::chrono::milliseconds(1000);
     impl.tomb_raider_config_.block_sleep_ms_.store(kPause.count());
@@ -1686,8 +1717,9 @@ class WriteBufferTestPeer {
         scenario == Scenario::kFullDeviceMixedKeys ||
         scenario == Scenario::kFullDeviceSwitchedOff)
       co_return co_await RunFullDeviceRound(storage, scenario);
-    if (scenario == Scenario::kCompactionPause)
-      co_return co_await RunCompactionPause(storage);
+    if (scenario == Scenario::kCompactionPause ||
+        scenario == Scenario::kCompactionCancel)
+      co_return co_await RunCompaction(storage, scenario);
     if (scenario == Scenario::kStoppedFrame)
       co_return co_await RunStoppedFrame(storage);
     if (scenario == Scenario::kStartupCatalog) {
@@ -2135,6 +2167,10 @@ TEST(StorageFullDeviceTest, OffDuringARoundKeepsTheNextOneFromStarting) {
 
 TEST(StorageFullDeviceTest, RoundPausesAfterACompactedBlock) {
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kCompactionPause);
+}
+
+TEST(StorageFullDeviceTest, FullSyncDoesNotWaitForACompactedBlock) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kCompactionCancel);
 }
 
 TEST(StorageWriteBufferShutdownTest, StoppedFrameDoesNotSealActiveStream) {

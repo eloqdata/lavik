@@ -915,7 +915,7 @@ void MergeRelocationFences(std::vector<RelocationDurabilityFence>* into,
 
 Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
     WorkerStore& store, std::uint64_t block_id, MaintenanceReadKind reader,
-    bool stop_on_shutdown) {
+    TombRaiderRound* round) {
   BlockState* source_ptr = FindBlockState(store, block_id);
   if (source_ptr == nullptr) {
     co_return absl::OkStatus();
@@ -965,7 +965,7 @@ Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
       salvaged = co_await SalvageBlockRecords(
           store, block_id, source, source_file_id, source_block_offset,
           store.buffers_.maintenance_read_buffer(reader), nullptr,
-          stop_on_shutdown);
+          /*stop_on_shutdown=*/false, round);
     if (!salvaged.ok()) {
       source.defragging_ = false;
       co_return salvaged;
@@ -1015,7 +1015,7 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
     std::uint32_t source_file_id, std::uint64_t source_block_offset,
     FixedBuffer block_data,
     std::shared_ptr<const absl::flat_hash_set<std::uint64_t>> committed_txids,
-    bool stop_on_shutdown) {
+    bool stop_on_shutdown, TombRaiderRound* round) {
   const std::size_t device_index = DeviceIndexForBlock(block_id);
   absl::Status admitted = co_await AdmitRelocation(
       store, device_index,
@@ -1083,6 +1083,10 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
       co_return absl::CancelledError(
           "online transaction cleaner yielding to shutdown");
     }
+    // Shutdown and a full sync wait for the round, and with a record sleep one
+    // block can take minutes. Copies already made stay in FenceDebt as above.
+    if (round != nullptr && !TombRaiderRoundValid(*round, &store))
+      co_return absl::CancelledError("tomb raider round is no longer valid");
     // live_bytes is updated on this worker between salvage resumptions. Zero
     // proves that no index entry names any record in the source block.
     if (source.live_bytes_ == 0) {

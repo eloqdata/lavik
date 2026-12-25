@@ -5446,11 +5446,12 @@ class StorageEngine::Impl {
   Task<absl::Status> AwaitRelocationDurable(
       const RelocationDurabilityFence& fence);
 
-  // `reader` names the buffer that the caller owns.
+  // `reader` names the buffer that the caller owns. With `round`, the pass ends
+  // with a cancelled status when that round is no longer valid.
   Task<absl::Status> CleanBlockLocked(
       WorkerStore& store, std::uint64_t block_id,
       MaintenanceReadKind reader = MaintenanceReadKind::kDefrag,
-      bool stop_on_shutdown = false);
+      TombRaiderRound* round = nullptr);
 
   // Rewrites every record in the block that is still current, so the block ends
   // up with no reachable data and the caller can free it. Clears `defragging`
@@ -5463,7 +5464,7 @@ class StorageEngine::Impl {
       FixedBuffer block_data,
       std::shared_ptr<const absl::flat_hash_set<std::uint64_t>>
           committed_txids = nullptr,
-      bool stop_on_shutdown = false);
+      bool stop_on_shutdown = false, TombRaiderRound* round = nullptr);
 
   // Drains readers and hands the block back to the allocator. The caller must
   // have observed live_bytes == 0 under store_state_mutex and set `freeing`,
