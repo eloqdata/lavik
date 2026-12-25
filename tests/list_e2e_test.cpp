@@ -2102,26 +2102,26 @@ TEST(ListE2eTest, CommandsLargeKeyTransactionsAndCrashRecovery) {
 
     // Repeated names count once, and serving the wait removes it from every
     // key it named.
-    auto many_waiter = std::async(std::launch::async, [port] {
-      RespClient waiting(port);
-      std::vector<std::string> command{"BLPOP"};
-      for (int repeat = 0; repeat < 2; ++repeat) {
-        for (int i = 0; i < 1500; ++i) {
-          command.push_back("blocking-many-" + std::to_string(i));
-        }
+    std::vector<std::string> many_keys;
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      for (int i = 0; i < 1500; ++i) {
+        many_keys.push_back("blocking-many-" + std::to_string(i));
       }
-      command.push_back("5");
-      return waiting.Command({command.begin(), command.end()});
-    });
-    // The push must find the registered waiter, not come before it.
-    bool many_registered = false;
-    for (int attempt = 0; attempt < 4000 && !many_registered; ++attempt) {
-      std::this_thread::sleep_for(1ms);
-      many_registered =
-          client.Command({"INFO", "CLIENTS"}).find("blocked_clients:1\r\n") !=
-          std::string::npos;
     }
-    EXPECT_TRUE(many_registered);
+    std::vector<std::string_view> many_pop{"LMPOP", "3000"};
+    many_pop.insert(many_pop.end(), many_keys.begin(), many_keys.end());
+    many_pop.push_back("LEFT");
+    const std::uint64_t many_asleep =
+        LocksAfterSecondLook(client, "tx_queued_runs", many_pop);
+    auto many_waiter = std::async(std::launch::async, [port, &many_keys] {
+      RespClient waiting(port);
+      std::vector<std::string_view> command{"BLPOP"};
+      command.insert(command.end(), many_keys.begin(), many_keys.end());
+      command.push_back("5");
+      return waiting.Command(command);
+    });
+    // Push only when nothing but a wakeup can serve the waiter.
+    EXPECT_TRUE(WaitForLocks(client, "tx_queued_runs", many_asleep));
     EXPECT_EQ(client.Command({"RPUSH", "blocking-many-1499", "last"}), ":1");
     EXPECT_EQ(many_waiter.get(),
               "*2\r\n" + Bulk("blocking-many-1499") + "\r\n" + Bulk("last"));
