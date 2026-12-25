@@ -708,13 +708,15 @@ TEST(RecordLocationTest, TxUndoPrefixRetargetDoesNotRequireAddressCache) {
 TEST(RecordLocationTest, TxUndoLogTracksManyKeysInLinearTime) {
   constexpr std::size_t kKeys = 400'000;
   // The log compares addresses only.
-  const auto storage = std::make_unique<std::byte[]>(kKeys);
+  const auto storage = std::make_unique<std::byte[]>(2 * kKeys);
   const auto entry = [&](std::size_t i) {
     return reinterpret_cast<RecordIndex::Entry*>(storage.get() + i);
   };
   TxUndoLog undo;
   const auto started = std::chrono::steady_clock::now();
   for (std::size_t i = 0; i < kKeys; ++i) {
+    // A write that drops a TTL replaces the entry before the log knows it.
+    undo.Replace(entry(kKeys + i), entry(i));
     ASSERT_TRUE(undo.CanTrack(entry(i)));
     ASSERT_EQ(undo.Track(entry(i)), i);
   }

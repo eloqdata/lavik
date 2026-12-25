@@ -774,6 +774,9 @@ struct TxUndoLog {
         reinterpret_cast<std::uintptr_t>(previous);
     auto found = handle_by_address_.find(previous_address);
     if (found == handle_by_address_.end()) {
+      // As in Track, a cache of full size misses no entry. The first write of
+      // each key ends here if it replaces the entry, for example to drop a TTL.
+      if (handle_by_address_.size() == current_entries_.size()) return;
       for (auto& entry : current_entries_)
         if (entry == previous) entry = current;
       return;
