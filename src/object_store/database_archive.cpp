@@ -13,7 +13,6 @@
 #include "lavik/fault_pause.h"
 #include "lavik/net/http_client.h"
 #include "raw_archive.h"
-#include "record_block_objects_impl.h"
 
 namespace lavik::object_store {
 using namespace storage;
@@ -218,9 +217,17 @@ bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
   // Every attempt writes the same bytes, which the caller keeps pinned. An
   // unanswered one could only do harm if it arrived after this block has been
   // retired and its slot reused.
+  // Not PutFlush: its own second attempt after a timeout would start outside
+  // the retry window, and nothing would log the first one.
+  const std::string_view header(
+      reinterpret_cast<const char*>(part.header_.data()), part.header_.size());
+  const std::string_view data(reinterpret_cast<const char*>(part.data_.data()),
+                              part.data_.size());
   co_return co_await Retry(
       absl::StrCat("PUT ", key), net::HttpRetry::kIfRepeatable,
-      [&] { return record_block_internal::PutFlush(client_, key, part); });
+      [&]() -> bycorf::Task<absl::Status> {
+        co_return (co_await client_.PutParts(key, header, data)).status();
+      });
 }
 absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
                                       const std::vector<std::string>& paths,
