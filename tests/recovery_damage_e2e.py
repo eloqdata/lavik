@@ -97,7 +97,14 @@ def warnings(path):
     return [line for line in lines if "recovery: the " in line]
 
 
-def build(binary, path, *options, size=96 << 20, stop=signal.SIGKILL):
+def build(
+    binary,
+    path,
+    *options,
+    last=("DEL", "deleted"),
+    size=96 << 20,
+    stop=signal.SIGKILL,
+):
     with path.open("wb") as disk:
         disk.truncate(size)
     with server(binary, path, *options, stop=stop) as client:
@@ -107,7 +114,7 @@ def build(binary, path, *options, size=96 << 20, stop=signal.SIGKILL):
         flushed(client)
         command(client, "SET", "other", "value")
         flushed(client)
-        command(client, "DEL", "deleted")
+        command(client, *last)
         flushed(client)
     return path.read_bytes()
 
@@ -167,18 +174,27 @@ def main():
             assert command(client, "GET", "deleted") is None
         assert not warnings(path), warnings(path)
 
-        # A checkpoint has all records, so nothing is lost and nothing is logged.
-        image = build(
-            binary, path, "--shutdown-checkpoint", size=512 << 20, stop=signal.SIGTERM
-        )
-        newest, _ = slots(image, b"renamed")
-        flip(path, image, newest + 40)
-        with server(binary, path, "--shutdown-checkpoint") as client:
-            log = path.with_suffix(".log").read_text()
-            assert "loaded shutdown checkpoint" in log, log[-4000:]
-            assert command(client, "GET", "deleted") is None
-            assert command(client, "GET", "other") == b"value"
-        assert not warnings(path), warnings(path)
+        # A checkpoint has all keys, but reads and a later start without one need
+        # the header.
+        for last in (("DEL", "deleted"), ("SET", "tail", "value")):
+            image = build(
+                binary,
+                path,
+                "--shutdown-checkpoint",
+                last=last,
+                size=512 << 20,
+                stop=signal.SIGTERM,
+            )
+            newest, _ = slots(image, b"renamed")
+            flip(path, image, newest + 40)
+            with server(binary, path, "--shutdown-checkpoint") as client:
+                log = path.with_suffix(".log").read_text()
+                assert "loaded shutdown checkpoint" in log, log[-4000:]
+                deleted = None if last[0] == "DEL" else b"old"
+                assert command(client, "GET", "deleted") == deleted
+                assert command(client, "GET", "other") == b"value"
+            (line,) = warnings(path)
+            assert "newest header" in line and "checkpoint" in line, line
 
         image = build(binary, path)
         newest, older = slots(image, b"renamed")

@@ -348,13 +348,11 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         continue;
       }
 
-      // A checkpoint has the records behind the end too, and does not need the
-      // block.
       const bool from_checkpoint =
           block.kind_ == BlockKind::kRecords &&
           checkpoint_active_.load(std::memory_order_acquire);
       if (const auto end = AlignDirect(block.committed_bytes_);
-          !prerequisite_pass && !replay && !from_checkpoint &&
+          !prerequisite_pass && !replay &&
           block.kind_ != BlockKind::kPayloadExtent &&
           end < kStorageBlockBytes &&
           HeaderSlotDamaged(block_bytes, 1 - header_slot)) {
@@ -362,17 +360,25 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         // behind its end were flushed after it was written.
         auto tail = co_await ReadRecoveryHeaders(store, block_id, end,
                                                  kDirectIoAlignment);
-        if (!tail.ok()) co_return tail.status();
+        // With a checkpoint, only this message needs the page.
+        if (!tail.ok() && !from_checkpoint) co_return tail.status();
         RecordHeader next{};
         std::string_view next_key;
-        if (DecodeRecordHeader(*tail, &next, &next_key) &&
-            next.allocation_epoch_ == block.allocation_epoch_)
+        if (tail.ok() && DecodeRecordHeader(*tail, &next, &next_key) &&
+            next.allocation_epoch_ == block.allocation_epoch_) {
+          // A checkpoint still has the keys of these records, but reads take
+          // the end of the block from its header. It is valid for one start.
           spdlog::warn(
               "recovery: the newest header of the block at offset {} of {} is "
               "damaged or a crash cut its write short; records behind byte {} "
-              "of the block are ignored: writes can be missing, and older "
-              "values or deleted keys can be back",
-              block_offset, device.path_, end);
+              "of the block {}: writes can be missing, and older values or "
+              "deleted keys can be back",
+              block_offset, device.path_, end,
+              from_checkpoint
+                  ? "cannot be read, and a start without a checkpoint ignores "
+                    "them"
+                  : "are ignored");
+        }
       }
 
       const bool key_or_extent = block.kind_ == BlockKind::kIndirectKeys ||

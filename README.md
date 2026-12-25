@@ -352,8 +352,10 @@ a start from a shutdown checkpoint, only a read of that record fails.
 A block header has two copies. When the newest one is damaged, startup uses the
 older one, which leaves out the last writes to that 8 MiB block, and logs a
 warning with the file and the offset if it finds such writes. A crash in the
-middle of a header write gives the same warning. After such a warning, compare
-the data with a replica or restore a backup.
+middle of a header write gives the same warning. After a start from a shutdown
+checkpoint, reads of values in the left-out part fail instead, until a start
+without a checkpoint leaves them out. After such a warning, compare the data
+with a replica or restore a backup.
 
 ## Compatibility and operational notes
 
