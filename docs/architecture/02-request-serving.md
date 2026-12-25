@@ -336,7 +336,9 @@ EXEC treats a later generation mismatch as a watched-key modification even if
 the replacement has identical key liveness. KEYS copies the matching names
 into a charged buffer under its exclusive database gate and reopens the gate
 before the first reply byte, so a replacement waits for that walk but never
-for the client; it does not disconnect a reply that is already being sent.
+for the client. The new population does not end a reply that is already being
+sent, but the retirement of client connections in Meta-managed mode, described
+above, does.
 Opening a completed population publishes the role before the open bit. Trusted
 replication-origin commands bypass this client fence because they are the work
 that constructs the closed population.

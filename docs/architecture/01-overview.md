@@ -210,6 +210,9 @@ in the [deployment guide](../operations/cluster-deployment.md).
    before its native thread exits and is joined,
    `RedisService::FinalizeWorker` calls `StorageEngine::FinalizeWorker` to
    release worker-owned indexes and storage state.
+   A script that may write, declares keys, and shares its `EXEC` with another
+   command that may write is not cancelled and can still delay the shutdown; see
+   [Request serving](02-request-serving.md).
 
 ## Primary flows
 
