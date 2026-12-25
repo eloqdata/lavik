@@ -21,6 +21,10 @@ VALUE = b"v" * 4000
 BATCH = 50
 
 
+class TooSlow(Exception):
+    """The deadline of the keys passed before the server had stopped."""
+
+
 class CountingClient(Client):
     """Returns error replies instead of failing on them."""
 
@@ -87,12 +91,17 @@ def verify(client, live, gone, value=VALUE):
                 assert value == expected, key
 
 
-def scenario(binary, workers):
+def check_deadline(expire_at_ms):
+    if time.time() * 1000 >= expire_at_ms:
+        raise TooSlow
+
+
+def scenario(binary, workers, seconds):
     with tempfile.TemporaryDirectory(prefix="lavik-full-restart-") as directory:
         path = Path(directory)
         with (path / "data").open("wb") as disk:
             disk.truncate(BLOCKS * BLOCK)
-        expire_at_ms = int(time.time() * 1000) + 20_000
+        expire_at_ms = int((time.time() + seconds) * 1000)
         with server(binary, path, workers) as client:
             count = (BLOCKS - RESERVE) * BLOCK // len(VALUE) // 2 // BATCH * BATCH
             keys = [b"key:%d" % i for i in range(count)]
@@ -107,13 +116,15 @@ def scenario(binary, workers):
             # These have no older version and fill the device.
             filler = []
             while True:
+                # Expired keys make room, so the device would never be full.
+                check_deadline(expire_at_ms)
                 batch = [
                     b"filler:%d" % i for i in range(len(filler), len(filler) + BATCH)
                 ]
                 filler += batch
                 if not store(client, batch, expire_at_ms):
                     break
-            assert time.time() * 1000 < expire_at_ms, "filling took too long"
+        check_deadline(expire_at_ms)
         time.sleep(max(0, expire_at_ms / 1000 + 0.5 - time.time()))
         with server(binary, path, workers) as client:
             verify(client, live, hiding + filler)
@@ -131,7 +142,7 @@ def scenario(binary, workers):
             verify(client, live, hiding + filler + deleted)
 
 
-def spent_reserve(binary, workers):
+def spent_reserve(binary, workers, seconds):
     """Deletions used up their part of the reserve before the keys expired."""
     with tempfile.TemporaryDirectory(prefix="lavik-full-restart-") as directory:
         path = Path(directory)
@@ -141,7 +152,7 @@ def spent_reserve(binary, workers):
         # defrag is paused, so the deletions free no block.
         keys = [b"key:%05d:" % i + b"k" * 1990 for i in range(90_000)]
         value = b"v" * 500
-        expire_at_ms = int(time.time() * 1000) + 30_000
+        expire_at_ms = int((time.time() + seconds) * 1000)
         with server(binary, path, workers, "--defrag-paused") as client:
             hiding = [b"hiding:%d" % i for i in range(BATCH)]
             assert store(client, hiding)
@@ -165,7 +176,7 @@ def spent_reserve(binary, workers):
                 refused = [reply for reply in replies if reply != b"1"]
                 deleted += 2 * BATCH
             assert all(b"disk space" in reply for reply in refused), refused
-            assert time.time() * 1000 < expire_at_ms, "filling took too long"
+        check_deadline(expire_at_ms)
         live = keys[1:count:2]
         time.sleep(max(0, expire_at_ms / 1000 + 0.5 - time.time()))
         for options in (["--defrag-paused"], []):
@@ -183,9 +194,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("server")
     binary = parser.parse_args().server
+    factor = 1
     for workers in (1, 4):
-        scenario(binary, workers)
-        spent_reserve(binary, workers)
+        for test, seconds in ((scenario, 20), (spent_reserve, 30)):
+            while True:
+                try:
+                    test(binary, workers, factor * seconds)
+                    break
+                except TooSlow:
+                    # Start again with more time to fill the device.
+                    factor *= 2
 
 
 if __name__ == "__main__":
