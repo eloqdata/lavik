@@ -504,6 +504,37 @@ std::optional<std::uint64_t> InfoUnsigned(std::string_view info,
   return value;
 }
 
+// A blocking command looks at its keys, registers its wait, looks again and
+// sleeps. After the second look only a notification can serve it. This returns
+// the value of `counter` in INFO TRANSACTIONS at that point for a command that
+// takes the same key locks in one look as `nonblocking`, which must find
+// nothing. INFO takes no key locks, so the value is exact on an idle server.
+std::uint64_t LocksAfterSecondLook(
+    RespClient& client, std::string_view counter,
+    const std::vector<std::string_view>& nonblocking) {
+  const auto count = [&] {
+    return InfoUnsigned(client.Command({"INFO", "TRANSACTIONS"}), counter)
+        .value();
+  };
+  const std::uint64_t before = count();
+  EXPECT_EQ(client.Command(nonblocking), "*-1");
+  const std::uint64_t after = count();
+  EXPECT_GT(after, before);
+  return after + 2 * (after - before);
+}
+
+bool WaitForLocks(RespClient& client, std::string_view counter,
+                  std::uint64_t count) {
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (InfoUnsigned(client.Command({"INFO", "TRANSACTIONS"}), counter) >=
+        count)
+      return true;
+    std::this_thread::sleep_for(1ms);
+  }
+  return false;
+}
+
 bool WaitForLog(std::string_view path, std::string_view needle,
                 std::chrono::seconds timeout = 10s) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -1301,6 +1332,22 @@ TEST(ListE2eTest, StreamBlockingRegistryBroadcastsAndKeepsGroupFifo) {
       Bulk("1-0") + "\r\n*2\r\n" + Bulk("field") + "\r\n" + Bulk("value");
   EXPECT_EQ(first_reader.get(), broadcast_reply);
   EXPECT_EQ(second_reader.get(), broadcast_reply);
+
+  // A stream named twice serves whichever of its IDs the new entry exceeds.
+  const std::uint64_t reader_asleep =
+      LocksAfterSecondLook(client, "tx_fastpath_runs",
+                           {"XREAD", "STREAMS", "twice", "twice", "9-0", "0"});
+  auto repeated_reader = std::async(std::launch::async, [port] {
+    RespClient waiting(port);
+    return waiting.Command(
+        {"XREAD", "BLOCK", "5000", "STREAMS", "twice", "twice", "9-0", "0"});
+  });
+  EXPECT_TRUE(WaitForLocks(client, "tx_fastpath_runs", reader_asleep));
+  EXPECT_EQ(client.Command({"XADD", "twice", "1-0", "field", "value"}),
+            Bulk("1-0"));
+  EXPECT_EQ(repeated_reader.get(),
+            "*1\r\n*2\r\n" + Bulk("twice") + "\r\n*1\r\n*2\r\n" + Bulk("1-0") +
+                "\r\n*2\r\n" + Bulk("field") + "\r\n" + Bulk("value"));
 
   EXPECT_EQ(
       client.Command({"XGROUP", "CREATE", "fifo-stream", "g", "$", "MKSTREAM"}),

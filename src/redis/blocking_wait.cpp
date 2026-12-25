@@ -34,7 +34,6 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -776,19 +775,27 @@ Task<absl::StatusOr<std::unique_ptr<BlockingWaitHandle>>> RegisterBlockingWait(
       bycorf::ThisWorker().self_, storage::StorageEngine::AllocateWriteTxid());
   impl->registrations_.reserve(specs.size());
   // One command waits in one lane and for one value type, so its keys alone
-  // tell its waits apart. The reserved registrations keep the views valid.
-  absl::flat_hash_set<std::string_view> seen;
+  // tell its waits apart. The reserved registrations keep the views and the
+  // pointers valid.
+  absl::flat_hash_map<std::string_view, WaitRegistration*> seen;
   if (specs.size() > 1) seen.reserve(specs.size());
   for (BlockingWaitSpec& spec : specs) {
     assert(spec.lane_ == specs.front().lane_ &&
            spec.value_type_ == specs.front().value_type_);
-    if (seen.contains(spec.key_)) continue;
+    if (const auto repeated = seen.find(spec.key_); repeated != seen.end()) {
+      // XREAD can name a stream twice with different IDs. An entry above the
+      // lowest one serves it. No ID means any entry, and orders lowest.
+      auto& stream_after = repeated->second->stream_after_;
+      stream_after = std::min(stream_after, spec.stream_after_);
+      continue;
+    }
     impl->registrations_.push_back(WaitRegistration{
         ShardForKey(spec.key_),
         BlockingKey{db_id, std::move(spec.key_), spec.value_type_}, spec.lane_,
         spec.policy_, spec.stream_after_});
     if (specs.size() > 1) {
-      seen.insert(impl->registrations_.back().key_.key_);
+      WaitRegistration& registration = impl->registrations_.back();
+      seen.emplace(registration.key_.key_, &registration);
     }
   }
   if (impl->registrations_.empty()) {
