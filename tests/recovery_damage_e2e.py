@@ -97,9 +97,9 @@ def warnings(path):
     return [line for line in lines if "recovery: the " in line]
 
 
-def build(binary, path, *options, stop=signal.SIGKILL):
+def build(binary, path, *options, size=96 << 20, stop=signal.SIGKILL):
     with path.open("wb") as disk:
-        disk.truncate(96 << 20)
+        disk.truncate(size)
     with server(binary, path, *options, stop=stop) as client:
         # Separate flushes, so that every step has its own block header.
         command(client, "SET", "deleted", "old")
@@ -113,7 +113,10 @@ def build(binary, path, *options, stop=signal.SIGKILL):
 
 
 def record(image, key):
+    # The blocks of a checkpoint can hold the key too, but not as a record.
     at = image.index(key) - RECORD_KEY
+    while image[at : at + 8] != b"LVREC001":
+        at = image.index(key, at + RECORD_KEY + 1) - RECORD_KEY
     assert at % 8 == 0, at
     return at
 
@@ -164,6 +167,21 @@ def main():
             assert command(client, "GET", "deleted") is None
         assert not warnings(path), warnings(path)
 
+        # A checkpoint has all records, so nothing is lost and nothing is logged.
+        image = build(
+            binary, path, "--shutdown-checkpoint", size=512 << 20, stop=signal.SIGTERM
+        )
+        newest, _ = slots(image, b"renamed")
+        flip(path, image, newest + 40)
+        with server(binary, path, "--shutdown-checkpoint") as client:
+            log = path.with_suffix(".log").read_text()
+            assert "loaded shutdown checkpoint" in log, log[-4000:]
+            assert command(client, "GET", "deleted") is None
+            assert command(client, "GET", "other") == b"value"
+        assert not warnings(path), warnings(path)
+
+        image = build(binary, path)
+        newest, older = slots(image, b"renamed")
         flip(path, image, newest + 40, older + 40)
         with server(binary, path) as client:
             assert command(client, "DBSIZE") == b"0"

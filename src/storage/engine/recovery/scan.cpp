@@ -348,8 +348,13 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         continue;
       }
 
+      // A checkpoint has the records behind the end too, and does not need the
+      // block.
+      const bool from_checkpoint =
+          block.kind_ == BlockKind::kRecords &&
+          checkpoint_active_.load(std::memory_order_acquire);
       if (const auto end = AlignDirect(block.committed_bytes_);
-          !prerequisite_pass && !replay &&
+          !prerequisite_pass && !replay && !from_checkpoint &&
           block.kind_ != BlockKind::kPayloadExtent &&
           end < kStorageBlockBytes &&
           HeaderSlotDamaged(block_bytes, 1 - header_slot)) {
@@ -395,9 +400,7 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         }
       }
 
-      if (block.kind_ == BlockKind::kPayloadExtent ||
-          (block.kind_ == BlockKind::kRecords &&
-           checkpoint_active_.load(std::memory_order_acquire))) {
+      if (block.kind_ == BlockKind::kPayloadExtent || from_checkpoint) {
         ReportRecoveryProgress(0, /*allocated=*/true);
         continue;
       }
