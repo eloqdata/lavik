@@ -202,8 +202,16 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
         else:
             fixture.by_id[F.OWNER].pause()
             expected_reason = "heartbeat_expired"
-        wait_suspect(fixture, reason=expected_reason)
+        if mode != "owner-stall":
+            wait_suspect(fixture, reason=expected_reason)
         successor = wait_successor(fixture)
+        # The reason heartbeat_expired follows once the last lease ends, so a
+        # poll of the status can miss it. The log keeps every change.
+        if mode == "owner-stall" and not any(
+            node.count_log_lines(f"state=suspect reason={expected_reason} ")
+            for node in fixture.metas
+        ):
+            raise H.Failure("the stall did not begin the suspicion")
         if mode == "owner-pause":
             fixture.by_id[F.OWNER].resume()
             F.wait_owner(fixture, successor, fixture.data_nodes)
