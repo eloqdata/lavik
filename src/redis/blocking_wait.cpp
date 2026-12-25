@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -100,63 +101,42 @@ storage::StorageEngine* g_storage = nullptr;
 struct BlockingKey {
   std::uint8_t db_id_ = 0;
   std::string key_;
-  std::string lane_;
   BlockingValueType value_type_ = BlockingValueType::kList;
-
-  bool operator==(const BlockingKey&) const = default;
 };
 
 struct BlockingKeyView {
+  BlockingKeyView(std::uint8_t db_id, std::string_view key,
+                  BlockingValueType value_type)
+      : db_id_(db_id), key_(key), value_type_(value_type) {}
+  // Lets the hash table hash and compare a stored key as a view.
+  BlockingKeyView(
+      const BlockingKey& key)  // NOLINT(google-explicit-constructor)
+      : BlockingKeyView(key.db_id_, key.key_, key.value_type_) {}
+
+  bool operator==(const BlockingKeyView&) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H hash, const BlockingKeyView& value) {
+    return H::combine(std::move(hash), value.db_id_, value.key_,
+                      value.value_type_);
+  }
+
   std::uint8_t db_id_ = 0;
   std::string_view key_;
-  std::string_view lane_;
   BlockingValueType value_type_ = BlockingValueType::kList;
 };
 
-bool operator==(const BlockingKey& left, const BlockingKeyView& right) {
-  return left.db_id_ == right.db_id_ && left.key_ == right.key_ &&
-         left.lane_ == right.lane_ && left.value_type_ == right.value_type_;
-}
-
-bool operator==(const BlockingKeyView& left, const BlockingKey& right) {
-  return right == left;
-}
-
-template <typename H>
-H AbslHashValue(H hash, const BlockingKey& value) {
-  return H::combine(std::move(hash), value.db_id_, value.key_, value.lane_,
-                    value.value_type_);
-}
-
-template <typename H>
-H AbslHashValue(H hash, const BlockingKeyView& value) {
-  return H::combine(std::move(hash), value.db_id_, value.key_, value.lane_,
-                    value.value_type_);
-}
-
 struct BlockingKeyHash {
   using is_transparent = void;
-
-  std::size_t operator()(const BlockingKey& value) const {
-    return absl::HashOf(value.db_id_, value.key_, value.lane_,
-                        value.value_type_);
-  }
   std::size_t operator()(const BlockingKeyView& value) const {
-    return absl::HashOf(value.db_id_, value.key_, value.lane_,
-                        value.value_type_);
+    return absl::HashOf(value);
   }
 };
 
 struct BlockingKeyEqual {
   using is_transparent = void;
-
-  bool operator()(const BlockingKey& left, const BlockingKey& right) const {
-    return left == right;
-  }
-  bool operator()(const BlockingKey& left, const BlockingKeyView& right) const {
-    return left == right;
-  }
-  bool operator()(const BlockingKeyView& left, const BlockingKey& right) const {
+  bool operator()(const BlockingKeyView& left,
+                  const BlockingKeyView& right) const {
     return left == right;
   }
 };
@@ -164,6 +144,7 @@ struct BlockingKeyEqual {
 struct WaitRegistration {
   unsigned owner_ = 0;
   BlockingKey key_;
+  std::string lane_;
   BlockingQueuePolicy policy_ = BlockingQueuePolicy::kFifo;
   std::optional<std::pair<std::uint64_t, std::uint64_t>> stream_after_;
 };
@@ -318,8 +299,7 @@ class BlockingWaitRegistry {
  public:
   void Register(const WaitRegistration& registration,
                 const std::shared_ptr<BlockingWaiter>& waiter) {
-    auto& state = queues_[registration.key_];
-    auto& queue = state.entries_;
+    Queue& queue = keys_[registration.key_][registration.lane_];
     std::erase_if(
         queue, [](const Entry& current) { return current.waiter_.expired(); });
     const auto position =
@@ -331,22 +311,38 @@ class BlockingWaitRegistry {
                                  registration.stream_after_});
   }
 
-  void Unregister(const BlockingKey& key, std::uint64_t ticket) {
-    Erase(key, ticket);
+  void Unregister(const BlockingKey& key, std::string_view lane,
+                  std::uint64_t ticket) {
+    const auto lanes = keys_.find(key);
+    if (lanes == keys_.end()) return;
+    const auto found = lanes->second.find(lane);
+    if (found == lanes->second.end()) return;
+    Queue& queue = found->second;
+    for (auto it = queue.begin(); it != queue.end();) {
+      const std::shared_ptr<BlockingWaiter> value = it->waiter_.lock();
+      if (value == nullptr || value->ticket() == ticket) {
+        it = queue.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (queue.empty()) EraseLane(lanes, found);
   }
 
   // Pass FIFO ownership only within the lane whose active waiter completed.
   // A physical-key notification here would spuriously wake every private
   // XREAD broadcast lane whenever an unrelated waiter timed out.
-  void NotifyLane(const BlockingKey& key,
+  void NotifyLane(const BlockingKey& key, std::string_view lane,
                   BlockingWakeCascade* cascade = nullptr) {
-    auto found = queues_.find(key);
-    if (found == queues_.end()) return;
-    auto& queue = found->second.entries_;
+    const auto lanes = keys_.find(key);
+    if (lanes == keys_.end()) return;
+    const auto found = lanes->second.find(lane);
+    if (found == lanes->second.end()) return;
+    Queue& queue = found->second;
     std::erase_if(queue,
                   [](const Entry& entry) { return entry.waiter_.expired(); });
     if (queue.empty()) {
-      queues_.erase(found);
+      EraseLane(lanes, found);
       return;
     }
     if (queue.front().policy_ == BlockingQueuePolicy::kBroadcast) {
@@ -367,22 +363,16 @@ class BlockingWaitRegistry {
               std::optional<std::pair<std::uint64_t, std::uint64_t>> stream_id =
                   std::nullopt,
               BlockingWakeCascade* cascade = nullptr) {
-    for (auto found = queues_.begin(); found != queues_.end();) {
-      if (found->first.db_id_ != db_id || found->first.key_ != key) {
-        ++found;
-        continue;
-      }
-      if (found->first.value_type_ != value_type) {
-        ++found;
-        continue;
-      }
-      auto& state = found->second;
-      auto& queue = state.entries_;
+    // Every push asks, usually without any waiter.
+    if (keys_.empty()) return;
+    const auto lanes = keys_.find(BlockingKeyView(db_id, key, value_type));
+    if (lanes == keys_.end()) return;
+    for (auto found = lanes->second.begin(); found != lanes->second.end();) {
+      Queue& queue = found->second;
       std::erase_if(queue,
                     [](const Entry& entry) { return entry.waiter_.expired(); });
       if (queue.empty()) {
-        auto empty = found++;
-        queues_.erase(empty);
+        lanes->second.erase(found++);
         continue;
       }
       auto matches = [&](const Entry& entry) {
@@ -406,27 +396,18 @@ class BlockingWaitRegistry {
       }
       ++found;
     }
+    if (lanes->second.empty()) keys_.erase(lanes);
   }
 
- private:
-  struct Entry {
-    std::weak_ptr<BlockingWaiter> waiter_;
-    BlockingQueuePolicy policy_ = BlockingQueuePolicy::kFifo;
-    std::optional<std::pair<std::uint64_t, std::uint64_t>> stream_after_;
-  };
-
-  struct QueueState {
-    std::deque<Entry> entries_;
-  };
-
- public:
   void NotifyDb(std::uint8_t db_id) {
-    for (auto& [key, state] : queues_) {
+    for (const auto& [key, lanes] : keys_) {
       if (key.db_id_ != db_id) continue;
-      for (const Entry& entry : state.entries_) {
-        if (const auto waiter = entry.waiter_.lock()) {
-          SignalBlockingReady(waiter, nullptr);
-          if (entry.policy_ == BlockingQueuePolicy::kFifo) break;
+      for (const auto& [lane, queue] : lanes) {
+        for (const Entry& entry : queue) {
+          if (const auto waiter = entry.waiter_.lock()) {
+            SignalBlockingReady(waiter, nullptr);
+            if (entry.policy_ == BlockingQueuePolicy::kFifo) break;
+          }
         }
       }
     }
@@ -436,36 +417,36 @@ class BlockingWaitRegistry {
     // A generation fence invalidates every waiter rather than transferring
     // FIFO ownership for one key. Signal all registrations; a waiter present
     // in several lanes accepts only its first idempotent ready transition.
-    for (auto& [key, state] : queues_) {
-      (void)key;
-      for (const Entry& entry : state.entries_) {
-        if (const auto waiter = entry.waiter_.lock()) {
-          SignalBlockingReady(waiter, nullptr);
+    for (const auto& [key, lanes] : keys_) {
+      for (const auto& [lane, queue] : lanes) {
+        for (const Entry& entry : queue) {
+          if (const auto waiter = entry.waiter_.lock()) {
+            SignalBlockingReady(waiter, nullptr);
+          }
         }
       }
     }
   }
 
  private:
-  void Erase(const BlockingKey& key, std::uint64_t ticket) {
-    auto found = queues_.find(key);
-    if (found == queues_.end()) return;
-    auto& state = found->second;
-    auto& queue = state.entries_;
-    for (auto it = queue.begin(); it != queue.end();) {
-      const std::shared_ptr<BlockingWaiter> value = it->waiter_.lock();
-      if (value == nullptr || value->ticket() == ticket) {
-        it = queue.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    if (queue.empty()) queues_.erase(found);
+  struct Entry {
+    std::weak_ptr<BlockingWaiter> waiter_;
+    BlockingQueuePolicy policy_ = BlockingQueuePolicy::kFifo;
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> stream_after_;
+  };
+  using Queue = std::deque<Entry>;
+  using Lanes = absl::flat_hash_map<std::string, Queue>;
+  // A write names only the physical key, so its lanes hang off that key
+  // instead of being found among all waiters of the worker.
+  using Keys = absl::flat_hash_map<BlockingKey, Lanes, BlockingKeyHash,
+                                   BlockingKeyEqual>;
+
+  void EraseLane(Keys::iterator lanes, Lanes::iterator lane) {
+    lanes->second.erase(lane);
+    if (lanes->second.empty()) keys_.erase(lanes);
   }
 
-  absl::flat_hash_map<BlockingKey, QueueState, BlockingKeyHash,
-                      BlockingKeyEqual>
-      queues_;
+  Keys keys_;
 };
 
 BlockingWaitRegistry& LocalBlockingWaiters() {
@@ -608,14 +589,17 @@ std::optional<CommandReply> RegisterClusterBlockingWriteAttemptImpl(
 
 struct WaiterCleanup {
   BlockingKey key_;
+  std::string lane_;
   std::uint64_t ticket_ = 0;
   BlockingWakeCascade* cascade_ = nullptr;
 };
 
 void RunWaiterCleanup(void* context, std::uint64_t) noexcept {
   std::unique_ptr<WaiterCleanup> cleanup(static_cast<WaiterCleanup*>(context));
-  LocalBlockingWaiters().Unregister(cleanup->key_, cleanup->ticket_);
-  LocalBlockingWaiters().NotifyLane(cleanup->key_, cleanup->cascade_);
+  LocalBlockingWaiters().Unregister(cleanup->key_, cleanup->lane_,
+                                    cleanup->ticket_);
+  LocalBlockingWaiters().NotifyLane(cleanup->key_, cleanup->lane_,
+                                    cleanup->cascade_);
   if (cleanup->cascade_ != nullptr) cleanup->cascade_->Done();
 }
 
@@ -624,7 +608,7 @@ void PostWaiterCleanup(const WaitRegistration& registration,
                        BlockingWakeCascade* cascade) noexcept {
   if (cascade != nullptr) cascade->Add();
   auto cleanup = std::make_unique<WaiterCleanup>(
-      WaiterCleanup{registration.key_, ticket, cascade});
+      WaiterCleanup{registration.key_, registration.lane_, ticket, cascade});
   const bycorf::CurrentWorker& current = bycorf::ThisWorker();
   if (registration.owner_ == current.id_) {
     RunWaiterCleanup(cleanup.release(), 0);
@@ -689,10 +673,9 @@ void NotifyBlockingKey(std::uint8_t db_id, std::string_view key,
     return;
   }
   if (cascade != nullptr) cascade->Add();
-  auto notification =
-      std::make_unique<BlockingKeyNotification>(BlockingKeyNotification{
-          BlockingKey{db_id, std::string(key), {}, value_type}, stream_id,
-          cascade});
+  auto notification = std::make_unique<BlockingKeyNotification>(
+      BlockingKeyNotification{BlockingKey{db_id, std::string(key), value_type},
+                              stream_id, cascade});
   bycorf::PostNotification(current.cross_core_, owner,
                            bycorf::RemoteNotification{
                                .context_ = notification.release(),
@@ -792,18 +775,21 @@ Task<absl::StatusOr<std::unique_ptr<BlockingWaitHandle>>> RegisterBlockingWait(
   impl->waiter_ = std::make_shared<BlockingWaiter>(
       bycorf::ThisWorker().self_, storage::StorageEngine::AllocateWriteTxid());
   impl->registrations_.reserve(specs.size());
+  // One command waits in one lane and for one value type, so its keys alone
+  // tell its waits apart. The reserved registrations keep the views valid.
+  absl::flat_hash_set<std::string_view> seen;
+  if (specs.size() > 1) seen.reserve(specs.size());
   for (BlockingWaitSpec& spec : specs) {
-    WaitRegistration registration{
+    assert(spec.lane_ == specs.front().lane_ &&
+           spec.value_type_ == specs.front().value_type_);
+    if (seen.contains(spec.key_)) continue;
+    impl->registrations_.push_back(WaitRegistration{
         ShardForKey(spec.key_),
-        BlockingKey{db_id, std::move(spec.key_), std::move(spec.lane_),
-                    spec.value_type_},
-        spec.policy_, spec.stream_after_};
-    const bool duplicate =
-        std::any_of(impl->registrations_.begin(), impl->registrations_.end(),
-                    [&](const WaitRegistration& existing) {
-                      return existing.key_ == registration.key_;
-                    });
-    if (!duplicate) impl->registrations_.push_back(std::move(registration));
+        BlockingKey{db_id, std::move(spec.key_), spec.value_type_}, spec.lane_,
+        spec.policy_, spec.stream_after_});
+    if (specs.size() > 1) {
+      seen.insert(impl->registrations_.back().key_.key_);
+    }
   }
   if (impl->registrations_.empty()) {
     co_return absl::InvalidArgumentError("blocking wait has no keys");
@@ -891,6 +877,35 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
     bool active_ = true;
   };
 
+  // The order in which FLUSH and FULLSYNC_CUT drain them: publication order,
+  // snapshot transactions, databases. Entering a transaction gate while
+  // admitted to the database would block both drains for good.
+  class AttemptTransactionGates {
+   public:
+    AttemptTransactionGates() = default;
+    AttemptTransactionGates(const AttemptTransactionGates&) = delete;
+    AttemptTransactionGates& operator=(const AttemptTransactionGates&) = delete;
+    ~AttemptTransactionGates() { Release(); }
+
+    bool TryEnter() noexcept {
+      if (!order_active_) order_active_ = TryBeginReplicationTransactionOrder();
+      if (order_active_ && !snapshot_active_) {
+        snapshot_active_ = TryBeginSnapshotTransaction();
+      }
+      return snapshot_active_;
+    }
+    void Release() noexcept {
+      if (snapshot_active_) EndSnapshotTransaction();
+      if (order_active_) EndReplicationTransactionOrder();
+      snapshot_active_ = false;
+      order_active_ = false;
+    }
+
+   private:
+    bool order_active_ = false;
+    bool snapshot_active_ = false;
+  };
+
   std::unique_ptr<BlockingWaitHandle> waiter;
   std::optional<TraceSpanScope> wake_resume;
   // Blocking waits outlive the admission that accepted them. The
@@ -922,7 +937,16 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       }
     } cascade_completion{attempt_cascade};
 
-    while (!TryBeginCommandDbOperation(request.db_id_)) {
+    AttemptTransactionGates transaction_gates;
+    for (;;) {
+      const bool needs_transaction_gates =
+          !request.replication_origin_ && g_storage->ReplicationLogActive();
+      if (!needs_transaction_gates || transaction_gates.TryEnter()) {
+        if (TryBeginCommandDbOperation(request.db_id_)) break;
+        // The gates serve all databases; do not keep them while this one is
+        // closed.
+        transaction_gates.Release();
+      }
       // A FULL/backup cut can delay the first key lookup without making the
       // key unavailable. Only a registered waiter has observed an empty key;
       // its timeout may end this admission wait without another attempt.
@@ -975,8 +999,9 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       co_return timeout_reply();
     }
 
+    gate.Release();
+    transaction_gates.Release();
     if (!waiter) {
-      gate.Release();
       auto registered = co_await RegisterBlockingWait(
           request.db_id_, std::move(specs), client_id, deadline);
       if (!registered.ok()) co_return status_reply(registered.status());
@@ -984,7 +1009,6 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       continue;  // closes the unavailable-check/register race
     }
 
-    gate.Release();
     const auto wait_start = bycorf::ReadCycleCounter();
     TraceSpanScope blocking(request.latency_trace_, TraceStage::kBlockingWait);
     const BlockingWakeReason woke = co_await WaitForBlockingReady(*waiter);

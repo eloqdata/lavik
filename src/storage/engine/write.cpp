@@ -2160,7 +2160,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
       }
       if (write_ok) {
         write_status =
-            co_await bycorf::Fdatasync(*store.worker_, store.files_[file_id]);
+            co_await SyncStorageFile(*store.worker_, store.files_[file_id]);
       }
       if (write_status.ok()) {
         auto written = co_await WriteStorageBuffer(
@@ -2177,7 +2177,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
       }
       if (write_status.ok()) {
         write_status =
-            co_await bycorf::Fdatasync(*store.worker_, store.files_[file_id]);
+            co_await SyncStorageFile(*store.worker_, store.files_[file_id]);
       }
       if (write_status.ok() && options_.dependency_block_flush_) {
         // The extent is still private and pinned. A referencing record or
@@ -2717,7 +2717,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
     std::shared_ptr<const ReplicationCommandAppend> command) {
   const auto active_session = store.fullsync_sessions_.find(session_id);
   if (active_session == store.fullsync_sessions_.end() ||
-      active_session->second.db_epoch_invalidated_) {
+      !active_session->second.Capturing()) {
     return;
   }
   const auto db_phase = capture.db_phases_[record.db_id_];
@@ -2729,7 +2729,15 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
       db_phase == WorkerStore::FullSyncCapture::DbPhase::kTailing ||
       phase != nullptr;
   if (has_ordered_base) {
-    if (command != nullptr) {
+    // The first copy of this key was read, but it may still wait behind this
+    // FIFO. The target would run a command without it, keep the result under
+    // the newer sequence, and then skip the first copy as older. An after-image
+    // does not need the first copy.
+    const bool first_copy_pending =
+        phase != nullptr &&
+        phase->value_ ==
+            WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight;
+    if (command != nullptr && !first_copy_pending) {
       (void)TryEnqueueFullSyncCommand(store, session_id, std::move(command));
     } else {
       // Once this key has a baseline, every later effect shares its FIFO,
@@ -2802,7 +2810,7 @@ bool StorageEngine::Impl::TryEnqueueFullSyncCommand(
                 kReplicationPublisherItemMetadataBytes);
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_ || command == nullptr ||
+      !session->second.Capturing() || command == nullptr ||
       command->args_.empty()) {
     return false;
   }
@@ -2850,10 +2858,25 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
     const SnapshotRecord& record) {
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_) {
+      !session->second.Capturing()) {
     return false;
   }
   auto& state = session->second;
+  auto& queued_records = state.queued_records_[record.db_id_];
+  if (auto queued = queued_records.find(record.key_);
+      queued != queued_records.end()) {
+    // Commands for this key between the two effects stay correct: the target
+    // skips a command whose sequence the record already covers.
+    queued->second.mutation_sequence_ = record.mutation_sequence_;
+    return true;
+  }
+  // The charge below covers the item, its lookup entry at the lowest load
+  // factor after growth, and both copies of the key.
+  static_assert(sizeof(WorkerStore::FullSyncSessionState::PendingCommand) +
+                    2 * (sizeof(WorkerStore::FullSyncSessionState::
+                                    QueuedRecordMap::value_type) +
+                         1) <=
+                kFullSyncReplacementMetadataBytes);
   std::size_t logical_bytes = kFullSyncReplacementMetadataBytes;
   if (record.key_.size() >
           (std::numeric_limits<std::size_t>::max() - logical_bytes) / 2 ||
@@ -2886,7 +2909,20 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
       .record_ = record,
   };
   state.publish_queue_.push_back_prepared(std::move(pending));
+  queued_records.emplace(
+      record.key_,
+      WorkerStore::FullSyncSessionState::QueuedRecord{
+          .id_ = id, .mutation_sequence_ = record.mutation_sequence_});
   return true;
+}
+
+void StorageEngine::Impl::EraseQueuedFullSyncRecord(
+    WorkerStore::FullSyncSessionState& session, std::uint8_t db_id,
+    WorkerStore::FullSyncSessionState::QueuedRecordMap::iterator queued) {
+  auto& queued_records = session.queued_records_[db_id];
+  queued_records.erase(queued);
+  // The items that paid for a grown table are gone.
+  if (queued_records.empty()) queued_records.rehash(0);
 }
 
 void StorageEngine::Impl::PublishCommittedFullSyncEffects(

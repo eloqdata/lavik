@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -54,9 +55,11 @@
 #include "lavik/cluster/meta_control.h"
 #include "lavik/cluster/node_control.h"
 #include "lavik/cluster/topology.h"
+#include "lavik/fault_injection.h"
 #include "lavik/metrics.h"
 #include "lavik/numeric_endpoint.h"
 #include "lavik/replication.h"
+#include "lavik/storage/device_writes.h"
 #include "spdlog/spdlog.h"
 
 namespace lavik::cluster {
@@ -2088,12 +2091,14 @@ struct MetaControlClientService::Impl {
     absl::Status result = absl::OkStatus();
     while (!state->closing_ && state->directive_dispatch_enabled_ &&
            !state->directive_queue_.empty()) {
-      DirectiveWork work = std::move(state->directive_queue_.front());
-      state->directive_queue_.pop_front();
+      // Leave the directive queued until it starts. A control transition that
+      // disables dispatch during the wait below then still finds it and knows
+      // that accepted work was discarded.
+      const NodeDirective::Kind kind =
+          state->directive_queue_.front().normalized_.kind_;
       const bool target_population_work =
-          work.normalized_.kind_ == NodeDirective::Kind::kReplication ||
-          work.normalized_.kind_ ==
-              NodeDirective::Kind::kInitializeEmptyPopulation;
+          kind == NodeDirective::Kind::kReplication ||
+          kind == NodeDirective::Kind::kInitializeEmptyPopulation;
       // Target-population completions may overlap only other target admissions,
       // which is the path ReplicationManager uses for exact replay and rebuild
       // supersession. Source authorization/revocation remains a serialized
@@ -2104,7 +2109,25 @@ struct MetaControlClientService::Impl {
                   : state->directive_completion_tasks_ != 0)) {
         co_await state->tasks_changed_.Wait();
       }
+#if LAVIK_FAULTS_ENABLED
+      // Hold the last queued authorization once, until the first lease grant
+      // stops dispatch, so that a test can let the grant overtake it.
+      if (static bool held = false;
+          !held && state->directive_queue_.size() == 1 &&
+          kind == NodeDirective::Kind::kAuthorizeSource &&
+          std::getenv("LAVIK_TEST_META_HOLD_LAST_AUTHORIZATION") != nullptr) {
+        held = true;
+        spdlog::warn("injected hold of the last source authorization");
+        for (int step = 0; step < 500 && !state->closing_ &&
+                           state->directive_dispatch_enabled_;
+             ++step) {
+          (void)co_await bycorf::SleepFor(*state->worker_, 10ms);
+        }
+      }
+#endif
       if (state->closing_ || !state->directive_dispatch_enabled_) break;
+      DirectiveWork work = std::move(state->directive_queue_.front());
+      state->directive_queue_.pop_front();
       NodeDirectiveCompletion started =
           co_await installer_.StartDirective(std::move(work.normalized_));
       result = co_await state->writer_->Write(
@@ -2546,6 +2569,28 @@ struct MetaControlClientService::Impl {
       heartbeat.health.population_ready =
           readiness->has_value() && !population.recovered_;
       heartbeat.health.summary = population.failure_reason_;
+      const std::uint64_t oldest_write_ms = storage::OldestDeviceWriteMs();
+      if (oldest_write_ms >= storage::kDeviceStallMs) {
+        heartbeat.health.summary =
+            absl::StrCat(control::kStorageStalledSummary, oldest_write_ms,
+                         heartbeat.health.summary.empty() ? "" : "; ",
+                         heartbeat.health.summary);
+      }
+      // Unlike a failed request, a slow one can still complete. The next
+      // heartbeat then reports ready again. A Group without another member
+      // keeps its Owner: nobody could take over, and Meta does not select a
+      // fenced Owner again before it restarts.
+      if (options_.storage_stall_unready_ms_ != 0 &&
+          oldest_write_ms >= options_.storage_stall_unready_ms_ &&
+          std::none_of(state->desired_->local.groups.begin(),
+                       state->desired_->local.groups.end(),
+                       [&](const control::WireDesiredGroup& group) {
+                         return group.members.size() == 1 &&
+                                group.members.front().node_id ==
+                                    options_.node_id_;
+                       })) {
+        heartbeat.health.storage_ready = false;
+      }
       const bool local_is_committed_owner =
           MetaLeaseChallengeRotation::IsCommittedOwner(
               state->desired_->local.groups, options_.node_id_);
@@ -2629,8 +2674,11 @@ struct MetaControlClientService::Impl {
                              .source_history_id = {},
                              .applied_next_lsns = {},
                              .operator_recovery = true}};
-            heartbeat.health.summary =
-                "rebuild-required: operator recovery available";
+            // Keep a stall visible; the flag itself is typed.
+            if (oldest_write_ms < storage::kDeviceStallMs) {
+              heartbeat.health.summary =
+                  "rebuild-required: operator recovery available";
+            }
           }
         }
       }
@@ -2877,7 +2925,8 @@ struct MetaControlClientService::Impl {
 
   bycorf::Task<detail::MetaSessionRunResult> RunSession(
       bycorf::Worker& worker, const MetaControlEndpoint& endpoint,
-      bool* valid_heartbeat_ack, bool* follower, bycorf::TcpStream& stream) {
+      bool* valid_heartbeat_ack, bool* follower, std::uint32_t* server_id,
+      bycorf::TcpStream& stream) {
     // Watchdogs can close the transport while cleanup awaits data workers.
     // Keep its storage alive through every session user, and close on early
     // handshake/redirect returns as well as the established-session path.
@@ -3017,6 +3066,7 @@ struct MetaControlClientService::Impl {
         hello->session_progress_timeout_ms == 0) {
       co_return absl::InvalidArgumentError("invalid accepted ServerHello");
     }
+    *server_id = hello->meta_server_id;
     directory_ = std::move(next_directory);
     const auto progress_timeout =
         std::min(std::chrono::milliseconds(hello->session_progress_timeout_ms),
@@ -3446,8 +3496,11 @@ bycorf::Task<absl::Status> MetaControlClientService::Run(
       bool follower = false;
       const MetaControlEndpoint endpoint =
           schedule.Endpoint((*connected)->index_);
-      const detail::MetaSessionRunResult session = co_await impl_->RunSession(
-          worker, endpoint, &valid_ack, &follower, (*connected)->stream_);
+      // A seed has no id until its Hello names the member behind it.
+      std::uint32_t server_id = endpoint.server_id_;
+      const detail::MetaSessionRunResult session =
+          co_await impl_->RunSession(worker, endpoint, &valid_ack, &follower,
+                                     &server_id, (*connected)->stream_);
       const absl::Status& reported = session.report_status();
       if (impl_->service_incompatible_) {
         run_status = reported;
@@ -3476,6 +3529,14 @@ bycorf::Task<absl::Status> MetaControlClientService::Run(
       // An established session ends a discovery episode. Start its successor
       // with the directory's normal leader preference and no old retry state.
       if (valid_ack) schedule = detail::MetaConnectSchedule{};
+      if (absl::IsDeadlineExceeded(reported)) {
+        // The last leader hint may name the member that just went silent, so
+        // take that hint before moving the member back.
+        schedule.Refresh(impl_->directory_.Candidates());
+        MetaControlEndpoint silent = endpoint;
+        silent.server_id_ = server_id;
+        schedule.PeerWentSilent(silent);
+      }
     }
     if (impl_->stopping_.load(std::memory_order_acquire) ||
         worker.stop_requested()) {

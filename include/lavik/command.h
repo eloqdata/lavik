@@ -445,23 +445,22 @@ struct alignas(std::max_align_t) CommandRequest {
   // only those samples avoids embedding a general vector in every request.
   // For a single-key request, the first sample also stores the owner route;
   // routed_key_argument_ identifies when that value is reusable even while
-  // cluster mode is disabled. KeyIndexView already represents key positions
-  // as uint16_t, and argument zero is the command name, so zero is an exact
-  // no-route sentinel rather than a narrower limit.
+  // cluster mode is disabled. It has KeyIndexView's width, and argument zero
+  // is the command name, so zero is an exact no-route sentinel.
   std::array<std::uint16_t, 2> cluster_slot_samples_{};
-  std::uint16_t routed_key_argument_ = 0;
+  std::uint32_t routed_key_argument_ = 0;
 
   // A route is reusable only for the exact argument from which its slot was
   // computed; this prevents nested and rewritten requests from applying a
   // stale route to another key.
-  bool HasRoutedPartitionFor(std::uint16_t argument) const noexcept {
+  bool HasRoutedPartitionFor(std::uint32_t argument) const noexcept {
     return argument != 0 && routed_key_argument_ == argument;
   }
   // Requires HasRoutedPartitionFor() for the argument being routed.
   std::uint16_t RoutedPartitionId() const noexcept {
     return cluster_slot_samples_[0];
   }
-  void SetRoutedPartition(std::uint16_t slot, std::uint16_t argument) noexcept {
+  void SetRoutedPartition(std::uint16_t slot, std::uint32_t argument) noexcept {
     assert(argument != 0);
     cluster_slot_samples_[0] = slot;
     routed_key_argument_ = argument;
@@ -823,6 +822,8 @@ Task<absl::Status> ApplyFullSyncCommand(const ReplicatedCommand& command,
 // The single-command caller builds metadata once and retains the request and
 // its argument owner until this await completes, including cross-worker work.
 Task<absl::Status> ApplyRedisReplicatedCommand(CommandRequest& request);
+// Names a command that a Redis source sent and Lavik cannot replay.
+absl::Status UnsupportedRedisSourceCommand(std::string_view name);
 Task<absl::Status> ApplyRedisReplicatedTransaction(
     std::span<const ReplicatedCommand> commands);
 

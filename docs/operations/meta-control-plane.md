@@ -463,6 +463,24 @@ and a blocker code when blocked. The `triggering` state records that a Begin is
 being submitted. These fields are leader-local diagnostics: they contain no
 Policy document, identity, or version and do not independently make the
 cluster unready.
+
+The blocker `node_storage_stalled` with detail `oldest_device_write_ms=N` names
+a Data node on which a device write or sync has not completed for at least two
+seconds. Such a node still answers and renews its lease, so its Group stays
+READY and keeps its Owner, but writes stop once their buffers are full. By
+default Meta takes no action. Start the Data nodes with
+`--storage-stall-unready-ms N` to let a node report `storage_unready` while a
+write is older than N milliseconds. It then loses its lease, and automatic
+failover replaces it after the usual suspicion interval, with the usual possible
+loss of recent writes. The suspicion begins with the reason `storage_unready`;
+once the last lease is over, `heartbeat_expired` replaces it, which also stands
+for a lease that was not renewed. Reads on the node stop too. The option has no
+effect in a Group without another member. If the Group has replicas but none is
+eligible, it stays without an Owner even after the device answers, until a
+Candidate becomes eligible; a clean restart of the former Owner makes it one.
+Choose N well above the longest pause of a healthy device, for example 10000.
+The node reports ready again as soon as the device answers. A read that hangs
+while no write is pending is not detected.
 Supplying `--tls-ca`, `--tls-cert`, and `--tls-key` together enables mTLS for
 every TCP connection, with the address verified against the server
 certificate's IP SAN. These credentials can accompany a Unix seed and secure
@@ -783,14 +801,20 @@ reads alone do not prove that its updated progress has reached Meta.
 
 If the candidate is confirmed unavailable while the old owner is still usable,
 Meta aborts the controlled operation immediately and service remains on the old
-owner. The absolute deadline also aborts the controlled operation. If the
-source remains unavailable beyond the observation grace, or its boot/history
+owner. A disconnect, a reported failure, or no heartbeat for the observation TTL
+(600 ms with the default Raft timing) counts as unavailable, also while the
+candidate prepares. The old owner refuses writes with `TRYAGAIN` until the
+operation ends. The absolute deadline also aborts the controlled operation. If
+the source remains unavailable beyond the observation grace, or its boot/history
 is definitely replaced, Meta records the controlled request as aborted, fences
 the old authority, and continues the same Group transition in uncontrolled
 mode. An uncontrolled candidate failure selects a fresh action instead of
 waiting for that process to restart when an eligible replacement exists;
-otherwise Meta clears the failed action and waits with no candidate. A Meta
-leader change temporarily waits for fresh boot-scoped observations, then
+otherwise Meta clears the failed action and waits with no candidate. In this
+mode late heartbeats do not end the action of a candidate that already prepares.
+Meta waits until its session ends, which a silent candidate reaches ten seconds
+after the observation TTL. A Meta leader change temporarily waits for fresh
+boot-scoped observations, then
 resumes from the committed Group transition. The warmup covers the configured
 election upper bound plus a ten-second reconnect allowance for older Data
 binaries (and is never shorter than the observation TTL). Current Data retries
@@ -846,9 +870,38 @@ selection without rebuilding. It remains fenced until Meta commits promotion
 and grants a fresh lease. This applies to the first Owner and ordinary replicas
 as well as later Owners; `shutdown-checkpoint` is not required.
 
-A crash or interrupted shutdown without a published proof requires FULL before
-automatic candidacy. When the Group has no eligible Candidate and no usable
-Owner can supply FULL, select one readable recovered member explicitly:
+A proof does not show what the Owner acknowledged after the member left. While
+an Owner serves, Meta records which members did not follow it for at least one
+second. If the Owner is then lost and every eligible Candidate is such a member
+restarted from its own data, or is behind such a member in the same replication
+history, Meta prefers the former Owner:
+
+- As soon as the former Owner is back with readable data, Meta selects it with
+  `loss=unknown`, also after a crash.
+- Until then the Group stays without an Owner for up to
+  `--former-owner-wait-ms` (default 60000) after Meta first found only such
+  Candidates. `cluster-status` shows the blocker `candidates_missed_writes`
+  with detail `waiting_for_former_owner`, and Meta logs a warning. Bring the
+  former Owner back in this time if its data matters.
+- After the wait Meta selects the best of these Candidates. Writes from the
+  time it was away are lost, and the Meta log says so.
+
+A Candidate that kept up with the Owner until it was lost never waits. To end
+the wait at once for a Group whose former Owner is gone for good, run `promote`
+as below for one of these Candidates. To raise the wait, or to turn the
+preference off with `0`, set the option to the same value on every Meta member;
+the current leader's value applies, and a leader change or restart begins the
+wait again. The record is the operation `replica-absence-v1` of the Group; it
+stays in the operation list, and generic `submitop`, `completeop` and `abortop`
+refuse it. Members of an older version keep the record but do not use it when
+they lead, so the preference is reliable once all members are upgraded.
+
+Meta cannot know of an absence shorter than one second, of writes made after it
+last saw the Owner serve, or that a member's disk was replaced by an older copy.
+
+A crash or interrupted shutdown without a published proof otherwise requires
+FULL before automatic candidacy. When the Group has no eligible Candidate and no
+usable Owner can supply FULL, select one readable recovered member explicitly:
 
 ```bash
 lavik-ctl --socket /path/to/leader.sock \
@@ -867,9 +920,10 @@ and absent readable recovery evidence. Corrupt storage/catalog or incomplete
 destructive FULL must be repaired or rebuilt, and cannot be promoted.
 
 For a whole-cluster outage, make this choice separately for each affected
-Group. There is no automatic selection of arbitrary crash-recovered data. If a
-request times out, inspect the Group's transition/action and audit before
-issuing another mutation; a timeout does not prove rejection.
+Group. Apart from the former Owner in the case above, there is no automatic
+selection of crash-recovered data. If a request times out, inspect the Group's
+transition/action and audit before issuing another mutation; a timeout does not
+prove rejection.
 
 For postmortems, search Meta logs for `failover event=`. Accepted transition
 commits carry `mode`, `group`, `transition`, `action`, `loss`, and

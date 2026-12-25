@@ -155,6 +155,7 @@ prefix `lavik_meta_`. Indices, bytes, states and current counts are Gauges.
 | `raft_peer_applied_index`, `raft_peer_fresh`, `raft_peer_heartbeat_age_seconds` | Valid Lavik heartbeat evidence, freshness and age from challenge send; unknown or stale applied is **absent**, never filled with zero |
 | `raft_status_age_seconds`, `raft_leadership_validity_seconds` | Age of immutable protocol publication and heartbeat evidence validity interval |
 | `raft_peer_send_failures_total`, `raft_vote_responses_total{result}` | Outbound dial/write failures; granted/rejected vote **and pre-vote** responses handed to transport |
+| `raft_beyond_log_messages_total` | Ignored peer messages that claim entries missing from the local log; growth on a member means that it lost log entries or that a peer is faulty |
 | `raft_snapshot_consecutive_failures`, `raft_gc_consecutive_failures` | Consecutive-failure Gauges, reset on success |
 | `raft_snapshot_errors_total`, `raft_gc_errors_total` | Monotonic failed local snapshot rounds and reclamation attempts |
 | `proposals_total{result}`, `proposal_duration_seconds{result}`, `proposals_inflight` | First caller outcome, entry-to-result Histogram including queueing, and calls awaiting that result |
@@ -665,11 +666,12 @@ measures block count, allocated device bytes, or retained metadata heap.
 ### Transaction and durability diagnostics
 
 INFO and Prometheus share `StorageEngine::CollectDiagnostics()`. The following
-names have the prefix `lavik_storage_`. A ready process exports 21 process-wide
+names have the prefix `lavik_storage_`. A ready process exports 22 process-wide
 series and one queue peak per worker, including zero values. Idle pending gauges
 return to zero. Counters and queue peaks retain their history. Before startup readiness, only `lavik_server_ready`
-is emitted. After a latched runtime storage failure withdraws readiness,
-`durability_failed=1` remains exported without visiting failed workers.
+is emitted. After a latched runtime storage failure withdraws readiness on a
+standalone server, `durability_failed=1` remains exported without visiting failed
+workers. A Meta-managed node exits with status 1 instead.
 
 | Metric suffix | Type | INFO STATS field / interpretation |
 |---|---|---|
@@ -692,6 +694,7 @@ is emitted. After a latched runtime storage failure withdraws readiness,
 | `dirty_staging_bytes` | gauge, bytes | `storage_dirty_staging_bytes`: committed staging bytes not yet durable |
 | `flushes_pending` | gauge | `storage_flushes_pending`: active per-worker flush runners, not queued blocks or I/Os |
 | `tx_commits_pending` | gauge | `storage_tx_commits_pending`: unfinished commit chains, including dequeued in-flight work |
+| `oldest_device_write_ms` | gauge, milliseconds | `storage_oldest_device_write_ms`: age of the oldest data-file write or sync that has not completed, 0 if none; a hung device makes it grow without an error |
 | `durability_failed` | gauge, 0/1 | `storage_durability_failed`: terminal durability failure, latched until engine restart |
 | `durability_pending` | gauge, 0/1 | `storage_durability_pending`: dirty bytes, flush runners, or commits remain |
 | `expiration_pause_count` | gauge | `storage_expiration_pause_count`: current nested pause depth, not cumulative events |

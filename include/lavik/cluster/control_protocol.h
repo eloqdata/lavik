@@ -359,6 +359,12 @@ struct WireAuthorityAnchor {
                          const WireAuthorityAnchor&) = default;
 };
 
+// Starts a health summary when a device has not answered a write for some time;
+// the age in milliseconds follows. Only the text carries it, so older peers
+// treat it like any other summary.
+inline constexpr std::string_view kStorageStalledSummary =
+    "storage-stalled: oldest_device_write_ms=";
+
 struct HeartbeatHealth {
   bool storage_ready = false;
   bool population_ready = false;

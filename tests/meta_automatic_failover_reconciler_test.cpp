@@ -46,6 +46,7 @@
 #include "lavik/meta/hash.h"
 #include "lavik/meta/observation_store.h"
 #include "lavik/meta/proposal_executor.h"
+#include "lavik/meta/replica_absence.h"
 #include "lavik/meta/state_machine.h"
 #include "support/meta_raft.h"
 #include "support/meta_stores.h"
@@ -384,6 +385,7 @@ class MetaAutomaticFailoverReconcilerTest : public ::testing::Test {
     options.now_steady_ms_ = clock ? std::move(clock) : [this] {
       return now_steady_ms_.load(std::memory_order_acquire);
     };
+    options.now_unix_ms_ = [this] { return now_unix_ms_.load(); };
     options.next_id_ = std::move(next_id);
     reconciler_ = std::make_shared<MetaAutomaticFailoverReconciler>(
         executor_, std::move(options));
@@ -752,6 +754,144 @@ class MetaAutomaticFailoverReconcilerTimeoutTest
     coordinator_->BecomeLeader(server_->get_term());
   }
 };
+
+// One Owner that keeps serving and one replica that can stop following it.
+class MetaReplicaAbsenceRecordTest
+    : public MetaAutomaticFailoverReconcilerTimeoutTest {
+ protected:
+  void AddReplica(const SeedState& seed) {
+    seed_ = seed;
+    RegisterNode node;
+    node.node_id_ = replica_.node_id_;
+    node.principal_ = "lavik://node/" + node.node_id_;
+    node.endpoints_ = {"10.0.0.2:7000"};
+    node.role_ = MetaNodeRole::kReplica;
+    ASSERT_NO_FATAL_FAILURE(ProposeAccepted(node));
+    const auto stores = machine_->CaptureRecoveryStores().stores_;
+    AssignNodeToGroup assign;
+    assign.group_id_ = "g1";
+    assign.node_id_ = node.node_id_;
+    assign.assignment_id_ = assignment_;
+    assign.role_ = MetaNodeRole::kReplica;
+    assign.expected_revision_ = stores.topology_.FindGroup("g1")->revision_;
+    assign.new_topology_epoch_ = stores.topology_.TopologyEpoch() + 1;
+    ASSERT_NO_FATAL_FAILURE(ProposeAccepted(assign));
+  }
+
+  void StartWithServingOwner() {
+    // The leader's warmup never ends here: it delays failovers, not the record.
+    InstallReconciler(CountingIds(ids_), /*grace_ms=*/600'000,
+                      /*observation_ttl_ms=*/600'000);
+    ASSERT_NO_FATAL_FAILURE(StartEligibleTerm());
+    const auto published = PublishOwnerHeartbeat(
+        CaptureFullViewForTest(*machine_), seed_,
+        MetaNodeHealthObs{.storage_ready_ = true,
+                          .population_ready_ = true,
+                          .active_groups_ = 1},
+        /*causally_confirm_lease=*/true, now_unix_ms_, now_steady_ms_);
+    ASSERT_TRUE(published.ok()) << published;
+    ASSERT_TRUE(WaitForLeadershipWarmup());
+  }
+
+  // Lets the Owner serve a little longer. Returns whether the record names the
+  // replica.
+  bool Missed() {
+    now_steady_ms_ += 50;
+    // The Owner keeps up with what the reconciler commits.
+    const auto view = CaptureFullViewForTest(*machine_);
+    EXPECT_TRUE(PublishOwnerFds(view, seed_, 5'000).ok());
+    ++sequence_;
+    EXPECT_TRUE(ContinueOwnerHeartbeat(view, seed_, sequence_, sequence_ - 1,
+                                       5'000, now_unix_ms_, now_steady_ms_)
+                    .ok());
+    return machine_->CapturePromote("g1").facts_.MissedOwnerWrites(
+        "g1", replica_.node_id_, assignment_);
+  }
+
+  // The replica follows this Owner's current history.
+  void Follow() {
+    ASSERT_TRUE(
+        observations_.AdoptSession(replica_, now_unix_ms_, Bytes<20>(0x22))
+            .ok());
+    MetaCandidateProgressObs progress;
+    progress.node_id_ = replica_.node_id_;
+    progress.boot_incarnation_ = replica_.boot_incarnation_;
+    progress.session_generation_ = 1;
+    progress.group_id_ = "g1";
+    progress.assignment_id_ = assignment_;
+    progress.group_term_ = 1;
+    progress.replication_history_id_ = Bytes<20>(0x22);
+    progress.source_group_term_ = 1;
+    progress.source_node_id_ = seed_.owner_;
+    progress.source_assignment_id_ = seed_.owner_assignment_;
+    progress.source_boot_incarnation_ = Bytes<20>(0x11);
+    progress.source_replication_history_id_ = Bytes<20>(0x22);
+    progress.applied_next_lsns_ = {10};
+    progress.storage_ready_ = true;
+    progress.population_ready_ = true;
+    const auto ingested = observations_.Ingest(
+        {replica_, progress}, machine_->CapturePromote("g1").facts_,
+        now_unix_ms_);
+    ASSERT_TRUE(ingested.ok()) << ingested;
+  }
+
+  SeedState seed_;
+  const MetaObservationIdentity replica_{Node(2), Bytes<20>(0x12), 1};
+  const MetaAssignmentId assignment_ = Bytes<16>(0x42);
+  std::uint64_t sequence_ = 2;
+  std::atomic<int> ids_ = 0;
+};
+
+TEST_F(MetaReplicaAbsenceRecordTest,
+       RecordsReplicaThatIsAwayWhileTheOwnerServes) {
+  ASSERT_NO_FATAL_FAILURE(AddReplica(SeedCluster()));
+  ASSERT_NO_FATAL_FAILURE(StartWithServingOwner());
+  ASSERT_TRUE(WaitUntil([&] { return Missed(); }));
+  ASSERT_NO_FATAL_FAILURE(Follow());
+  ASSERT_TRUE(WaitUntil([&] { return !Missed(); }));
+
+  // A steady state costs no further proposals.
+  const int settled = ids_;
+  for (int round = 0; round < 40; ++round) {
+    EXPECT_FALSE(Missed());
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(ids_, settled);
+}
+
+TEST_F(MetaReplicaAbsenceRecordTest, LateCommitDoesNotHideAReplicaThatLeft) {
+  ASSERT_NO_FATAL_FAILURE(AddReplica(SeedCluster()));
+  ArmShortProposalTimeout();
+  ASSERT_NO_FATAL_FAILURE(StartWithServingOwner());
+  ASSERT_TRUE(WaitUntil([&] { return Missed(); }));
+  const auto revision = [&] {
+    const auto record =
+        machine_->CaptureRecoveryStores().stores_.operation_.FindOperation(
+            ReplicaAbsenceOperationId("g1"));
+    return record.has_value() ? record->revision_ : 0;
+  };
+  const auto recorded = revision();
+
+  // The proposal that clears the record returns without an outcome.
+  ASSERT_NO_FATAL_FAILURE(BlockProposalExecutor());
+  const int before = ids_;
+  ASSERT_NO_FATAL_FAILURE(Follow());
+  ASSERT_TRUE(WaitUntil([&] {
+    EXPECT_TRUE(Missed());
+    return ids_ > before;
+  }));
+  std::this_thread::sleep_for(250ms);
+  // The replica leaves again, which is what the record still says. Let the
+  // reconciler read it beyond its retry delay.
+  observations_.InvalidateCandidateOnDisconnect(replica_, now_unix_ms_);
+  for (int round = 0; round < 150; ++round) {
+    EXPECT_TRUE(Missed());
+    std::this_thread::sleep_for(5ms);
+  }
+  ReleaseProposalExecutor();
+  ASSERT_TRUE(WaitUntil([&] { return revision() > recorded; }));
+  EXPECT_TRUE(WaitUntil([&] { return Missed(); }));
+}
 
 TEST_F(MetaAutomaticFailoverReconcilerTest,
        IndependentGroupsFillBoundedProposalWindowBeforeEarlierAppendReturns) {

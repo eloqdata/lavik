@@ -66,6 +66,13 @@ class MetaConnectSchedule {
   void SessionEnded(std::size_t index, bool follower,
                     std::chrono::steady_clock::time_point retry_at);
 
+  // Moves a peer that missed a protocol deadline behind all other candidates.
+  // The kernel of a frozen process still accepts connections, so dialing it
+  // first would win the race and spend a whole handshake deadline each time.
+  // A server id also covers the member's other addresses: a seed can reach it
+  // through a proxy or another interface than the one it advertises.
+  void PeerWentSilent(const MetaControlEndpoint& peer);
+
   // Race at most three TCP attempts, reserving capacity for a known follower
   // whose retry becomes due. Every attempt keeps its full connect deadline;
   // all losers are cancelled and joined before the sole session may start.

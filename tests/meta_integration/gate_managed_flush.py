@@ -247,8 +247,12 @@ def wait_storage_fenced(source):
     # sweep. That sweep also closes recent reconnects, so EOF is not evidence
     # that a fresh request escaped the fence. Require an explicit LOADING
     # reply after reconnecting; a successful or unexpected reply is fatal.
+    # The node then stops with status 1 and can be gone before the probe. The
+    # caller checks after recovery that no attempt was stored.
     def rejected():
-        assert source.alive(), "storage-fenced Data exited before the probe"
+        if not source.alive():
+            assert source.proc.returncode == 1, source.proc.returncode
+            return True
         client = Client(source)
         client.socket.settimeout(1)
         try:
@@ -263,7 +267,7 @@ def wait_storage_fenced(source):
         finally:
             client.close()
 
-    H.wait_until("storage fence rejects a fresh write with LOADING", 10, rejected)
+    H.wait_until("storage fence rejects a fresh write or Data stops", 10, rejected)
 
 
 def storage_failure(root, command, kind, device):

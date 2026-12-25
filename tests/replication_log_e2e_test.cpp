@@ -343,18 +343,49 @@ class ReplicationLogService final : public bycorf::Service {
       if (!status.ok()) co_return status;
       auto pending = storage_->PeekFullSyncPublishItems(session_id, 8);
       if (!pending.ok()) co_return pending.status();
-      Check(pending->size() == 3 && (*pending)[0].command_ != nullptr &&
-                (*pending)[1].record_.has_value() &&
-                (*pending)[1].record_->kind_ ==
-                    lavik::storage::SnapshotRecord::Kind::kDelete &&
-                (*pending)[2].command_ != nullptr,
-            "scanned-key deletion left the FIFO and reordered a type change");
-      const auto& hash_effect = (*pending)[0].command_->args_;
-      Check(hash_effect == std::vector<std::string>(
-                               {std::string(lavik::kReplicatedExecCommand), "2",
-                                "0", "4", "HSET", key, "pending", "value", "0",
-                                "2", "PERSIST", key}),
-            "FULL capture lost the hash persistence companion");
+      using RecordKind = lavik::storage::SnapshotRecord::Kind;
+      if (acknowledge_baseline) {
+        Check(pending->size() == 3 && (*pending)[1].record_.has_value() &&
+                  (*pending)[1].record_->kind_ == RecordKind::kDelete,
+              "scanned-key deletion left the FIFO and reordered a type change");
+        Check((*pending)[0].command_ != nullptr &&
+                  (*pending)[2].command_ != nullptr,
+              "a key with an acknowledged first copy lost its commands");
+        const auto& hash_effect = (*pending)[0].command_->args_;
+        Check(hash_effect == std::vector<std::string>(
+                                 {std::string(lavik::kReplicatedExecCommand),
+                                  "2", "0", "4", "HSET", key, "pending",
+                                  "value", "0", "2", "PERSIST", key}),
+              "FULL capture lost the hash persistence companion");
+      } else {
+        // The FIFO may be sent before the first copy. A command would then run
+        // on a missing key, and the target would skip the first copy.
+        // All three effects share one after-image.
+        Check(pending->size() == 1 && pending->front().command_ == nullptr &&
+                  pending->front().record_.has_value() &&
+                  pending->front().record_->kind_ == RecordKind::kValue,
+              "a command overtook the first copy of its key");
+        auto latest = co_await storage_->MaterializeFullSyncPublishRecord(
+            session_id, partition_id, *pending->front().record_);
+        if (!latest.ok()) co_return latest.status();
+        Check(latest->value_type_ == lavik::storage::ValueType::kList &&
+                  latest->logical_size_ == 1 &&
+                  latest->mutation_sequence_ >
+                      baseline->records_[0].mutation_sequence_,
+              "the after-image is not newer than the first copy");
+        storage_->ReleaseFullSyncValue(session_id, partition_id,
+                                       latest->source_id_);
+        // Once the target has the first copy, commands are safe again.
+        storage_->AcknowledgePartitionSnapshotRecords(session_id, partition_id,
+                                                      baseline->records_);
+        std::vector<std::string> next{"LPUSH", key, "second"};
+        status = co_await ExecuteClientCommand(kDb, std::move(next), ":2\r\n");
+        if (!status.ok()) co_return status;
+        pending = storage_->PeekFullSyncPublishItems(session_id, 8);
+        if (!pending.ok()) co_return pending.status();
+        Check(pending->size() == 2 && pending->back().command_ != nullptr,
+              "an acknowledged first copy did not enable commands");
+      }
       auto overrides = co_await storage_->ReadPartitionFullSyncOverrides(
           session_id, partition_id, 8);
       if (!overrides.ok()) co_return overrides.status();
@@ -455,6 +486,276 @@ class ReplicationLogService final : public bycorf::Service {
     storage_->EndFullSyncSession(kSession);
     Check(lavik::GetMemoryStats().fullsync_reserved_bytes_ == reserved_before,
           "tailing mutation fixture leaked coverage credit");
+    co_return co_await storage_->DisableReplicationLog();
+  }
+
+  // Waits until the tomb raider has completed two whole rounds from here on.
+  bycorf::Task<absl::Status> RunTombRaiderRounds() {
+    using Action = lavik::storage::TombRaiderConfigAction;
+    for (const lavik::storage::TombRaiderConfigUpdate update :
+         {lavik::storage::TombRaiderConfigUpdate{.action_ = Action::kBlockSleep,
+                                                 .value_ = 0},
+          {.action_ = Action::kInterval, .value_ = 10},
+          {.action_ = Action::kOn}}) {
+      absl::Status status = co_await storage_->ConfigureTombRaider(update);
+      if (!status.ok()) co_return status;
+    }
+    // A round that runs already may have passed the key.
+    const auto rounds = storage_->TombRaiderStats().rounds_ + 3;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (storage_->TombRaiderStats().rounds_ < rounds) {
+      Check(std::chrono::steady_clock::now() < deadline,
+            "the tomb raider completes no rounds");
+      auto status =
+          co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(10));
+      if (!status.ok()) co_return status;
+    }
+    auto status =
+        co_await storage_->ConfigureTombRaider({.action_ = Action::kOff});
+    if (!status.ok()) co_return status;
+    while (storage_->TombRaiderStats().running_) {
+      status =
+          co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(1));
+      if (!status.ok()) co_return status;
+    }
+    co_return absl::OkStatus();
+  }
+
+  bycorf::Task<absl::Status> ExerciseQueuedAfterImageCoalescing() {
+    using lavik::storage::SnapshotRecord;
+    constexpr std::uint64_t kSession = 853;
+    constexpr std::uint8_t kDb = 0;
+    const std::string hot = "queued-hot{coalesce}";
+    const std::string other = "queued-other{coalesce}";
+    const auto partition_id = lavik::storage::RedisSlot(hot);
+    auto enabled = co_await storage_->EnableReplicationLog(kSession, 8 * kMiB);
+    if (!enabled.ok()) co_return enabled;
+    auto session = storage_->BeginFullSyncSession(kSession);
+    if (!session.ok()) co_return session.status();
+    auto start = storage_->BeginPartitionReplication(kSession, partition_id, 1);
+    if (!start.ok()) co_return start.status();
+    auto skipped = storage_->TrySkipEmptyPartitionDbReplication(
+        kSession, partition_id, kDb);
+    if (!skipped.ok()) co_return skipped.status();
+    Check(*skipped, "coalescing fixture partition is not empty");
+    auto status =
+        storage_->CompletePartitionReplication(kSession, partition_id);
+    if (!status.ok()) co_return status;
+
+    // Direct storage writes stand for all effects without a command, such as
+    // grouped collection writes and transactions.
+    // The values expire, so that the tomb raider can forget the key below.
+    const auto expire_at =
+        std::chrono::system_clock::now() + std::chrono::seconds(2);
+    lavik::storage::SetOptions expiring;
+    expiring.expire_at_ms_ =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            expire_at.time_since_epoch())
+            .count();
+    for (const char* value : {"1", "2", "3"}) {
+      auto written = co_await storage_->Set(kDb, hot, value, expiring);
+      if (!written.ok()) co_return written.status();
+    }
+    auto written = co_await storage_->Set(kDb, other, "1", {});
+    if (!written.ok()) co_return written.status();
+    std::vector<std::string> command{"SET", hot, "4", "PXAT",
+                                     std::to_string(expiring.expire_at_ms_)};
+    status = co_await ExecuteClientCommand(kDb, std::move(command), "+OK\r\n");
+    if (!status.ok()) co_return status;
+    const auto queued_bytes =
+        storage_->LocalReplicationLogInfo().fullsync_publish_queue_bytes_;
+    auto removed = co_await storage_->Delete(kDb, hot);
+    if (!removed.ok()) co_return removed.status();
+    auto queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 3 && (*queued)[0].record_.has_value() &&
+              (*queued)[0].record_->key_ == hot &&
+              (*queued)[1].record_.has_value() &&
+              (*queued)[1].record_->key_ == other &&
+              (*queued)[2].command_ != nullptr,
+          "a key was queued once per write while its after-image waited");
+    Check(storage_->LocalReplicationLogInfo().fullsync_publish_queue_bytes_ ==
+              queued_bytes,
+          "a coalesced after-image was charged again");
+
+    // The item is older than the queued SET but stands for the deletion after
+    // it. Its tombstone must cover that SET, or the target would revive the
+    // key. The sequence cannot come from the index, which forgets the key here.
+    const auto reaped = storage_->TombRaiderStats().reaped_;
+    while (std::chrono::system_clock::now() <= expire_at) {
+      status =
+          co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(20));
+      if (!status.ok()) co_return status;
+    }
+    status = co_await RunTombRaiderRounds();
+    if (!status.ok()) co_return status;
+    Check(storage_->TombRaiderStats().reaped_ > reaped,
+          "the tomb raider did not remove the deleted key");
+    auto read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[0].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->kind_ == SnapshotRecord::Kind::kDelete &&
+              read->mutation_sequence_ >
+                  (*queued)[2].command_->partition_sequence_,
+          "a coalesced deletion did not cover the command queued before it");
+
+    // The value has been read, so the next effect needs a new item, and the
+    // ACK of the old item must not release the new one.
+    for (const char* value : {"5", "6"}) {
+      written = co_await storage_->Set(kDb, hot, value, {});
+      if (!written.ok()) co_return written.status();
+    }
+    const auto item_id = queued->front().id_;
+    queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 4 && (*queued)[3].record_.has_value() &&
+              (*queued)[3].record_->key_ == hot,
+          "an effect after the read was lost in the item that had been read");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, item_id);
+    written = co_await storage_->Set(kDb, hot, "7", {});
+    if (!written.ok()) co_return written.status();
+    queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 3 && (*queued)[2].record_.has_value() &&
+              (*queued)[2].record_->key_ == hot,
+          "an effect after the read did not queue exactly one new item");
+    read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[2].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->value_ == "7", "the new item does not hold the newest value");
+
+    // An item that is dropped without a read must not absorb later effects.
+    for (const auto& item : *queued)
+      storage_->AcknowledgeFullSyncPublishItem(kSession, item.id_);
+    Check(
+        storage_->LocalReplicationLogInfo().fullsync_publish_queue_bytes_ == 0,
+        "coalesced after-images leaked queue credit");
+    written = co_await storage_->Set(kDb, other, "2", {});
+    if (!written.ok()) co_return written.status();
+    queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 1 && queued->front().record_.has_value() &&
+              queued->front().record_->key_ == other,
+          "an effect was lost behind an item that had left the queue");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, queued->front().id_);
+    storage_->EndPartitionReplication(kSession, partition_id);
+    storage_->EndFullSyncSession(kSession);
+    co_return co_await storage_->DisableReplicationLog();
+  }
+
+  // Everything that a queue stands for at the cut must survive later writes.
+  bycorf::Task<absl::Status> ExerciseSealedPublishQueue() {
+    using lavik::storage::SnapshotRecord;
+    constexpr std::uint64_t kSession = 854;
+    constexpr std::uint8_t kDb = 0;
+    const std::string small = "sealed-small{cut}";
+    const std::string large = "sealed-large{cut}";
+    const std::string gone = "sealed-gone{cut}";
+    const std::string command_key = "sealed-command{cut}";
+    const auto partition_id = lavik::storage::RedisSlot(small);
+    auto status = co_await storage_->EnableReplicationLog(kSession, 32 * kMiB);
+    if (!status.ok()) co_return status;
+    auto session = storage_->BeginFullSyncSession(kSession);
+    if (!session.ok()) co_return session.status();
+    auto start = storage_->BeginPartitionReplication(kSession, partition_id, 1);
+    if (!start.ok()) co_return start.status();
+    auto skipped = storage_->TrySkipEmptyPartitionDbReplication(
+        kSession, partition_id, kDb);
+    if (!skipped.ok()) co_return skipped.status();
+    Check(*skipped, "sealed queue fixture partition is not empty");
+    status = storage_->CompletePartitionReplication(kSession, partition_id);
+    if (!status.ok()) co_return status;
+
+    // Two records in memory, one that has to be pinned, and one command.
+    const std::string large_value(3 * kMiB, 'c');
+    for (const auto& [key, value] :
+         {std::pair{small, std::string("cut")}, std::pair{large, large_value},
+          std::pair{gone, std::string("cut")}}) {
+      auto written = co_await storage_->Set(kDb, key, value, {});
+      if (!written.ok()) co_return written.status();
+    }
+    auto removed = co_await storage_->Delete(kDb, gone);
+    if (!removed.ok()) co_return removed.status();
+    std::vector<std::string> command{"SET", command_key, "cut"};
+    status = co_await ExecuteClientCommand(kDb, std::move(command), "+OK\r\n");
+    if (!status.ok()) co_return status;
+    auto info = storage_->GetFullSyncPublishQueueInfo(kSession);
+    if (!info.ok()) co_return info.status();
+    Check(info->queued_items_ == 4 && info->queued_records_ == 3,
+          "queue information does not tell records from commands");
+
+    storage_->SealFullSyncSession(kSession);
+    status = co_await storage_->ReadSealedFullSyncRecords(kSession);
+    if (!status.ok()) co_return status;
+    for (const std::string& key : {small, large, gone}) {
+      auto written = co_await storage_->Set(kDb, key, "after", {});
+      if (!written.ok()) co_return written.status();
+    }
+    std::vector<std::string> later{"SET", command_key, "after"};
+    status = co_await ExecuteClientCommand(kDb, std::move(later), "+OK\r\n");
+    if (!status.ok()) co_return status;
+
+    auto priority = lavik::storage::NextReplicationPublisherPriority();
+    if (!priority.ok()) co_return priority.status();
+    lavik::storage::ReplicationPublisherWaiter waiter{.priority_ = *priority};
+    auto admission =
+        storage_->TryAcquireReplicationPublisherAdmission(waiter, 1);
+    if (!admission.ok()) co_return admission.status();
+    Check(admission->has_value() && (*admission)->fullsync_session_ids_.empty(),
+          "a publisher waits for room in a sealed queue");
+    storage_->ReleaseReplicationPublisherAdmission(**admission, 1);
+    storage_->FinishReplicationPublisherAdmission(waiter);
+
+    auto queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 4 && (*queued)[0].record_.has_value() &&
+              (*queued)[1].record_.has_value() &&
+              (*queued)[2].record_.has_value() &&
+              (*queued)[3].command_ != nullptr &&
+              (*queued)[3].command_->args_[2] == "cut",
+          "a write after the cut changed the sealed queue");
+    auto read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[0].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == small && read->value_ == "cut",
+          "a sealed record does not hold the value of the cut");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[0].id_);
+
+    read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[1].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == large && read->source_id_ != 0,
+          "a large sealed record was copied instead of pinned");
+    auto measured = co_await storage_->MeasureFullSyncValue(
+        kSession, partition_id, read->source_id_);
+    if (!measured.ok()) co_return measured.status();
+    Check(*measured == large_value.size(),
+          "a pinned value has the wrong wire length");
+    std::string streamed;
+    while (streamed.size() < *measured) {
+      auto chunk = co_await storage_->ReadFullSyncValueChunk(
+          kSession, partition_id, read->source_id_, streamed.size(), 2 * kMiB);
+      if (!chunk.ok()) co_return chunk.status();
+      streamed += *chunk;
+    }
+    Check(streamed == large_value,
+          "a pinned value changed with a write after the cut");
+    storage_->ReleaseFullSyncValue(kSession, partition_id, read->source_id_);
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[1].id_);
+
+    read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[2].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == gone && read->kind_ == SnapshotRecord::Kind::kDelete,
+          "a key that was deleted before the cut came back");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[2].id_);
+    storage_->EndPartitionReplication(kSession, partition_id);
+    storage_->EndFullSyncSession(kSession);
+    for (const std::string& key : {small, large, gone, command_key}) {
+      removed = co_await storage_->Delete(kDb, key);
+      if (!removed.ok()) co_return removed.status();
+    }
     co_return co_await storage_->DisableReplicationLog();
   }
 
@@ -1442,32 +1743,46 @@ class ReplicationLogService final : public bycorf::Service {
     storage_->AcknowledgePartitionFullSyncOverrides(kFirstSession, partition_id,
                                                     stale.records_);
 
+    // The first target now has a baseline of this key. The newer effect must
+    // survive the ACK, but in the ordered FIFO: as a replacement it could hold
+    // the scan forever when every ACK arrives after the next write.
     auto first_latest_result =
         co_await storage_->ReadPartitionFullSyncOverrides(kFirstSession,
                                                           partition_id, 16);
     if (!first_latest_result.ok()) co_return first_latest_result.status();
+    auto first_queued = storage_->PeekFullSyncPublishItems(kFirstSession, 16);
+    if (!first_queued.ok()) co_return first_queued.status();
     auto second_latest_result =
         co_await storage_->ReadPartitionFullSyncOverrides(kSecondSession,
                                                           partition_id, 16);
     if (!second_latest_result.ok()) co_return second_latest_result.status();
-    PartitionFullSyncBatch first_latest = std::move(*first_latest_result);
     PartitionFullSyncBatch second_latest = std::move(*second_latest_result);
-    Check(first_latest.records_.size() == 1 &&
-              first_latest.records_.front().value_ == "second",
-          "an old full-sync ACK removed a newer override");
+    Check(first_latest_result->records_.empty() && first_queued->size() == 1 &&
+              first_queued->front().record_.has_value() &&
+              first_queued->front().record_->key_ == uncovered_key &&
+              first_queued->front().record_->mutation_sequence_ >
+                  stale.records_.front().mutation_sequence_,
+          "an old full-sync ACK did not hand the newer effect to the FIFO");
+    auto first_latest = co_await storage_->MaterializeFullSyncPublishRecord(
+        kFirstSession, partition_id, *first_queued->front().record_);
+    if (!first_latest.ok()) co_return first_latest.status();
+    Check(first_latest->value_ == "second",
+          "the superseded replacement lost the newer value");
     Check(second_latest.records_.size() == 1 &&
               second_latest.records_.front().value_ == "second",
           "full-sync sessions did not coalesce independently");
 
-    storage_->AcknowledgePartitionFullSyncOverrides(kFirstSession, partition_id,
-                                                    first_latest.records_);
+    storage_->AcknowledgeFullSyncPublishItem(kFirstSession,
+                                             first_queued->front().id_);
     storage_->AcknowledgePartitionFullSyncOverrides(
         kSecondSession, partition_id, second_latest.records_);
     auto first_empty = co_await storage_->ReadPartitionFullSyncOverrides(
         kFirstSession, partition_id, 16);
     if (!first_empty.ok()) co_return first_empty.status();
-    Check(first_empty->records_.empty(),
-          "full-sync ACK did not release the first session override");
+    first_queued = storage_->PeekFullSyncPublishItems(kFirstSession, 16);
+    if (!first_queued.ok()) co_return first_queued.status();
+    Check(first_empty->records_.empty() && first_queued->empty(),
+          "full-sync ACK did not release the first session's effect");
     auto second_empty = co_await storage_->ReadPartitionFullSyncOverrides(
         kSecondSession, partition_id, 16);
     if (!second_empty.ok()) co_return second_empty.status();
@@ -4757,6 +5072,10 @@ class ReplicationLogService final : public bycorf::Service {
     status = co_await ExerciseTailingMutationDuringNextPartitionScan();
     if (!status.ok()) co_return status;
     current_stage_ = "empty FULL databases";
+    status = co_await ExerciseQueuedAfterImageCoalescing();
+    if (!status.ok()) co_return status;
+    status = co_await ExerciseSealedPublishQueue();
+    if (!status.ok()) co_return status;
     status = co_await ExerciseEmptyFullSyncDbs();
     if (!status.ok()) co_return status;
     current_stage_ = "shared-history quota";
