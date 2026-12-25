@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -324,6 +325,8 @@ class FiniteExpirationAuthorityService final : public bycorf::Service {
     result_ = co_await ExerciseCurrentGrant();
     if (!result_.ok()) co_return Finish();
     result_ = co_await ExerciseCachedGrantTransitions();
+    if (!result_.ok()) co_return Finish();
+    result_ = co_await ExercisePendingTransactionFallback();
 #endif
     co_return Finish();
   }
@@ -546,6 +549,52 @@ class FiniteExpirationAuthorityService final : public bycorf::Service {
       if (storage_->LocalSize(0) != expected)
         co_return absl::FailedPreconditionError(
             "cached expiration grant changed mutation authorization");
+    }
+    co_return absl::OkStatus();
+  }
+
+  // Without space for a tombstone, an expired value leaves the index only when
+  // a crash can no longer undo the transaction that wrote it.
+  bycorf::Task<absl::Status> ExercisePendingTransactionFallback() {
+    using Peer = lavik::storage::ExpirationAuthorityTestPeer;
+    constexpr std::string_view kKey = "expiration-pending-{foo}";
+    absl::Status status =
+        storage_->SetExpirationAuthorityUntil(FarFutureExpirationDeadline());
+    if (!status.ok()) co_return status;
+    const auto txid = lavik::storage::StorageEngine::AllocateWriteTxid();
+    lavik::storage::TxShardWrites tx;
+    storage_->InitializeTxWrites(txid, std::span(&tx, 1));
+    auto written = co_await storage_->SetLocked(
+        0, kKey, lavik::storage::ComputeDigest(kKey), "value",
+        lavik::storage::SetOptions{.expire_at_ms_ = 1}, &tx);
+    if (!written.ok()) co_return written.status();
+    const auto before = storage_->LocalSize(0);
+    for (const bool pending : {true, false}) {
+      if (!pending) {
+        const auto lease = tx.transaction_lease_;
+        std::vector<lavik::storage::TxShardWrites*> shards{&tx};
+        status = co_await storage_->CommitTxWrites(txid, std::move(shards));
+        if (!status.ok()) co_return status;
+        while (!lease->durable_.load(std::memory_order_acquire))
+          co_await bycorf::Yield(*bycorf::ThisWorker().self_);
+      }
+      status = co_await QueueExpired(kKey);
+      if (!status.ok()) co_return status;
+      Peer::SetHook(*storage_, [](auto point) -> std::optional<absl::Status> {
+        if (point != Peer::Point::kBeforeDurableAppend) return std::nullopt;
+        return absl::ResourceExhaustedError("injected full device");
+      });
+      const absl::Status expired = co_await Peer::ExpireWhileKeyLocked(
+          *storage_, [] { return absl::OkStatus(); });
+      Peer::SetHook(*storage_, {});
+      if (absl::IsResourceExhausted(expired) != pending ||
+          expired.ok() == pending ||
+          storage_->LocalSize(0) != before - (pending ? 0 : 1))
+        co_return absl::FailedPreconditionError(
+            pending ? "disk-full fallback dropped a value of a pending "
+                      "transaction"
+                    : "disk-full fallback kept a value of a durable "
+                      "transaction");
     }
     co_return absl::OkStatus();
   }

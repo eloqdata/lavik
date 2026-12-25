@@ -1330,7 +1330,10 @@ remaining safe across wall-clock rollback. If foreground space is exhausted,
 runtime expiration and startup cleanup may instead remove an unshielded expired
 value from the indexes and live-byte accounting to restore write capacity.
 Shielding values require a tombstone because an older durable value could
-otherwise reappear. For grouped values, the root and side view leave the
+otherwise reappear. A value of a pending transaction stays in the index until
+its commit record is durable, because a later write to the key has to find it to
+[become part of that transaction](03-transaction-coordination.md#durable-commit-handoff).
+For grouped values, the root and side view leave the
 indexes together and the auxiliary graph is retired; UUIDs remain dependencies
 of their source record blocks. A surviving root can therefore name reclaimed
 children; [grouped recovery](09-grouped-collections.md#recovery-reclamation-and-snapshots)
