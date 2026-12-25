@@ -101,6 +101,7 @@ class WriteBufferTestPeer {
     kTombStagingCancel,
     kFullDeviceReadError,
     kFullDeviceMixedKeys,
+    kFullDeviceSwitchedOff,
     kCompactionPause,
     kFileLock,
   };
@@ -1121,6 +1122,29 @@ class WriteBufferTestPeer {
         co_return absl::InternalError("long tombstones did not start a round");
       co_return absl::OkStatus();
     }
+    if (scenario == Scenario::kFullDeviceSwitchedOff) {
+      impl.tomb_raider_test_hook_ = [&](Point point) -> Task<absl::Status> {
+        if (point != Point::kAfterMark) co_return absl::OkStatus();
+        // Paused defrag would prevent the second round as well.
+        impl.defrag_config_.paused_.store(false);
+        auto changed = impl.ApplyTombRaiderConfig(
+            {.action_ = TombRaiderConfigAction::kInterval,
+             .value_ = 60 * 60 * 1000});
+        if (!changed.ok()) co_return changed;
+        co_return impl.ApplyTombRaiderConfig(
+            {.action_ = TombRaiderConfigAction::kOff});
+      };
+      const bool ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
+      impl.defrag_config_.paused_.store(true);
+      if (!ran || storage.TombRaiderStats().rounds_ != rounds + 1 ||
+          storage.TombRaiderStats().space_rounds_ != 1)
+        co_return absl::InternalError("OFF did not leave exactly one round");
+      const auto kept = co_await impl.CountTombstonesLocal(store);
+      // Otherwise no second round would follow anyway.
+      if (kept.count_ <= tombstones.count_ / 2)
+        co_return absl::InternalError("fixture round removed the tombstones");
+      co_return absl::OkStatus();
+    }
     bool ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
     if (!ran || refused_reads != 1)
       co_return absl::InternalError("fixture round did not read its block");
@@ -1659,7 +1683,8 @@ class WriteBufferTestPeer {
         scenario == Scenario::kTombStagingCancel)
       co_return co_await RunTombStagingSweep(storage, scenario);
     if (scenario == Scenario::kFullDeviceReadError ||
-        scenario == Scenario::kFullDeviceMixedKeys)
+        scenario == Scenario::kFullDeviceMixedKeys ||
+        scenario == Scenario::kFullDeviceSwitchedOff)
       co_return co_await RunFullDeviceRound(storage, scenario);
     if (scenario == Scenario::kCompactionPause)
       co_return co_await RunCompactionPause(storage);
@@ -2099,6 +2124,13 @@ TEST(StorageFullDeviceTest, ShortLiveKeysDoNotHideLongTombstones) {
   GTEST_SKIP() << "requires tomb raider hooks";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceMixedKeys);
+}
+
+TEST(StorageFullDeviceTest, OffDuringARoundKeepsTheNextOneFromStarting) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires tomb raider hooks";
+#endif
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceSwitchedOff);
 }
 
 TEST(StorageFullDeviceTest, RoundPausesAfterACompactedBlock) {

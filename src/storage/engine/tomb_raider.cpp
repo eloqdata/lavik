@@ -434,8 +434,18 @@ Task<bool> StorageEngine::Impl::MakeRoomOnFullDevice(
       refused_writes_.load(std::memory_order_relaxed) ==
           schedule.refused_writes_)
     co_return false;
+  // The caller has checked the mode, but it can change at every wait below. A
+  // round that already runs goes on, and no other one may follow.
+  const auto configured =
+      tomb_raider_config_.generation_.load(std::memory_order_acquire);
+  const auto switched_off = [&] {
+    return tomb_raider_config_.generation_.load(std::memory_order_acquire) !=
+               configured &&
+           tomb_raider_config_.mode_.load(std::memory_order_relaxed) ==
+               TombRaiderMode::kOff;
+  };
   const std::size_t tombstones = co_await TombstonesOnFullDevice();
-  if (tombstones == 0 || TombRaiderShouldForfeit()) {
+  if (tombstones == 0 || switched_off() || TombRaiderShouldForfeit()) {
     schedule.next_ = steady_clock::now() + kMaxScheduleSleep;
     co_return false;
   }
@@ -450,7 +460,7 @@ Task<bool> StorageEngine::Impl::MakeRoomOnFullDevice(
   // defrag, and this garbage keeps the tombstones needed. Compaction costs more
   // than a round, so it only follows one that left most of them.
   const bool compact = result.ok() && reaped() < tombstones / 2 &&
-                       !TombRaiderShouldForfeit() &&
+                       !switched_off() && !TombRaiderShouldForfeit() &&
                        !defrag_config_.paused_.load(std::memory_order_acquire);
   if (compact) {
     tomb_raider_space_rounds_.fetch_add(1, std::memory_order_relaxed);
