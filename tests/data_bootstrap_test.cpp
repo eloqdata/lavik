@@ -84,9 +84,10 @@ class ScriptedMeta {
       const auto frame = encoder.Encode(control::MessageType::kBootstrapReply,
                                         payload->payload);
       EXPECT_TRUE(frame.ok()) << frame.status();
+      // The client may read the count as soon as it has the reply.
+      ++answered_;
       EXPECT_EQ(::send(peer, frame->data(), frame->size(), MSG_NOSIGNAL),
                 static_cast<ssize_t>(frame->size()));
-      ++answered_;
       ::close(peer);
     }
   }
