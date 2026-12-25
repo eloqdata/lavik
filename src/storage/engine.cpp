@@ -301,8 +301,9 @@ Task<absl::Status> StorageEngine::ApplyReplicatedFlushAll(
 }
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::FenceReplicationLog(
-    std::function<bool()> cancelled) {
-  return impl_->FenceReplicationLog(std::move(cancelled));
+    std::function<bool()> cancelled,
+    std::optional<std::uint64_t> sealed_session) {
+  return impl_->FenceReplicationLog(std::move(cancelled), sealed_session);
 }
 
 Task<absl::Status> StorageEngine::StartRedisExportDiskBacklog(

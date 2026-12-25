@@ -11425,10 +11425,6 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
     cleanup();
     co_return drained;
   }
-  // The queue may still hold items, and the target may take long to apply them.
-  // Do not make every client wait for that: the queue is final from here on, so
-  // it is sent after the gates are open again.
-  storage_->SealFullSyncSession(session->id_);
   if (flow_id == 0) {
     absl::Status functions_read = co_await read_function_catalog();
     if (!functions_read.ok()) {
@@ -11437,7 +11433,13 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
     }
   }
 
-  auto backlog_cursor = co_await storage_->FenceReplicationLog();
+  // The queue may still hold items, and the target may take long to apply them.
+  // Do not make every client wait for that: the fence makes the queue final, so
+  // it is sent after the gates are open again. PUBLISH passes no gate. A
+  // message that comes before the fence still joins the queue, and the backlog
+  // delivers every later one.
+  auto backlog_cursor =
+      co_await storage_->FenceReplicationLog({}, session->id_);
   if (!backlog_cursor.ok()) {
     cleanup();
     co_return backlog_cursor.status();

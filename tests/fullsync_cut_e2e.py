@@ -29,10 +29,11 @@ import tempfile
 import time
 
 from fullsync_hot_key_e2e import FIELDS, FILLER, Writer, compare
-from redis_follower_smoke import H, process
+from redis_follower_smoke import Client, F, H, process
 from replication_observability_e2e import faults, info, wait
 
 HOLD = "LAVIK_FULL_SOURCE_CUT_HOLD_FILE"
+CATALOG_PAUSE = "LAVIK_REPLICATION_PAUSE_FULLSYNC_BEFORE_CATALOG_ACK_MS"
 SHORT_MILLISECONDS = 300
 
 
@@ -180,6 +181,54 @@ def run_uneven(binary, root):
         print("PASS: uneven", flush=True)
 
 
+def run_publish(binary, root):
+    """A message arrives while the cut holds the command gates.
+
+    PUBLISH passes no gate, and no snapshot holds the message. It must reach the
+    subscribers of the replica exactly once, like the messages after the cut.
+    """
+    # Only the first flow reads the function catalog, where the cut pauses here.
+    # With two workers, it owns the even slots.
+    channel = next(
+        name
+        for name in (f"channel:{i}" for i in range(100))
+        if binascii.crc_hqx(name.encode(), 0) % 2 == 0
+    )
+    with (
+        faults(**{CATALOG_PAUSE: "5000"}),
+        process(binary, root / "publish-source", "source") as (source, port, log),
+        process(binary, root / "publish-target", "target") as (
+            target,
+            target_port,
+            _,
+        ),
+    ):
+        source.call("SET", "key", "value")
+        target.call("LAVIK.REPLICAOF", "127.0.0.1", port)
+        wait(
+            "publish: the full synchronization did not reach its cut",
+            lambda: "holds command gates before catalog" in log.read_text(),
+            60,
+        )
+        subscriber = Client(target_port)
+        try:
+            reply = subscriber.call("SUBSCRIBE", channel)
+            assert reply == ["subscribe", channel, 1], reply
+            source.call("PUBLISH", channel, "during the cut")
+            wait(
+                "publish: the replica did not come online",
+                lambda: info(target)["master_link_status"] == "up",
+                60,
+            )
+            source.call("PUBLISH", channel, "after the cut")
+            for text in ("during the cut", "after the cut"):
+                message = F.read_resp(subscriber.reader)
+                assert message == ["message", channel, text], message
+        finally:
+            subscriber.close()
+        print("PASS: publish", flush=True)
+
+
 def main():
     binary = sys.argv[1]
     if HOLD.encode() not in Path(binary).read_bytes():
@@ -191,6 +240,7 @@ def main():
         for name, flush in (("frozen", False), ("flushed", True)):
             run(binary, Path(directory), name, flush)
         run_uneven(binary, Path(directory))
+        run_publish(binary, Path(directory))
 
 
 if __name__ == "__main__":

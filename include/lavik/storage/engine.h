@@ -1673,7 +1673,8 @@ class StorageEngine {
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
   // Ends the capture of writes on the current worker. The queue stays, but
-  // nothing can join it any more. Call it while no write is admitted.
+  // nothing can join it any more. Call it while no write is admitted. A source
+  // whose backlog continues the queue seals it with FenceReplicationLog.
   void SealFullSyncSession(std::uint64_t session_id);
   // Reads the after-images that the queue of a sealed session refers to, and
   // keeps them for MaterializeFullSyncPublishRecord. Commands carry their own
@@ -1785,8 +1786,12 @@ class StorageEngine {
   // commands enqueued afterwards receive an LSN at or above the result.
   // Cancellation abandons the wait, not the ordered marker. Its tiny queued
   // charge is reclaimed by the publisher independently of the caller.
+  // `sealed_session` is sealed together with the insertion. So a command that
+  // passes no gate, like PUBLISH, is either in the queue of that session or
+  // behind the fence.
   bycorf::Task<absl::StatusOr<std::uint64_t>> FenceReplicationLog(
-      std::function<bool()> cancelled = {});
+      std::function<bool()> cancelled = {},
+      std::optional<std::uint64_t> sealed_session = std::nullopt);
   bycorf::Task<absl::StatusOr<ReplicationLogBatch>> ReadReplicationLog(
       ReplicationLogCursor next, std::size_t max_bytes, std::size_t max_frames);
   // The Redis connection owner stores one already-merged command stream in

@@ -1200,13 +1200,15 @@ their values are sent cannot put off the cut forever.
 
 At the final cut, the source closes and drains snapshot-transaction admission,
 closes and drains command database gates, quiesces active expiration on every
-worker, drains replacement queues, stops capture on every flow, fences each
-shared backlog, pins each returned stable cursor, reads the after-images that
-the session FIFOs still refer to, and reopens foreground admission. A flow stops
-this read before the next after-image when its session is cancelled. The FIFOs are
-final now, and large values in them are only pinned. Each flow sends the rest of
-its FIFO and then its cut while clients write again. The new writes are in the
-retained backlog, which grows until the target has applied the cut.
+worker, drains replacement queues, fences each shared backlog, pins each
+returned stable cursor, reads the after-images that the session FIFOs still
+refer to, and reopens foreground admission. The fence and the end of the capture
+are one step on each worker. `PUBLISH` passes no command gate, so a message is
+either in the FIFO or behind the fence. A flow stops this read before the next
+after-image when its session is cancelled. The FIFOs are final now, and large
+values in them are only pinned. Each flow sends the rest of its FIFO and then
+its cut while clients write again. The new writes are in the retained backlog,
+which grows until the target has applied the cut.
 `FLUSHDB` or `FLUSHALL` still invalidates the session in this phase, until all
 flows have sent their FIFOs, and the target then starts a new full sync.
 A slow target can still hold up writes in this phase in two cases. The first is a

@@ -973,7 +973,8 @@ BuildReplicationTransactionEnvelope(const ReplicationTransaction& transaction,
 }  // namespace
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::FenceReplicationLog(
-    std::function<bool()> cancelled) {
+    std::function<bool()> cancelled,
+    std::optional<std::uint64_t> sealed_session) {
   WorkerStore& store = CurrentStore();
   auto& log = store.replication_log_;
   if (log.state_ != ReplicationLogState::kActive) {
@@ -1039,6 +1040,8 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::FenceReplicationLog(
     // as ordinary items keeps the externally-accounted ring within its fixed
     // staging budget.
     log.publish_queue_bytes_ += kFenceStagingBytes;
+    // Nothing else runs on this worker since the capacity check above.
+    if (sealed_session.has_value()) SealFullSyncSession(*sealed_session);
   }
   if (!log.publisher_running_) {
     log.publisher_running_ = true;

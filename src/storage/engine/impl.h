@@ -3327,7 +3327,8 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<std::uint64_t>> AppendReplicationLog(
       ReplicationLogAppend event, bool already_admitted = false);
   Task<absl::StatusOr<std::uint64_t>> FenceReplicationLog(
-      std::function<bool()> cancelled);
+      std::function<bool()> cancelled,
+      std::optional<std::uint64_t> sealed_session);
   Task<absl::StatusOr<ReplicationLogBatch>> ReadReplicationLog(
       ReplicationLogCursor next, std::size_t max_bytes, std::size_t max_frames);
   Task<absl::Status> StartRedisExportDiskBacklog(std::uint64_t session_id,
