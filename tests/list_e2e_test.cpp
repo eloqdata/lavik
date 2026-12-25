@@ -4081,6 +4081,25 @@ TEST(CollectionE2eTest, ExecStoreReplacementRollbackDurably) {
     EXPECT_EQ(client.Command({"GET", "exec-store-dst"}), Bulk("old-zset"));
     server.Stop();
   }
+  // A second write to the destination would fail, but there is none.
+  const auto second_write_fails =
+      std::vector<std::pair<std::string, std::string>>{
+          {"LAVIK_FAIL_TX_WRITE", "exec-store-dst"},
+          {"LAVIK_FAIL_TX_WRITE_AFTER", "1"}};
+  for (const auto& store : std::vector<std::vector<std::string_view>>{
+           {"SINTERSTORE", "exec-store-dst", "exec-store-source"},
+           {"ZUNIONSTORE", "exec-store-dst", "1", "exec-zstore-source"}}) {
+    ServerProcess server(g_lavik_binary, port, data_path, log_path, 3, {}, {},
+                         second_write_fails);
+    RespClient client(port);
+    EXPECT_EQ(client.Command({"SET", "exec-store-dst", "old"}), "+OK");
+    EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+    EXPECT_EQ(client.Command(store), "+QUEUED");
+    EXPECT_EQ(client.Command({"EXEC"}), "*1\r\n:1") << store.front();
+    EXPECT_EQ(client.Command({"TYPE", "exec-store-dst"}),
+              store.front() == "SINTERSTORE" ? "+set" : "+zset");
+    server.Stop();
+  }
 #endif
 }
 
