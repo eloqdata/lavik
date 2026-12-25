@@ -144,6 +144,9 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::RepairRecoveryExpirations(
           if (device_full) co_return false;
           co_return deleted;
         }
+        // Dropping only the root would leave its segments counted as live.
+        // Active expiration retires the whole object.
+        if (current->value_.grouped()) co_return false;
         const RecordLocation dropped = MaterializeIndexLocation(*current);
         value_extents = ExtentsFor(store, current);
         retired = RetiredRecordOf(dropped, ExtentManifest{});

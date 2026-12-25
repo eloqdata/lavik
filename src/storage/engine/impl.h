@@ -4375,8 +4375,9 @@ class StorageEngine::Impl {
                                          bool detached) const;
   Task<absl::Status> PinRecoveryExpiryKeys(
       WorkerStore& store, std::span<RecoveryExpiredTombstone> batch);
-  // Returns false if the device has no room for a tombstone that must be
-  // written. That key and the rest of the batch then stay indexed.
+  // Returns false if there is no room for the tombstone of a key that cannot be
+  // dropped without one here. That key and the rest of the batch then stay
+  // indexed.
   Task<absl::StatusOr<bool>> RepairRecoveryExpirations(
       WorkerStore& store, std::span<RecoveryExpiredTombstone> batch,
       std::uint64_t recovery_now_ms);
