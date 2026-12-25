@@ -82,7 +82,8 @@ class TombRaiderTestPeer {
     kTransactionBlock,
     kUnreadableKey,
     kRolledBackMark,
-    kEqualSequence
+    kEqualSequence,
+    kClockGrace
   };
 
   static bycorf::Task<absl::Status> Run(StorageEngine& storage) {
@@ -852,6 +853,70 @@ class TombRaiderTestPeer {
     co_return absl::OkStatus();
   }
 
+  // The tombstone of a value that was deleted before its deadline stays for the
+  // grace period after the deadline, and not longer. The value stays on the
+  // disk, and there is no restart, which would rebuild the shielding bit.
+  static bycorf::Task<absl::Status> VerifyClockGrace(StorageEngine& storage) {
+    auto* impl = storage.impl_.get();
+    auto& store = impl->CurrentStore();
+    auto status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kOff});
+    if (!status.ok()) co_return status;
+    status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kBlockSleep, .value_ = 0});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+
+    static constexpr const char* kGrace = "LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS";
+    (void)::unsetenv(kGrace);
+    absl::Cleanup restore = [] { (void)::unsetenv(kGrace); };
+    const std::string key = "deleted-before-deadline";
+    auto& partition = impl->PartitionForKey(store, key);
+    // A slow machine can reach the deadline before the deletion. Try again with
+    // more time then.
+    std::uint64_t deadline = 0;
+    bool shielded = false;
+    for (std::uint64_t ttl_ms = 500; !shielded; ttl_ms *= 2) {
+      if (ttl_ms > 16'000)
+        co_return absl::DeadlineExceededError(
+            "value always expired before its deletion");
+      deadline = UnixTimeMillis() + ttl_ms;
+      auto wrote =
+          co_await storage.Set(0, key, "v", {.expire_at_ms_ = deadline});
+      if (!wrote.ok()) co_return wrote.status();
+      auto removed = co_await storage.Delete(0, key);
+      if (!removed.ok()) co_return removed.status();
+      auto entry = co_await impl->FindVerifiedEntry(
+          store, partition.indexes_[0], ComputeDigest(key), key);
+      if (!entry.ok()) co_return entry.status();
+      shielded = *removed && *entry != nullptr && (*entry)->value_.shielding();
+    }
+    while (UnixTimeMillis() <= deadline + 1) {
+      status = co_await bycorf::SleepFor(*store.worker_,
+                                         std::chrono::milliseconds(10));
+      if (!status.ok()) co_return status;
+    }
+
+    for (const bool over : {false, true}) {
+      if (over && ::setenv(kGrace, "1", 1) != 0)
+        co_return absl::InternalError("cannot shorten the grace period");
+      const auto before = storage.TombRaiderStats();
+      status = co_await Run(storage);
+      if (!status.ok()) co_return status;
+      auto kept = co_await IsTombstone(storage, 0, key);
+      if (!kept.ok()) co_return kept.status();
+      if (storage.TombRaiderStats().rounds_ != before.rounds_ + 1 ||
+          storage.TombRaiderStats().reaped_ !=
+              before.reaped_ + (over ? 1 : 0) ||
+          *kept == over)
+        co_return absl::FailedPreconditionError(
+            over ? "tombstone outlived the grace period"
+                 : "tombstone was removed during the grace period");
+    }
+    co_return absl::OkStatus();
+  }
+
   static bycorf::Task<absl::Status> FlushWhileReapWaitsForKey(
       StorageEngine& storage, std::uint8_t database, std::string_view key) {
     auto& worker = *bycorf::ThisWorker().self_;
@@ -1070,6 +1135,8 @@ class TombRaiderControllerService final : public bycorf::Service {
         co_return co_await Peer::VerifyRolledBackMark(*storage_);
       if (*retirement_scenario_ == Peer::RetirementScenario::kEqualSequence)
         co_return co_await Peer::VerifyEqualSequence(*storage_);
+      if (*retirement_scenario_ == Peer::RetirementScenario::kClockGrace)
+        co_return co_await Peer::VerifyClockGrace(*storage_);
       co_return co_await Peer::VerifyPendingBlockRetirement(
           *storage_, *retirement_scenario_);
     }
@@ -1559,7 +1626,8 @@ void VerifyRetirementRaces(const std::string& prefix) {
        {Scenario::kBeforeSnapshot, Scenario::kAfterRead, Scenario::kPinned,
         Scenario::kPrefixClaim, Scenario::kRepeated, Scenario::kCancelledWait,
         Scenario::kTransactionBlock, Scenario::kUnreadableKey,
-        Scenario::kRolledBackMark, Scenario::kEqualSequence}) {
+        Scenario::kRolledBackMark, Scenario::kEqualSequence,
+        Scenario::kClockGrace}) {
     const std::string path = prefix + ".retirement-" +
                              std::to_string(static_cast<unsigned>(scenario));
     struct Cleanup {
@@ -2286,23 +2354,6 @@ int main(int argc, char** argv) {
       Expect(client.Command({"GET", "recent"}), "$-1", "restart recent GET");
       server.Stop();
     }
-#if LAVIK_FAULTS_ENABLED
-    {
-      // The deleted value has been expired for long enough.
-      (void)::setenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS", "1", 1);
-      ServerProcess server(argv[1], port, data_path, log_path);
-      (void)::unsetenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS");
-      RespClient client = Connect(port);
-      const auto deadline = std::chrono::steady_clock::now() + 30s;
-      while (StatField(client, "tomb_raider_reaped") < 1) {
-        if (std::chrono::steady_clock::now() > deadline) {
-          Fail("tombstone of a long expired value was never reaped");
-        }
-        std::this_thread::sleep_for(50ms);
-      }
-      server.Stop();
-    }
-#endif
     VerifyTombRaiderController(quiesce_path);
     VerifyTombRaiderController(quiesce_path, true);
     VerifyRetirementRaces(quiesce_path);
