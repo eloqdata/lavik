@@ -360,8 +360,11 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         // behind its end were flushed after it was written.
         auto tail = co_await ReadRecoveryHeaders(store, block_id, end,
                                                  kDirectIoAlignment);
-        // With a checkpoint, only this message needs the page.
-        if (!tail.ok() && !from_checkpoint) co_return tail.status();
+        // The root pass does not read the records of blocks from the checkpoint
+        // and of indirect keys. Only this message needs the page then.
+        if (!tail.ok() && !from_checkpoint &&
+            block.kind_ != BlockKind::kIndirectKeys)
+          co_return tail.status();
         RecordHeader next{};
         std::string_view next_key;
         if (tail.ok() && DecodeRecordHeader(*tail, &next, &next_key) &&
