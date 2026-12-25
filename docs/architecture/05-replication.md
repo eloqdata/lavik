@@ -779,7 +779,12 @@ larger commands, preserving old-reader compatibility for representable events.
 There is no command-codec capability negotiation; all nodes that may consume
 V2 events or events larger than 1 GiB must support them before those commands
 are issued. Older readers reject complete events above 1 GiB even when their
-individual arguments are valid. Each argument remains bounded by 1 GiB;
+individual arguments are valid. Decoding is not enough for a command with more
+than 65,535 arguments. Lavik versions up to 0.8.2 keep key positions in 16 bits,
+even where they accept V2, so they can execute such a command on only a part of
+its keys and still reply or acknowledge as if it had succeeded. A primary and
+all its replicas must hold key positions in 32 bits before it is issued;
+otherwise their data can differ. Each argument remains bounded by 1 GiB;
 argument counts, addressable sizes, and fragment indices retain their encoding
 bounds. The complete event has no additional fixed byte limit. Large arguments
 stream into the backlog without another complete flattened allocation. Receivers

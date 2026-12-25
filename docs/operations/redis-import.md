@@ -113,7 +113,9 @@ Ordinary incremental HSET and other variadic writes publish through the native
 LRC1 command format, with up to 65,535 arguments and a 1 GiB complete-event
 budget. These are native format limits, not a promise to accept every possible
 Redis request size. Older Lavik receivers capped command arguments at 1024;
-upgrade all replicas before using larger batches.
+upgrade all replicas before using larger batches. Lavik versions up to 0.8.2
+can apply only a part of a command with more than 65,535 arguments. Do not send
+one until the primary and all its replicas run a newer version.
 
 RedisShake converts baseline absolute expiry times into relative RESTORE/PEXPIRE
 TTLs at parse time. Destination queue delay can extend expiry; an already
