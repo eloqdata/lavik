@@ -1373,7 +1373,9 @@ length-delimited RDB into a temporary file. Import is serialized, closes and
 drains command database gates, resets the source-owned slots, validates
 ownership, and restores values. Until the follower is online it sends the source
 one newline per second, so a load longer than the source's `repl-timeout` does
-not cost the connection.
+not cost the connection. It sends the newline between two keys, while it waits
+for the gates, and while it waits for the import of another source. The source
+can still drop the connection if a single key takes longer than `repl-timeout`.
 Collection input is prevalidated and then consumed as admitted pages on the
 key owner, with one atomic ingest decision per complete key rather than a
 whole-object compact buffer. Packed collections and quicklist nodes are
