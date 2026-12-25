@@ -72,6 +72,10 @@ becomes durable. The sweep then skips that old allocation and continues the
 same round, preserving its progress and the configured schedule. A tombstone
 already claimed before its older block retired may remain until the next round.
 
+A round also ends early, without removing any tombstone, when it cannot read a
+transaction block or the separately stored long key of a value in one. The
+server log names the reason.
+
 ## Inspecting progress
 
 `TOMBRAIDER STATUS` reports `eligible=1` when the configured schedule is enabled

@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "../src/storage/engine/impl.h"
+#include "absl/cleanup/cleanup.h"
 #include "bycorf/net/server.h"
 #include "lavik/memory.h"
 #include "lavik/metrics.h"
@@ -78,6 +79,7 @@ class TombRaiderTestPeer {
     kRepeated,
     kCancelledWait,
     kTransactionBlock,
+    kUnreadableKey,
     kRolledBackMark
   };
 
@@ -533,6 +535,124 @@ class TombRaiderTestPeer {
     co_return absl::OkStatus();
   }
 
+  // A long key is stored apart from its value. If the key of a value in a
+  // transaction block cannot be read, the round keeps every tombstone and ends,
+  // as for an unreadable transaction block. For an ordinary block it fails.
+  static bycorf::Task<absl::Status> VerifyUnreadableKey(
+      StorageEngine& storage) {
+    auto* impl = storage.impl_.get();
+    auto& store = impl->CurrentStore();
+    // The values must stay in their transaction block.
+    impl->tx_cleaner_round_for_test_ = []() -> bycorf::Task<absl::Status> {
+      co_return absl::OkStatus();
+    };
+    auto status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kOff});
+    if (!status.ok()) co_return status;
+    status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kBlockSleep, .value_ = 0});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+
+    // The fault selects a key by its id. The only worker sets and reads it.
+    static constexpr const char* kFault = "LAVIK_FAIL_VALUE_READ_KEY";
+    absl::Cleanup disarm = [&storage] {
+      SetHook(storage, {});
+      (void)::unsetenv(kFault);
+    };
+    struct DeletedKey {
+      std::string key_;
+      std::string id_;
+    };
+    const auto write_and_delete =
+        [&](std::string name,
+            std::string value) -> bycorf::Task<absl::StatusOr<DeletedKey>> {
+      // The environment cannot hold an id with a zero byte. Another key gets
+      // another id, so a few attempts are enough.
+      for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        DeletedKey deleted;
+        deleted.key_ = name + std::to_string(attempt) +
+                       std::string(kInlineKeyMaxBytes, 'k');
+        auto wrote = co_await storage.Set(0, deleted.key_, value);
+        if (!wrote.ok()) co_return wrote.status();
+        const auto ids =
+            store.indirect_key_candidates_.find(ComputeDigest(deleted.key_));
+        if (ids == store.indirect_key_candidates_.end() || ids->second.empty())
+          co_return absl::FailedPreconditionError("key is not stored apart");
+        deleted.id_ = IndirectKeyIdBytes(ids->second.front());
+        if (deleted.id_.find('\0') != std::string::npos) continue;
+        auto removed = co_await storage.Delete(0, deleted.key_);
+        if (!removed.ok()) co_return removed.status();
+        co_return deleted;
+      }
+      co_return absl::FailedPreconditionError("no usable key id");
+    };
+    const auto require_kept =
+        [&](const DeletedKey& deleted) -> bycorf::Task<absl::Status> {
+      auto kept = co_await IsTombstone(storage, 0, deleted.key_);
+      if (!kept.ok()) co_return kept.status();
+      if (!*kept)
+        co_return absl::FailedPreconditionError(
+            "unreadable key lost a necessary tombstone");
+      co_return absl::OkStatus();
+    };
+
+    // A value of this size is always written through a transaction block.
+    const auto in_transaction = co_await write_and_delete(
+        "unreadable-transaction-key-", std::string(16 * 1024, 'v'));
+    if (!in_transaction.ok()) co_return in_transaction.status();
+    // The key fails when the sweep reads the value, and then only when the key
+    // of the index entry is looked up for the claim of the value.
+    for (const bool lookup : {false, true}) {
+      bool armed = false;
+      const auto arm = [&] {
+        armed = ::setenv(kFault, in_transaction->id_.c_str(), 1) == 0;
+      };
+      if (lookup) {
+        SetHook(storage, [&](Point point) -> bycorf::Task<absl::Status> {
+          if (point == Point::kAfterClaimLookup && !armed) arm();
+          co_return absl::OkStatus();
+        });
+      } else {
+        arm();
+      }
+      const auto before = storage.TombRaiderStats();
+      status = co_await Run(storage);
+      SetHook(storage, {});
+      (void)::unsetenv(kFault);
+      if (!status.ok()) co_return status;
+      if (!armed || storage.TombRaiderStats().rounds_ != before.rounds_ ||
+          storage.TombRaiderStats().reaped_ != before.reaped_)
+        co_return absl::FailedPreconditionError(
+            "round completed without reading the key of a transaction value");
+      status = co_await require_kept(*in_transaction);
+      if (!status.ok()) co_return status;
+    }
+
+    const auto in_records =
+        co_await write_and_delete("unreadable-ordinary-key-", "v");
+    if (!in_records.ok()) co_return in_records.status();
+    if (::setenv(kFault, in_records->id_.c_str(), 1) != 0)
+      co_return absl::InternalError("cannot arm the read fault");
+    const auto failed = co_await Run(storage);
+    (void)::unsetenv(kFault);
+    if (!absl::IsInternal(failed))
+      co_return absl::FailedPreconditionError(
+          "round ignored the unreadable key of an ordinary value");
+
+    // Both keys can be read again, so a complete round is possible.
+    const auto rounds = storage.TombRaiderStats().rounds_;
+    status = co_await Run(storage);
+    if (!status.ok()) co_return status;
+    if (storage.TombRaiderStats().rounds_ != rounds + 1)
+      co_return absl::FailedPreconditionError(
+          "round did not complete with readable keys");
+    status = co_await require_kept(*in_transaction);
+    if (!status.ok()) co_return status;
+    co_return co_await require_kept(*in_records);
+  }
+
   // A transaction replaces a marked tombstone, the sweep passes the older value
   // of the key, and the transaction is rolled back. The restored tombstone must
   // not keep a mark that says "nobody needs it".
@@ -789,6 +909,8 @@ class TombRaiderControllerService final : public bycorf::Service {
     if (retirement_scenario_.has_value()) {
       if (*retirement_scenario_ == Peer::RetirementScenario::kTransactionBlock)
         co_return co_await Peer::VerifyTransactionBlockSweep(*storage_);
+      if (*retirement_scenario_ == Peer::RetirementScenario::kUnreadableKey)
+        co_return co_await Peer::VerifyUnreadableKey(*storage_);
       if (*retirement_scenario_ == Peer::RetirementScenario::kRolledBackMark)
         co_return co_await Peer::VerifyRolledBackMark(*storage_);
       co_return co_await Peer::VerifyPendingBlockRetirement(
@@ -1279,7 +1401,8 @@ void VerifyRetirementRaces(const std::string& prefix) {
   for (Scenario scenario :
        {Scenario::kBeforeSnapshot, Scenario::kAfterRead, Scenario::kPinned,
         Scenario::kPrefixClaim, Scenario::kRepeated, Scenario::kCancelledWait,
-        Scenario::kTransactionBlock, Scenario::kRolledBackMark}) {
+        Scenario::kTransactionBlock, Scenario::kUnreadableKey,
+        Scenario::kRolledBackMark}) {
     const std::string path = prefix + ".retirement-" +
                              std::to_string(static_cast<unsigned>(scenario));
     struct Cleanup {
