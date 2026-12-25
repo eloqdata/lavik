@@ -5442,6 +5442,9 @@ class StorageEngine::Impl {
   std::function<void()> staging_release_count_test_hook_;
 #endif
   std::atomic<unsigned> active_flushes_{0};
+  // Raised after each data write and data sync of a block flush. Only a change
+  // of the value has a meaning: FlushForShutdown reads it as disk progress.
+  std::atomic<std::uint64_t> flush_progress_{0};
   // Extent reclaims in flight (from the moment they are spawned): the block
   // allocator must not report the device full while one may still free space.
   std::atomic<unsigned> active_extent_reclaims_{0};

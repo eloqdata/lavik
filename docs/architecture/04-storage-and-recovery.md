@@ -1182,8 +1182,9 @@ configured, joins target apply work, aborts partial replacement roots,
 and drains source handshakes, exports, and history. No accepted directive,
 replication apply, or source-log transition can therefore mutate storage behind
 the checkpoint boundary. Before the final flush, storage waits for queue-owned
-transaction commits as long as they keep finishing, however long a full queue
-takes, and gives up when none finishes for five seconds. Failed commits are
+transaction commits as long as they keep finishing or block flushes make
+progress, however long a full queue or the write buffers ahead of it take. It
+gives up when neither happens for five seconds. Failed commits are
 discarded without further retry or an added drain period. Terminal failure or
 timeout fails shutdown and prohibits a clean certificate, even when pending
 work has already returned to zero.

@@ -306,8 +306,9 @@ succeeds: its receipt is already in the queue, and shutdown waits for its commit
 like for the others. Shutdown may discard failed work,
 reports failure and prohibits a clean certificate; it does not add a retry
 drain window. Before the final storage flush, shutdown waits for unfinished
-normal commits while they keep finishing and fails when none does for five
-seconds. Recovery drops tagged records whose durable commit decision is absent.
+normal commits while they keep finishing or block flushes make progress. It
+fails when neither happens for five seconds. Recovery drops tagged records whose
+durable commit decision is absent.
 
 ## WATCH integration
 
