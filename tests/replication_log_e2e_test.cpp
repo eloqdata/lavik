@@ -685,7 +685,8 @@ class ReplicationLogService final : public bycorf::Service {
     Check(info->queued_items_ == 4 && info->queued_records_ == 3,
           "queue information does not tell records from commands");
 
-    storage_->SealFullSyncSession(kSession);
+    auto fence = co_await storage_->FenceReplicationLog({}, kSession);
+    if (!fence.ok()) co_return fence.status();
     status = co_await storage_->ReadSealedFullSyncRecords(kSession);
     if (!status.ok()) co_return status;
     for (const std::string& key : {small, large, gone}) {
