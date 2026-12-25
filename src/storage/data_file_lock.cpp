@@ -75,7 +75,7 @@ Writers FindWritesInFlight(dev_t device) {
     if (std::ifstream(sysfs + queue) >> enabled)
       return enabled != 0 ? Writers::kNone : Writers::kUnknown;
   }
-  return Writers::kNone;
+  return Writers::kUnknown;
 }
 
 // One attempt to open and lock a path. Returns -1 with errno EWOULDBLOCK or
