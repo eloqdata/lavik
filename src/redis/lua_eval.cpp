@@ -901,10 +901,9 @@ class LuaWorkerRuntime {
     return absl::OkStatus();
   }
 
-  bool HasLibraryCode(std::string_view code) const {
-    return std::any_of(
-        libraries_.begin(), libraries_.end(),
-        [code](const auto& entry) { return entry.second->code_ == code; });
+  bool HasLibrary(std::string_view name, std::string_view code) const {
+    const auto found = libraries_.find(name);
+    return found != libraries_.end() && found->second->code_ == code;
   }
 
   absl::StatusOr<LuaFunctionLibrary> StageFunctionLibrary(
@@ -1970,8 +1969,14 @@ StageCompleteLuaFunctionCatalogLocally(
   for (const std::string& code : library_codes) {
     // A mutation stages the whole catalog again. Do not let it fail because of
     // an installed library that happens to load slowly this time.
-    auto library = (*staged)->StageFunctionLibrary(
-        code, (*current)->HasLibraryCode(code) ? std::nullopt : load_limit);
+    std::optional<std::chrono::milliseconds> limit = load_limit;
+    if (limit.has_value()) {
+      const auto name = LuaFunctionLibraryNameFromCode(code);
+      if (name.has_value() && (*current)->HasLibrary(*name, code)) {
+        limit = std::nullopt;
+      }
+    }
+    auto library = (*staged)->StageFunctionLibrary(code, limit);
     if (!library.ok()) return library.status();
     (*staged)->CommitStagedFunctionLibrary();
     libraries.push_back(std::move(*library));
