@@ -2055,9 +2055,10 @@ struct PreparedRedisConnection {
   RedisPsyncReply reply_;
 };
 
-// Keeps a Redis source from dropping its replica while the replica loads an
-// RDB. The source answers nothing, but any byte it receives restarts its
-// repl-timeout; Redis replicas send the same newline while they load.
+// Keeps a Redis source from dropping its replica while the replica prepares for
+// an RDB and loads it. The source answers nothing, but any byte it receives
+// restarts its repl-timeout; Redis replicas send the same newline while they
+// load.
 class RedisLoadKeepalive {
  public:
   explicit RedisLoadKeepalive(TcpStream* stream) : stream_(stream) {}
