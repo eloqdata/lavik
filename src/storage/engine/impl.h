@@ -5268,8 +5268,8 @@ class StorageEngine::Impl {
   // of them for a round to make room for writes. Zero if there is no such
   // worker.
   Task<std::size_t> TombstonesUnderMemoryPressure();
-  // All tombstones if ordinary writes find no free block and a round can make
-  // room for them. Zero otherwise.
+  // The tombstones of all workers whose ordinary writes find no free block, if
+  // a round can make room for them. Zero otherwise.
   Task<std::size_t> TombstonesOnFullDevice();
   struct FullDeviceSchedule {
     std::chrono::steady_clock::time_point next_{};

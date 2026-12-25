@@ -14,9 +14,12 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cstdlib>
 #include <ctime>
+#include <numeric>
 #include <optional>
+#include <vector>
 
 #include "absl/cleanup/cleanup.h"
 #include "impl.h"
@@ -362,21 +365,38 @@ Task<std::size_t> StorageEngine::Impl::TombstonesUnderMemoryPressure() {
 }
 
 Task<std::size_t> StorageEngine::Impl::TombstonesOnFullDevice() {
-  std::uint64_t reserve = 0;
-  bool refuses_deletions = true;
+  std::vector<std::size_t> free(devices_.size());
   for (std::size_t device = 0; device < devices_.size(); ++device) {
-    // Writers try every device, so one with free blocks is enough for them.
-    const std::size_t free = co_await bycorf::SubmitTo(
+    free[device] = co_await bycorf::SubmitTo(
         device_allocators_[device]->owner_,
         [this, device] { return FreeBlocks(device); });
-    if (free > ReservedBlocks(device, AllocationPurpose::kForeground))
-      co_return 0;
-    refuses_deletions &=
-        free <= ReservedBlocks(device, AllocationPurpose::kDelete);
-    reserve += DefragReserveForDevice(device);
   }
+  const auto refuses = [&](std::size_t device, AllocationPurpose purpose) {
+    return free[device] <= ReservedBlocks(device, purpose);
+  };
+  std::vector<std::size_t> all_devices(devices_.size());
+  std::iota(all_devices.begin(), all_devices.end(), std::size_t{0});
+  std::vector<bool> counted(devices_.size());
+  std::uint64_t reserve = 0;
+  bool refuses_deletions = false;
   TombstoneTotals total;
   for (unsigned target = 0; target < worker_count_; ++target) {
+    // Writers try every device, so one with free blocks is enough for them. On
+    // SPDK they can use only the home devices of their worker, and startup has
+    // fixed these.
+    const std::vector<std::size_t>& usable =
+        bycorf::SpdkStorageEnabled() ? stores_[target]->home_devices_
+                                     : all_devices;
+    const auto all_refuse = [&](AllocationPurpose purpose) {
+      return std::ranges::all_of(
+          usable, [&](std::size_t device) { return refuses(device, purpose); });
+    };
+    if (!all_refuse(AllocationPurpose::kForeground)) continue;
+    refuses_deletions |= all_refuse(AllocationPurpose::kDelete);
+    for (const std::size_t device : usable) {
+      if (!counted[device]) reserve += DefragReserveForDevice(device);
+      counted[device] = true;
+    }
     const auto local = co_await bycorf::SubmitTaskTo(
         target, [this, target]() -> Task<TombstoneTotals> {
           co_return co_await CountTombstonesLocal(*stores_[target]);
