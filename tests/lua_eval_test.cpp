@@ -95,7 +95,9 @@ TEST(LuaEvalTest, FunctionLoadLimitCannotBeCaught) {
   LuaCatalogReset reset;
   // The loops are finite so that a limit that can be caught shows up as a
   // successful load instead of a hang. In the last case nothing after the
-  // caught error starts a new line.
+  // caught error starts a new line. The limit is short, so that a single loop
+  // runs into it on a fast machine too.
+  constexpr std::chrono::milliseconds kLimit{50};
   for (const std::string_view body :
        {"for i=1,50 do pcall(spin) end\n",
         "for i=1,50 do coroutine.resume(coroutine.create(spin)) end\n",
@@ -106,7 +108,8 @@ TEST(LuaEvalTest, FunctionLoadLimitCannotBeCaught) {
         "local function spin() for i=1,300000000 do end end\n" +
         std::string(body) +
         "redis.register_function('slow_load', function() return 1 end)"};
-    const auto staged = lavik::StageCompleteLuaFunctionCatalogLocally(catalog);
+    const auto staged =
+        lavik::StageCompleteLuaFunctionCatalogLocally(catalog, kLimit);
     ASSERT_FALSE(staged.ok()) << body;
     EXPECT_NE(staged.status().message().find(
                   "FUNCTION LOAD exceeded the maximum execution time"),
