@@ -535,10 +535,17 @@ Task<absl::Status> StorageEngine::Impl::TombClaimLocal(
         co_return absl::OkStatus();
       }
       auto* entry = *resolved;
+      // A replica in a full sync writes a command and its TTL effect with one
+      // sequence, so a tombstone can share it with the value that it deleted.
+      // For an indexed value, an equal sequence can be the record itself.
+      const bool older =
+          entry != nullptr &&
+          (claim.mutation_sequence_ < entry->value_.mutation_sequence_ ||
+           (claim.mutation_sequence_ == entry->value_.mutation_sequence_ &&
+            entry->value_.kind() == RecordKind::kTombstone));
       // A value that expired by itself leaves an unshielded tombstone, which
       // is needed only for older values that are still valid.
-      if (entry != nullptr && entry->value_.unclaimed() &&
-          claim.mutation_sequence_ < entry->value_.mutation_sequence_ &&
+      if (older && entry->value_.unclaimed() &&
           (!claim.expired_ || entry->value_.shielding())) {
         entry->value_.set_unclaimed(false);
       }
