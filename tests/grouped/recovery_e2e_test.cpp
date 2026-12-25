@@ -2020,6 +2020,9 @@ TEST(GroupedRecoveryE2e, CheckpointRestoresGroupedGraphAndExternalPayload) {
 // writes after a checkpoint restart must still get sequences above it, or the
 // next record scan prefers the tombstone and drops them.
 TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
+#if defined(NDEBUG) && !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires the clock grace override of the tomb raider";
+#endif
   // The round takes the tombstone soon after the deadline, not a day later.
   const grouped_e2e::ScopedEnvironment grace("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS",
                                              "1");
