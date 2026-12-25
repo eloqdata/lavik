@@ -1207,6 +1207,8 @@ this read before the next after-image when its session is cancelled. The FIFOs a
 final now, and large values in them are only pinned. Each flow sends the rest of
 its FIFO and then its cut while clients write again. The new writes are in the
 retained backlog, which grows until the target has applied the cut.
+`FLUSHDB` or `FLUSHALL` still invalidates the session in this phase, until all
+flows have sent their FIFOs, and the target then starts a new full sync.
 A slow target can still hold up writes in this phase in two cases. The first is a
 full backlog with `replication-backlog-backpressure yes`. The second is a lack of
 write buffers: a large value stays pinned until the target has acknowledged it,
