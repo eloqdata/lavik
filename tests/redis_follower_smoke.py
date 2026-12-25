@@ -13,6 +13,7 @@
 """Exercise the external follower contract against real Redis and Lavik peers."""
 
 from contextlib import contextmanager, ExitStack
+import mmap
 import os
 from pathlib import Path
 import signal
@@ -311,6 +312,15 @@ def replication_keepalives(lavik, redis, root):
                 proxy.close()
 
 
+SLOW_IMPORT = "LAVIK_SLOW_REDIS_IMPORT"
+
+
+def has_fault(binary, name):
+    with open(binary, "rb") as file:
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as content:
+            return content.find(name.encode()) >= 0
+
+
 def slow_import(lavik, redis, root):
     """The source keeps the link while the import outlasts its repl-timeout."""
     with (
@@ -327,12 +337,14 @@ def slow_import(lavik, redis, root):
         for index in range(60):
             source.call("SET", f"key:{index}", index)
         # The faulted import takes 100 ms per key, six seconds in all.
+        started = time.monotonic()
         target.call("REPLICAOF", "127.0.0.1", port)
         H.wait_until(
             "import longer than repl-timeout",
             30,
             lambda: "Redis PSYNC follower online" in log.read_text(),
         )
+        assert time.monotonic() - started > 4, "the import was not slowed down"
         source.call("SET", "tail", "after-import")
         H.wait_until(
             "stream after a slow import",
@@ -371,11 +383,11 @@ def acknowledge_while_busy(lavik, redis, root):
 
 @contextmanager
 def slow_redis_import():
-    os.environ["LAVIK_SLOW_REDIS_IMPORT"] = "1"
+    os.environ[SLOW_IMPORT] = "1"
     try:
         yield
     finally:
-        del os.environ["LAVIK_SLOW_REDIS_IMPORT"]
+        del os.environ[SLOW_IMPORT]
 
 
 def unsupported_commands(lavik, redis, root):
@@ -791,7 +803,8 @@ if __name__ == "__main__":
         exercise(sys.argv[1], sys.argv[2], Path(directory))
         authenticated_startup(sys.argv[1], sys.argv[2], Path(directory))
         replication_keepalives(sys.argv[1], sys.argv[2], Path(directory))
-        slow_import(sys.argv[1], sys.argv[2], Path(directory))
+        if has_fault(sys.argv[1], SLOW_IMPORT):
+            slow_import(sys.argv[1], sys.argv[2], Path(directory))
         acknowledge_while_busy(sys.argv[1], sys.argv[2], Path(directory))
         unsupported_commands(sys.argv[1], sys.argv[2], Path(directory))
         changing_endpoint(sys.argv[1], sys.argv[2], Path(directory))
