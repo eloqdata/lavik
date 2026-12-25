@@ -518,6 +518,8 @@ def unavailable_startup(lavik, redis, root):
 
 
 def exercise(lavik, redis, root):
+    from gate_cluster_create import has_fault
+
     def tomb_stats(client):
         return dict(
             line.split(":", 1)
@@ -600,11 +602,14 @@ def exercise(lavik, redis, root):
                 lambda: target.call("GET", "reaped-delete") == "buried",
             )
             assert source.call("DEL", "reaped-delete") == 1
-            H.wait_until(
-                "standalone replica physically reaps replicated delete",
-                20,
-                lambda: int(tomb_stats(target)["tomb_raider_reaped"]) > reaped_before,
-            )
+            # Without test faults the tombstone stays for a day.
+            if has_fault(lavik, b"LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"):
+                H.wait_until(
+                    "standalone replica physically reaps replicated delete",
+                    20,
+                    lambda: int(tomb_stats(target)["tomb_raider_reaped"])
+                    > reaped_before,
+                )
             assert target.call("GET", "reaped-delete") is None
             assert source.call("MULTI") == "OK"
             assert source.call("SET", "tx-a", "a") == "QUEUED"

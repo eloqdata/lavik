@@ -2562,6 +2562,8 @@ def main():
                 H.log("PASS")
                 return
             assert sys.argv[5:] == ["tomb_raider"], sys.argv[5:]
+            if not C.has_fault(C.DATA, b"LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"):
+                sys.exit(77)
             tomb_raider(root)
             if C.has_fault(C.DATA, b"LAVIK_REPLICATION_FAIL_POPULATION_FINALIZE"):
                 population_finalization_failure(root)
