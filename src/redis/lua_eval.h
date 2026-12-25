@@ -179,7 +179,7 @@ inline constexpr std::chrono::milliseconds kLuaFunctionLoadLimit{500};
 // load_limit bounds libraries this worker has not accepted before. Callers
 // pass nullopt for catalogs that were already accepted elsewhere (durable
 // recovery, replication, RDB): a slower or busier machine must not reject
-// them.
+// them. Their errors name the library.
 absl::StatusOr<std::vector<LuaFunctionLibrary>>
 StageCompleteLuaFunctionCatalogLocally(
     std::span<const std::string> library_codes,

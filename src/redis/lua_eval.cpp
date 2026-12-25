@@ -1977,7 +1977,16 @@ StageCompleteLuaFunctionCatalogLocally(
       }
     }
     auto library = (*staged)->StageFunctionLibrary(code, limit);
-    if (!library.ok()) return library.status();
+    if (!library.ok()) {
+      if (load_limit.has_value()) return library.status();
+      // No client sent this library just now, and the Lua error alone often
+      // does not tell which of the stored ones it is about.
+      return absl::Status(
+          library.status().code(),
+          absl::StrCat("Function library '",
+                       LuaFunctionLibraryNameFromCode(code).value_or(""),
+                       "': ", library.status().message()));
+    }
     (*staged)->CommitStagedFunctionLibrary();
     libraries.push_back(std::move(*library));
   }
