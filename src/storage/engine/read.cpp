@@ -2637,7 +2637,17 @@ StorageEngine::Impl::LoadValueAwaitable::Result
 StorageEngine::Impl::LoadValueAwaitable::await_resume() {
   // Fence successful reads here, after the scheduling gap following the CQE.
   // Completion only needs this check when deciding whether to start a retry.
-  if (PopulationChanged()) return absl::NotFoundError("key not found");
+  if (PopulationChanged()) {
+    // The change that hides the value also frees its block, so a failed device
+    // read must still be remembered. A helper task has done that itself, and
+    // ready_ never holds a device error.
+    if (!slow_.valid() && !ready_) {
+      const auto read = Resume("read failed");
+      if (!read.ok())
+        engine_.NoteReadError(location_.block_id(), read.status());
+    }
+    return absl::NotFoundError("key not found");
+  }
   if (slow_.valid()) return std::move(slow_).TakeResult();
   if (ready_) return std::move(*ready_);
   auto read =
