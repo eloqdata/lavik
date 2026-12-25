@@ -454,9 +454,19 @@ class TombRaiderTestPeer {
                                                 " lost a necessary tombstone");
       co_return absl::OkStatus();
     };
-    // First the value is still in the write buffer, then it is on disk.
+    // First the value is still in the write buffer, then it is on disk. Its
+    // pages carry the same key, but only its root can bring the key back.
+    std::size_t claims = 0;
+    SetHook(storage, [&claims](Point point) -> bycorf::Task<absl::Status> {
+      if (point == Point::kAfterClaimLookup) ++claims;
+      co_return absl::OkStatus();
+    });
     status = co_await Run(storage);
+    SetHook(storage, {});
     if (status.ok()) status = co_await require_kept("staged transaction value");
+    if (status.ok() && claims != 1)
+      status = absl::FailedPreconditionError(
+          "grouped value sent " + std::to_string(claims) + " claims");
     if (status.ok()) status = co_await SealForSweep(storage);
     if (status.ok()) status = co_await Run(storage);
     if (status.ok())

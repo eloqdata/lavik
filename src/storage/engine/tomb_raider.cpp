@@ -726,7 +726,9 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
       // values that expired long ago are suppressed by their own timestamp,
       // tombstones and commit records suppress nothing worth keeping a marker
       // for, and records from a flushed database epoch are already condemned.
-      if (record.kind_ == RecordKind::kValue &&
+      // Skip the pages of a grouped value before loading their key: recovery
+      // reads them only through a root, and the root is a record of its own.
+      if (record.kind_ == RecordKind::kValue && !record.auxiliary_group_ &&
           record.db_id_ < options_.database_count_ &&
           record.db_epoch_ == round.db_epochs_[record.db_id_] &&
           (record.expire_at_ms_ == 0 || record.expire_at_ms_ > now_ms ||
