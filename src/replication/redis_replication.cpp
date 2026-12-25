@@ -1019,7 +1019,7 @@ auto ReplicationManager::ReplicationGroup::NextRedisFullSyncSessionId() noexcept
 }
 
 auto ReplicationManager::ReplicationGroup::BeginRedisFullSyncAttempt(
-    const std::shared_ptr<RedisSource>& source)
+    RedisLoadKeepalive& keepalive, const std::shared_ptr<RedisSource>& source)
     -> Task<absl::StatusOr<std::uint64_t>> {
   // Serialize the short durable invalidation/activation decisions. RDB
   // imports use the same mutex, but network receipt does not, so sources can
@@ -1029,7 +1029,8 @@ auto ReplicationManager::ReplicationGroup::BeginRedisFullSyncAttempt(
   std::vector<std::shared_ptr<ReplicaSession>> replaced_sessions;
   absl::Status invalidated;
   {
-    co_await redis_fullsync_mutex_.Lock();
+    absl::Status locked = co_await LockRedisFullSync(keepalive);
+    if (!locked.ok()) co_return locked;
     bycorf::UnlockGuard fullsync_unlock(&redis_fullsync_mutex_,
                                         bycorf::ThisWorker().self_);
     {
@@ -1352,6 +1353,18 @@ Task<bool> RedisLoadKeepalive::Send() {
   co_return (co_await WriteText(*stream_, newline)).ok();
 }
 
+auto ReplicationManager::ReplicationGroup::LockRedisFullSync(
+    RedisLoadKeepalive& keepalive) -> Task<absl::Status> {
+  // await_ready() takes the mutex if it is free, and does not wait.
+  while (!redis_fullsync_mutex_.Lock().await_ready()) {
+    if (keepalive.Due()) (void)co_await keepalive.Send();
+    absl::Status waited = co_await bycorf::SleepFor(
+        *bycorf::ThisWorker().self_, std::chrono::milliseconds(10));
+    if (!waited.ok()) co_return waited;
+  }
+  co_return absl::OkStatus();
+}
+
 auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
     const std::string& path, RedisLoadKeepalive& keepalive,
     const std::shared_ptr<RedisSource>& source) -> Task<absl::Status> {
@@ -1381,7 +1394,8 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
   if (!functions_validated.ok()) co_return functions_validated;
   reader->Rewind();
 
-  co_await redis_fullsync_mutex_.Lock();
+  absl::Status locked = co_await LockRedisFullSync(keepalive);
+  if (!locked.ok()) co_return locked;
   bycorf::UnlockGuard fullsync_unlock(&redis_fullsync_mutex_,
                                       bycorf::ThisWorker().self_);
 
@@ -1801,17 +1815,19 @@ auto ReplicationManager::ReplicationGroup::CompleteRedisFullSync(
   source->syncing_ = true;
   source->dataset_valid_ = false;
   RefreshRedisRole();
-  auto full_sync_session = co_await BeginRedisFullSyncAttempt(source);
+  RedisLoadKeepalive keepalive(&stream);
+  auto full_sync_session =
+      co_await BeginRedisFullSyncAttempt(keepalive, source);
   if (!full_sync_session.ok()) co_return full_sync_session.status();
   auto rdb_path = co_await ReceiveRedisRdb(stream);
   if (!rdb_path.ok()) co_return rdb_path.status();
-  RedisLoadKeepalive keepalive(&stream);
   absl::Status status = co_await ImportRedisRdb(*rdb_path, keepalive, source);
   (void)::unlink(rdb_path->c_str());
   if (!status.ok()) co_return status;
 
   {
-    co_await redis_fullsync_mutex_.Lock();
+    absl::Status locked = co_await LockRedisFullSync(keepalive);
+    if (!locked.ok()) co_return locked;
     bycorf::UnlockGuard fullsync_unlock(&redis_fullsync_mutex_,
                                         bycorf::ThisWorker().self_);
     source->offset_.store(offset, std::memory_order_release);

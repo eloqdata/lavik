@@ -2563,6 +2563,7 @@ class ReplicationManager::ReplicationGroup {
   std::uint64_t NextRedisFullSyncSessionId() noexcept;
 
   Task<absl::StatusOr<std::uint64_t>> BeginRedisFullSyncAttempt(
+      RedisLoadKeepalive& keepalive,
       const std::shared_ptr<RedisSource>& source);
 
   Task<absl::Status> WaitForRedisFullSyncActivation(
@@ -2585,6 +2586,10 @@ class ReplicationManager::ReplicationGroup {
   void LatchReplicationFailure(std::string reason);
 
   Task<absl::Status> Coordinator();
+
+  // Locks redis_fullsync_mutex_, which another source can hold for a whole
+  // import, and keeps the source of keepalive connected during the wait.
+  Task<absl::Status> LockRedisFullSync(RedisLoadKeepalive& keepalive);
 
   Task<absl::Status> ImportRedisRdb(const std::string& path,
                                     RedisLoadKeepalive& keepalive,
