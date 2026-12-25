@@ -74,6 +74,8 @@ def server(binary, path, *options, stop=signal.SIGKILL):
 
     try:
         wait_for(connected, "server startup")
+        if client is None:
+            assert process.returncode == 1, log_path.read_text()[-4000:]
         yield client
     finally:
         if client:
@@ -209,6 +211,8 @@ def main():
         flip(path, image, record(image, b"renamed") + RECORD_KEY)
         with server(binary, path) as client:
             assert client is None
+        log = path.with_suffix(".log").read_text()
+        assert "invalid or corrupt committed record header" in log, log[-4000:]
         shutil.rmtree(Path(name) / "logs", ignore_errors=True)
     print("recovery damage e2e passed")
 
