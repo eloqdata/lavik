@@ -428,7 +428,14 @@ Task<bool> StorageEngine::Impl::MakeRoomOnFullDevice(
     tomb_raider_space_rounds_.fetch_add(1, std::memory_order_relaxed);
     result = co_await RunTombRaider(/*compact=*/true);
   }
-  NoteTombRaiderResult(store, result);
+  // Clients start these rounds, so a block that the device cannot read must not
+  // stop the server. The round removes no tombstone that such a block may need.
+  if (absl::IsUnknown(result)) {
+    spdlog::warn("tomb raider: giving up a round for a full device: {}",
+                 result.message());
+  } else {
+    NoteTombRaiderResult(store, result);
+  }
   const auto ended = steady_clock::now();
   const auto duration = ended - started;
   spdlog::info(
@@ -437,7 +444,7 @@ Task<bool> StorageEngine::Impl::MakeRoomOnFullDevice(
       std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
   // As long as the rounds help, they may use half of the time, because the
   // clients cannot write without them.
-  const bool helped = reaped() >= tombstones / 8;
+  const bool helped = result.ok() && reaped() >= tombstones / 8;
   schedule.next_ =
       ended + std::max<steady_clock::duration>(
                   kMinMemoryRoundPause,

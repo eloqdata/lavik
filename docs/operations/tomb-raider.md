@@ -66,6 +66,9 @@ already while they run. While defrag is paused, the second round does not start,
 and a running one rewrites no more blocks.
 If the rounds removed at least an eighth of the tombstones, the next ones wait
 as long as they took, otherwise nine times as long, and at least ten seconds.
+If the device cannot read a block, such a round ends early and the server goes
+on. The log names the error. Any other round that cannot read an ordinary block
+still stops the server.
 
 Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero

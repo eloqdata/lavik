@@ -99,6 +99,7 @@ class WriteBufferTestPeer {
     kTombStagingRebind,
     kTombStagingYield,
     kTombStagingCancel,
+    kFullDeviceReadError,
     kFileLock,
   };
 
@@ -1049,6 +1050,86 @@ class WriteBufferTestPeer {
     co_return absl::OkStatus();
   }
 
+  /// A write that a full device refused starts a round, and the device cannot
+  /// read a block. The round must end without stopping the server.
+  static Task<absl::Status> RunFullDeviceReadError(StorageEngine& storage) {
+#if LAVIK_FAULTS_ENABLED
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    auto status = co_await storage.ConfigureDefrag(
+        {.action_ = DefragConfigAction::kPause});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+    // Together the tombstones need more than a quarter of one block.
+    const std::string tail(2000, 'k');
+    for (unsigned i = 0; i != 1500; ++i) {
+      const std::string key = std::to_string(i) + tail;
+      auto wrote = co_await storage.Set(0, key, "value");
+      if (!wrote.ok()) co_return wrote.status();
+      auto removed = co_await storage.Delete(0, key);
+      if (!removed.ok()) co_return removed.status();
+    }
+    impl.SealActiveBlocks(store);
+    while (store.flush_running_ || store.standby_prefetch_pending_)
+      co_await bycorf::Yield(*store.worker_);
+
+    // Hide the free blocks instead of filling the device.
+    auto& allocator = *impl.device_allocators_[0];
+    const auto pristine = std::exchange(allocator.next_pristine_,
+                                        impl.devices_[0].capacity_blocks_);
+    auto ready = std::exchange(allocator.ready_blocks_, {});
+    auto cold = std::exchange(allocator.cold_free_, {});
+    const auto reserve =
+        std::exchange(impl.defrag_reserve_blocks_[0], std::size_t{1});
+    using Point = StorageEngine::Impl::TombRaiderTestPoint;
+    bool unreadable = true;
+    unsigned refused_reads = 0;
+    impl.tomb_raider_test_hook_ = [&](Point point) -> Task<absl::Status> {
+      if (!unreadable || point != Point::kRecordBlockRead)
+        co_return absl::OkStatus();
+      ++refused_reads;
+      co_return absl::UnknownError("fixture read failure");
+    };
+    absl::Cleanup restore = [&] {
+      impl.tomb_raider_test_hook_ = {};
+      allocator.next_pristine_ = pristine;
+      allocator.ready_blocks_ = std::move(ready);
+      allocator.cold_free_ = std::move(cold);
+      impl.defrag_reserve_blocks_[0] = reserve;
+    };
+
+    const auto rounds = storage.TombRaiderStats().rounds_;
+    const auto tombstones = co_await impl.CountTombstonesLocal(store);
+    const auto started = std::chrono::steady_clock::now();
+    StorageEngine::Impl::FullDeviceSchedule schedule;
+    impl.refused_writes_.fetch_add(1);
+    bool ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
+    if (!ran || refused_reads != 1)
+      co_return absl::InternalError("fixture round did not read its block");
+    if (impl.RuntimeFailureLatched() || store.write_failed_)
+      co_return absl::InternalError("a round for a full device stopped it");
+    const auto kept = co_await impl.CountTombstonesLocal(store);
+    if (storage.TombRaiderStats().rounds_ != rounds ||
+        kept.count_ != tombstones.count_)
+      co_return absl::InternalError("a round removed unproven tombstones");
+    if (schedule.next_ - started < std::chrono::seconds(10))
+      co_return absl::InternalError("the next round does not wait");
+
+    // Later rounds still run.
+    unreadable = false;
+    schedule.next_ = {};
+    impl.refused_writes_.fetch_add(1);
+    ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
+    if (!ran || storage.TombRaiderStats().rounds_ != rounds + 1)
+      co_return absl::InternalError("no round followed the failed one");
+    co_return absl::OkStatus();
+#else
+    (void)storage;
+    co_return absl::UnimplementedError("requires tomb raider hooks");
+#endif
+  }
+
   static Task<absl::Status> RunGroupedPublication(StorageEngine& storage) {
     auto& impl = *storage.impl_;
     auto& store = impl.CurrentStore();
@@ -1504,6 +1585,8 @@ class WriteBufferTestPeer {
         scenario == Scenario::kTombStagingYield ||
         scenario == Scenario::kTombStagingCancel)
       co_return co_await RunTombStagingSweep(storage, scenario);
+    if (scenario == Scenario::kFullDeviceReadError)
+      co_return co_await RunFullDeviceReadError(storage);
     if (scenario == Scenario::kStoppedFrame)
       co_return co_await RunStoppedFrame(storage);
     if (scenario == Scenario::kStartupCatalog) {
@@ -1926,6 +2009,13 @@ TEST(StorageWriteBufferResumeTest, TombSweepCancellationReleasesStagingPin) {
   GTEST_SKIP() << "requires staging sweep interleaving hooks";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kTombStagingCancel);
+}
+
+TEST(StorageFullDeviceTest, ReadErrorEndsTheRoundButNotTheServer) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires tomb raider hooks";
+#endif
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceReadError);
 }
 
 TEST(StorageWriteBufferShutdownTest, StoppedFrameDoesNotSealActiveStream) {

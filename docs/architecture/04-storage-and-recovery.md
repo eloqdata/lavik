@@ -1454,6 +1454,9 @@ them. The relocated records need no sweep: they were current in the index, so no
 tombstone of the round guards them. A block that cannot be compacted, for
 example because a reader pins it, is swept as usual. The compaction uses the
 sweep's own read buffer and no defrag permit, and it stops when shutdown begins.
+Clients cause these rounds, so a read error of the device only ends them. It does
+not latch the runtime failure as in the other rounds. The tombstones stay, and
+the next round waits as after one that did not help.
 
 Worker-local maintenance completes pending rehashes even without
 foreground requests or expiring keys, including on replicas. It shares the
