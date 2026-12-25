@@ -140,6 +140,8 @@ class LuaExecution {
   // Returns false if SCRIPT KILL won the race before this write started.
   bool MarkWriteCommand();
   RespVersion resp_version() const;
+  // Whether `key` is one of the `keys` given to Create*, which must stay valid.
+  bool DeclaresKey(std::string_view key);
   // Declared by the Function registration or by the header of the script.
   std::uint64_t flags() const;
 

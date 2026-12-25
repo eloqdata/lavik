@@ -8218,11 +8218,6 @@ Task<absl::Status> ArmOnlyShardCallback(void*, const tx::ShardSlice&) {
 Task<absl::Status> ExecRunShardCallback(void* context,
                                         const tx::ShardSlice& slice);
 
-bool IsDeclaredLuaKey(CommandArgsView keys, std::string_view candidate) {
-  return std::any_of(keys.begin(), keys.end(),
-                     [&](std::string_view key) { return key == candidate; });
-}
-
 bool IsLuaReadOnlyKind(CommandKind kind) {
   return kind == CommandKind::kEvalRo || kind == CommandKind::kEvalShaRo ||
          kind == CommandKind::kFCallRo;
@@ -8408,7 +8403,7 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
   for (std::size_t index = zset_aggregate_store ? 1 : keys->first_;
        index <= keys->last_;
        index = index < keys->first_ ? keys->first_ : index + keys->step_) {
-    if (!IsDeclaredLuaKey(declared_keys, command.args_[index])) {
+    if (!lua_execution->DeclaresKey(command.args_[index])) {
       co_return EncodeCommandRejection(
           "ERR Script attempted to access an undeclared key",
           CommandErrorReason::kPermission);

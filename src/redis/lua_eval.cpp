@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
@@ -1660,6 +1661,8 @@ struct LuaExecution::Impl {
   int status_ = 0;
   std::uint64_t flags_ = 0;
   bool is_function_ = false;
+  CommandArgsView keys_;
+  absl::flat_hash_set<std::string_view> key_index_;
 
   ~Impl() {
     if (state_ == nullptr) return;
@@ -1764,6 +1767,7 @@ absl::StatusOr<std::unique_ptr<LuaExecution>> LuaExecution::Create(
   auto runtime = WorkerLuaRuntime();
   if (!runtime.ok()) return runtime.status();
   auto impl = std::make_unique<Impl>();
+  impl->keys_ = keys;
   impl->flags_ = flags;
   impl->client_resp_version_ = client_resp_version;
   impl->runtime_ = *runtime;
@@ -1788,6 +1792,7 @@ absl::StatusOr<std::unique_ptr<LuaExecution>> LuaExecution::CreateCached(
   auto runtime = WorkerLuaRuntime();
   if (!runtime.ok()) return runtime.status();
   auto impl = std::make_unique<Impl>();
+  impl->keys_ = keys;
   impl->client_resp_version_ = client_resp_version;
   impl->runtime_ = *runtime;
   impl->state_ = (*runtime)->NewThread(&impl->thread_ref_);
@@ -1807,6 +1812,7 @@ absl::StatusOr<std::unique_ptr<LuaExecution>> LuaExecution::CreateFunction(
   auto runtime = WorkerLuaRuntime();
   if (!runtime.ok()) return runtime.status();
   auto impl = std::make_unique<Impl>();
+  impl->keys_ = keys;
   impl->client_resp_version_ = client_resp_version;
   impl->runtime_ = *runtime;
   impl->state_ = (*runtime)->NewThread(&impl->thread_ref_);
@@ -1889,6 +1895,26 @@ bool LuaExecution::MarkWriteCommand() {
 
 RespVersion LuaExecution::resp_version() const {
   return impl_->run_control_.resp_version_;
+}
+
+bool LuaExecution::DeclaresKey(std::string_view key) {
+  // redis.call checks each of its key arguments here on the script's worker
+  // without yielding. A few keys are compared directly. More get an index,
+  // because a script that uses all of its keys would otherwise need a quadratic
+  // number of comparisons.
+  constexpr std::size_t kLinearKeys = 32;
+  const CommandArgsView keys = impl_->keys_;
+  if (keys.size() <= kLinearKeys) {
+    return std::any_of(
+        keys.begin(), keys.end(),
+        [&](std::string_view declared) { return declared == key; });
+  }
+  auto& index = impl_->key_index_;
+  if (index.empty()) {
+    index.reserve(keys.size());
+    for (std::string_view declared : keys) index.insert(declared);
+  }
+  return index.contains(key);
 }
 
 std::uint64_t LuaExecution::flags() const { return impl_->flags_; }

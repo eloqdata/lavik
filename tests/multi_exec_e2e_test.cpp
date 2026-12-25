@@ -1433,6 +1433,29 @@ int main(int argc, char** argv) {
           label + " undeclared destination");
     }
 
+    // More keys than redis.call compares one by one, one of them twice.
+    std::vector<std::string> many_keys;
+    for (int i = 0; i < 40; ++i) {
+      many_keys.push_back("lua:many:" + std::to_string(i));
+    }
+    many_keys.push_back(many_keys.front());
+    const std::string many_count = std::to_string(many_keys.size());
+    auto eval_many = [&](std::string_view script, std::string_view argument) {
+      std::vector<std::string_view> args{"EVAL", script, many_count};
+      args.insert(args.end(), many_keys.begin(), many_keys.end());
+      args.push_back(argument);
+      return client.Command(args);
+    };
+    Expect(eval_many("for i=1,#KEYS do redis.call('SET',KEYS[i],ARGV[1]) end; "
+                     "local found=redis.call('EXISTS',unpack(KEYS)); "
+                     "redis.call('DEL',unpack(KEYS)); return found",
+                     "value"),
+           ":41", "EVAL uses each of many declared keys");
+    ExpectContains(
+        eval_many("return redis.call('EXISTS',KEYS[1],ARGV[1])", "lua:many:40"),
+        "Script attempted to access an undeclared key",
+        "EVAL undeclared key next to many declared keys");
+
     // Scripts retain their declared-key transaction while redis.call runs.
     // Blocking here could never be woken without breaking script atomicity,
     // so Valkey gives list and sorted-set blocking pops one immediate attempt.
