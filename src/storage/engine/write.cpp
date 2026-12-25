@@ -1532,9 +1532,12 @@ Task<absl::Status> StorageEngine::Impl::DrainTxCommitQueue(WorkerStore* store) {
 }
 
 Task<absl::Status> StorageEngine::Impl::AbortTxLocal(TxShardWrites& writes) {
-  const auto rolled_back = co_await RollbackTxLocal(writes.txid_);
-  if (!rolled_back.ok()) co_return rolled_back;
-  co_return co_await DiscardAbortedAuxiliaries(writes);
+  auto aborted = co_await RollbackTxLocal(writes.txid_);
+  if (aborted.ok()) aborted = co_await DiscardAbortedAuxiliaries(writes);
+  // The undo log is gone, so nobody can finish the rollback. Callers report the
+  // error of the command that failed, not this one.
+  if (!aborted.ok()) LatchRuntimeFailure(CurrentStore());
+  co_return aborted;
 }
 
 Task<absl::Status> StorageEngine::Impl::DiscardAbortedAuxiliaries(

@@ -1927,6 +1927,24 @@ TEST_F(TxCleanerPipelineTestPeer, RollbackInvalidatesCompletedPromotion) {
   EXPECT_EQ(promotion_scans_, 2);
 }
 
+TEST_F(TxCleanerPipelineTestPeer, FailedAbortStopsTheServer) {
+  PreparePromotion();
+  TxShardWrites writes;
+  writes.txid_ = 1;
+  // The block was allocated again after this record was written into it.
+  writes.retirements_.push_back({.block_id_ = 1,
+                                 .allocation_epoch_ = 6,
+                                 .total_disk_bytes_ = 128,
+                                 .aborted_auxiliary_ = true});
+
+  auto abort = storage_.FinishTxLocal(writes, /*rollback=*/true);
+  StartTask(abort, 0);
+  ASSERT_TRUE(PumpUntil([&] { return abort.done(); }));
+
+  EXPECT_TRUE(absl::IsInternal(std::move(abort).TakeResult()));
+  EXPECT_TRUE(storage_.RuntimeFailureLatched());
+}
+
 TEST_F(TxCleanerPipelineTestPeer, ReusedAllocationRequiresFreshPromotion) {
   PreparePromotion();
   EXPECT_EQ(Promote(), absl::OkStatus());
