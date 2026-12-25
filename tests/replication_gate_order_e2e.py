@@ -89,6 +89,7 @@ def closed_database(binary, root):
     """Writes that wait for one closed database do not stop those of another."""
     root.mkdir()
     hold = root / "hold-keys"
+    commands = [("MSET", "a", 1, "b", 2, "c", 3, "d", 4), *WRITES]
     with ExitStack() as stack:
         with faults(LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE=str(hold)):
             source, port, log = stack.enter_context(
@@ -100,7 +101,9 @@ def closed_database(binary, root):
         attach(replica, port)
         wait("replica did not attach", lambda: online(replica))
 
-        pool = stack.enter_context(ThreadPoolExecutor())
+        # KEYS and the commands of one database block their threads. The default
+        # number of threads depends on the CPUs and can leave none for the other.
+        pool = stack.enter_context(ThreadPoolExecutor(1 + 2 * len(commands)))
         hold.touch()
         stack.callback(hold.unlink, missing_ok=True)
         keys = pool.submit(once, port, "KEYS", "*", db=1)
@@ -109,7 +112,6 @@ def closed_database(binary, root):
             lambda: "LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE" in log.read_text(),
             10,
         )
-        commands = [("MSET", "a", 1, "b", 2, "c", 3, "d", 4), *WRITES]
         waiting = [pool.submit(once, port, *args, db=1) for args in commands]
         time.sleep(0.2)
         other = [pool.submit(once, port, *args) for args in commands]
