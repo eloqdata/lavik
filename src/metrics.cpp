@@ -851,7 +851,8 @@ void AppendStorageDiagnostics(
       cleaner.tx_backlog_bytes_max_);
   append("tx_cleaner_rounds_total", "counter", "Tx cleaner rounds started.",
          cleaner.rounds_);
-  append("tx_cleaner_failures_total", "counter", "Failed Tx cleaner rounds.",
+  append("tx_cleaner_failures_total", "counter",
+         "Failed Tx cleaner rounds and failed attempts to clean one Tx block.",
          cleaner.failures_);
   append("tx_cleaner_retired_blocks_total", "counter",
          "Tx blocks retired by the cleaner.", cleaner.retired_blocks_);
