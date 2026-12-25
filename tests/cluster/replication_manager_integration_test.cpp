@@ -300,7 +300,9 @@ class StallingNativeSource {
   }
 
  private:
-  static bool AnswerExplicitExpiry(int connection) {
+  enum class Query { kAnswered, kPeerClosed, kWrong };
+
+  static Query AnswerExplicitExpiry(int connection) {
     const std::string query = ExplicitExpiryQuery();
     std::string request;
     const auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -312,13 +314,15 @@ class StallingNativeSource {
       const ssize_t received =
           ::recv(connection, buffer,
                  std::min(sizeof(buffer), query.size() - request.size()), 0);
-      if (received <= 0) return false;
+      if (received <= 0) return Query::kPeerClosed;
       request.append(buffer, static_cast<std::size_t>(received));
     }
-    return request == query &&
-           ::send(connection, kNoExplicitExpiry.data(),
+    if (request != query) return Query::kWrong;
+    return ::send(connection, kNoExplicitExpiry.data(),
                   kNoExplicitExpiry.size(), MSG_NOSIGNAL) ==
-               static_cast<ssize_t>(kNoExplicitExpiry.size());
+                   static_cast<ssize_t>(kNoExplicitExpiry.size())
+               ? Query::kAnswered
+               : Query::kPeerClosed;
   }
 
   void AcceptConnections(std::stop_token stop) noexcept {
@@ -351,19 +355,27 @@ class StallingNativeSource {
       connection_.store(connection, std::memory_order_release);
       const unsigned accepted =
           accepted_.fetch_add(1, std::memory_order_acq_rel) + 1;
-      if (accepted <= lease_suspended_responses_ + 1 &&
-          !AnswerExplicitExpiry(connection)) {
-        error_.store(EPROTO, std::memory_order_release);
-        (void)::close(connection);
-        return;
+      const bool suspended = accepted <= lease_suspended_responses_;
+      bool peer_closed = false;
+      if (accepted <= lease_suspended_responses_ + 1) {
+        const Query query = AnswerExplicitExpiry(connection);
+        // The target can be cancelled in the middle of a suspended attempt.
+        peer_closed = suspended && query == Query::kPeerClosed;
+        if (query != Query::kAnswered && !peer_closed) {
+          error_.store(EPROTO, std::memory_order_release);
+          (void)::close(connection);
+          return;
+        }
       }
-      if (accepted <= lease_suspended_responses_) {
+      if (suspended && !peer_closed) {
         const std::string_view kSuspended = busy_reply_.empty()
                                                 ? "-LVLEASESUSPENDED\r\n"
                                                 : std::string_view(busy_reply_);
         const ssize_t sent = ::send(connection, kSuspended.data(),
                                     kSuspended.size(), MSG_NOSIGNAL);
-        if (sent != static_cast<ssize_t>(kSuspended.size())) {
+        if (sent < 0 && (errno == EPIPE || errno == ECONNRESET)) {
+          peer_closed = true;
+        } else if (sent != static_cast<ssize_t>(kSuspended.size())) {
           error_.store(errno == 0 ? EIO : errno, std::memory_order_release);
           (void)::close(connection);
           return;
@@ -428,7 +440,6 @@ class StallingNativeSource {
         }
       }
 
-      bool peer_closed = false;
       while (!stop.stop_requested() && !peer_closed) {
         pollfd peer{
             .fd = connection, .events = POLLIN | POLLRDHUP, .revents = 0};
