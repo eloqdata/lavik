@@ -40,33 +40,36 @@ namespace {
 
 constexpr std::chrono::milliseconds kRetryInterval{10};
 
+enum class Writers { kNone, kSome, kUnknown };
+
 // Whether anything can still write to a regular file. This includes a request
 // that a killed process left in the kernel, which holds no lock. The kernel
 // grants a read lease only if no writable open file description exists.
-bool HasWriter(const std::string& path) {
+Writers FindWriter(const std::string& path) {
   // Without O_NONBLOCK, the open waits up to 45 s for a program with a write
   // lease to give it up.
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   // The open in TryLock() reports any other error.
-  if (fd < 0) return errno == EWOULDBLOCK;
+  if (fd < 0) return errno == EWOULDBLOCK ? Writers::kSome : Writers::kNone;
   // A writer that appears before close() ends the lease would raise SIGIO,
   // which is fatal by default. SIGURG is not.
   ::fcntl(fd, F_SETSIG, SIGURG);
   // Any other error means that this file or user cannot have a lease.
-  const bool writer = ::fcntl(fd, F_SETLEASE, F_RDLCK) != 0 && errno == EAGAIN;
+  const Writers writers = ::fcntl(fd, F_SETLEASE, F_RDLCK) == 0 ? Writers::kNone
+                          : errno == EAGAIN ? Writers::kSome
+                                            : Writers::kUnknown;
   ::close(fd);
-  return writer;
+  return writers;
 }
 
 // The same for a block device, which has no leases. Only its exclusive owner
-// may ask: every write in flight is then left from the previous owner. Without
-// sysfs the answer is no.
-bool HasWritesInFlight(dev_t device) {
+// may ask: every write in flight is then left from the previous owner.
+Writers FindWritesInFlight(dev_t device) {
   std::ifstream counters(absl::StrCat("/sys/dev/block/", major(device), ":",
                                       minor(device), "/inflight"));
   unsigned reads = 0, writes = 0;
-  counters >> reads >> writes;
-  return writes != 0;
+  if (!(counters >> reads >> writes)) return Writers::kUnknown;
+  return writes != 0 ? Writers::kSome : Writers::kNone;
 }
 
 // One attempt to open and lock a path. Returns -1 with errno EWOULDBLOCK or
@@ -74,8 +77,10 @@ bool HasWritesInFlight(dev_t device) {
 int TryLock(const std::string& path, const struct stat& info) {
   const bool block_device = S_ISBLK(info.st_mode);
   // Look before opening the file for writing, which would refuse the lease. An
-  // owner that starts after this takes the lock before it writes.
-  if (!block_device && HasWriter(path)) {
+  // owner that starts after this takes the lock before it writes. A program
+  // that takes no lock and opens the file after this is not noticed.
+  Writers writers = Writers::kNone;
+  if (!block_device && (writers = FindWriter(path)) == Writers::kSome) {
     errno = EBUSY;
     return -1;
   }
@@ -85,7 +90,14 @@ int TryLock(const std::string& path, const struct stat& info) {
       path.c_str(), O_RDWR | O_CLOEXEC | (block_device ? O_EXCL : O_NONBLOCK));
   if (fd < 0) return -1;
   if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
-    if (!block_device || !HasWritesInFlight(info.st_rdev)) return fd;
+    if (block_device) writers = FindWritesInFlight(info.st_rdev);
+    if (writers == Writers::kUnknown) {
+      spdlog::warn(
+          "cannot check whether a killed process still has writes to data file "
+          "{} in flight",
+          path);
+    }
+    if (writers != Writers::kSome) return fd;
     errno = EBUSY;
   }
   if (errno == EOPNOTSUPP || errno == ENOSYS || errno == ENOLCK) {
