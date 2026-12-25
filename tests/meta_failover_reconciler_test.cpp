@@ -2024,6 +2024,21 @@ TEST(MetaFailoverStaleReplicaTest, ReplicaThatMissedNothingNeedsNoWait) {
   EXPECT_EQ(fixture.asked, 0);
 }
 
+TEST(MetaFailoverStaleReplicaTest, ReplicaBehindAStaleOneDoesNotReplaceIt) {
+  StaleReplicaFixture fixture(/*with_alternate=*/true);
+  fixture.ReportCandidate(fixture.alternate, fixture.alternate_assignment,
+                          fixture.alternate_boot, 1'001, {5, 5});
+  EXPECT_FALSE(fixture.Step(/*wait=*/true).has_value());
+  EXPECT_EQ(fixture.asked, 1);
+  // The former Owner has more than both.
+  fixture.Recover(fixture.owner, fixture.owner_assignment, fixture.owner_boot,
+                  /*proof=*/false);
+  const auto action = fixture.Step(/*wait=*/true);
+  ASSERT_TRUE(action.has_value());
+  EXPECT_EQ(action->candidate_.node_id_, fixture.owner);
+  EXPECT_TRUE(action->operator_recovery_);
+}
+
 TEST(MetaFailoverStaleReplicaTest, LiveReplicaIsNotStale) {
   StaleReplicaFixture fixture;
   // It followed the Owner again; only the record is not cleared yet.

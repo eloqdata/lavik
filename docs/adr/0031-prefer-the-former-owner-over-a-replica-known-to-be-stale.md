@@ -33,6 +33,8 @@ that record is *known stale*. Automatic failover uses a known stale candidate
 last:
 
 1. Any candidate that is not known stale is selected as before, without delay.
+   A candidate that is behind a known stale one in the same source history lacks
+   even more and does not count.
 2. If every candidate is known stale and the former owner is back with a
    readable population, Meta selects the former owner through the recovery
    action of ADR 0018, with unknown loss.
@@ -46,7 +48,8 @@ A crash of the former owner loses at most the writes that were not durable,
 while the stale candidate lacks everything since it left; the committed
 evidence decides between these two and not the size of the local data. Every
 Group that obtained an owner without this rule still obtains one, at most the
-wait later. A wait of zero restores the previous selection.
+wait later. A wait of zero ends the preference for the former owner; a known
+stale candidate still goes behind the others.
 
 The record must survive a change of the Meta leader and a restart of all
 members, because a whole-site outage is where it matters most. It is the phase

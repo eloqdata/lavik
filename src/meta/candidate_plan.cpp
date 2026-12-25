@@ -59,6 +59,23 @@ bool StrictlyDominates(const MetaCandidateProgressObs& left,
   return greater;
 }
 
+// Positions in one source history are comparable whatever the absence record
+// says, so a candidate behind another one of its own domain is never the best.
+void EraseDominated(std::vector<MetaCandidateProgressObs>& candidates) {
+  std::vector<MetaCandidateProgressObs> kept;
+  kept.reserve(candidates.size());
+  for (const auto& candidate : candidates) {
+    const auto domain = CandidateCompatibilityDomain(candidate);
+    if (std::ranges::none_of(candidates, [&](const auto& other) {
+          return CandidateCompatibilityDomain(other) == domain &&
+                 StrictlyDominates(other, candidate);
+        })) {
+      kept.push_back(candidate);
+    }
+  }
+  candidates = std::move(kept);
+}
+
 CandidatePlan SelectWithinDomain(
     std::vector<MetaCandidateProgressObs> candidates) {
   CandidatePlan plan;
@@ -195,19 +212,26 @@ bool IsKnownStaleCandidate(const MetaCandidateProgressObs& candidate,
                                  candidate.assignment_id_);
 }
 
+bool AllCandidatesKnownStale(std::vector<MetaCandidateProgressObs> candidates,
+                             const MetaCommittedFacts& facts) {
+  EraseDominated(candidates);
+  return !candidates.empty() &&
+         std::ranges::all_of(candidates, [&](const auto& candidate) {
+           return IsKnownStaleCandidate(candidate, facts);
+         });
+}
+
 bool OperatorRecoveryAllowed(std::string_view group_id,
                              std::string_view node_id,
                              const MetaAssignmentId& assignment_id,
                              const MetaCommittedFacts& facts,
                              const MetaObservationStore& observations,
                              std::int64_t now_unix_ms) {
-  const auto candidates =
+  auto candidates =
       observations.LiveCandidateProgressFor(group_id, facts, now_unix_ms);
   return candidates.empty() ||
          (facts.IsOwnerAssignment(group_id, node_id, assignment_id) &&
-          std::ranges::all_of(candidates, [&](const auto& candidate) {
-            return IsKnownStaleCandidate(candidate, facts);
-          }));
+          AllCandidatesKnownStale(std::move(candidates), facts));
 }
 
 CandidatePlan UncontrolledCandidatePlanFor(
@@ -232,6 +256,9 @@ CandidatePlan UncontrolledCandidatePlanFor(
                  excluded_action->domain_;
     });
   }
+  // Before the absence record is asked: it must not remove the candidate that
+  // holds the most and leave one that is behind in the same history.
+  EraseDominated(candidates);
   const auto stale = [&](const auto& candidate) {
     return IsKnownStaleCandidate(candidate, facts);
   };

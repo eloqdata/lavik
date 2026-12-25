@@ -78,6 +78,12 @@ CandidatePlan CandidatePlanForDomain(
 bool IsKnownStaleCandidate(const MetaCandidateProgressObs& candidate,
                            const MetaCommittedFacts& facts);
 
+// Whether the best of these live automatic Candidates are all known to be
+// stale. One that is behind another in the same source history does not count,
+// because it lacks even more. False when there is no Candidate.
+bool AllCandidatesKnownStale(std::vector<MetaCandidateProgressObs> candidates,
+                             const MetaCommittedFacts& facts);
+
 // Whether this member may be the operator-recovery Candidate of the Group now.
 // Any eligible automatic Candidate excludes it, except that the committed Owner
 // goes ahead of Candidates that are all known to be stale.
@@ -91,7 +97,8 @@ bool OperatorRecoveryAllowed(std::string_view group_id,
 // Uncontrolled failover considers compatibility domains newest source term
 // first and falls back one exact domain at a time. Domains at the same term
 // use canonical identity order, so every Meta leader makes the same choice.
-// Known stale candidates are considered only when there is no other.
+// Known stale candidates are considered only when there is no other, or when
+// the others are behind them in the same domain.
 CandidatePlan UncontrolledCandidatePlanFor(
     std::string_view group_id, const MetaCommittedFacts& facts,
     const MetaObservationStore& observations, std::int64_t now_unix_ms,

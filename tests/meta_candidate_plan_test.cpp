@@ -29,6 +29,7 @@
 
 namespace {
 
+using lavik::meta::AllCandidatesKnownStale;
 using lavik::meta::CandidateCompatibilityDomain;
 using lavik::meta::CandidatePlanDisposition;
 using lavik::meta::CandidatePlanFor;
@@ -288,9 +289,11 @@ TEST(MetaCandidatePlanTest,
 TEST(MetaCandidatePlanTest, KnownStaleCandidateIsOnlyTheLastResort) {
   MetaObservationStore store;
   PlanFacts facts;
-  // Its own history looks best, but it was away while the Owner served.
+  // It was away while the Owner served. Its positions are those of another
+  // history, so they say nothing about the other candidate.
   auto stale = Candidate(Node('a'), 1, {90, 90});
   stale.recovered_ = true;
+  stale.source_replication_history_id_ = Bytes<20>(0xaa);
   Admit(store, facts, stale, 1000);
   facts.missed_ = {Node('a')};
   auto plan = UncontrolledCandidatePlanFor("g", facts, store, 1001);
@@ -303,6 +306,28 @@ TEST(MetaCandidatePlanTest, KnownStaleCandidateIsOnlyTheLastResort) {
   plan = UncontrolledCandidatePlanFor("g", facts, store, 1001);
   ASSERT_TRUE(plan.selected_.has_value());
   EXPECT_EQ(plan.selected_->node_id_, Node('b'));
+}
+
+TEST(MetaCandidatePlanTest, KnownStaleCandidateBeatsOneBehindInTheSameHistory) {
+  MetaObservationStore store;
+  PlanFacts facts;
+  auto stale = Candidate(Node('a'), 1, {90, 90});
+  stale.recovered_ = true;
+  Admit(store, facts, stale, 1000);
+  facts.missed_ = {Node('a')};
+  // Meta kept its session, but it had stopped receiving the Owner's writes.
+  Admit(store, facts, Candidate(Node('b'), 2, {10, 10}), 1000);
+  const auto plan = UncontrolledCandidatePlanFor("g", facts, store, 1001);
+  ASSERT_TRUE(plan.selected_.has_value());
+  EXPECT_EQ(plan.selected_->node_id_, Node('a'));
+  EXPECT_TRUE(AllCandidatesKnownStale(
+      store.LiveCandidateProgressFor("g", facts, 1001), facts));
+
+  // Neither covers the other, so the record decides.
+  Admit(store, facts, Candidate(Node('c'), 3, {10, 91}), 1000);
+  const auto mixed = UncontrolledCandidatePlanFor("g", facts, store, 1001);
+  ASSERT_TRUE(mixed.selected_.has_value());
+  EXPECT_EQ(mixed.selected_->node_id_, Node('c'));
 }
 
 TEST(MetaCandidatePlanTest, TtlIsAppliedAtTheFixedPlanningInstant) {

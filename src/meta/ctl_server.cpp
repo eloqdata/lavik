@@ -821,12 +821,9 @@ std::string BuildClusterStatusReply(
         transition->mode_ == MetaFailoverMode::kUncontrolled &&
         !transition->candidate_action_.has_value()) {
       const auto facts = state_machine->CapturePromote(group.group_id_).facts_;
-      const auto candidates = observations.LiveCandidateProgressFor(
-          group.group_id_, facts, NowUnixMs());
-      if (!candidates.empty() &&
-          std::ranges::all_of(candidates, [&](const auto& candidate) {
-            return IsKnownStaleCandidate(candidate, facts);
-          })) {
+      if (AllCandidatesKnownStale(observations.LiveCandidateProgressFor(
+                                      group.group_id_, facts, NowUnixMs()),
+                                  facts)) {
         status.blockers_.push_back({.code_ = "candidates_missed_writes",
                                     .scope_ = "group:" + group.group_id_,
                                     .detail_ = "waiting_for_former_owner"});
@@ -1416,9 +1413,7 @@ bycorf::Task<std::string> HandlePromote(
       group->failover_transition_.has_value() &&
       std::ranges::contains(candidates, node_id,
                             &MetaCandidateProgressObs::node_id_) &&
-      std::ranges::all_of(candidates, [&](const auto& candidate) {
-        return IsKnownStaleCandidate(candidate, facts);
-      });
+      AllCandidatesKnownStale(candidates, facts);
   if (!accept_stale &&
       !OperatorRecoveryAllowed(
           group_id, node_id,

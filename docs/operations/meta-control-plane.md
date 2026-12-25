@@ -873,7 +873,8 @@ as well as later Owners; `shutdown-checkpoint` is not required.
 A proof does not show what the Owner acknowledged after the member left. While
 an Owner serves, Meta records which members did not follow it for at least one
 second. If the Owner is then lost and every eligible Candidate is such a member
-restarted from its own data, Meta prefers the former Owner:
+restarted from its own data, or is behind such a member in the same replication
+history, Meta prefers the former Owner:
 
 - As soon as the former Owner is back with readable data, Meta selects it with
   `loss=unknown`, also after a crash.
@@ -885,13 +886,13 @@ restarted from its own data, Meta prefers the former Owner:
 - After the wait Meta selects the best of these Candidates. Writes from the
   time it was away are lost, and the Meta log says so.
 
-A Candidate that followed the Owner until it was lost never waits. To end the
-wait at once for a Group whose former Owner is gone for good, run `promote` as
-below for one of these Candidates. To raise the wait, or to turn the preference
-off with `0`, set the option to the same value on every Meta member; the
-current leader's value applies, and a leader change or restart begins the wait
-again. The record is the operation `replica-absence-v1` of the Group; it stays
-in the operation list, and generic `submitop`, `completeop` and `abortop`
+A Candidate that kept up with the Owner until it was lost never waits. To end
+the wait at once for a Group whose former Owner is gone for good, run `promote`
+as below for one of these Candidates. To raise the wait, or to turn the
+preference off with `0`, set the option to the same value on every Meta member;
+the current leader's value applies, and a leader change or restart begins the
+wait again. The record is the operation `replica-absence-v1` of the Group; it
+stays in the operation list, and generic `submitop`, `completeop` and `abortop`
 refuse it. Members of an older version keep the record but do not use it when
 they lead, so the preference is reliable once all members are upgraded.
 

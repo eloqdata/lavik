@@ -653,9 +653,10 @@ derived from the Group id, so it survives leader changes and Meta restarts and
 is opaque to older members. It changes only when a member starts or stops being
 away. Committed-fact captures join it as `MissedOwnerWrites`. A candidate
 recovered from local data and named by it is known stale; uncontrolled selection
-uses one only if every candidate is, and then first takes the former owner's
-readable population through an operator-recovery action or waits for it for the
-leader-local `--former-owner-wait-ms`. See
+uses one only if every other candidate is stale too or behind it in the same
+source history, and then first takes the former owner's readable population
+through an operator-recovery action or waits for it for the leader-local
+`--former-owner-wait-ms`. See
 [ADR 0031](../adr/0031-prefer-the-former-owner-over-a-replica-known-to-be-stale.md).
 
 The loss contract matches Redis Cluster's asynchronous replication tier.
