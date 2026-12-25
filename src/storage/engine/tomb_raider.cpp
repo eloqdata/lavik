@@ -39,6 +39,9 @@ constexpr auto kMaxForfeitCheckpointSleep = std::chrono::milliseconds(100);
 
 // The wall clock can run ahead, for example after a boot. A value that looks
 // expired by less than this may become valid again when the clock is corrected.
+// Only an entry with the shielding bit gets this grace. A record scan rebuilds
+// the bit with the clock of that moment, so it does not help when the clock was
+// already ahead during recovery.
 std::uint64_t ClockErrorGraceMs() {
 #if LAVIK_FAULTS_ENABLED
   if (const char* value = std::getenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"))

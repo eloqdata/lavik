@@ -48,6 +48,13 @@ This extra day ends early when the server restarts after the deadline and scans
 the records, because recovery then treats the deleted value as expired. A
 restart from a shutdown checkpoint keeps the extra day.
 
+Recovery judges the deadline by the system clock too. If the clock is already
+ahead when the server scans the records, for example when a machine boots after a
+crash, tombstones of deleted values that look expired do not get the extra day.
+A round can then remove them, and after the clock is corrected another restart
+that scans the records can return a deleted value until its original deadline.
+Make sure that the clock is synchronized before the server starts.
+
 ## Population availability
 
 Cleanup requires a complete, usable local population. A complete replica can
