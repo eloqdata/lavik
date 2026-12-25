@@ -58,10 +58,14 @@ TEST(PendingDeviceWritesTest, ReportsTheOldestAgeOfAllWorkers) {
   std::thread([&] { old.emplace(PendingDeviceWrites::Local()); }).join();
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
   {
+    const auto before = std::chrono::steady_clock::now();
     Scope recent(PendingDeviceWrites::Local());
     EXPECT_GE(OldestDeviceWriteMs(), 30);
     old.reset();
-    EXPECT_LT(OldestDeviceWriteMs(), 30);
+    // Only the recent write is left. A busy machine can make it old as well, so
+    // compare its age with the time that has really passed.
+    const std::chrono::milliseconds age(OldestDeviceWriteMs());
+    EXPECT_TRUE(age <= std::chrono::steady_clock::now() - before);
   }
   EXPECT_EQ(OldestDeviceWriteMs(), 0);
 }
