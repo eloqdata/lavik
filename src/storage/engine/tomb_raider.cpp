@@ -363,14 +363,16 @@ Task<std::size_t> StorageEngine::Impl::TombstonesUnderMemoryPressure() {
 
 Task<std::size_t> StorageEngine::Impl::TombstonesOnFullDevice() {
   std::uint64_t reserve = 0;
+  bool refuses_deletions = true;
   for (std::size_t device = 0; device < devices_.size(); ++device) {
     // Writers try every device, so one with free blocks is enough for them.
-    const bool full = co_await bycorf::SubmitTo(
-        device_allocators_[device]->owner_, [=, this] {
-          return FreeBlocks(device) <=
-                 ReservedBlocks(device, AllocationPurpose::kForeground);
-        });
-    if (!full) co_return 0;
+    const std::size_t free = co_await bycorf::SubmitTo(
+        device_allocators_[device]->owner_,
+        [this, device] { return FreeBlocks(device); });
+    if (free > ReservedBlocks(device, AllocationPurpose::kForeground))
+      co_return 0;
+    refuses_deletions &=
+        free <= ReservedBlocks(device, AllocationPurpose::kDelete);
     reserve += DefragReserveForDevice(device);
   }
   TombstoneTotals total;
@@ -382,7 +384,13 @@ Task<std::size_t> StorageEngine::Impl::TombstonesOnFullDevice() {
     total.count_ += local.count_;
     total.disk_bytes_ += local.disk_bytes_;
   }
-  const bool enough = total.disk_bytes_ >=
+  // The estimate uses the average size of all keys, and the deleted ones can be
+  // much longer. If even deletions find no block any more, it is enough that
+  // the tombstones could have used that space.
+  const std::uint64_t most_bytes =
+      refuses_deletions ? total.count_ * RecordHeaderBytes(kInlineKeyMaxBytes)
+                        : total.disk_bytes_;
+  const bool enough = std::max(total.disk_bytes_, most_bytes) >=
                       reserve * kStorageBlockBytes / kFullDeviceTombstoneShare;
   co_return enough ? total.count_ : 0;
 }

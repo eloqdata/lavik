@@ -56,7 +56,9 @@ one hour, while the rounds do not help. The interval restarts after every round.
 
 The scheduled modes also start a round early when a write or a deletion was
 refused with `out of disk space` and the tombstones use at least a quarter of
-the space that defrag keeps free. The tombstone of a small value is almost as
+the space that defrag keeps free. Their size is an estimate from the average
+length of all keys. If the device refuses deletions too, the largest possible
+size counts instead. The tombstone of a small value is almost as
 large as the value, so deletions of small values can use up the space that is
 kept for them before any block has enough garbage for defrag. If the round
 leaves at least half of the tombstones, a second round follows. It rewrites
