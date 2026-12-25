@@ -12,6 +12,7 @@
 
 """Exercise the external follower contract against real Redis and Lavik peers."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 import mmap
 import os
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent / "meta_integration"))
 import gate_failover as F
@@ -424,6 +426,56 @@ def slow_imports_of_a_cluster(lavik, redis, root):
             stats = node.call("INFO", "stats")
             assert "sync_full:1\r" in stats, stats
             assert "sync_partial_ok:0\r" in stats, stats
+
+
+def slow_role_change(lavik, redis, root):
+    """The source hears from the follower while REPLICAOF waits for a command."""
+    hold = root / "hold-get"
+    settings = {
+        "LAVIK_DB_OPERATION_HOLD_KEY": "held",
+        "LAVIK_DB_OPERATION_HOLD_FILE": str(hold),
+    }
+    with (
+        process(redis, root / "role-redis", "source", redis=True) as (source, port, _),
+        mock.patch.dict(os.environ, settings),
+        process(lavik, root / "role-target", "target") as (target, target_port, log),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        source.call("SET", "snapshot-key", "snapshot-value")
+        reader = Client(target_port)
+        hold.touch()
+        try:
+            # The role change can end this read with an error.
+            pool.submit(reader.call, "GET", "held")
+            H.wait_until(
+                "a command holds the database",
+                10,
+                lambda: "LAVIK_DB_OPERATION_HOLD_FILE" in log.read_text(),
+            )
+            changed = pool.submit(target.call, "REPLICAOF", "127.0.0.1", port)
+            lags = []
+
+            def heard():
+                # The lag of an online replica only falls when it sends something.
+                for line in source.call("INFO", "replication").splitlines():
+                    if line.startswith("slave0:") and "state=online" in line:
+                        lags.append(int(line.split("lag=")[1].split(",")[0]))
+                return any(after < before for before, after in zip(lags, lags[1:]))
+
+            H.wait_until("newline during the role change", 10, heard)
+            assert not changed.done(), "REPLICAOF did not wait for the command"
+        finally:
+            hold.unlink(missing_ok=True)
+        assert changed.result() == "OK"
+        H.wait_until(
+            "full sync after a slow role change",
+            20,
+            lambda: target.call("GET", "snapshot-key") == "snapshot-value",
+        )
+        stats = source.call("INFO", "stats")
+        assert "sync_full:1\r" in stats, stats
+        assert "sync_partial_ok:0\r" in stats, stats
+        reader.close()
 
 
 def acknowledge_while_busy(lavik, redis, root):
@@ -876,6 +928,7 @@ if __name__ == "__main__":
         if has_fault(sys.argv[1], SLOW_IMPORT):
             slow_import(sys.argv[1], sys.argv[2], Path(directory))
             slow_imports_of_a_cluster(sys.argv[1], sys.argv[2], Path(directory))
+            slow_role_change(sys.argv[1], sys.argv[2], Path(directory))
         acknowledge_while_busy(sys.argv[1], sys.argv[2], Path(directory))
         unsupported_commands(sys.argv[1], sys.argv[2], Path(directory))
         changing_endpoint(sys.argv[1], sys.argv[2], Path(directory))

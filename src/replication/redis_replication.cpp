@@ -398,6 +398,10 @@ auto ReplicationManager::ReplicationGroup::SetUpstream(
           "replication changed during upstream discovery");
     }
   }
+  // The timeout of a Redis source can run before its consumer starts. No one
+  // else writes to the prepared connection until this transition is over.
+  std::optional<RedisLoadKeepalive> keepalive;
+  if (discovery.has_value()) keepalive.emplace(&discovery->prepared_->stream_);
 
   // A coordinator may already own automatic teardown. Do not race its
   // candidate abort with the explicit transition's cancellation and join.
@@ -413,6 +417,7 @@ auto ReplicationManager::ReplicationGroup::SetUpstream(
       if (!teardown_running) replica_reconfiguration_running_ = true;
     }
     if (!teardown_running) break;
+    if (keepalive && keepalive->Due()) (void)co_await keepalive->Send();
     absl::Status waited = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!waited.ok()) co_return waited;
@@ -506,6 +511,7 @@ auto ReplicationManager::ReplicationGroup::SetUpstream(
   }
 
   while (!CloseAllCommandDbGates()) {
+    if (keepalive && keepalive->Due()) (void)co_await keepalive->Send();
     absl::Status waited = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!waited.ok()) co_return waited;
@@ -514,6 +520,7 @@ auto ReplicationManager::ReplicationGroup::SetUpstream(
     ~RoleGateGuard() { OpenAllCommandDbGates(); }
   } role_gate;
   while (CommandDbOperationsActive()) {
+    if (keepalive && keepalive->Due()) (void)co_await keepalive->Send();
     absl::Status waited = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!waited.ok()) co_return waited;
