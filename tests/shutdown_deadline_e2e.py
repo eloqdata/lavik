@@ -26,6 +26,8 @@ SCRIPTS = {
     "for i = 1, tonumber(ARGV[1]) do end redis.call('SET', KEYS[2], 'v')",
 }
 DRAIN_LIMIT = 5
+# The server logs this when requests are still running at the deadline.
+DEADLINE_PASSED = f"commands are still running {DRAIN_LIMIT} seconds after"
 ENDLESS = "while true do end"
 LOOPS = "loops"  # replaced by a count that takes longer than the deadline
 # Each runs in one EXEC, which goes on after a failed command.
@@ -51,11 +53,18 @@ TRANSACTIONS = {
 
 
 def loops_for(client, seconds):
-    """Scripts have no clock, so measure how far one counts in a second."""
-    started = time.monotonic()
+    """Scripts have no clock, so measure how far one counts in a second.
+
+    A busy machine can only make a sample too slow, which would make the script
+    too short. The fastest of several samples counts.
+    """
     count = 20_000_000
-    command(client, "EVAL", "for i = 1, tonumber(ARGV[1]) do end", "0", str(count))
-    return int(count * seconds / (time.monotonic() - started))
+    fastest = float("inf")
+    for _ in range(3):
+        started = time.monotonic()
+        command(client, "EVAL", "for i = 1, tonumber(ARGV[1]) do end", "0", str(count))
+        fastest = min(fastest, time.monotonic() - started)
+    return int(count * seconds / fastest)
 
 
 def script_is_busy(client):
@@ -102,7 +111,9 @@ def check(binary, path, case):
             assert process.wait(timeout=60) == 0
             elapsed = time.monotonic() - started
             print(f"{case}: stopped after {elapsed:.1f} s")
-            assert elapsed > DRAIN_LIMIT - 1
+            # Without this the request ended by itself and the case shows nothing.
+            log = (path / "server.log").read_text()
+            assert DEADLINE_PASSED in log, "the request ended before the deadline"
         finally:
             busy.close()
     with server(binary, path, checkpoint=True, workers=2) as (client, _):
