@@ -933,7 +933,9 @@ single-worker requests enter directly without a shared priority allocation.
 After complete admission, the cross-flow publication-order slot keeps
 participant marker order consistent across worker FIFOs. Queue exhaustion
 therefore backpressures the client before commit instead of silently dropping
-publication. Memory-budget rejection belongs to new-write admission;
+publication. A blocking command makes its reservation for each attempt and
+returns it before it sleeps, so waiting clients take no space from the writes
+that wake them. Memory-budget rejection belongs to new-write admission;
 accepted replication may exceed that soft budget. An internal encoding/backlog
 invariant failure or an explicit publication fault invalidates the history:
 the manager assigns a new history ID, cancels downstream sessions, clears all

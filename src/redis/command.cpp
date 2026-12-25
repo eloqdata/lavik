@@ -14270,9 +14270,10 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
   // Keep this wrapper non-coroutine. Reads, standalone requests, and
   // replica-applied writes need neither publisher admission nor final storage
   // outcome reconciliation, so they avoid a second coroutine frame.
-  // Stream group reads reserve per concrete attempt, before acquiring their
-  // DB/key holds. Dormant waiters must not retain FULL UNSTARTED guards.
-  if (!source_write || request.kind_ == CommandKind::kXReadGroup) [[likely]] {
+  // Blocking commands reserve per concrete attempt, before acquiring their
+  // DB/key holds. Dormant waiters must not retain publisher space, which the
+  // write that wakes them may need, nor FULL UNSTARTED guards.
+  if (!source_write || (request.spec_->flags_ & kCmdMayBlock) != 0) [[likely]] {
     if (request.cluster_authority_admission_ != nullptr &&
         ClusterRequestIsWrite(request) && !request.replication_origin_) {
       return ExecuteClusterFinalizedCommand(request, reply_builder, client_id,

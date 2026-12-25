@@ -951,46 +951,51 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       }
     } cascade_completion{attempt_cascade};
 
-    AttemptTransactionGates transaction_gates;
-    for (;;) {
-      const bool needs_transaction_gates =
-          !request.replication_origin_ && g_storage->ReplicationLogActive();
-      if (!needs_transaction_gates || transaction_gates.TryEnter()) {
-        if (TryBeginCommandDbOperation(request.db_id_)) break;
-        // The gates serve all databases; do not keep them while this one is
-        // closed.
-        transaction_gates.Release();
-      }
-      // A FULL/backup cut can delay the first key lookup without making the
-      // key unavailable. Only a registered waiter has observed an empty key;
-      // its timeout may end this admission wait without another attempt.
-      if (waiter && deadline && std::chrono::steady_clock::now() >= *deadline) {
-        co_return timeout_reply();
-      }
-      const auto admission_start = bycorf::ReadCycleCounter();
-      TraceSpanScope admission(request.latency_trace_,
-                               TraceStage::kAdmissionWait);
-      absl::Status slept = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      reply_builder.ExcludeExecutionTicks(bycorf::ReadCycleCounter() -
-                                          admission_start);
-      if (!slept.ok()) co_return status_reply(slept);
-    }
-    AttemptDbGuard gate(request.db_id_);
-    if (!CommandWriteAdmissionIsCurrent(request)) {
-      co_return status_reply(
-          absl::AbortedError("replication role changed; retry command"));
-    }
-    if (const char* error = CommandServingGenerationError(request);
-        error != nullptr) [[unlikely]] {
-      CommandReply reply;
-      reply.encoded_ = reply_builder.AppendRejectedError(
-          CommandErrorReason::kAuthority, error);
-      co_return reply;
-    }
-
+    // Reserve publisher space for this attempt only. A sleeping client must not
+    // keep a reservation: the write that would wake it may need the space.
     BlockingAttemptResult result;
-    {
+    std::optional<CommandReply> refused;
+    auto admitted_attempt = [&]() -> Task<absl::Status> {
+      AttemptTransactionGates transaction_gates;
+      for (;;) {
+        const bool needs_transaction_gates =
+            !request.replication_origin_ && g_storage->ReplicationLogActive();
+        if (!needs_transaction_gates || transaction_gates.TryEnter()) {
+          if (TryBeginCommandDbOperation(request.db_id_)) break;
+          // The gates serve all databases; do not keep them while this one is
+          // closed.
+          transaction_gates.Release();
+        }
+        // A FULL/backup cut can delay the first key lookup without making the
+        // key unavailable. Only a registered waiter has observed an empty key;
+        // its timeout may end this admission wait without another attempt.
+        if (waiter && deadline &&
+            std::chrono::steady_clock::now() >= *deadline) {
+          refused = timeout_reply();
+          co_return absl::OkStatus();
+        }
+        const auto admission_start = bycorf::ReadCycleCounter();
+        TraceSpanScope admission(request.latency_trace_,
+                                 TraceStage::kAdmissionWait);
+        absl::Status slept = co_await bycorf::SleepFor(
+            *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
+        reply_builder.ExcludeExecutionTicks(bycorf::ReadCycleCounter() -
+                                            admission_start);
+        if (!slept.ok()) co_return slept;
+      }
+      AttemptDbGuard gate(request.db_id_);
+      if (!CommandWriteAdmissionIsCurrent(request)) {
+        co_return absl::AbortedError("replication role changed; retry command");
+      }
+      if (const char* error = CommandServingGenerationError(request);
+          error != nullptr) [[unlikely]] {
+        CommandReply reply;
+        reply.encoded_ = reply_builder.AppendRejectedError(
+            CommandErrorReason::kAuthority, error);
+        refused = std::move(reply);
+        co_return absl::OkStatus();
+      }
+
       // This guard covers only the storage attempt. In particular it is gone
       // before RegisterBlockingWait or WaitForBlockingReady can suspend for an
       // unbounded client timeout, allowing a Meta fence/FDS transition to
@@ -1000,21 +1005,27 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
               RegisterClusterBlockingWriteAttempt(request, reply_builder,
                                                   &attempt_guards);
           fenced.has_value()) {
-        co_return std::move(*fenced);
+        refused = std::move(*fenced);
+        co_return absl::OkStatus();
       }
       wake_resume.reset();  // Retry admission ends before active storage work.
       result = co_await attempt(attempt_cascade);
-    }
+      co_return absl::OkStatus();
+    };
+    absl::Status admitted =
+        co_await RunReplicationAdmittedAttempt(request, admitted_attempt);
     cascade_completion.Finish();
+    // A complete attempt may have removed an element. Its reply must not be
+    // lost to an error from returning the reservation.
     if (result.state_ == BlockingAttemptState::kComplete) {
       co_return std::move(result.reply_);
     }
+    if (refused.has_value()) co_return std::move(*refused);
+    if (!admitted.ok()) co_return status_reply(admitted);
     if (deadline && std::chrono::steady_clock::now() >= *deadline) {
       co_return timeout_reply();
     }
 
-    gate.Release();
-    transaction_gates.Release();
     if (!waiter) {
       auto registered = co_await RegisterBlockingWait(
           request.db_id_, std::move(specs), client_id, deadline);
