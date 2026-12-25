@@ -919,9 +919,9 @@ inline absl::Status ReadExactlyAt(const std::string& path,
   }
   // The engine writes with O_DIRECT. On a block device that does not remove a
   // page that another program, such as udev, read while the write was still in
-  // flight. Drop the range from the page cache, so that this reads the device.
-  ::posix_fadvise(fd, static_cast<off_t>(offset),
-                  static_cast<off_t>(output.size()), POSIX_FADV_DONTNEED);
+  // flight. Drop the cache, so that this reads the device. The kernel keeps
+  // pages that a range covers only in part, and they can be larger than 4 KiB.
+  ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
   absl::Status status = ReadExactlyAt(fd, output, offset);
   const int close_error = ::close(fd);
   if (status.ok() && close_error != 0) {
