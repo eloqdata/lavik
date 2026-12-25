@@ -23,6 +23,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -563,8 +565,8 @@ void TestConcurrentFunctionsAndNewScripts(std::uint16_t port) {
          "FUNCTION DELETE lock_order");
 }
 
-// Once one client has run a new version of a Function, no client may still run
-// the old one, whichever worker it is connected to.
+// Once a new version of a Function has been acknowledged, or one client has run
+// it, no client may still run an old one, whichever worker it is connected to.
 void TestFunctionVersionsNeverGoBack(std::uint16_t port) {
   constexpr std::size_t kClients = 8;
   constexpr int kVersions = 500;
@@ -576,16 +578,18 @@ void TestFunctionVersionsNeverGoBack(std::uint16_t port) {
   RespClient admin = Connect(port);
   Expect(admin.Command({"FUNCTION", "LOAD", library(0)}), Bulk("version"),
          "FUNCTION LOAD version");
+  // The kernel spreads the connections over the workers.
+  std::vector<RespClient> clients;
+  for (std::size_t i = 0; i < kClients; ++i) {
+    clients.push_back(Connect(port));
+  }
+  std::atomic<int> acknowledged = 0;
   std::exception_ptr failure;
   std::jthread caller([&](std::stop_token stop) {
     try {
-      // The kernel spreads the connections over the workers.
-      std::vector<RespClient> clients;
-      for (std::size_t i = 0; i < kClients; ++i) {
-        clients.push_back(Connect(port));
-      }
       int newest = 0;
       for (std::size_t call = 0; !stop.stop_requested(); ++call) {
+        newest = std::max(newest, acknowledged.load());
         const std::string reply =
             clients[call % kClients].Command({"FCALL", "version", "0"});
         if (!reply.starts_with(':')) Fail("FCALL version returned " + reply);
@@ -603,10 +607,15 @@ void TestFunctionVersionsNeverGoBack(std::uint16_t port) {
   for (int version = 1; version <= kVersions; ++version) {
     Expect(admin.Command({"FUNCTION", "LOAD", "REPLACE", library(version)}),
            Bulk("version"), "FUNCTION LOAD REPLACE version");
+    acknowledged = version;
   }
   caller.request_stop();
   caller.join();
   if (failure) std::rethrow_exception(failure);
+  for (RespClient& client : clients) {
+    Expect(client.Command({"FCALL", "version", "0"}),
+           ":" + std::to_string(kVersions), "FCALL of the last version");
+  }
   Expect(admin.Command({"FUNCTION", "DELETE", "version"}), "+OK",
          "FUNCTION DELETE version");
 }
