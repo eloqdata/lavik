@@ -83,7 +83,12 @@ struct ReadFlightStats {
 // be called after that barrier.
 class ReadFlightRegistry {
  public:
-  using ReleasePin = void (*)(void*, std::uint64_t, unsigned, bool) noexcept;
+  // Arguments: context, block, block owner, result of the read (a negative
+  // errno after a failure) and whether the workers are already quiesced. The
+  // owner can free the block as soon as the pin is gone, and no consumer may be
+  // left, so the callback has to act on a failed read before it unpins.
+  using ReleasePin = void (*)(void*, std::uint64_t, unsigned, int,
+                              bool) noexcept;
   static constexpr std::size_t kCapacity = 1024;
   static constexpr unsigned kMaxConsumers = 32;
   // Returns null for excess capacity or a rejected metadata reservation.

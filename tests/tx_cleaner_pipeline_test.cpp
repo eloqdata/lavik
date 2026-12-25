@@ -745,7 +745,7 @@ TEST_F(TxCleanerPipelineTestPeer,
     ASSERT_TRUE(store.buffers_.Init(workers_[owner], options).ok());
     store.read_flights_ = ReadFlightRegistry::TryCreate(
         workers_[owner], store.buffers_, nullptr,
-        [](void*, std::uint64_t, unsigned, bool) noexcept {}, 1);
+        [](void*, std::uint64_t, unsigned, int, bool) noexcept {}, 1);
     ASSERT_NE(store.read_flights_, nullptr);
     auto lease = store.buffers_.TryAcquireReadBuffer(4096);
     ASSERT_TRUE(lease.ok());
