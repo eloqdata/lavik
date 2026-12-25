@@ -355,11 +355,16 @@ void VerifyOneTimePerTransaction(RespClient& client) {
   constexpr std::string_view kSpin =
       "local n = 0 for i = 1, tonumber(ARGV[1]) do n = n + 1 end";
   std::string rounds = "100000";
-  for (;;) {
+  // A busy machine can delay one short run, so several must take this long.
+  for (int long_runs = 0; long_runs < 3;) {
     const auto started = std::chrono::steady_clock::now();
     Expect(client.Command({"EVAL", kSpin, "0", rounds}), "$-1", "spin EVAL");
-    if (std::chrono::steady_clock::now() - started >= 100ms) break;
-    rounds = std::to_string(std::stoull(rounds) * 2);
+    if (std::chrono::steady_clock::now() - started >= 100ms) {
+      ++long_runs;
+    } else {
+      long_runs = 0;
+      rounds = std::to_string(std::stoull(rounds) * 2);
+    }
   }
 
   const std::string script =
