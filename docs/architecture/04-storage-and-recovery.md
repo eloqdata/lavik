@@ -1374,7 +1374,8 @@ tombstone for another round, but cannot permit premature deletion. A
 transaction block that cannot be read ends the round without removing anything,
 because its values are unknown; tombstones stay until a later round reads or no
 longer needs that block. The same applies when the separately stored long key of
-a value in a transaction block cannot be read. The round state is process-local.
+a value in a transaction block cannot be read, and when any block contains a
+damaged record. The round state is process-local.
 A crash or shutdown can forfeit a round because recovery reconstructs the
 conservative tombstone and shielding state and the next round repeats the proof.
 

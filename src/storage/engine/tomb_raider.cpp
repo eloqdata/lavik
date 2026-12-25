@@ -704,10 +704,7 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
       }
       const std::optional<std::uint32_t> next =
           NextRecordOffset(data, record_offset, end);
-      if (!next.has_value()) {
-        break;  // torn or foreign bytes: nothing decodable remains
-      }
-      if (*next != record_offset) {
+      if (next.has_value() && *next != record_offset) {
         record_offset = *next;
         continue;
       }
@@ -715,11 +712,22 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
       std::string_view record_key;
       std::span<const std::byte> record_bytes(data + record_offset,
                                               end - record_offset);
-      if (!DecodeRecordHeader(record_bytes, &record, &record_key) ||
+      if (!next.has_value() ||
+          !DecodeRecordHeader(record_bytes, &record, &record_key) ||
           record.allocation_epoch_ != snapshot.allocation_epoch_ ||
           record.total_disk_bytes_ == 0 ||
           record_offset + record.total_disk_bytes_ > end) {
-        break;
+        // Both ranges end behind a record or its zero padding, and the check
+        // above excludes a retired block. So this image is damaged, and the
+        // values behind this point are unknown. The disk can still be intact,
+        // and then recovery reads them. Keep all tombstones, as for a
+        // transaction block that cannot be read.
+        spdlog::warn(
+            "worker[{}] tomb raider found a damaged record in block {} at byte "
+            "{}, giving up this round",
+            store.worker_->id(), snapshot.block_id_, record_offset);
+        round.cancelled_.store(true, std::memory_order_release);
+        co_return absl::OkStatus();
       }
       record_offset += record.total_disk_bytes_;
       // Only a value that could still be alive claims its key's candidate:
