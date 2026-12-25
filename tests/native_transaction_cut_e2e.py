@@ -119,8 +119,12 @@ def read(client, key):
         return str(error)
 
 
-def check(binary, root, write, probe):
-    """write is an event of both flows, probe a key and its value afterwards."""
+def check(binary, root, write, before, probe):
+    """write is an event of both flows, probe a key and its value afterwards.
+
+    before has the values that the replica must still return while one of the
+    two flows is held back.
+    """
     root.mkdir()
     with process(binary, root / "source", "source") as (source, port, source_log):
         with process(binary, root / "replica", "replica") as (replica, _, replica_log):
@@ -144,7 +148,8 @@ def check(binary, root, write, probe):
                 proxy.held.set()
                 assert source.call(*write) == "OK"
                 time.sleep(0.5)
-                assert replica.call("GET", "before:0") == "0", "applied one half"
+                for key, value in before.items():
+                    assert replica.call("GET", key) == value, f"applied {key} early"
                 proxy.cut()
                 proxy.held.clear()
 
@@ -215,13 +220,18 @@ def main():
     ) as directory:
         keys = [item for i in range(16) for item in (f"after:{i}", "new")]
         check(
-            sys.argv[1], Path(directory) / "mset", ("MSET", *keys), ("after:0", "new")
+            sys.argv[1],
+            Path(directory) / "mset",
+            ("MSET", *keys),
+            {f"after:{i}": None for i in range(16)},
+            ("after:0", "new"),
         )
         print("PASS: link cut inside an MSET over two flows", flush=True)
         check(
             sys.argv[1],
             Path(directory) / "flush",
             ("FLUSHALL",),
+            {f"before:{i}": str(i) for i in range(8)},
             ("before:0", None),
         )
         print("PASS: link cut inside a FLUSHALL barrier", flush=True)
