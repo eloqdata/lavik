@@ -138,6 +138,15 @@ TEST(LuaEvalTest, LongBracketDelimitersParse) {
   EXPECT_EQ(RunScript("--[== not a long comment\nreturn 1"), ":1\r\n");
   EXPECT_NE(RunScript("return [==a]==]").find("invalid long string delimiter"),
             std::string::npos);
+  // Lua 5.1 refuses to nest only the form without '='.
+  for (const std::string_view nested :
+       {"return [[a [[ b]]", "--[[ a [[ b ]] return 1"}) {
+    EXPECT_NE(RunScript(nested).find("nesting of [[...]] is deprecated"),
+              std::string::npos)
+        << nested;
+  }
+  EXPECT_EQ(RunScript("return [=[a [[ b]=]"), "$6\r\na [[ b\r\n");
+  EXPECT_EQ(RunScript("return [=[a [=[ b]=]"), "$7\r\na [=[ b\r\n");
 }
 
 TEST(LuaEvalTest, BasicTypeMetatablesAreReadOnly) {

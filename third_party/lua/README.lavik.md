@@ -37,6 +37,9 @@ extensions. Lavik carries these local source adjustments:
   `5d01ddfe7b5f875c1954fa05edeb84229a852004`.
 - `ldebug.c` does not pass an error raised inside a hook to the message handler
   of `xpcall`. The handler would run with hooks off, out of reach of a kill.
+- `llex.c` still refuses a `[[` inside a `[[...]]` string or comment. The fix
+  for CVE-2025-46819 below changed the result of `skip_sep` but not this check,
+  so it never applied. Valkey 7.2.17 lacks this correction.
 
 It also carries these security fixes from later Valkey releases, which an update
 to that release or a newer one replaces:
