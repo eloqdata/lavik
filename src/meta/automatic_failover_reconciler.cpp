@@ -523,6 +523,9 @@ struct MetaAutomaticFailoverReconciler::Core {
   // stays valid until this leader's next proposal for its Group returns.
   std::map<std::string, std::optional<MetaOperationRecord>, std::less<>>
       absence_records_;
+  // Groups whose last proposal returned without an outcome. It can still commit
+  // later, so their entries stay valid only until the next commit.
+  std::set<std::string, std::less<>> absence_uncertain_;
 
 #if LAVIK_FAULTS_ENABLED
   // Deterministic process-test cuts. They are reset for each leadership run
@@ -823,6 +826,7 @@ void MetaAutomaticFailoverReconciler::Start(MetaLeaderContext& context) {
         core->pending_.clear();
         core->absence_.Clear();
         core->absence_records_.clear();
+        core->absence_uncertain_.clear();
 #if LAVIK_FAULTS_ENABLED
         core->test_pause_before_propose_applied_ = false;
 #endif
@@ -957,6 +961,12 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
       // rejection also costs a log entry, so do not repeat it at once.
       core->absence_records_.erase(completion->group_);
       const auto& applied = *completion->result_;
+      // Proposals keep their order, so an outcome also settles earlier ones.
+      if (applied.ok()) {
+        core->absence_uncertain_.erase(completion->group_);
+      } else {
+        core->absence_uncertain_.insert(completion->group_);
+      }
       if (!applied.ok() || applied->verdict_ != MetaAuditVerdict::kAccepted) {
         next_absence_steady_ms =
             core->options_.now_steady_ms_() + kAbsenceRetryMs;
@@ -975,6 +985,8 @@ bycorf::Task<absl::Status> MetaAutomaticFailoverReconciler::Run(
         detection.cursor_.applied_index() != cursor.applied_index() ||
         detection.cursor_.state_change_index() != cursor.state_change_index()) {
       detection = context->AutomaticDetectionView();
+      for (const auto& group : core->absence_uncertain_)
+        core->absence_records_.erase(group);
     }
     const std::uint64_t now_steady = core->options_.now_steady_ms_();
     MetaDataControlRuntimeSnapshot runtime =
