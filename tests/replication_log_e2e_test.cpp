@@ -695,6 +695,32 @@ class ReplicationLogService final : public bycorf::Service {
     std::vector<std::string> later{"SET", command_key, "after"};
     status = co_await ExecuteClientCommand(kDb, std::move(later), "+OK\r\n");
     if (!status.ok()) co_return status;
+    // A captured transaction needs a companion that states the expiration time.
+    // Without a capture, the backlog gets the plain command.
+    const std::vector<std::string> append{"APPEND", command_key, "+"};
+    std::vector<std::string> script{
+        "EVAL", "return redis.call('APPEND', KEYS[1], ARGV[1])", "1",
+        command_key, "+"};
+    lavik::ConnectionContext connection;
+    connection.selected_db_ = kDb;
+    status =
+        co_await DispatchClientCommand(connection, std::move(script), ":6\r\n");
+    if (!status.ok()) co_return status;
+    auto log_end = co_await storage_->FenceReplicationLog();
+    if (!log_end.ok()) co_return log_end.status();
+    ReplicationLogCursor last;
+    last.lsn_ = *log_end - 1;
+    auto logged = co_await storage_->ReadReplicationLog(last, kMiB, 1);
+    if (!logged.ok()) co_return logged.status();
+    Check(logged->frames_.size() == 1, "the last write is not in the backlog");
+    auto last_write =
+        lavik::DecodeReplicationCommand(logged->frames_.front().payload_);
+    if (!last_write.ok()) co_return last_write.status();
+    const auto last_body = ReplicationTransactionBody(std::move(*last_write));
+    Check(ReplicatedEffectAt(last_body, 0) == append &&
+              (last_body.args_.front() != lavik::kReplicatedExecCommand ||
+               last_body.args_.at(1) == "1"),
+          "a transaction was still prepared for a sealed queue");
 
     auto priority = lavik::storage::NextReplicationPublisherPriority();
     if (!priority.ok()) co_return priority.status();
