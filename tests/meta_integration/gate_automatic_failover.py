@@ -648,6 +648,11 @@ def run_leader_freeze(meta, data, ctl, workdir, require_fault_hook):
             key, "before-freeze", (F.CANDIDATE, F.FOLLOWER)
         )
 
+        # The disconnected state lasts for about 0.1 s and a poll can miss it.
+        # The counter of connection attempts keeps the evidence.
+        reconnects_metric = "lavik_cluster_control_reconnects_total"
+        reconnects_before = owner.metric(reconnects_metric)
+
         # The kernel of the paused process keeps its connections open and
         # accepts new ones, unlike that of a killed process.
         frozen = fixture.leader
@@ -657,8 +662,8 @@ def run_leader_freeze(meta, data, ctl, workdir, require_fault_hook):
             [node for node in fixture.metas if node.id != frozen.id], timeout=20
         )
         owner.wait_metric(
-            "lavik_cluster_control_connected",
-            lambda value: value == 0,
+            reconnects_metric,
+            lambda value: value > reconnects_before,
             "Owner gives up the frozen Meta leader",
             timeout=20,
         )
