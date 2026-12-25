@@ -11,6 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import urllib.request
 
 from defrag_payload_e2e import Client, free_ports
 
@@ -61,6 +62,7 @@ def server(binary, path, workers, *options):
             assert time.monotonic() < deadline, "server startup"
             try:
                 client = CountingClient(port)
+                client.metrics = metrics
             except OSError:
                 time.sleep(0.05)
         yield client
@@ -89,6 +91,13 @@ def verify(client, live, gone, value=VALUE):
             values = client.batch([[b"GET", key] for key in batch])
             for key, value in zip(batch, values):
                 assert value == expected, key
+
+
+def available_blocks(client):
+    with urllib.request.urlopen(f"http://127.0.0.1:{client.metrics}/metrics") as reply:
+        lines = reply.read().decode().splitlines()
+    name = "lavik_storage_available_bytes"
+    return sum(float(li.split()[-1]) for li in lines if li.startswith(name)) / BLOCK
 
 
 def check_deadline(expire_at_ms):
@@ -190,20 +199,72 @@ def spent_reserve(binary, workers, seconds):
                     time.sleep(0.1)
 
 
+def expired_segments(binary, workers, seconds):
+    """Expired values of many segments give back all of their space."""
+    with tempfile.TemporaryDirectory(prefix="lavik-full-restart-") as directory:
+        path = Path(directory)
+        with (path / "data").open("wb") as disk:
+            disk.truncate(BLOCKS * BLOCK)
+        # Their tombstones use up the reserve, see spent_reserve().
+        keys = [b"key:%05d:" % i + b"k" * 1990 for i in range(40_000)]
+        expire_at_ms = int((time.time() + seconds) * 1000)
+        with server(binary, path, workers, "--defrag-paused") as client:
+            for first in range(0, len(keys), BATCH):
+                assert store(client, keys[first : first + BATCH], value=b"v")
+            # More than half of the blocks that writes may use.
+            large = []
+            attempts = 0
+            while attempts < 20:
+                check_deadline(expire_at_ms)
+                large.append(b"large:%d" % len(large))
+                if store(client, large[-1:], expire_at_ms, b"l" * 1024 * 1024):
+                    attempts = 0
+                else:
+                    attempts += 1
+                    time.sleep(0.05)
+            deleted = attempts = 0
+            while attempts < 20:
+                check_deadline(expire_at_ms)
+                assert deleted < len(keys), "the reserve is not used up"
+                reply = client.batch([[b"DEL", keys[deleted]]])[0]
+                if reply == b"1":
+                    deleted += 1
+                    attempts = 0
+                else:
+                    assert b"disk space" in reply, reply
+                    attempts += 1
+                    time.sleep(0.05)
+        check_deadline(expire_at_ms)
+        time.sleep(max(0, expire_at_ms / 1000 + 0.5 - time.time()))
+        with server(binary, path, workers) as client:
+            verify(client, keys[deleted:], keys[:deleted] + large, b"v")
+            # The other keys and the tombstones take up less than half.
+            deadline = time.monotonic() + 120
+            while (blocks := available_blocks(client)) < (BLOCKS - RESERVE) / 3:
+                assert time.monotonic() < deadline, f"only {blocks} blocks are free"
+                time.sleep(0.1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("server")
     binary = parser.parse_args().server
     factor = 1
-    for workers in (1, 4):
-        for test, seconds in ((scenario, 20), (spent_reserve, 30)):
-            while True:
-                try:
-                    test(binary, workers, factor * seconds)
-                    break
-                except TooSlow:
-                    # Start again with more time to fill the device.
-                    factor *= 2
+    tests = [
+        (scenario, 1, 20),
+        (spent_reserve, 1, 30),
+        (expired_segments, 1, 30),
+        (scenario, 4, 20),
+        (spent_reserve, 4, 30),
+    ]
+    for test, workers, seconds in tests:
+        while True:
+            try:
+                test(binary, workers, factor * seconds)
+                break
+            except TooSlow:
+                # Start again with more time to fill the device.
+                factor *= 2
 
 
 if __name__ == "__main__":
