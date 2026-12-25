@@ -37,6 +37,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -80,7 +81,8 @@ class TombRaiderTestPeer {
     kCancelledWait,
     kTransactionBlock,
     kUnreadableKey,
-    kRolledBackMark
+    kRolledBackMark,
+    kEqualSequence
   };
 
   static bycorf::Task<absl::Status> Run(StorageEngine& storage) {
@@ -719,6 +721,93 @@ class TombRaiderTestPeer {
     co_return absl::OkStatus();
   }
 
+  // A replica in a full sync gives all effects of one source command the same
+  // sequence. If the TTL has already passed, the command writes the value and
+  // its TTL effect deletes it again. The tombstone must stay while recovery can
+  // still read that value, and not longer.
+  static bycorf::Task<absl::Status> VerifyEqualSequence(
+      StorageEngine& storage) {
+    auto* impl = storage.impl_.get();
+    auto& store = impl->CurrentStore();
+    // The test runs the cleaner itself.
+    impl->tx_cleaner_round_for_test_ = []() -> bycorf::Task<absl::Status> {
+      co_return absl::OkStatus();
+    };
+    auto status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kOff});
+    if (!status.ok()) co_return status;
+    status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kBlockSleep, .value_ = 0});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+
+    const std::string key = "same-sequence";
+    auto& partition = impl->PartitionForKey(store, key);
+    const auto sequence = partition.mutation_sequence_ + 1;
+    auto sync = std::make_unique<
+        StorageEngine::Impl::WorkerStore::PartitionStore::ReplicaSyncState>();
+    for (std::size_t db = 0; db < sync->local_db_epochs_.size(); ++db)
+      sync->local_db_epochs_[db] = storage.DbEpoch(db);
+    sync->replication_epoch_ = partition.replication_epoch_;
+    sync->command_sequence_ = sequence;
+    partition.replica_sync_ = std::move(sync);
+    storage.SetReplicaLoading(true);
+    // A value of this size is always written through a transaction block.
+    auto wrote = co_await storage.Set(0, key, std::string(16 * 1024, 'v'));
+    absl::StatusOr<bool> removed = false;
+    if (wrote.ok()) removed = co_await storage.Delete(0, key);
+    storage.SetReplicaLoading(false);
+    partition.replica_sync_.reset();
+    partition.mutation_sequence_ = sequence;
+    if (!wrote.ok()) co_return wrote.status();
+    if (!removed.ok()) co_return removed.status();
+    auto entry = co_await impl->FindVerifiedEntry(store, partition.indexes_[0],
+                                                  ComputeDigest(key), key);
+    if (!entry.ok()) co_return entry.status();
+    if (*entry == nullptr ||
+        (*entry)->value_.kind() != RecordKind::kTombstone ||
+        (*entry)->value_.mutation_sequence_ != sequence)
+      co_return absl::FailedPreconditionError(
+          "fixture tombstone has another sequence");
+    std::optional<std::uint64_t> block;
+    impl->ForEachOwnedBlock(store, [&](std::uint64_t id, BlockState& state) {
+      if (state.kind_ == BlockKind::kTransaction) block = id;
+    });
+    if (!block.has_value())
+      co_return absl::FailedPreconditionError("value has no transaction block");
+
+    const auto before = storage.TombRaiderStats();
+    status = co_await Run(storage);
+    if (!status.ok()) co_return status;
+    auto kept = co_await IsTombstone(storage, 0, key);
+    if (!kept.ok()) co_return kept.status();
+    if (!*kept || storage.TombRaiderStats().rounds_ != before.rounds_ + 1 ||
+        storage.TombRaiderStats().reaped_ != before.reaped_)
+      co_return absl::FailedPreconditionError(
+          "value with an equal sequence lost its tombstone");
+
+    // The value is dead as soon as its tombstone is durable and accounted for.
+    status = co_await SealForSweep(storage);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (status.ok() && impl->FindBlockState(store, *block) != nullptr) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        co_return absl::DeadlineExceededError(
+            "transaction block was not retired");
+      status = co_await impl->RunTxCleaner();
+      if (status.ok())
+        status = co_await bycorf::SleepFor(*store.worker_,
+                                           std::chrono::milliseconds(1));
+    }
+    if (status.ok()) status = co_await Run(storage);
+    if (!status.ok()) co_return status;
+    if (storage.TombRaiderStats().reaped_ != before.reaped_ + 1)
+      co_return absl::FailedPreconditionError(
+          "tombstone outlived the value with an equal sequence");
+    co_return absl::OkStatus();
+  }
+
   static bycorf::Task<absl::Status> FlushWhileReapWaitsForKey(
       StorageEngine& storage, std::uint8_t database, std::string_view key) {
     auto& worker = *bycorf::ThisWorker().self_;
@@ -935,6 +1024,8 @@ class TombRaiderControllerService final : public bycorf::Service {
         co_return co_await Peer::VerifyUnreadableKey(*storage_);
       if (*retirement_scenario_ == Peer::RetirementScenario::kRolledBackMark)
         co_return co_await Peer::VerifyRolledBackMark(*storage_);
+      if (*retirement_scenario_ == Peer::RetirementScenario::kEqualSequence)
+        co_return co_await Peer::VerifyEqualSequence(*storage_);
       co_return co_await Peer::VerifyPendingBlockRetirement(
           *storage_, *retirement_scenario_);
     }
@@ -1424,7 +1515,7 @@ void VerifyRetirementRaces(const std::string& prefix) {
        {Scenario::kBeforeSnapshot, Scenario::kAfterRead, Scenario::kPinned,
         Scenario::kPrefixClaim, Scenario::kRepeated, Scenario::kCancelledWait,
         Scenario::kTransactionBlock, Scenario::kUnreadableKey,
-        Scenario::kRolledBackMark}) {
+        Scenario::kRolledBackMark, Scenario::kEqualSequence}) {
     const std::string path = prefix + ".retirement-" +
                              std::to_string(static_cast<unsigned>(scenario));
     struct Cleanup {
