@@ -4501,6 +4501,11 @@ class StorageEngine::Impl {
                             std::uint64_t session_id, std::uint8_t db_id,
                             std::string key);
 
+  // Whether a full sync still takes the writes to this partition. A session
+  // whose queue is final keeps its subscribers only for the values they pin.
+  static bool CapturesFullSync(
+      const WorkerStore& store,
+      const WorkerStore::PartitionStore& partition) noexcept;
   void FullSyncOnCommit(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       const SnapshotRecord& record, const Digest& digest,

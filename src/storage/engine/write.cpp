@@ -2350,7 +2350,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     replication->partition_id_ = partition.id_;
     replication->partition_sequence_ = mutation_sequence;
     AccountReplicationCommand(replication);
-    if (!partition.fullsync_subscribers_.empty()) [[unlikely]] {
+    if (CapturesFullSync(store, partition)) [[unlikely]] {
       // Build the subscriber-owned copy before writing. Active sessions hold
       // fixed staging budgets; a physical allocation failure is fatal rather
       // than converted into a recoverable command error.
@@ -2474,7 +2474,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
         .db_id_ = db_id,
         .exists_ = kind == RecordKind::kValue,
         .persistent_predecessor_ = persistent_predecessor,
-        .fullsync_capture_ = !partition.fullsync_subscribers_.empty(),
+        .fullsync_capture_ = CapturesFullSync(store, partition),
     });
     // Account capacity growth and this key incrementally: a large MSET must
     // not rescan every earlier expiration entry after each individual write.
@@ -2504,8 +2504,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     (void)TryEnqueueReplicationCommand(std::move(*replication));
   }
   if (status.ok() && capture_fullsync &&
-      (tx != nullptr || !partition.fullsync_subscribers_.empty()))
-      [[unlikely]] {
+      (tx != nullptr || CapturesFullSync(store, partition))) [[unlikely]] {
     auto make_effect = [&] {
       return SnapshotRecord{
           .kind_ = kind == RecordKind::kValue ? SnapshotRecord::Kind::kValue
@@ -2529,7 +2528,11 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
         // participant-local after-images remain captured through the final
         // transaction fence, including for partitions already tailing.
         (void)capture;
-        session_ids.push_back(session_id);
+        const auto session = store.fullsync_sessions_.find(session_id);
+        if (session != store.fullsync_sessions_.end() &&
+            session->second.Capturing()) {
+          session_ids.push_back(session_id);
+        }
       }
       if (!session_ids.empty()) {
         tx->fullsync_effects_.push_back(TxShardWrites::FullSyncEffect{
@@ -2698,6 +2701,20 @@ void StorageEngine::Impl::ClearFullSyncCapture(
   // the logical reservation afterwards, so the next partition can consume the
   // same credit without ever hiding live coverage bytes from admission.
   RestoreFullSyncCoverageCredit(store, session_id, capture);
+}
+
+bool StorageEngine::Impl::CapturesFullSync(
+    const WorkerStore& store,
+    const WorkerStore::PartitionStore& partition) noexcept {
+  for (const auto& [session_id, capture] : partition.fullsync_subscribers_) {
+    (void)capture;
+    const auto session = store.fullsync_sessions_.find(session_id);
+    if (session != store.fullsync_sessions_.end() &&
+        session->second.Capturing()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void StorageEngine::Impl::FullSyncOnCommit(
