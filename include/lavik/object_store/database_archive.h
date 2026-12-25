@@ -61,6 +61,7 @@ class DatabaseArchive {
   mutable absl::flat_hash_map<std::string, std::string> page_versions_
       ABSL_GUARDED_BY(page_versions_mutex_);
   std::string MarkerKey(std::uint64_t block_id) const;
+  bycorf::Task<absl::Status> DeleteObject(std::string key) const;
   // A DELETE left in flight by an old process cannot erase a new writer's mark.
   std::string run_id_;
   std::optional<GenerationId> generation_;

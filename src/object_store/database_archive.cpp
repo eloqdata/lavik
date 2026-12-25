@@ -9,6 +9,7 @@
 #include "absl/strings/str_cat.h"
 #include "bycorf/io/storage.h"
 #include "bycorf/runtime/worker.h"
+#include "generation_impl.h"
 #include "lavik/fault_pause.h"
 #include "lavik/net/http_client.h"
 #include "raw_archive.h"
@@ -83,9 +84,12 @@ bycorf::Task<absl::Status> DatabaseArchive::UnmarkBlock(
         "LAVIK_HOLD_ARCHIVE_MARKER_DELETE");
     if (!paused.ok()) co_return paused;
   });
-  // The next owner of the slot opens the same key. A DELETE without an answer
-  // could remove that marker later, so only a finished attempt is repeated.
-  const auto key = MarkerKey(id);
+  co_return co_await DeleteObject(MarkerKey(id));
+}
+bycorf::Task<absl::Status> DatabaseArchive::DeleteObject(
+    std::string key) const {
+  // The next owner of the slot uses the same keys. A DELETE without an answer
+  // could remove its object later, so only a finished attempt is repeated.
   co_return co_await Retry(
       absl::StrCat("DELETE ", key), net::HttpRetry::kAlways,
       [&]() -> bycorf::Task<absl::Status> {
@@ -100,12 +104,28 @@ bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
         "LAVIK_HOLD_ARCHIVE_RETIRE_DELETE");
     if (!paused.ok()) co_return paused;
   });
-  // The slot is reused under the same keys, see UnmarkBlock.
+  // The same steps as RetireBlock. A block can have two thousand fragments, so
+  // the retry window has to apply to each request and not to all of them.
   const auto prefix = generation_->FragmentPrefix(block_id);
-  auto status = co_await Retry(absl::StrCat("removal of ", prefix),
-                               net::HttpRetry::kAlways,
-                               [&] { return RetireBlock(client_, prefix); });
+  auto status = co_await DeleteObject(absl::StrCat(prefix, kBlockHeaderBytes));
   if (!status.ok()) co_return status;
+  std::vector<std::string> keys;
+  do {
+    status = co_await Retry(
+        absl::StrCat("GET list of ", prefix), net::HttpRetry::kAlways,
+        [&]() -> bycorf::Task<absl::Status> {
+          generation_internal::ListCursor cursor;
+          auto page = co_await cursor.Next(client_, prefix, 1000);
+          if (!page.ok()) co_return page.status();
+          keys = *std::move(page);
+          co_return absl::OkStatus();
+        });
+    if (!status.ok()) co_return status;
+    for (auto& key : keys) {
+      status = co_await DeleteObject(std::move(key));
+      if (!status.ok()) co_return status;
+    }
+  } while (!keys.empty());
   co_return co_await UnmarkBlock(block_id);
 }
 bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(

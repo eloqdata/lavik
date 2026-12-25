@@ -223,6 +223,9 @@ def check(binary, store, directory, name, faults, error=None):
         # The data still reaches the archive and the local disk.
         text = log.read_text()
         assert "trying again" in text and "failed attempts" in text, text[-4000:]
+        # Each request is repeated and named on its own.
+        for method, *_ in faults:
+            assert f"object storage: {method} " in text, (method, text[-4000:])
     with process(binary, directory / name, "second", extra=arguments) as (
         client,
         _,
@@ -353,6 +356,7 @@ def main():
                 ("PUT", MARKER, 503, DROP),
                 ("PUT", PAGE, 503),
                 ("DELETE", MARKER, 503, 429),
+                ("DELETE", FRAGMENT, 503, 429),
                 # The removal of a retired block lists its fragments.
                 ("GET", LISTING, 500, DROP),
             ],
