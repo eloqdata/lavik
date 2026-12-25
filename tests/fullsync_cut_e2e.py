@@ -21,6 +21,7 @@ stopped, and it must still get exactly the state of the cut and what follows.
 """
 
 import binascii
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import signal
@@ -229,6 +230,48 @@ def run_publish(binary, root):
         print("PASS: publish", flush=True)
 
 
+def run_reserved(binary, root):
+    """A write waits at the cut and has reserved more than the publisher queue.
+
+    The cut must still put its fence into that queue, because only the end of the
+    cut lets the write go on and give its reservation back.
+    """
+    hold = root / "reserved.hold"
+    hold.touch()
+    value = "v" * (3 * 512 * 1024)
+    with (
+        faults(**{HOLD: str(hold)}),
+        process(
+            binary,
+            root / "reserved-source",
+            "source",
+            extra=("--replication-publish-queue-mb-per-worker", "1"),
+        ) as (source, port, log),
+        process(binary, root / "reserved-target", "target") as (target, _, _),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        target.call("READONLY")
+        target.call("LAVIK.REPLICAOF", "127.0.0.1", port)
+        wait(
+            "reserved: the full synchronization did not reach its cut",
+            lambda: f"fault pause reached: {HOLD}" in log.read_text(),
+            120,
+        )
+        # The client gives up after 15 seconds.
+        write = pool.submit(source.call, "SET", "large", value)
+        time.sleep(0.5)
+        assert not write.done(), "the cut did not stop the write"
+        hold.unlink()
+        assert write.result() == "OK"
+        wait(
+            "reserved: the replica did not get the write",
+            lambda: info(target)["master_link_status"] == "up"
+            and target.call("GET", "large") == value,
+            60,
+        )
+        print("PASS: reserved", flush=True)
+
+
 def main():
     binary = sys.argv[1]
     if HOLD.encode() not in Path(binary).read_bytes():
@@ -241,6 +284,7 @@ def main():
             run(binary, Path(directory), name, flush)
         run_uneven(binary, Path(directory))
         run_publish(binary, Path(directory))
+        run_reserved(binary, Path(directory))
 
 
 if __name__ == "__main__":

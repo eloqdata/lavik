@@ -940,6 +940,9 @@ the manager assigns a new history ID, cancels downstream sessions, clears all
 worker logs, and requires full sync. An already-admitted head item may drain
 above the current waterline to preserve forward progress; new admissions remain
 blocked until occupancy falls below it.
+A publisher fence waits for queued items only, not for reservations. A write with
+a reservation can wait for a database gate, and the owner of the fence may keep
+that gate closed until the fence is complete.
 
 Active expiration reserves the live log slot and relevant FULL queue slots
 together before taking the key lock. The shared byte reservation covers the
