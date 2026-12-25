@@ -40,6 +40,8 @@ extensions. Lavik carries these local source adjustments:
 - `llex.c` still refuses a `[[` inside a `[[...]]` string or comment. The fix
   for CVE-2025-46819 below changed the result of `skip_sep` but not this check,
   so it never applied. Valkey 7.2.17 lacks this correction.
+- `lbaselib.c`: the loop of `unpack` does not increment its index past `INT_MAX`
+  for a range that ends there. The fix for CVE-2025-46817 below leaves this out.
 
 It also carries these security fixes from later Valkey releases, which an update
 to that release or a newer one replaces:

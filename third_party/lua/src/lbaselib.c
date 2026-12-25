@@ -351,8 +351,8 @@ static int luaB_unpack (lua_State *L) {
   if (n >= INT_MAX || !lua_checkstack(L, ++n))
     return luaL_error(L, "too many results to unpack");
   lua_rawgeti(L, 1, i);  /* push arg[i] (avoiding overflow problems) */
-  while (i++ < e)  /* push arg[i + 1...e] */
-    lua_rawgeti(L, 1, i);
+  while (i < e)  /* push arg[i + 1...e]; `i' must not pass INT_MAX */
+    lua_rawgeti(L, 1, ++i);
   return n;
 }
 

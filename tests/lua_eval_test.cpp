@@ -132,6 +132,13 @@ TEST(LuaEvalTest, UnpackRejectsOverflowingRanges) {
   EXPECT_EQ(
       RunScript("return select('#', unpack({1}, -2147483648, -2147483646))"),
       ":3\r\n");
+  // Stepping past the last index would overflow, which UBSan reports.
+  EXPECT_EQ(RunScript("return {unpack({[2147483647]=7}, 2147483647, "
+                      "2147483647)}"),
+            "*1\r\n:7\r\n");
+  EXPECT_EQ(
+      RunScript("return select('#', unpack({1}, 2147483646, 2147483647))"),
+      ":2\r\n");
 }
 
 TEST(LuaEvalTest, LongBracketDelimitersParse) {
