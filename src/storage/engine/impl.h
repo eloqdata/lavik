@@ -5310,6 +5310,8 @@ class StorageEngine::Impl {
     kRecordBlockRead,
     kTransactionBlockRead,
     kBeforeRetirementWait,
+    // An error stands for tombstones under memory pressure.
+    kAfterMemoryCheck,
   };
   using TombRaiderTestHook =
       std::function<Task<absl::Status>(TombRaiderTestPoint)>;
