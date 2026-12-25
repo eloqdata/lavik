@@ -119,15 +119,34 @@ def read(client, key):
         return str(error)
 
 
-def check(binary, root, write, before, probe):
+PAUSE = "LAVIK_REPLICATION_PAUSE_BEFORE_TRANSACTION_APPLY_MS"
+FAIL = "LAVIK_REPLICATION_FAIL_TRANSACTION_AFTER_PAUSE"
+# The replica logs which parts of a write have arrived.
+OBSERVE = {
+    "LAVIK_REPLICATION_OBSERVE_TRANSACTION_ARRIVAL": "1",
+    "LAVIK_FLUSH_OBSERVE_PARTIAL_BARRIER": "1",
+}
+
+
+def has_fault(binary):
+    with open(binary, "rb") as file:
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as content:
+            return content.find(FAIL.encode()) >= 0
+
+
+def check(binary, root, write, before, probe, half):
     """write is an event of both flows, probe a key and its value afterwards.
 
     before has the values that the replica must still return while one of the
-    two flows is held back.
+    two flows is held back. half is what the replica logs when it knows only
+    one half of the write.
     """
     root.mkdir()
     with process(binary, root / "source", "source") as (source, port, source_log):
-        with process(binary, root / "replica", "replica") as (replica, _, replica_log):
+        with (
+            faults(**OBSERVE),
+            process(binary, root / "replica", "replica") as (replica, _, replica_log),
+        ):
             proxy = FlowProxy(port)
             try:
                 for i in range(8):
@@ -147,7 +166,13 @@ def check(binary, root, write, before, probe):
 
                 proxy.held.set()
                 assert source.call(*write) == "OK"
-                time.sleep(0.5)
+                if has_fault(binary):
+                    wait(
+                        "replica did not receive one half of the write",
+                        lambda: half in replica_log.read_text(),
+                    )
+                else:
+                    time.sleep(0.5)  # a release binary does not log the arrival
                 for key, value in before.items():
                     assert replica.call("GET", key) == value, f"applied {key} early"
                 proxy.cut()
@@ -165,21 +190,11 @@ def check(binary, root, write, before, probe):
                 proxy.close()
 
 
-PAUSE = "LAVIK_REPLICATION_PAUSE_BEFORE_TRANSACTION_APPLY_MS"
-FAIL = "LAVIK_REPLICATION_FAIL_TRANSACTION_AFTER_PAUSE"
-
-
-def has_fault(binary):
-    with open(binary, "rb") as file:
-        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as content:
-            return content.find(FAIL.encode()) >= 0
-
-
 def check_failed_apply(binary, root):
     """The first MSET is paused, the second fails after the link is gone."""
     root.mkdir()
     with (
-        faults(**{PAUSE: "2000", FAIL: "1"}),
+        faults(**OBSERVE, **{PAUSE: "2000", FAIL: "1"}),
         process(binary, root / "source", "source") as (source, port, source_log),
         process(binary, root / "replica", "replica") as (replica, _, replica_log),
     ):
@@ -201,7 +216,11 @@ def check_failed_apply(binary, root):
                 "replica did not reach the paused write",
                 lambda: "pausing before database apply" in replica_log.read_text(),
             )
-            time.sleep(0.5)
+            # The second write only fails after the cut if its apply waits by then.
+            wait(
+                "replica did not receive the second write",
+                lambda: replica_log.read_text().count("arrived=2/2") == 2,
+            )
             proxy.cut()
             wait(
                 "replica did not get a new copy",
@@ -225,6 +244,7 @@ def main():
             ("MSET", *keys),
             {f"after:{i}": None for i in range(16)},
             ("after:0", "new"),
+            "arrived=1/2",
         )
         print("PASS: link cut inside an MSET over two flows", flush=True)
         check(
@@ -233,6 +253,7 @@ def main():
             ("FLUSHALL",),
             {f"before:{i}": str(i) for i in range(8)},
             ("before:0", None),
+            "partial FLUSH barrier received",
         )
         print("PASS: link cut inside a FLUSHALL barrier", flush=True)
         if has_fault(sys.argv[1]):
