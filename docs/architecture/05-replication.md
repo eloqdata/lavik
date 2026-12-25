@@ -1008,7 +1008,9 @@ A replacement that a newer effect supersedes before its ACK also covers its key,
 and the newer effect joins the FIFO.
 
 An after-image is read when the FIFO reaches it, so it holds the latest value.
-Further effects on its key need no FIFO item until then.
+Until then, further after-images of its key need no FIFO item. A replayable
+command still gets its own item, and the target skips it when the after-image
+already covers its sequence.
 
 The scan of a flow and its FIFO take turns by time. A turn of the FIFO is
 normally one batch, and the scan then runs for at least as long. A batch holds
