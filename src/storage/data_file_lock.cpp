@@ -44,8 +44,11 @@ constexpr std::chrono::milliseconds kRetryInterval{10};
 // that a killed process left in the kernel, which holds no lock. The kernel
 // grants a read lease only if no writable open file description exists.
 bool HasWriter(const std::string& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;  // The open in TryLock() reports the error.
+  // Without O_NONBLOCK, the open waits up to 45 s for a program with a write
+  // lease to give it up.
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  // The open in TryLock() reports any other error.
+  if (fd < 0) return errno == EWOULDBLOCK;
   // A writer that appears before close() ends the lease would raise SIGIO,
   // which is fatal by default. SIGURG is not.
   ::fcntl(fd, F_SETSIG, SIGURG);
@@ -78,8 +81,8 @@ int TryLock(const std::string& path, const struct stat& info) {
   }
   // Device nodes in different mount namespaces are different inodes, which
   // flock cannot relate. O_EXCL claims the device itself, also against a mount.
-  const int fd =
-      ::open(path.c_str(), O_RDWR | O_CLOEXEC | (block_device ? O_EXCL : 0));
+  const int fd = ::open(
+      path.c_str(), O_RDWR | O_CLOEXEC | (block_device ? O_EXCL : O_NONBLOCK));
   if (fd < 0) return -1;
   if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
     if (!block_device || !HasWritesInFlight(info.st_rdev)) return fd;

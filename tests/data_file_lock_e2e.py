@@ -4,8 +4,10 @@
 
 """A second server must not open a data file that another server still uses."""
 
+import fcntl
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -36,7 +38,15 @@ class Server:
         request += b"".join(b"$%d\r\n%s\r\n" % (len(arg), arg) for arg in args)
         with socket.create_connection(("127.0.0.1", self.port), 5) as client:
             client.sendall(request)
-            return client.recv(4096)
+            reply = b""
+            while not reply.endswith(b"\r\n") or (
+                reply.startswith(b"$") and reply.count(b"\r\n") < 2
+            ):
+                part = client.recv(4096)
+                if not part:
+                    break
+                reply += part
+            return reply
 
     def wait_ready(self):
         deadline = time.monotonic() + 60
@@ -49,6 +59,30 @@ class Server:
                 pass
             time.sleep(0.05)
         raise AssertionError("server did not become ready: " + self.log.read_text())
+
+
+def check_write_lease(binary, directory):
+    """Another program has a write lease and does not give it up."""
+    data = directory / "leased"
+    with open(data, "wb") as output:
+        os.posix_fallocate(output.fileno(), 0, 256 << 20)
+    # The kernel asks the holder with this signal, and waits 45 s by default.
+    signal.signal(signal.SIGIO, signal.SIG_IGN)
+    with open(data, "rb+") as holder:
+        try:
+            fcntl.fcntl(holder, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        except OSError:
+            return  # The filesystem has no leases.
+        server = Server(binary, data, directory / "leased.log")
+        try:
+            code = server.process.wait(30)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("the server waits for the lease") from None
+        finally:
+            server.process.kill()
+            server.process.wait()
+        assert code == 1, code
+        assert "data file is in use by another process" in server.log.read_text()
 
 
 def main():
@@ -74,6 +108,8 @@ def main():
             assert code == 1, code
             log = second.log.read_text()
             assert f"data file is in use by another process or mount: {data}" in log
+
+            check_write_lease(sys.argv[1], directory)
 
             # The refused server changed nothing. The kill needs no cleanup and
             # the successor starts while the first owner is still being reaped.
