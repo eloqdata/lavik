@@ -714,35 +714,37 @@ Task<absl::Status> StorageEngine::Impl::ReadSealedFullSyncRecords(
     co_return absl::FailedPreconditionError(
         "full-sync session is not newly sealed");
   }
-  std::vector<SnapshotRecord> requested;
-  const auto& queue = session->second.publish_queue_;
-  for (std::size_t index = 0; index < queue.size(); ++index) {
-    if (queue[index].record_.has_value()) {
-      requested.push_back(*queue[index].record_);
-    }
-  }
-  for (const SnapshotRecord& record : requested) {
+  // No item joins or leaves a sealed queue before it is sent. Only a flush
+  // empties it, and then the session is invalid and cannot send it either.
+  for (std::size_t index = 0; index < session->second.publish_queue_.size();
+       ++index) {
+    const auto& queued = session->second.publish_queue_[index].record_;
+    if (!queued.has_value()) continue;
     if (cancelled && cancelled()) {
       co_return absl::CancelledError(
           "full-sync session cancelled while reading its queue");
     }
-    auto read = co_await ReadQueuedFullSyncRecord(session_id, record);
+    const SnapshotRecord requested = *queued;
+    auto read = co_await ReadQueuedFullSyncRecord(session_id, requested);
     if (!read.ok()) co_return read.status();
     session = store.fullsync_sessions_.find(session_id);
     if (session == store.fullsync_sessions_.end()) {
       co_return absl::CancelledError(
           "full-sync session ended while reading its queue");
     }
-    // Unlike the value of an item that is sent at once, these accumulate.
-    const std::size_t value_bytes = read->value_.capacity();
-    auto reservation = TryReserveMemory(value_bytes);
+    // Unlike the value of an item that is sent at once, these accumulate. The
+    // item stays in the queue, whose charge does not cover a second record.
+    using SealedRecord = WorkerStore::FullSyncSessionState::SealedRecord;
+    const std::size_t sealed_bytes =
+        sizeof(SealedRecord) + read->key_.capacity() + read->value_.capacity();
+    auto reservation = TryReserveMemory(sealed_bytes);
     if (!reservation.has_value()) {
       RecordMemoryRejection();
       co_return MemoryLimitError("OOM full-sync cut admission");
     }
     auto& sealed = session->second.sealed_records_.emplace_back();
     sealed.record_ = std::move(*read);
-    sealed.charge_.Adopt(&*reservation, value_bytes);
+    sealed.charge_.Adopt(&*reservation, sealed_bytes);
   }
   co_return absl::OkStatus();
 }
