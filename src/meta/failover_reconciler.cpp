@@ -621,6 +621,16 @@ std::optional<MetaCandidateProgressObs> SelectUncontrolledCandidate(
                                    transition.transition_id_)) {
     return std::move(plan.selected_);
   }
+  // A former Owner that failed after it installed its population no longer
+  // reports that population, so ask for the failure itself.
+  if (failed.has_value() && failed->operator_recovery_ &&
+      failed->candidate_.node_id_ == group.record_.owner_ &&
+      observations
+          .ActionFailedFor(transition.transition_id_, failed->action_id_, facts,
+                           context.now_unix_ms_)
+          .has_value()) {
+    return std::move(plan.selected_);
+  }
   auto owner =
       FormerOwnerPopulation(group, facts, observations, context.now_unix_ms_);
   if (owner.has_value() && failed.has_value() && failed->operator_recovery_ &&

@@ -2026,28 +2026,42 @@ TEST(MetaFailoverStaleReplicaTest, FormerOwnerWithoutProofGoesFirst) {
 
 TEST(MetaFailoverStaleReplicaTest,
      FormerOwnerThatCannotBePreparedIsPassedOver) {
-  StaleReplicaFixture fixture;
-  fixture.Recover(fixture.owner, fixture.owner_assignment, fixture.owner_boot,
-                  /*proof=*/false);
-  ASSERT_TRUE(fixture.Step(/*wait=*/true).has_value());
-  const auto transition = fixture.Transition();
-  fixture.Recover(fixture.owner, fixture.owner_assignment, fixture.owner_boot,
-                  /*proof=*/false,
-                  meta::MetaFailoverObservationObs{meta::MetaActionFailedObs{
-                      .group_id_ = "g1",
-                      .transition_id_ = transition.transition_id_,
-                      .action_id_ = transition.candidate_action_->action_id_,
-                      .candidate_node_id_ = fixture.owner,
-                      .candidate_assignment_id_ = fixture.owner_assignment,
-                      .candidate_boot_id_ = fixture.owner_boot,
-                      .population_manifest_revision_ = 0,
-                      .population_manifest_digest_ = {},
-                      .partition_replication_epoch_ = 0,
-                      .failure_class_ = "prepare-failed",
-                      .failure_detail_ = "candidate action failed"}});
-  const auto action = fixture.Step(/*wait=*/true);
-  ASSERT_TRUE(action.has_value());
-  EXPECT_EQ(action->candidate_.node_id_, fixture.candidate);
+  // Once the preparation has installed the population, the node does not report
+  // it as readable any more.
+  for (const bool still_readable : {true, false}) {
+    SCOPED_TRACE(still_readable);
+    StaleReplicaFixture fixture;
+    fixture.Recover(fixture.owner, fixture.owner_assignment, fixture.owner_boot,
+                    /*proof=*/false);
+    ASSERT_TRUE(fixture.Step(/*wait=*/true).has_value());
+    const auto transition = fixture.Transition();
+    const meta::MetaFailoverObservationObs failure{meta::MetaActionFailedObs{
+        .group_id_ = "g1",
+        .transition_id_ = transition.transition_id_,
+        .action_id_ = transition.candidate_action_->action_id_,
+        .candidate_node_id_ = fixture.owner,
+        .candidate_assignment_id_ = fixture.owner_assignment,
+        .candidate_boot_id_ = fixture.owner_boot,
+        .population_manifest_revision_ = 0,
+        .population_manifest_digest_ = {},
+        .partition_replication_epoch_ = 0,
+        .failure_class_ = "prepare-failed",
+        .failure_detail_ = "candidate action failed"}};
+    if (still_readable) {
+      fixture.Recover(fixture.owner, fixture.owner_assignment,
+                      fixture.owner_boot, /*proof=*/false, failure);
+    } else {
+      const auto result = fixture.observations.ReplaceHeartbeat(
+          {fixture.owner, fixture.owner_boot, 1},
+          {.storage_ready_ = true, .active_groups_ = 1}, std::nullopt, failure,
+          fixture.CurrentFailoverProjection(),
+          meta::StoredFactsTestAdapter(fixture.stores), 1'001);
+      ASSERT_TRUE(result.failover_status_.ok()) << result.failover_status_;
+    }
+    const auto action = fixture.Step(/*wait=*/true);
+    ASSERT_TRUE(action.has_value());
+    EXPECT_EQ(action->candidate_.node_id_, fixture.candidate);
+  }
 }
 
 TEST(MetaFailoverStaleReplicaTest, FormerOwnerWithProofIsAnOrdinaryCandidate) {
