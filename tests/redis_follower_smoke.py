@@ -356,6 +356,76 @@ def slow_import(lavik, redis, root):
         assert "sync_partial_ok:0\r" in stats, stats
 
 
+def slow_imports_of_a_cluster(lavik, redis, root):
+    """A source keeps its link while it waits for the import of another one."""
+    # Hash tags for a slot of each master: 3300, 7365 and 15495.
+    tags = ("{b}", "{c}", "{a}")
+    slots = ((0, 5460), (5461, 10922), (10923, 16383))
+    with ExitStack() as stack:
+        nodes = []
+        for index in range(3):
+            # The default port of the bus is port + 10000, which can be too high.
+            bus = H.free_port()
+            options = ("--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf")
+            options += ("--cluster-port", str(bus), "--repl-timeout", "2")
+            node, port, _ = stack.enter_context(
+                process(
+                    redis,
+                    root / f"slow-master-{index}",
+                    "source",
+                    redis=True,
+                    extra=options,
+                )
+            )
+            assert node.call("CLUSTER", "ADDSLOTSRANGE", *slots[index]) == "OK"
+            assert node.call("CLUSTER", "SET-CONFIG-EPOCH", index + 1) == "OK"
+            if nodes:
+                meet = nodes[0][0].call("CLUSTER", "MEET", "127.0.0.1", port, bus)
+                assert meet == "OK"
+            nodes.append((node, port))
+        for (node, _), tag in zip(nodes, tags):
+            H.wait_until(
+                "cluster of three masters",
+                20,
+                lambda node=node: "cluster_state:ok" in node.call("CLUSTER", "INFO"),
+            )
+            # The faulted import takes 100 ms per key, four seconds in all.
+            for index in range(40):
+                node.call("SET", f"{tag}{index}", index)
+        stack.enter_context(slow_redis_import())
+        target, _, log = stack.enter_context(
+            process(lavik, root / "slow-cluster", "target")
+        )
+        # The second source waits with its snapshot. The third one joins when an
+        # import runs, and waits before it receives a snapshot.
+        assert target.call("REPLICAOF", "127.0.0.1", nodes[0][1]) == "OK"
+        assert target.call("ADDREPLICAOF", "127.0.0.1", nodes[1][1]) == "OK"
+        H.wait_until(
+            "first snapshots",
+            20,
+            lambda: all(
+                "state=online" in node.call("INFO", "replication")
+                for node, _ in nodes[:2]
+            ),
+        )
+        assert target.call("ADDREPLICAOF", "127.0.0.1", nodes[2][1]) == "OK"
+        H.wait_until(
+            "imports of three sources",
+            60,
+            lambda: log.read_text().count("Redis PSYNC follower online") >= 3,
+        )
+        for (node, _), tag in zip(nodes, tags):
+            node.call("SET", f"{tag}tail", "after-import")
+            H.wait_until(
+                "stream after slow imports",
+                10,
+                lambda tag=tag: target.call("GET", f"{tag}tail") == "after-import",
+            )
+            stats = node.call("INFO", "stats")
+            assert "sync_full:1\r" in stats, stats
+            assert "sync_partial_ok:0\r" in stats, stats
+
+
 def acknowledge_while_busy(lavik, redis, root):
     """The follower reports its offset without a PING from the source."""
     with (
@@ -805,6 +875,7 @@ if __name__ == "__main__":
         replication_keepalives(sys.argv[1], sys.argv[2], Path(directory))
         if has_fault(sys.argv[1], SLOW_IMPORT):
             slow_import(sys.argv[1], sys.argv[2], Path(directory))
+            slow_imports_of_a_cluster(sys.argv[1], sys.argv[2], Path(directory))
         acknowledge_while_busy(sys.argv[1], sys.argv[2], Path(directory))
         unsupported_commands(sys.argv[1], sys.argv[2], Path(directory))
         changing_endpoint(sys.argv[1], sys.argv[2], Path(directory))
