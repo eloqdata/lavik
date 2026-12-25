@@ -100,6 +100,7 @@ class WriteBufferTestPeer {
     kTombStagingYield,
     kTombStagingCancel,
     kFullDeviceReadError,
+    kCompactionPause,
     kFileLock,
   };
 
@@ -1130,6 +1131,61 @@ class WriteBufferTestPeer {
 #endif
   }
 
+  /// A round that compacts must pause after a block that it rewrote and freed.
+  static Task<absl::Status> RunCompactionPause(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    auto status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+    // One sealed block with too little garbage for defrag.
+    const std::string value(4096, 'v');
+    for (unsigned i = 0; i != 600; ++i) {
+      auto wrote =
+          co_await storage.Set(0, "key-" + std::to_string(i % 500), value);
+      if (!wrote.ok()) co_return wrote.status();
+    }
+    if (!store.active_block_)
+      co_return absl::InternalError("fixture lost its active record block");
+    const auto block_id = store.active_block_->block_id_;
+    auto* state = impl.FindBlockState(store, block_id);
+    const auto epoch = state->allocation_epoch_;
+    impl.SealActiveBlocks(store);
+    const auto has_garbage = [&] {
+      const std::uint64_t used = state->committed_bytes_ - kBlockHeaderBytes;
+      return (used - state->live_bytes_) * 10 >= used;
+    };
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (store.flush_running_ || state->in_memory_ || !has_garbage()) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        co_return absl::DeadlineExceededError("fixture block was not sealed");
+      co_await bycorf::Yield(*store.worker_);
+    }
+    if (state->defrag_queued_)
+      co_return absl::InternalError("defrag took the block of the fixture");
+    // The round pauses once for each block.
+    unsigned blocks = 0;
+    impl.ForEachOwnedBlock(store, [&](std::uint64_t, BlockState& owned) {
+      if ((owned.kind_ == BlockKind::kRecords ||
+           owned.kind_ == BlockKind::kTransaction) &&
+          owned.committed_bytes_ > kBlockHeaderBytes)
+        ++blocks;
+    });
+
+    constexpr auto kPause = std::chrono::milliseconds(1000);
+    impl.tomb_raider_config_.block_sleep_ms_.store(kPause.count());
+    const auto started = std::chrono::steady_clock::now();
+    status = co_await impl.RunTombRaider(/*compact=*/true);
+    if (!status.ok()) co_return status;
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    state = impl.FindBlockState(store, block_id);
+    if (state != nullptr && state->allocation_epoch_ == epoch)
+      co_return absl::InternalError("the round did not free the block");
+    if (elapsed < blocks * kPause)
+      co_return absl::InternalError("the round did not pause after the block");
+    co_return absl::OkStatus();
+  }
+
   static Task<absl::Status> RunGroupedPublication(StorageEngine& storage) {
     auto& impl = *storage.impl_;
     auto& store = impl.CurrentStore();
@@ -1587,6 +1643,8 @@ class WriteBufferTestPeer {
       co_return co_await RunTombStagingSweep(storage, scenario);
     if (scenario == Scenario::kFullDeviceReadError)
       co_return co_await RunFullDeviceReadError(storage);
+    if (scenario == Scenario::kCompactionPause)
+      co_return co_await RunCompactionPause(storage);
     if (scenario == Scenario::kStoppedFrame)
       co_return co_await RunStoppedFrame(storage);
     if (scenario == Scenario::kStartupCatalog) {
@@ -2016,6 +2074,10 @@ TEST(StorageFullDeviceTest, ReadErrorEndsTheRoundButNotTheServer) {
   GTEST_SKIP() << "requires tomb raider hooks";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceReadError);
+}
+
+TEST(StorageFullDeviceTest, RoundPausesAfterACompactedBlock) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kCompactionPause);
 }
 
 TEST(StorageWriteBufferShutdownTest, StoppedFrameDoesNotSealActiveStream) {

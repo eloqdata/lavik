@@ -31,8 +31,9 @@ replicas. Exactly one of three scheduling modes is configured at a time:
   while the population is unavailable is also skipped.
 
 `TOMBRAIDER ON` restores the schedule active before `OFF`.
-`TOMBRAIDER BLOCK-SLEEP <milliseconds>` changes the pause after each scanned
-block and takes effect during the current round. Zero disables the pause.
+`TOMBRAIDER BLOCK-SLEEP <milliseconds>` changes the pause after each scanned or
+rewritten block and takes effect during the current round. Zero disables the
+pause.
 `TOMBRAIDER STATUS` reports the mode, interval, block pause, daily time,
 timezone, whether a round is running, and its current eligibility and blocking
 reason. Disabled or unavailable schedulers continue checking at most once per

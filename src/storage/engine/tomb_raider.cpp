@@ -1084,8 +1084,10 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
     if (!TombRaiderRoundValid(round, &store)) {
       co_return absl::OkStatus();  // forfeit the round
     }
+    bool compacted = false;
     if (compact && !defrag_config_.paused_.load(std::memory_order_acquire) &&
         worth_compacting(snapshot)) {
+      compacted = true;
       // Once the block is gone, its old values need no tombstones. The records
       // that moved were current, so no tombstone of this round guards them. A
       // block that stays, for example because of a reader, is swept as usual.
@@ -1113,9 +1115,11 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
         break;
       }
     }
-    if (retired) continue;
+    // The compaction read and rewrote the block, so the pause below still
+    // applies.
+    if (retired && !compacted) continue;
     const auto committed = snapshot.disk_bytes_;
-    if (committed > kBlockHeaderBytes) {
+    if (!retired && committed > kBlockHeaderBytes) {
       const auto [file_id, block_offset] = FileOffset(snapshot.block_id_);
       // Keep only one chunk in flight and assemble the complete block before
       // decoding: records may cross chunk boundaries. Subranges retain the
