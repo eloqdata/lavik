@@ -2019,7 +2019,10 @@ Task<absl::Status> StorageEngine::Impl::DiscoverCheckpoint(
   for (std::size_t index = 0; index < candidates.size(); ++index) {
     CheckpointPrefetchSlot& current = prefetch[index % prefetch.size()];
     auto candidate = co_await current.Wait();
-    if (!candidate.ok()) co_return candidate.status();
+    if (!candidate.ok()) {
+      NoteReadError(candidates[index], candidate.status());
+      co_return candidate.status();
+    }
     if (index + 1 < candidates.size()) {
       start_prefetch(prefetch[(index + 1) % prefetch.size()],
                      candidates[index + 1], true);
@@ -2052,7 +2055,10 @@ Task<absl::Status> StorageEngine::Impl::DiscoverCheckpoint(
   for (std::size_t index = 0; index < capacity_blocks.size(); ++index) {
     CheckpointPrefetchSlot& current = prefetch[index % prefetch.size()];
     auto candidate = co_await current.Wait();
-    if (!candidate.ok()) co_return candidate.status();
+    if (!candidate.ok()) {
+      NoteReadError(capacity_blocks[index], candidate.status());
+      co_return candidate.status();
+    }
     if (index + 1 < capacity_blocks.size()) {
       start_prefetch(prefetch[(index + 1) % prefetch.size()],
                      capacity_blocks[index + 1], false);
@@ -2698,7 +2704,16 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
             co_return co_await current.Wait();
           });
     }
-    if (!candidate.ok()) co_return candidate.status();
+    LAVIK_FAULT_INJECT(
+        if (!attach &&
+            LAVIK_FAULT_MATCHES("LAVIK_FAIL_CHECKPOINT_BODY_READ", "1")) {
+          candidate = absl::UnknownError("injected checkpoint read failure");
+        });
+    if (!candidate.ok()) {
+      // The record scan reads only the header of this block and then frees it.
+      NoteReadError(block_id, candidate.status());
+      co_return candidate.status();
+    }
     if (index + 1 < block_count) {
       start_prefetch(prefetch[(index + 1) % prefetch.size()],
                      block_at(index + 1));

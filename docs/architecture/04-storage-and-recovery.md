@@ -1247,10 +1247,11 @@ ready-pool entries therefore have no recoverable header from an earlier life.
 A block with a failed device read is not placed in either free pool again while
 the process lives, because values written to it could be accepted and then be
 unreadable. A reader sets the mark before it releases its pin, so the owner sees
-it before it can free the block. The mark is runtime state: the allocation bit
-is clear, so recovery neither reads nor remembers the block. At most 1% of the
-blocks of a device, and at least one, are held back; beyond that, blocks are
-reused and the limit is logged.
+it before it can free the block. The same holds for a checkpoint block that
+could not be read at startup before the fallback to the record scan. The mark is
+runtime state: the allocation bit is clear, so recovery neither reads nor
+remembers the block. At most 1% of the blocks of a device, and at least one, are
+held back; beyond that, blocks are reused and the limit is logged.
 
 A destructive replica reset makes the prior records logically obsolete by
 epoch; it does not make their blocks immediately allocatable. Partial-attempt

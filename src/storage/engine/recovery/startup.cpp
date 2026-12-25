@@ -904,13 +904,20 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     assert(old == 1);
   }
   std::vector<std::vector<std::uint64_t>> free_by_device(devices_.size());
+  // Checkpoint blocks that failed a read before the fallback to this scan.
+  std::vector<std::uint64_t> unreadable_blocks;
   for (std::uint64_t block_id : zero_blocks) {
     const std::size_t device_index = DeviceIndexForBlock(block_id);
     const std::uint64_t pristine =
         recovery_device_cursors_[device_index].next_local_.load(
             std::memory_order_acquire);
     if (LocalBlockId(block_id) < pristine) {
-      free_by_device[device_index].push_back(block_id);
+      if (device_allocators_[device_index]
+              ->read_failed_[LocalBlockId(block_id)]
+              .load(std::memory_order_acquire))
+        unreadable_blocks.push_back(block_id);
+      else
+        free_by_device[device_index].push_back(block_id);
     }
   }
   for (std::size_t device_index = 0; device_index < devices_.size();
@@ -950,6 +957,15 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   status = co_await free_list_barrier_->Wait(worker);
   if (!status.ok()) {
     co_return status;
+  }
+  // The allocators are ready. Clear the allocation bits of these blocks and
+  // keep them out of the free pools, as for any block with a read error.
+  if (!unreadable_blocks.empty()) {
+    status = co_await ReturnColdBlocks(std::move(unreadable_blocks));
+    if (!status.ok()) {
+      Fail(status);
+      co_return status;
+    }
   }
   // Reclaim orphan extents before writing recovery tombstones. On a full
   // device these may be the only reusable blocks, so deferring this pass
