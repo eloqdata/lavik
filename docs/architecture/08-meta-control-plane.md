@@ -605,14 +605,20 @@ commit a matching prepared action. Deadline expiry aborts the controlled
 operation. An explicit Candidate failure while the Source is healthy or still
 inside its bounded recovery grace also aborts immediately; it neither waits
 for that Candidate to restart nor waits to reinterpret the failure as a Source
-failure. Source absence or disconnect beyond the observation grace, or definite
+failure. While the Source is healthy, a Candidate without a heartbeat for the
+observation TTL aborts the operation too, also after authorization, because the
+paused Source refuses writes until the transition ends. Source absence or
+disconnect beyond the observation grace, or definite
 source boot/history replacement, instead degrades the transition to
 uncontrolled, fences the old authority, and records the controlled operation
 as failed. An uncontrolled
 transition never aborts: a missing candidate waits. A failed, disconnected, or
 replaced action is removed immediately; Meta installs the best eligible
 replacement when one exists, or clears the candidate and waits without relying
-on the failed process to restart.
+on the failed process to restart. Late heartbeats alone replace only an
+unauthorized action. An authorized Candidate has given up its replica history,
+so an uncontrolled transition keeps it until it reports a result or its session
+ends. This includes a transition that a Degrade left with its action.
 
 Before an unauthorized uncontrolled action with a comparable source domain can
 prepare, Meta first excludes any old finite write lease using its
@@ -958,7 +964,9 @@ warmup evidence, so `BeginUncontrolledFailover` cannot invalidate its
 preselected candidate merely by advancing the committed term before the new
 local control update arrives. Authorization may temporarily suppress the ordinary role during
 Data history rotation; thereafter only Prepared, typed ActionFailed, the
-action watchdog, or disconnect resolves the attempt.
+action watchdog, or disconnect resolves an uncontrolled attempt. A controlled
+attempt whose Source is healthy also ends when the candidate sends no heartbeat
+at all for the observation TTL.
 Challenges name the exact projection and complete group authority anchor.
 Meta grants only while it remains the caught-up leader, and caps duration at
 both the current Authority Lease Policy and the configured leadership-validity

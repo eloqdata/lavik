@@ -1178,41 +1178,90 @@ TEST(MetaFailoverReconcilerPlannerTest,
   EXPECT_NE(abort->reason_.find("candidate"), std::string::npos);
 }
 
-TEST(MetaFailoverReconcilerPlannerTest,
-     AuthorizedActionSurvivesLateHeartbeatsUntilDisconnect) {
-  Fixture fixture;
+// Leadership warmup is over in every call.
+absl::StatusOr<std::optional<meta::MetaCommand>> PlanAt(
+    const Fixture& fixture, std::int64_t now_unix_ms, std::uint8_t id) {
+  IdSequence ids{id};
+  return lavik::test::PlanFailoverFixture(
+      fixture.stores, fixture.next_index - 1, fixture.observations,
+      {.now_unix_ms_ = now_unix_ms,
+       .leadership_started_unix_ms_ = 900,
+       .observation_grace_ms_ = 100,
+       .next_id_ = [&] { return ids.Next(); }});
+}
+
+void AuthorizeControlled(Fixture& fixture) {
   BeginControlled(fixture, 0x80, /*deadline=*/1'000'000);
   fixture.ReportSourcePaused(1'010);
-  std::uint8_t next_id = 0xb9;
-  // Leadership warmup is over in every call.
-  const auto plan = [&](std::int64_t now_unix_ms) {
-    IdSequence ids{next_id++};
-    return lavik::test::PlanFailoverFixture(
-        fixture.stores, fixture.next_index - 1, fixture.observations,
-        {.now_unix_ms_ = now_unix_ms,
-         .leadership_started_unix_ms_ = 900,
-         .observation_grace_ms_ = 100,
-         .next_id_ = [&] { return ids.Next(); }});
-  };
-  auto planned = plan(1'011);
+  const auto planned = PlanAt(fixture, 1'011, 0xb9);
   ASSERT_TRUE(planned.ok()) << planned.status();
   ASSERT_TRUE(planned->has_value());
   ASSERT_NE(std::get_if<meta::AuthorizeFailoverPrepare>(&**planned), nullptr);
   fixture.Accept(**planned);
+}
 
-  // Every observation of the candidate has expired, but its session has not.
-  constexpr std::int64_t kLate = 60'000;
-  fixture.ReportSourcePaused(kLate);
-  planned = plan(kLate);
+// Every observation of the candidate has expired by then.
+constexpr std::int64_t kLateUnixMs = 60'000;
+
+TEST(MetaFailoverReconcilerPlannerTest,
+     ControlledFailoverAbortsWhenAuthorizedCandidateGoesSilent) {
+  Fixture fixture;
+  ASSERT_NO_FATAL_FAILURE(AuthorizeControlled(fixture));
+
+  // The Owner is healthy and refuses writes until the transition ends. The
+  // session of the candidate is still connected.
+  fixture.ReportSourcePaused(kLateUnixMs);
+  const auto planned = PlanAt(fixture, kLateUnixMs, 0xba);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  ASSERT_TRUE(planned->has_value());
+  const auto* abort = std::get_if<meta::AbortControlledFailover>(&**planned);
+  ASSERT_NE(abort, nullptr);
+  EXPECT_NE(abort->reason_.find("candidate"), std::string::npos);
+  fixture.Accept(**planned);
+
+  const auto group = fixture.stores.topology_.FindGroup("g1");
+  ASSERT_TRUE(group.has_value());
+  EXPECT_EQ(group->record_.owner_, fixture.owner);
+  EXPECT_FALSE(group->failover_transition_.has_value());
+  const auto grant = fixture.stores.topology_.AuthorityFor("g1");
+  ASSERT_TRUE(grant.has_value());
+  EXPECT_TRUE(grant->grant_.has_value());
+}
+
+TEST(MetaFailoverReconcilerPlannerTest,
+     AuthorizedActionSurvivesLateHeartbeatsUntilDisconnect) {
+  Fixture fixture;
+  ASSERT_NO_FATAL_FAILURE(AuthorizeControlled(fixture));
+  const auto authorized = fixture.Transition().candidate_action_;
+
+  // The Owner is lost after the authorization. Its candidate goes on.
+  fixture.observations.InvalidateCandidateOnDisconnect(
+      {fixture.owner, fixture.owner_boot, 1}, 1'020);
+  auto planned = PlanAt(fixture, 1'120, 0xba);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  ASSERT_TRUE(planned->has_value());
+  const auto* degrade =
+      std::get_if<meta::DegradeControlledFailover>(&**planned);
+  ASSERT_NE(degrade, nullptr);
+  ASSERT_TRUE(degrade->retain_candidate_action_);
+  fixture.Accept(**planned);
+  ASSERT_EQ(fixture.Transition().mode_, meta::MetaFailoverMode::kUncontrolled);
+  ASSERT_EQ(fixture.Transition().candidate_action_, authorized);
+
+  // The session of the candidate is still connected.
+  planned = PlanAt(fixture, kLateUnixMs, 0xbb);
   ASSERT_TRUE(planned.ok()) << planned.status();
   EXPECT_FALSE(planned->has_value());
 
   fixture.observations.InvalidateCandidateOnDisconnect(
-      {fixture.candidate, fixture.candidate_boot, 1}, kLate + 1);
-  planned = plan(kLate + 2);
+      {fixture.candidate, fixture.candidate_boot, 1}, kLateUnixMs + 1);
+  planned = PlanAt(fixture, kLateUnixMs + 2, 0xbc);
   ASSERT_TRUE(planned.ok()) << planned.status();
   ASSERT_TRUE(planned->has_value());
-  EXPECT_NE(std::get_if<meta::AbortControlledFailover>(&**planned), nullptr);
+  const auto* replacement =
+      std::get_if<meta::SetUncontrolledCandidate>(&**planned);
+  ASSERT_NE(replacement, nullptr);
+  EXPECT_FALSE(replacement->candidate_action_.has_value());
 }
 
 TEST(MetaFailoverReconcilerPlannerTest,

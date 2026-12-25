@@ -319,11 +319,16 @@ CandidateState CurrentCandidateState(
     return omission_is_terminal ? UnavailableCandidate(true)
                                 : WarmupCandidate();
   }
-  // The session is still connected, so its heartbeats are only late. That does
-  // not end an authorized action either: the candidate has given up its replica
-  // history and cannot be selected again. The session deadline turns a node
-  // that stays silent into a disconnect.
-  if (action.authorization_.has_value()) return WarmupCandidate();
+  // The session is still connected, so its heartbeats are only late. Without an
+  // Owner that does not end an authorized action either: the candidate has
+  // given up its replica history and cannot be selected again. The session
+  // deadline turns a node that stays silent into a disconnect. A controlled
+  // transition does not wait for that, since its Owner refuses writes until the
+  // transition ends.
+  if (transition.mode_ == MetaFailoverMode::kUncontrolled &&
+      action.authorization_.has_value()) {
+    return WarmupCandidate();
+  }
   return WarmupComplete(context) ? UnavailableCandidate() : WarmupCandidate();
 }
 
