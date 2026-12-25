@@ -83,19 +83,22 @@ changes; it provides no point-in-time history.
 
 ## When the service fails
 
-A running server repeats requests that the service refuses for the moment
-(HTTP 429, 500, 502, 503, 504) or that break on the network, for up to two
-minutes. Writes wait during that time, and so do reads of a key whose write
-waits. After any other error, such as HTTP 403 for expired credentials, the
-server refuses commands until it is restarted. The same happens at once if a
-deletion gets no clear answer (a broken connection, a timeout, or HTTP 500, 502
-or 504), because it could still take effect later. The overwrite of a metadata
-page is safe to repeat if the service supports `If-Match` for PUT, as S3 and
-Azure Blob do. The server checks this at startup. Without it, an overwrite
-without a clear answer stops the server like a deletion does, and the log says
-so at startup. Block data has no such check: the server relies on the service
-not to apply a request that broke off minutes after the repeated one succeeded.
-The log line `object storage: … failed` names the request and the cause.
+A running server repeats requests that the service refuses for the moment (HTTP
+429, 500, 502, 503, 504) or that break on the network, for up to two minutes.
+Storage flushes wait during that time. Small writes still get their reply until
+the write buffers are full. Commands that need the upload itself wait, for
+example writes of large values, `FUNCTION LOAD` and `FLUSHDB`, and so do reads
+of a key whose write waits. After any other error, such as HTTP 403 for expired
+credentials, the server refuses commands until it is restarted. The same happens
+at once if a deletion gets no clear answer (a broken connection, a timeout, or
+HTTP 500, 502 or 504), because it could still take effect later. The overwrite
+of a metadata page is safe to repeat if the service supports `If-Match` for PUT,
+as S3 and Azure Blob do. The server checks this at startup. Without it, an
+overwrite without a clear answer stops the server like a deletion does, and the
+log says so at startup. Block data has no such check: the server relies on the
+service not to apply a request that broke off minutes after the repeated one
+succeeded. The log line `object storage: … failed` names the request and the
+cause.
 
 ## Restart on the same disks
 
