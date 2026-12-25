@@ -374,6 +374,18 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
           active_defrags_.load(std::memory_order_acquire) == 0 &&
           pending_defrags_.load(std::memory_order_acquire) == 0))) {
       for_memory = co_await TombstonesUnderMemoryPressure();
+#if LAVIK_FAULTS_ENABLED
+      if (tomb_raider_test_hook_) {
+        const auto hooked = co_await tomb_raider_test_hook_(
+            TombRaiderTestPoint::kAfterMemoryCheck);
+        if (!hooked.ok()) for_memory = 1;
+      }
+#endif
+      // The count takes time. A schedule that has changed meanwhile applies
+      // first: OFF must not be followed by another round.
+      if (tomb_raider_config_.generation_.load(std::memory_order_acquire) !=
+          generation)
+        continue;
       if (for_memory == 0) {
         // If a repetition is no longer needed, the pause that the first round
         // caused still applies.

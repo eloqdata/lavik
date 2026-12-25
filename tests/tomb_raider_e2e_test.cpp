@@ -956,6 +956,8 @@ class TombRaiderControllerService final : public bycorf::Service {
 #if LAVIK_FAULTS_ENABLED
     status = co_await ExerciseRefusedRead();
     if (!status.ok()) co_return status;
+    status = co_await ExerciseOffDuringMemoryCheck();
+    if (!status.ok()) co_return status;
     status = co_await ExerciseFlushRaces();
     if (!status.ok()) co_return status;
 #endif
@@ -1068,10 +1070,13 @@ class TombRaiderControllerService final : public bycorf::Service {
   // A busy device can refuse a read. Only that round is lost.
   bycorf::Task<absl::Status> ExerciseRefusedRead() {
     bool refused = false;
-    Peer::SetHook(*storage_, [&](Peer::Point) -> bycorf::Task<absl::Status> {
-      if (std::exchange(refused, true)) co_return absl::OkStatus();
-      co_return absl::UnavailableError("injected refused read");
-    });
+    Peer::SetHook(*storage_,
+                  [&](Peer::Point point) -> bycorf::Task<absl::Status> {
+                    if (point == Peer::Point::kAfterMemoryCheck ||
+                        std::exchange(refused, true))
+                      co_return absl::OkStatus();
+                    co_return absl::UnavailableError("injected refused read");
+                  });
     const auto rounds = storage_->TombRaiderStats().rounds_;
     auto status = co_await storage_->ConfigureTombRaider(
         {.action_ = Action::kInterval, .value_ = 1});
@@ -1096,6 +1101,39 @@ class TombRaiderControllerService final : public bycorf::Service {
     if (!refused)
       co_return absl::FailedPreconditionError("no read was refused");
     co_return absl::OkStatus();
+  }
+
+  bycorf::Task<absl::Status> ExerciseOffDuringMemoryCheck() {
+    bool turned_off = false;
+    absl::Status off;
+    Peer::SetHook(
+        *storage_, [&](Peer::Point point) -> bycorf::Task<absl::Status> {
+          if (point != Peer::Point::kAfterMemoryCheck || turned_off)
+            co_return absl::OkStatus();
+          off =
+              co_await storage_->ConfigureTombRaider({.action_ = Action::kOff});
+          turned_off = true;
+          co_return absl::ResourceExhaustedError("injected memory pressure");
+        });
+    const auto rounds = storage_->TombRaiderStats().memory_rounds_;
+    // The scheduled round is far away, so only the memory check is due.
+    auto status = co_await storage_->ConfigureTombRaider(
+        {.action_ = Action::kInterval, .value_ = 60'000});
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (status.ok() && !turned_off) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        status = absl::DeadlineExceededError("no memory check");
+      else
+        status = co_await bycorf::SleepFor(*worker_, 1ms);
+    }
+    if (status.ok()) status = off;
+    if (status.ok() && storage_->TombRaiderStats().memory_rounds_ != rounds)
+      status = absl::FailedPreconditionError("a round started after OFF");
+    off = co_await storage_->ConfigureTombRaider({.action_ = Action::kOff});
+    while (off.ok() && storage_->TombRaiderStats().running_)
+      off = co_await bycorf::SleepFor(*worker_, 1ms);
+    Peer::SetHook(*storage_, {});
+    co_return status.ok() ? off : status;
   }
 
   bycorf::Task<absl::Status> ExerciseFlushRaces() {
