@@ -735,11 +735,15 @@ class CheckpointWriteSlot {
       result_.reset();
       FixedBuffer buffer = pool_->write_buffer(buffer_id_);
       buffer.size_ = write_bytes;
+      pending_.emplace(PendingDeviceWrites::Local());
       absl::Status submitted =
           pool_->buffer_registered(buffer_id_)
               ? worker.SubmitWriteFixed(file, buffer, offset, this)
               : worker.SubmitWrite(file, {data_, write_bytes}, offset, this);
-      if (!submitted.ok()) active_ = false;
+      if (!submitted.ok()) {
+        pending_.reset();
+        active_ = false;
+      }
       return submitted;
     }
 
@@ -758,6 +762,7 @@ class CheckpointWriteSlot {
     }
 
     void Finish(absl::Status result) {
+      pending_.reset();
       result_.emplace(std::move(result));
       complete_ = true;
       if (orphaned_) {
@@ -778,6 +783,9 @@ class CheckpointWriteSlot {
     bool orphaned_ = false;
     std::coroutine_handle<> waiter_{};
     std::optional<absl::Status> result_;
+    // These writes bypass WriteFixed, so they report their own age. The slot is
+    // awaited only when it is needed again, but the age ends at completion.
+    std::optional<PendingDeviceWrites::Scope> pending_;
   };
 
   void Release() noexcept {
