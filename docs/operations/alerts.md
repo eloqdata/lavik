@@ -333,9 +333,10 @@ recovery. Do not restart or delete storage solely because this warning fires.
 
 ## Tx commit pressure
 
-`LavikTxCommitBackpressure` warns when enqueues encounter their local commit
-queue watermark more than once per second over five minutes, sustained for five
-minutes. This conservative initial rate is editable for the workload. It counts
+`LavikTxCommitBackpressure` warns when enqueues find the commit queue of their
+transaction at its watermark more than once per second over five minutes,
+sustained for five minutes. The queue can belong to another worker. This
+conservative initial rate is editable for the workload. It counts
 enqueues encountering pressure, not wait duration, rejected commands, or Tx block
 admission. A counter reset is handled by `rate` and is not a pressure spike.
 

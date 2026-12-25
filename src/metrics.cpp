@@ -882,8 +882,8 @@ void AppendStorageDiagnostics(
          "Durability fences remaining after commit-batch merging.",
          commits.merged_fences_);
   append("tx_commit_backpressure_waits_total", "counter",
-         "Enqueues encountering their worker's commit queue watermark; not "
-         "wait duration.",
+         "Enqueues that find the commit queue of their transaction at its "
+         "watermark; not wait duration.",
          commits.backpressure_waits_);
   append("tx_commit_retries_total", "counter",
          "Additional commit attempts after foreground capacity exhaustion.",

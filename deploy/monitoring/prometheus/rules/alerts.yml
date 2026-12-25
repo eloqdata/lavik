@@ -465,7 +465,7 @@ groups:
         annotations:
           summary: Sustained transaction commit queue backpressure
           description:
-            Commit enqueues encounter their worker queue watermark more than once per second over five minutes.
+            Commit enqueues encounter a worker queue watermark more than once per second over five minutes.
             The global queue depth cannot be divided by the per-worker watermark. Inspect commit progress, staging and
             device latency. Resolved means the condition ended; verify current telemetry before declaring recovery.
           dashboard_url:

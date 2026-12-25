@@ -684,7 +684,7 @@ is emitted. After a latched runtime storage failure withdraws readiness,
 | `tx_commit_batch_transactions_total` | counter | `tx_commit_batch_transactions`: transactions in those batches. The collection changes that a transaction commits one by one are not counted |
 | `tx_commit_input_fences_total` | counter | `tx_commit_input_fences`: fences before merging |
 | `tx_commit_merged_fences_total` | counter | `tx_commit_merged_fences`: fences after merging |
-| `tx_commit_backpressure_waits_total` | counter | `tx_commit_backpressure_waits`: enqueues encountering their worker's watermark, not wait duration |
+| `tx_commit_backpressure_waits_total` | counter | `tx_commit_backpressure_waits`: enqueues that find the commit queue of their transaction at its watermark, not wait duration. The queue can belong to another worker |
 | `tx_commit_retries_total` | counter | `tx_commit_retries`: additional commit attempts after foreground capacity exhaustion |
 | `tx_commit_queue_depth` | gauge | `tx_commit_queue_depth`: sum of sampled worker queue depths, excluding dequeued in-flight batches |
 | `tx_commit_queue_peak` | gauge | `tx_commit_queue_peak_worker_<id>`: largest depth on that worker since engine startup (Prometheus label `worker`) |
