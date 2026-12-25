@@ -205,9 +205,10 @@ notification. An unused reservation is returned after failure or during
 shutdown. No 8 MiB staging buffer is attached until the ID becomes active.
 
 If no standby is available, rollover allocates inline from the chosen device's
-ready pool. When that pool falls within 32 blocks of the defrag reserve, the
-device owner starts a background 256-block refill. This normally keeps bitmap
-persistence out of the inline allocation path. Weighting is computed at
+ready pool. When fewer than 32 blocks are left in that pool, the device owner
+starts a background 256-block refill. This normally keeps bitmap persistence out
+of the inline allocation path. The defrag reserve is checked against all free
+blocks of the device, not only against this pool. Weighting is computed at
 startup and allocation counters are worker-local; the hot path does not read a
 shared global free-space counter.
 

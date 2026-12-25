@@ -292,7 +292,7 @@ std::size_t StorageEngine::Impl::ReservedBlocks(
   const std::size_t relocations =
       1 + device_allocators_[device_index]->active_relocations_.load(
               std::memory_order_acquire);
-  const std::size_t reserve =
+  std::size_t reserve =
       std::max(DefragReserveForDevice(device_index), relocations);
   switch (purpose) {
     case AllocationPurpose::kDefrag:
@@ -300,20 +300,31 @@ std::size_t StorageEngine::Impl::ReservedBlocks(
       return 0;
     case AllocationPurpose::kPromotion:
       // Alone, it empties its source with one block.
-      return relocations > 2 ? 1 : 0;
+      reserve = relocations > 2 ? 1 : 0;
+      break;
     case AllocationPurpose::kCommit:
-      return relocations;
+      reserve = relocations;
+      break;
     case AllocationPurpose::kDelete:
-      return relocations + 1;
+      reserve = relocations + 1;
+      break;
     case AllocationPurpose::kRedisExportBacklog:
       // Redis export history is disposable. Keep two more free blocks per
       // device for ordinary writes; a full export aborts instead of consuming
       // the last foreground headroom or parking a foreground allocator behind
       // its own log.
-      return reserve + 2;
+      reserve += 2;
+      break;
     default:
-      return reserve;
+      break;
   }
+  // The reserve of a large device is bigger than one activation batch, so the
+  // blocks that are not activated yet cover it first.
+  const std::size_t free_blocks = FreeBlocks(device_index);
+  if (free_blocks <= reserve) return reserve;
+  const std::size_t inactive =
+      free_blocks - device_allocators_[device_index]->ready_blocks_.size();
+  return reserve - std::min(reserve, inactive);
 }
 
 std::size_t StorageEngine::Impl::FreeBlocks(
@@ -392,14 +403,14 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     // drain has already declared the worker quiescent.
     MaybeRefillDeviceInBackground(device_index, allocator);
   }
-  const std::size_t left = allocator.ready_blocks_.size();
+  const std::size_t left = FreeBlocks(device_index);
   const std::size_t comfortable =
       protected_blocks +
       std::max<std::size_t>(protected_blocks,
                             devices_[device_index].data_block_count_ / 32);
   if (defrag_live_limit_.load(std::memory_order_relaxed) !=
           kDefragLiveLimits.front() &&
-      left + allocator.cold_free_.size() > comfortable) {
+      left > comfortable) {
     defrag_live_limit_.store(kDefragLiveLimits.front(),
                              std::memory_order_relaxed);
   }
@@ -428,8 +439,7 @@ void StorageEngine::Impl::MaybeRefillDeviceInBackground(
       allocator.cold_free_.empty()) {
     return;  // Nothing to activate; allocation reports exhaustion itself.
   }
-  if (allocator.ready_blocks_.size() >=
-      DefragReserveForDevice(device_index) + kLowWaterBlocks) {
+  if (allocator.ready_blocks_.size() >= kLowWaterBlocks) {
     return;
   }
   allocator.refill_pending_ = true;
@@ -1133,6 +1143,9 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
       devices += " dev" + std::to_string(d) +
                  " ready=" + std::to_string(allocator.ready_blocks_.size()) +
                  " cold=" + std::to_string(allocator.cold_free_.size()) +
+                 " pristine=" +
+                 std::to_string(devices_[d].capacity_blocks_ -
+                                allocator.next_pristine_) +
                  " reserve=" + std::to_string(DefragReserveForDevice(d));
     }
     spdlog::warn(

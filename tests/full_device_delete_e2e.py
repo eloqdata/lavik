@@ -2,12 +2,14 @@
 # Copyright (C) 2026 EloqData Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A device full of live data accepts deletions, which make room for writes."""
+"""A device full of live data accepts deletions, which make room for writes. A large
+device that is almost empty accepts every write."""
 
 import argparse
 import contextlib
 from pathlib import Path
 import random
+import re
 import signal
 import subprocess
 import tempfile
@@ -164,12 +166,36 @@ def scenario(binary, workers, live_share):
             model.verify()
 
 
+def large_device(binary):
+    """The reserve of a large device has more blocks than one activation batch."""
+    with tempfile.TemporaryDirectory(prefix="lavik-large-device-") as directory:
+        path = Path(directory)
+        with (path / "data").open("wb") as disk:
+            disk.truncate(2 << 40)
+        model = Model(None)
+        # The second server starts with the blocks that the first one activated.
+        for _ in range(2):
+            with server(binary, path, workers=2) as client:
+                model.client = client
+                for _ in range(4):
+                    first = len(model.values)
+                    keys = [b"key:%d" % i for i in range(first, first + BATCH)]
+                    assert model.store(keys) == 0, "refused on an empty device"
+                    info = client.batch([[b"INFO", b"stats"]])[0]
+                    limit = re.search(rb"defrag_live_limit_permille:(\d+)", info)
+                    assert limit[1] == b"500", limit[0]
+                model.verify()
+        used = (path / "data").stat().st_blocks * 512
+        assert used < 1 << 30, f"{used} bytes used, the file is not sparse any more"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("server")
     binary = parser.parse_args().server
     scenario(binary, workers=1, live_share=None)
     scenario(binary, workers=2, live_share=0.75)
+    large_device(binary)
 
 
 if __name__ == "__main__":

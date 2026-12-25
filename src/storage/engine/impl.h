@@ -4156,7 +4156,10 @@ class StorageEngine::Impl {
   Task<absl::Status> RefillReadyBlocksLocal(std::size_t device_index,
                                             DeviceAllocator& allocator);
 
-  // Free blocks that an allocation for `purpose` has to leave on the device.
+  // Ready blocks that an allocation for `purpose` has to leave on the device.
+  // It is the whole reserve if the device has no more free blocks than that, so
+  // the result can be compared with FreeBlocks as well. For the allocator's
+  // owner only.
   std::size_t ReservedBlocks(std::size_t device_index,
                              AllocationPurpose purpose) const noexcept;
   // For the allocator's owner only.

@@ -1223,6 +1223,8 @@ reserve per device: eight blocks, or 1/128 of the data blocks if that is more.
 On a small device with many workers it is two blocks for each worker of the
 device, but at most a quarter of the data blocks: on a full device, each worker
 may have to open one block for transactions and one for relocated records.
+The reserve counts every free block of the device, also those that are not
+activated yet, because it can be larger than one activation batch.
 Defrag and the records of a rollback may use all of the reserve; a failed
 rollback stops the server. Transaction commit records leave one block for each
 relocation in progress and one more: they are small, and the cleaner cannot free
