@@ -3967,6 +3967,14 @@ class ReplicationLogService final : public bycorf::Service {
     Check(!waiter_finished,
           "publisher admission did not apply backpressure at the high-water "
           "mark");
+    // The holder can wait for a database that stays closed until a fence is
+    // complete, so the fence must not wait for the reservation. The callback
+    // only ends the wait of a fence that does.
+    unsigned fence_checks = 0;
+    auto fenced = co_await storage_->FenceReplicationLog(
+        [&fence_checks] { return ++fence_checks > 1000; });
+    if (!fenced.ok()) co_return fenced.status();
+    Check(!waiter_finished, "publisher fence released another reservation");
     storage_->ReleaseReplicationPublisherAdmission(*exclusive_admission,
                                                    17 * kMiB);
     while (!waiter_finished) co_await bycorf::Yield(*worker_);

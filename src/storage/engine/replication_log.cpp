@@ -988,9 +988,12 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::FenceReplicationLog(
       co_return absl::CancelledError("publisher fence cancelled");
     const std::size_t capacity =
         replication_publish_queue_bytes_.load(std::memory_order_acquire);
+    // Wait only for queued bytes, which the publisher frees without help. A
+    // write that was admitted but not queued can itself wait for a database
+    // that the caller of this fence keeps closed. Its queue slot stays reserved
+    // below.
     if (PublisherHasCapacity(kFenceStagingBytes, capacity,
-                             log.publish_queue_bytes_,
-                             log.publisher_admitted_bytes_)) {
+                             log.publish_queue_bytes_, /*admitted=*/0)) {
       break;
     }
     if (cancelled) {
