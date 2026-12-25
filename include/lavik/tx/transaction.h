@@ -52,6 +52,8 @@ struct TxKey {
 // argument order, duplicates included (locking is deduplicated separately).
 struct ShardSlice {
   std::span<const TxKey> keys_;
+  // Transaction::NowMs, for the expiry decisions of this callback.
+  std::uint64_t now_ms_ = 0;
 };
 
 // Shard callbacks are plain function pointers with a caller-owned context so
@@ -93,8 +95,10 @@ class Transaction {
  public:
   // The caller joins every round before destruction; the trace is a borrowed
   // foreground context and is never retained by a queue after that join.
-  explicit Transaction(OnlineLatencyTrace* diagnostics = nullptr)
-      : diagnostics_(diagnostics) {}
+  // A nonzero now_ms is the time of the caller's command.
+  explicit Transaction(OnlineLatencyTrace* diagnostics = nullptr,
+                       std::uint64_t now_ms = 0)
+      : diagnostics_(diagnostics), now_ms_(now_ms) {}
   Transaction(const Transaction&) = delete;
   Transaction& operator=(const Transaction&) = delete;
 
@@ -103,9 +107,9 @@ class Transaction {
               std::uint32_t arg_index, LockMode mode,
               std::uint16_t slot = storage::kLogicalStorageShards);
 
-  // Groups keys by shard and builds deduplicated lock sets using MergeLockModes
-  // so repeated keys retain every access requirement. No keys may be added
-  // afterwards (spans into the internal vectors are handed out).
+  // Groups keys by shard and builds each shard's duplicate-free lock set (see
+  // LockSetBuilder). No keys may be added afterwards (spans into the internal
+  // vectors are handed out).
   void Seal();
 
   bool single_shard() const { return shards_.size() == 1; }
@@ -140,6 +144,11 @@ class Transaction {
 
   bool releasing() const { return releasing_; }
 
+  // One Unix time in milliseconds for every expiry decision of this
+  // transaction, so that all its shards and hops agree on which keys exist.
+  // The first shard that holds its keys reads the clock.
+  std::uint64_t NowMs() noexcept;
+
   // Shard-side entry points (shard thread only).
   bycorf::Task<absl::Status> InvokeCallback(std::uint16_t shard_slot);
   void CompleteShardRound();
@@ -160,10 +169,10 @@ class Transaction {
     TxWaiter node_;
     absl::Status status_;
     std::uint16_t shard_id_ = 0;
-    std::uint16_t key_begin_ = 0;
-    std::uint16_t key_count_ = 0;
-    std::uint16_t lock_begin_ = 0;
-    std::uint16_t lock_count_ = 0;
+    std::uint32_t key_begin_ = 0;
+    std::uint32_t key_count_ = 0;
+    std::uint32_t lock_begin_ = 0;
+    std::uint32_t lock_count_ = 0;
     Phase phase_ = Phase::kSchedule;
     bool schedule_failed_ = false;
     bool granted_ = false;
@@ -191,7 +200,7 @@ class Transaction {
   static void ScheduleInShard(ShardData* sd);
   static void CancelInShard(ShardData* sd);
   static void ArmInShard(ShardData* sd);
-  ShardSlice Slice(const ShardData& sd) const;
+  std::span<const TxKey> Keys(const ShardData& sd) const;
   bycorf::Task<absl::Status> ExecuteSingleShard(bool release);
 
   OnlineLatencyTrace* diagnostics_ = nullptr;
@@ -213,6 +222,7 @@ class Transaction {
 
   // The only cross-thread words on the hop path.
   std::atomic<std::uint32_t> barrier_{0};
+  std::atomic<std::uint64_t> now_ms_{0};
   std::coroutine_handle<> coord_handle_;
   bycorf::WorkerId coord_worker_ = 0;
 };

@@ -30,6 +30,7 @@ CONFIG GET active-expiration-*
 | `active-expiration-map-steps-per-cycle` | 256 | Maximum expiration scan steps per cycle; a step skips one partition/DB map without TTL keys or advances its index scan cursor |
 | `active-expiration-deletes-per-cycle` | 64 | Maximum queued deletion candidates processed per cycle, including stale candidates and failed deletion attempts |
 | `active-expiration-index-maintenance-steps-per-cycle` | 256 | Maximum index-maintenance steps per cycle, including on replicas and maps without TTL keys |
+| `active-expiration-max-backlog-factor` | 16 | Highest multiple of the scan and deletion budgets that a worker may use while expired keys wait; 1 keeps the budgets fixed |
 
 Each parameter accepts an integer from 1 through 4,294,967,295. Zero, negative,
 non-integer, and overflowing values are rejected without changing the setting.
@@ -49,10 +50,19 @@ smaller budgets reduce background work per unit time but delay cleanup. Larger
 budgets increase each cycle's work; index maintenance runs without yielding
 inside its batch. TTL checks on reads still return expired keys as absent.
 
+A worker that uses up its deletion budget has a backlog. It then doubles its
+scan and deletion budgets for the next cycle, up to
+`active-expiration-max-backlog-factor` times the configured values, and halves
+them again after a cycle that needed less than half. The interval and the
+index-maintenance budget do not change. A worker without a backlog always uses
+the configured budgets, so the factor costs nothing on an idle server. Set the
+factor to 1 if the configured budgets must never be exceeded.
+
 These parameters only control pacing. Existing expiration authority and
 pause/drain rules still apply. They do not stop the coroutine when TTL counts
 reach zero, and they do not configure Tomb Raider's separate tombstone sweep.
 
 Changes last for the current process. These parameters have no startup-file or
 CLI options, and `CONFIG REWRITE` does not persist them. To restore defaults
-without restarting, set the four values to 10, 256, 64, and 256 respectively.
+without restarting, set the five values to 10, 256, 64, 256, and 16
+respectively.

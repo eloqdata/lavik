@@ -99,6 +99,7 @@ class WriteBufferTestPeer {
     kTombStagingRebind,
     kTombStagingYield,
     kTombStagingCancel,
+    kFileLock,
   };
 
   static std::string StartupCatalog() {
@@ -1467,7 +1468,22 @@ class WriteBufferTestPeer {
   /// Runs on the prepared storage owner's worker; failures reach the service
   /// result. Specialized scenarios manage their own holds, while the relocation
   /// cases below deliberately exhaust buffers and hold the allocation gate.
+  // A ring outlives its killed process until the last request ended. Until then
+  // it has to keep others out, although the lock is gone.
+  static absl::Status CheckRingKeepsOthersOut(StorageEngine& storage) {
+    auto& options = storage.impl_->options_;
+    options.data_file_locks_.reset();
+    const auto other =
+        DataFileLocks::Acquire(options.data_files_, std::chrono::seconds(0));
+    return absl::IsFailedPrecondition(other.status())
+               ? absl::OkStatus()
+               : absl::InternalError(
+                     "the data file is free while a ring uses it");
+  }
+
   static Task<absl::Status> Run(StorageEngine& storage, Scenario scenario) {
+    if (scenario == Scenario::kFileLock)
+      co_return CheckRingKeepsOthersOut(storage);
     if (scenario == Scenario::kGroupedPublication)
       co_return co_await RunGroupedPublication(storage);
     if (scenario == Scenario::kGroupedReadUnmetered ||
@@ -1541,7 +1557,8 @@ class WriteBufferTestPeer {
     // that gate: its owner can itself be waiting for defrag to reclaim space.
     if (!store.standby_block_) {
       co_await store.store_state_mutex_.Lock();
-      auto reserved = co_await impl.AcquireWriteBlock(store, true, true);
+      auto reserved = co_await impl.AcquireWriteBlock(
+          store, AllocationPurpose::kDefrag, true);
       store.store_state_mutex_.Unlock(worker);
       if (!reserved.ok()) co_return reserved.status();
       store.standby_block_ = *reserved;
@@ -1761,8 +1778,11 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
   else
     ASSERT_TRUE(InitMemoryLimit(1024 * kMiB, 1).ok());
   if (tx::TxRuntime::Get() == nullptr) tx::TxRuntime::Create(1);
+  auto locks = DataFileLocks::Acquire(paths, std::chrono::milliseconds(0));
+  ASSERT_TRUE(locks.ok()) << locks.status();
   StorageEngineOptions options;
   options.data_files_ = paths;
+  options.data_file_locks_ = *locks;
   options.database_count_ = 1;
   options.expiration_authority_ = false;
   options.tomb_raider_interval_ms_ = 0;
@@ -1787,6 +1807,7 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
     options.flush_max_ms_ = 60 * 60 * 1000;
     options.flush_size_bytes_ = kStorageBlockBytes;
   }
+  if (scenario == WriteBufferTestPeer::Scenario::kFileLock) locks->reset();
   StorageEngine storage(std::move(options));
   ASSERT_TRUE(storage.Prepare(1).ok());
   WriteBufferService service(storage, scenario);
@@ -1803,6 +1824,7 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
       service.result_.ok()) {
     StorageEngineOptions reopened;
     reopened.data_files_ = paths;
+    reopened.data_file_locks_ = *locks;
     reopened.database_count_ = 1;
     StorageEngine recovered(std::move(reopened));
     ASSERT_TRUE(recovered.Prepare(1).ok());
@@ -1941,6 +1963,10 @@ TEST(DeviceMetadataBufferTest, ReusesBuffersWithOrdinaryPoolsExhausted) {
   GTEST_SKIP() << "requires allocation failure injection";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kDeviceMetadata, 2);
+}
+
+TEST(StorageFileLockTest, RingKeepsOthersOutWithoutTheLock) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFileLock);
 }
 
 TEST(StartupScratchTest, CatalogExtentsReusePreparedMaintenanceReadBuffer) {

@@ -43,7 +43,9 @@ tail capacity is ignored until online expansion has an explicit design.
 
 Every device must have room for fixed metadata, an eight-block defrag reserve,
 and at least one foreground data block. With the current metadata layout this
-makes 80 MiB the minimum size of every device. A fresh set represents an absent
+makes 80 MiB the minimum size of every device. With more than four workers per
+device, a small device keeps a larger reserve: two blocks for each worker, but at
+most a quarter of its data blocks. A fresh set represents an absent
 durable Function catalog as the canonical empty catalog, so it does not spend
 that last block during startup. Catalog commits use ordinary foreground
 capacity; when it is exhausted, the Function mutation fails without changing
@@ -203,9 +205,10 @@ notification. An unused reservation is returned after failure or during
 shutdown. No 8 MiB staging buffer is attached until the ID becomes active.
 
 If no standby is available, rollover allocates inline from the chosen device's
-ready pool. When that pool falls within 32 blocks of the defrag reserve, the
-device owner starts a background 256-block refill. This normally keeps bitmap
-persistence out of the inline allocation path. Weighting is computed at
+ready pool. When fewer than 32 blocks are left in that pool, the device owner
+starts a background 256-block refill. This normally keeps bitmap persistence out
+of the inline allocation path. The defrag reserve is checked against all free
+blocks of the device, not only against this pool. Weighting is computed at
 startup and allocation counters are worker-local; the hot path does not read a
 shared global free-space counter.
 

@@ -24,14 +24,16 @@ namespace lavik::storage {
 
 absl::StatusOr<std::shared_ptr<GroupedCommitDecision>>
 StorageEngine::Impl::PrepareGroupedDecision(TxShardWrites& tx,
-                                            bool local_completion) {
+                                            bool local_completion,
+                                            MemoryAdmission admission) {
   if (tx.txid_ == 0 || tx.transaction_lease_ == nullptr) {
     return absl::InvalidArgumentError(
         "grouped mutation has no transaction lease");
   }
   if (tx.grouped_decision_ != nullptr) return tx.grouped_decision_;
   auto reservation = TryReserveMemory(
-      AllocatorUsableSizeForRequest(sizeof(GroupedCommitDecision) + 1024));
+      AllocatorUsableSizeForRequest(sizeof(GroupedCommitDecision) + 1024),
+      admission);
   if (!reservation.has_value()) {
     RecordMemoryRejection();
     return MemoryLimitError("OOM grouped commit dependency exceeds maxmemory");
@@ -150,6 +152,63 @@ Task<absl::Status> StorageEngine::Impl::AwaitGroupedDependencyLocked(
     co_await store.store_state_mutex_.Lock();
     if (!waited.ok()) co_return waited;
   }
+}
+
+Task<absl::Status> StorageEngine::Impl::QueueCommandBatchLocked(
+    WorkerStore& store, [[maybe_unused]] std::string_view key,
+    TxShardWrites& outer, TxShardWrites batch,
+    OnlineLatencyTrace* diagnostics) {
+  batch.fences_ = outer.fences_;
+  batch.grouped_predecessor_ = outer.grouped_predecessor_;
+  batch.grouped_dependencies_ = outer.grouped_dependencies_;
+  batch.grouped_batch_ = outer.grouped_batch_;
+  if (LAVIK_FAULT_MATCHES("LAVIK_FAIL_GROUP_BATCH_KEY", key)) {
+    // Make the failed root observable to cold recovery, rather than merely
+    // testing a process-local staged buffer that disappears on shutdown.
+    store.store_state_mutex_.Unlock(*store.worker_);
+    absl::Status durable;
+    for (const auto& fence : batch.fences_) {
+      durable = co_await AwaitRelocationDurable(RelocationDurabilityFence{
+          .block_id_ = fence.block_id_,
+          .allocation_epoch_ = fence.allocation_epoch_,
+          .block_owner_ = fence.block_owner_,
+          .committed_bytes_ = fence.committed_bytes_});
+      if (!durable.ok()) break;
+    }
+    co_await store.store_state_mutex_.Lock();
+    if (!durable.ok()) co_return durable;
+    co_return absl::InternalError("injected grouped batch commit I/O failure");
+  }
+  const auto decision = batch.grouped_decision_;
+  outer.grouped_batch_ = decision;
+  const auto txid = batch.txid_;
+  std::vector<TxShardWrites> receipts;
+  receipts.push_back(std::move(batch));
+  if (!EnqueueTxCommit(txid, std::move(receipts), /*command_batch=*/true)) {
+    store.store_state_mutex_.Unlock(*store.worker_);
+    // The queue owns the batch whatever this wait returns. If the batch cannot
+    // commit, its decision keeps the outer transaction from committing.
+    (void)co_await WaitForTxCommitCapacity(diagnostics);
+    co_await store.store_state_mutex_.Lock();
+  }
+  LAVIK_MAYBE_CRASH_AT("group-batch-queued-before-outer-decision");
+  LAVIK_FAULT_INJECT({
+    constexpr const char* kDurable =
+        "group-batch-durable-before-outer-decision";
+    const char* point = std::getenv("LAVIK_CRASH_POINT");
+    if (point != nullptr && std::string_view(point) == kDurable) {
+      store.store_state_mutex_.Unlock(*store.worker_);
+      while (decision->state_.load(std::memory_order_acquire) ==
+             GroupedCommitDecision::State::kPending) {
+        const auto waited = co_await bycorf::SleepFor(
+            *store.worker_, std::chrono::milliseconds(1));
+        if (!waited.ok()) break;
+      }
+      co_await store.store_state_mutex_.Lock();
+      LAVIK_MAYBE_CRASH_AT(kDurable);
+    }
+  });
+  co_return absl::OkStatus();
 }
 
 template <typename Snapshot, typename Encoder>

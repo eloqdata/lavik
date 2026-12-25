@@ -54,6 +54,8 @@ CASES = (
     "incomplete-full",
     "eligible-candidate",
     "promoted-follower",
+    "stale-replica",
+    "stale-replica-operator",
 )
 
 
@@ -295,6 +297,59 @@ def require_fenced(fixture, data, term):
         time.sleep(0.1)
 
 
+def run_stale_replica(fixture, owner, replica, database_deadline, *, operator):
+    """A cleanly stopped replica returns before the Owner whose writes it missed."""
+    wait_replica_cut(owner, fixture, database_deadline)
+
+    def away():
+        # Only the leader that commits the record logs it.
+        counts = re.findall(
+            r"replicas away while the Owner serves: (\d+)",
+            "".join(Path(meta.log_path).read_text() for meta in fixture.metas),
+        )
+        return int(counts[-1]) if counts else 0
+
+    # A replica that needs longer for its first synchronization is on the record
+    # until it follows. That entry must not pass for the absence below.
+    H.wait_until("Meta sees the replica follow", 20, lambda: away() == 0)
+    replica.terminate()
+    H.wait_until("Meta records the replica's absence", 20, lambda: away() == 1)
+    if F.redis_call(owner, ["SET", "recovery:complete", "newer"]) != "OK":
+        raise H.Failure("Owner rejected a write after its replica left")
+    wait_durable(owner)
+    reply = fixture.leader.put_automatic_uncontrolled_failover_policy(
+        2, suspect_after_ms=1000
+    )
+    if not reply.startswith("OK "):
+        raise H.Failure(f"could not configure recovery detector: {reply}")
+    owner.force_kill()
+    restart(fixture, replica)
+
+    def waiting():
+        status = fixture.cluster_status(time.monotonic() + 5)
+        return any(
+            item.get("code") == "candidates_missed_writes"
+            for item in status.get("blockers", [])
+        )
+
+    H.wait_until("Meta reports the wait for the former Owner", 40, waiting)
+    require_fenced(fixture, replica, 2)
+    reply = fixture.leader.put_automatic_uncontrolled_failover_policy(3)
+    if not reply.startswith("OK "):
+        raise H.Failure(f"could not restore recovery detector: {reply}")
+    if operator:
+        promote(fixture, replica)
+        survivor, value = replica, "yes"
+    else:
+        restart(fixture, owner)
+        survivor, value = owner, "newer"
+    wait_serving(fixture, survivor, 2)
+    require_data(survivor)
+    if F.redis_call(survivor, ["GET", "recovery:complete"]) != value:
+        raise H.Failure("the wrong population was activated")
+    fixture.clean_shutdown()
+
+
 def promote(fixture, data):
     fixture.rediscover_leader(time.monotonic() + 5)
     command = f"promote {F.GROUP} --node {data.node_id}"
@@ -337,6 +392,12 @@ def run(args, workdir):
     owner.workers = 2
     replica = fixture.by_id[F.CANDIDATE]
     case = args.case
+    if case == "clean-replica":
+        # Whether Meta records the short absence of the replica depends on the
+        # speed of the machine. This case is about the proof, and its Owner
+        # never returns, so do not wait for it.
+        for meta in fixture.metas:
+            meta.args = [*meta.args, "--former-owner-wait-ms", "0"]
     partial_single = case == "incomplete-full" and args.mode == "single"
     if partial_single:
         owner.workers = 1
@@ -358,10 +419,23 @@ def run(args, workdir):
         )
         with crash_at(publish_fault), patch.dict(os.environ, source_faults):
             fixture.start_created(add_follower=False)
-        if case in ("clean-replica", "eligible-candidate", "promoted-follower"):
+        if case.startswith("stale-replica") or case in (
+            "clean-replica",
+            "eligible-candidate",
+            "promoted-follower",
+        ):
             fixture.add_replica(F.CANDIDATE)
         seed(owner)
         database_deadline = D.seed_node(owner) if args.mode == "single" else None
+        if case.startswith("stale-replica"):
+            run_stale_replica(
+                fixture,
+                owner,
+                replica,
+                database_deadline,
+                operator=case == "stale-replica-operator",
+            )
+            return
         if partial_single:
             # The source pauses after slot zero's ACK, proving this DB15 key
             # was applied before we crash, rather than merely resetting roots.

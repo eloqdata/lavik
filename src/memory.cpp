@@ -718,8 +718,14 @@ void RetainedMemoryCharge::Reset() noexcept {
   owner_shard_ = 0;
 }
 
-std::optional<MemoryReservation> TryReserveMemory(std::size_t bytes) noexcept {
-  const std::uint64_t maximum = AdmissionMemoryLimit();
+std::optional<MemoryReservation> TryReserveMemory(
+    std::size_t bytes, MemoryAdmission admission) noexcept {
+  std::uint64_t maximum = AdmissionMemoryLimit();
+  if (admission == MemoryAdmission::kReclaim) {
+    const std::uint64_t full =
+        g_memory_gauges.max_bytes_.load(std::memory_order_relaxed);
+    maximum = std::max(maximum, full - full / 20);
+  }
   if (bytes == 0 || maximum == 0) {
     return MemoryReservation(0, g_allocation_shard, true);
   }

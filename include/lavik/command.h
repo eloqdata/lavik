@@ -35,6 +35,7 @@
 #include "bycorf/runtime/task.h"
 #include "lavik/cluster/topology.h"
 #include "lavik/command_args.h"
+#include "lavik/expiration.h"
 #include "lavik/resp_version.h"
 #include "lavik/retained_allocator.h"
 #include "lavik/storage/engine.h"
@@ -438,6 +439,10 @@ struct alignas(std::max_align_t) CommandRequest {
   // because its outer command already owns the fence. Its valid bit shares the
   // compact control byte above.
   std::uint64_t serving_generation_ = 0;
+  // One Unix time in milliseconds for all commands of an EXEC or a script,
+  // taken once their keys are locked: it decides which keys have expired and is
+  // the base of relative TTLs. Zero in other commands, which read the clock.
+  std::uint64_t now_ms_ = 0;
   const CommandSpec* spec_ = nullptr;
   // Cluster admission needs the first slot plus at most one different-slot
   // witness: two distinct slots already make the request terminally
@@ -445,28 +450,35 @@ struct alignas(std::max_align_t) CommandRequest {
   // only those samples avoids embedding a general vector in every request.
   // For a single-key request, the first sample also stores the owner route;
   // routed_key_argument_ identifies when that value is reusable even while
-  // cluster mode is disabled. KeyIndexView already represents key positions
-  // as uint16_t, and argument zero is the command name, so zero is an exact
-  // no-route sentinel rather than a narrower limit.
+  // cluster mode is disabled. It has KeyIndexView's width, and argument zero
+  // is the command name, so zero is an exact no-route sentinel.
   std::array<std::uint16_t, 2> cluster_slot_samples_{};
-  std::uint16_t routed_key_argument_ = 0;
+  std::uint32_t routed_key_argument_ = 0;
 
   // A route is reusable only for the exact argument from which its slot was
   // computed; this prevents nested and rewritten requests from applying a
   // stale route to another key.
-  bool HasRoutedPartitionFor(std::uint16_t argument) const noexcept {
+  bool HasRoutedPartitionFor(std::uint32_t argument) const noexcept {
     return argument != 0 && routed_key_argument_ == argument;
   }
   // Requires HasRoutedPartitionFor() for the argument being routed.
   std::uint16_t RoutedPartitionId() const noexcept {
     return cluster_slot_samples_[0];
   }
-  void SetRoutedPartition(std::uint16_t slot, std::uint16_t argument) noexcept {
+  void SetRoutedPartition(std::uint16_t slot, std::uint32_t argument) noexcept {
     assert(argument != 0);
     cluster_slot_samples_[0] = slot;
     routed_key_argument_ = argument;
   }
   void ClearRoutedPartition() noexcept { routed_key_argument_ = 0; }
+  // Base of a relative TTL and of a TTL reply.
+  std::uint64_t TimeMs() const noexcept {
+    return now_ms_ > kReplayTimeMs ? now_ms_ : RedisUnixTimeMillis();
+  }
+  // Time that decides which keys have expired.
+  std::uint64_t ExpiryTimeMs() const noexcept {
+    return now_ms_ != 0 ? now_ms_ : RedisUnixTimeMillis();
+  }
   void ClearClusterSlots() noexcept { cluster_slot_sample_count_ = 0; }
   void AddClusterSlot(std::uint16_t slot) noexcept {
     if (cluster_slot_sample_count_ == 0) {
@@ -512,6 +524,7 @@ struct alignas(std::max_align_t) CommandRequest {
         .exclusive_db_access_ = exclusive_db_access_,
         .write_admission_role_epoch_ = write_admission_role_epoch_,
         .serving_generation_ = serving_generation_,
+        .now_ms_ = now_ms_,
         .spec_ = spec_,
         .cluster_slot_samples_ = cluster_slot_samples_,
         .routed_key_argument_ = routed_key_argument_,
@@ -805,8 +818,11 @@ Task<absl::Status> ReplaceLuaFunctionCatalog(
 
 // Replays one trusted canonical command from the native replication stream.
 // Transaction envelopes rendezvous on every source flow before this primitive
-// applies their ordered effects atomically on the replica.
-Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command);
+// applies their ordered effects atomically on the replica. now_ms decides which
+// keys have expired: kReplayTimeMs if the primary sends an explicit delete
+// before it treats a key as expired, zero (the local clock) if it does not.
+Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command,
+                                          std::uint64_t now_ms);
 
 // Replays a FULL mutation after checking which effects are already covered by
 // newer/equal per-key snapshot versions. The caller owns the partition's
@@ -815,7 +831,8 @@ Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command);
 Task<absl::Status> ApplyFullSyncCommand(const ReplicatedCommand& command,
                                         std::uint64_t session_id,
                                         std::uint16_t partition_id,
-                                        std::uint64_t partition_sequence);
+                                        std::uint64_t partition_sequence,
+                                        std::uint64_t now_ms);
 
 // Replays Redis's ordinary single-connection replication stream. Redis emits
 // raw FLUSH commands and groups MULTI/EXEC commands without Lavik's native
@@ -823,6 +840,8 @@ Task<absl::Status> ApplyFullSyncCommand(const ReplicatedCommand& command,
 // The single-command caller builds metadata once and retains the request and
 // its argument owner until this await completes, including cross-worker work.
 Task<absl::Status> ApplyRedisReplicatedCommand(CommandRequest& request);
+// Names a command that a Redis source sent and Lavik cannot replay.
+absl::Status UnsupportedRedisSourceCommand(std::string_view name);
 Task<absl::Status> ApplyRedisReplicatedTransaction(
     std::span<const ReplicatedCommand> commands);
 

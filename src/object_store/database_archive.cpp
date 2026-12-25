@@ -2,14 +2,59 @@
  * Copyright (C) 2026 EloqData Inc.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <algorithm>
+#include <chrono>
+
 #include "../storage/engine/archive_state.h"
 #include "absl/strings/str_cat.h"
+#include "bycorf/io/storage.h"
+#include "bycorf/runtime/worker.h"
 #include "lavik/fault_pause.h"
+#include "lavik/net/http_client.h"
 #include "raw_archive.h"
 #include "record_block_objects_impl.h"
 
 namespace lavik::object_store {
 using namespace storage;
+namespace {
+// An error returned to the storage engine stops its writer until a restart.
+// Object services refuse requests and drop connections in normal operation and
+// expect the client to repeat them. Flushes wait meanwhile, so memory stays
+// bounded and clients see slow writes instead of errors.
+constexpr auto kRetryWindow = std::chrono::minutes(2);
+constexpr auto kFirstRetryDelay = std::chrono::milliseconds(50);
+constexpr auto kLongestRetryDelay = std::chrono::milliseconds(5000);
+
+// needed is the weakest classification that makes it safe to repeat attempt.
+template <typename Attempt>
+bycorf::Task<absl::Status> Retry(std::string what, net::HttpRetry needed,
+                                 Attempt attempt) {
+  const auto give_up = std::chrono::steady_clock::now() + kRetryWindow;
+  auto delay = kFirstRetryDelay;
+  for (unsigned failures = 0;; ++failures) {
+    absl::Status status = co_await attempt();
+    if (status.ok()) {
+      if (failures != 0)
+        spdlog::info("object storage: {} succeeded after {} failed attempts",
+                     what, failures);
+      co_return status;
+    }
+    const auto retry = net::GetHttpRetry(status);
+    if (retry == net::HttpRetry::kNo || retry < needed ||
+        std::chrono::steady_clock::now() + delay >= give_up) {
+      spdlog::error("object storage: {} failed: {}", what, status.message());
+      co_return status;
+    }
+    if (failures == 0)
+      spdlog::warn("object storage: {} failed, trying again: {}", what,
+                   status.message());
+    auto slept = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_, delay);
+    if (!slept.ok()) co_return status;
+    delay = std::min(delay * 2, kLongestRetryDelay);
+  }
+}
+}  // namespace
+
 void DatabaseArchive::Attach(StorageEngineOptions& options) {
   auto flush = [this](RecordBlockFlush part) { return Flush(part); };
   options.record_block_flush_ = flush;
@@ -19,8 +64,13 @@ void DatabaseArchive::Attach(StorageEngineOptions& options) {
 }
 
 bycorf::Task<absl::Status> DatabaseArchive::MarkBlock(std::uint64_t id) const {
-  auto put = co_await client_.Put(MarkerKey(id), "");
-  co_return put.status();
+  // A late duplicate only makes the next start check one more block.
+  const auto key = MarkerKey(id);
+  co_return co_await Retry(absl::StrCat("PUT ", key),
+                           net::HttpRetry::kIfRepeatable,
+                           [&]() -> bycorf::Task<absl::Status> {
+                             co_return (co_await client_.Put(key, "")).status();
+                           });
 }
 std::string DatabaseArchive::MarkerKey(std::uint64_t id) const {
   return absl::StrCat(generation_->BlockPrefix(), "wal/", run_id_, "/",
@@ -33,8 +83,15 @@ bycorf::Task<absl::Status> DatabaseArchive::UnmarkBlock(
         "LAVIK_HOLD_ARCHIVE_MARKER_DELETE");
     if (!paused.ok()) co_return paused;
   });
-  auto status = co_await client_.Delete(MarkerKey(id));
-  co_return absl::IsNotFound(status) ? absl::OkStatus() : status;
+  // The next owner of the slot opens the same key. A DELETE without an answer
+  // could remove that marker later, so only a finished attempt is repeated.
+  const auto key = MarkerKey(id);
+  co_return co_await Retry(
+      absl::StrCat("DELETE ", key), net::HttpRetry::kAlways,
+      [&]() -> bycorf::Task<absl::Status> {
+        auto status = co_await client_.Delete(key);
+        co_return absl::IsNotFound(status) ? absl::OkStatus() : status;
+      });
 }
 bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
     std::uint64_t block_id) const {
@@ -43,23 +100,98 @@ bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
         "LAVIK_HOLD_ARCHIVE_RETIRE_DELETE");
     if (!paused.ok()) co_return paused;
   });
-  auto status =
-      co_await RetireBlock(client_, generation_->FragmentPrefix(block_id));
+  // The slot is reused under the same keys, see UnmarkBlock.
+  const auto prefix = generation_->FragmentPrefix(block_id);
+  auto status = co_await Retry(absl::StrCat("removal of ", prefix),
+                               net::HttpRetry::kAlways,
+                               [&] { return RetireBlock(client_, prefix); });
   if (!status.ok()) co_return status;
   co_return co_await UnmarkBlock(block_id);
 }
 bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
     std::uint64_t device_id, std::uint64_t offset,
     std::span<const std::byte> page) const {
-  auto put = co_await client_.Put(
-      PageKey(*generation_, device_id, offset),
-      {reinterpret_cast<const char*>(page.data()), page.size()});
-  co_return put.status();
+  const auto key = PageKey(*generation_, device_id, offset);
+  const std::string_view bytes(reinterpret_cast<const char*>(page.data()),
+                               page.size());
+  if (!conditional_put_) {
+    // Later versions of the page overwrite the same key, so an old PUT must
+    // not be left in flight.
+    co_return co_await Retry(
+        absl::StrCat("PUT ", key), net::HttpRetry::kAlways,
+        [&]() -> bycorf::Task<absl::Status> {
+          co_return (co_await client_.Put(key, bytes)).status();
+        });
+  }
+  // Each PUT names the version it replaces. An attempt without an answer can
+  // then only take effect while that version is still the current one.
+  auto version = PageVersion(key);
+  co_return co_await Retry(
+      absl::StrCat("PUT ", key), net::HttpRetry::kIfRepeatable,
+      [&]() -> bycorf::Task<absl::Status> {
+        if (version.empty()) {
+          auto current = co_await client_.Get(key, &version);
+          if (current.ok() && *current == bytes) {
+            // An earlier attempt did arrive.
+            SetPageVersion(key, version);
+            co_return absl::OkStatus();
+          }
+          if (!current.ok() && !absl::IsNotFound(current.status()))
+            co_return current.status();
+        }
+        auto put = version.empty() ? co_await client_.PutIfAbsent(key, bytes)
+                                   : co_await client_.Put(key, bytes, version);
+        if (put.ok()) {
+          SetPageVersion(key, *std::move(put));
+          co_return absl::OkStatus();
+        }
+        version.clear();
+        // 412, or 409 for a concurrent request: an earlier attempt was faster.
+        if (absl::IsFailedPrecondition(put.status()) ||
+            absl::IsAborted(put.status()))
+          co_return net::MarkHttpRetry(put.status(), net::HttpRetry::kAlways);
+        co_return put.status();
+      });
+}
+std::string DatabaseArchive::PageVersion(const std::string& key) const {
+  absl::MutexLock lock(&page_versions_mutex_);
+  const auto found = page_versions_.find(key);
+  return found == page_versions_.end() ? std::string() : found->second;
+}
+void DatabaseArchive::SetPageVersion(const std::string& key,
+                                     std::string etag) const {
+  absl::MutexLock lock(&page_versions_mutex_);
+  page_versions_.insert_or_assign(key, std::move(etag));
+}
+bycorf::Task<absl::Status> DatabaseArchive::ProbeConditionalPut(
+    std::string page_key) {
+  std::string version;
+  auto page = co_await client_.Get(page_key, &version);
+  if (!page.ok()) co_return page.status();
+  // The current version must be accepted and a tag that no version has must be
+  // refused. Both write the bytes that are there already.
+  auto match = co_await client_.Put(page_key, *page, version);
+  auto mismatch = co_await client_.Put(page_key, *page, "\"no-such-version\"");
+  conditional_put_ =
+      match.ok() && absl::IsFailedPrecondition(mismatch.status());
+  if (conditional_put_) co_return absl::OkStatus();
+  // Only an attempt that may still be running is a reason not to start.
+  for (const auto& put : {match.status(), mismatch.status()})
+    if (net::GetHttpRetry(put) != net::HttpRetry::kNo) co_return put;
+  spdlog::warn(
+      "object storage: the service does not support If-Match for PUT; the "
+      "server stops writing if the PUT of a metadata page gets no answer");
+  co_return absl::OkStatus();
 }
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
   auto key = absl::StrCat(generation_->FragmentPrefix(part.source_block_id_),
                           part.offset_);
-  return record_block_internal::PutFlush(client_, std::move(key), part);
+  // Every attempt writes the same bytes, which the caller keeps pinned. An
+  // unanswered one could only do harm if it arrived after this block has been
+  // retired and its slot reused.
+  co_return co_await Retry(
+      absl::StrCat("PUT ", key), net::HttpRetry::kIfRepeatable,
+      [&] { return record_block_internal::PutFlush(client_, key, part); });
 }
 absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
                                       const std::vector<std::string>& paths,
@@ -74,6 +206,8 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   const bool fresh = absl::IsNotFound(current.status());
   if (!fresh && !current.ok()) return current.status();
   status = CheckArchivePaths(paths);
+  if (!status.ok()) return status;
+  status = storage.LockDataFiles();
   if (!status.ok()) return status;
   if (fresh) {
     status = storage.Prepare(workers);
@@ -134,6 +268,11 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     status = Reconcile(net, client_, *current, *local, *disks);
     if (!status.ok()) return status;
   }
+  status = net.Run(ProbeConditionalPut(
+      PageKey(*current, anchor.label.device_id_,
+              MetadataPageSlotOffset(kEpochMetadataOffset, /*page_index=*/0,
+                                     /*slot=*/0))));
+  if (!status.ok()) return status;
   auto run = GenerationId::Random();
   if (!run.ok()) return run.status();
   run_id_ = run->str();

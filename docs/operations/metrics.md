@@ -155,6 +155,7 @@ prefix `lavik_meta_`. Indices, bytes, states and current counts are Gauges.
 | `raft_peer_applied_index`, `raft_peer_fresh`, `raft_peer_heartbeat_age_seconds` | Valid Lavik heartbeat evidence, freshness and age from challenge send; unknown or stale applied is **absent**, never filled with zero |
 | `raft_status_age_seconds`, `raft_leadership_validity_seconds` | Age of immutable protocol publication and heartbeat evidence validity interval |
 | `raft_peer_send_failures_total`, `raft_vote_responses_total{result}` | Outbound dial/write failures; granted/rejected vote **and pre-vote** responses handed to transport |
+| `raft_beyond_log_messages_total` | Ignored peer messages that claim entries missing from the local log; growth on a member means that it lost log entries or that a peer is faulty |
 | `raft_snapshot_consecutive_failures`, `raft_gc_consecutive_failures` | Consecutive-failure Gauges, reset on success |
 | `raft_snapshot_errors_total`, `raft_gc_errors_total` | Monotonic failed local snapshot rounds and reclamation attempts |
 | `proposals_total{result}`, `proposal_duration_seconds{result}`, `proposals_inflight` | First caller outcome, entry-to-result Histogram including queueing, and calls awaiting that result |
@@ -665,11 +666,12 @@ measures block count, allocated device bytes, or retained metadata heap.
 ### Transaction and durability diagnostics
 
 INFO and Prometheus share `StorageEngine::CollectDiagnostics()`. The following
-names have the prefix `lavik_storage_`. A ready process exports 21 process-wide
+names have the prefix `lavik_storage_`. A ready process exports 23 process-wide
 series and one queue peak per worker, including zero values. Idle pending gauges
 return to zero. Counters and queue peaks retain their history. Before startup readiness, only `lavik_server_ready`
-is emitted. After a latched runtime storage failure withdraws readiness,
-`durability_failed=1` remains exported without visiting failed workers.
+is emitted. After a latched runtime storage failure withdraws readiness on a
+standalone server, `durability_failed=1` remains exported without visiting failed
+workers. A Meta-managed node exits with status 1 instead.
 
 | Metric suffix | Type | INFO STATS field / interpretation |
 |---|---|---|
@@ -681,7 +683,7 @@ is emitted. After a latched runtime storage failure withdraws readiness,
 | `tx_cleaner_running` | gauge, 0/1 | `tx_cleaner_running` |
 | `tx_cleaner_cooldown_seconds` | gauge, seconds | `tx_cleaner_cooldown_ms` divided by 1000; zero disables online cleaning |
 | `tx_commit_batches_total` | counter | `tx_commit_batches`: batches dequeued for processing |
-| `tx_commit_batch_transactions_total` | counter | `tx_commit_batch_transactions`: transactions in those batches |
+| `tx_commit_batch_transactions_total` | counter | `tx_commit_batch_transactions`: transactions in those batches. The collection changes that a transaction commits one by one are not counted |
 | `tx_commit_input_fences_total` | counter | `tx_commit_input_fences`: fences before merging |
 | `tx_commit_merged_fences_total` | counter | `tx_commit_merged_fences`: fences after merging |
 | `tx_commit_backpressure_waits_total` | counter | `tx_commit_backpressure_waits`: enqueues encountering their worker's watermark, not wait duration |
@@ -690,11 +692,20 @@ is emitted. After a latched runtime storage failure withdraws readiness,
 | `tx_commit_queue_peak` | gauge | `tx_commit_queue_peak_worker_<id>`: largest depth on that worker since engine startup (Prometheus label `worker`) |
 | `tx_commit_queue_high_watermark` | gauge | `tx_commit_queue_high_watermark`: per-worker receipt threshold |
 | `dirty_staging_bytes` | gauge, bytes | `storage_dirty_staging_bytes`: committed staging bytes not yet durable |
+| `oldest_unflushed_seconds` | gauge, seconds | `storage_oldest_unflushed_ms` divided by 1000: age of the oldest of these bytes over all workers, zero if there are none |
 | `flushes_pending` | gauge | `storage_flushes_pending`: active per-worker flush runners, not queued blocks or I/Os |
 | `tx_commits_pending` | gauge | `storage_tx_commits_pending`: unfinished commit chains, including dequeued in-flight work |
+| `oldest_device_write_ms` | gauge, milliseconds | `storage_oldest_device_write_ms`: age of the oldest data-file write or sync that has not completed, 0 if none; a hung device makes it grow without an error |
 | `durability_failed` | gauge, 0/1 | `storage_durability_failed`: terminal durability failure, latched until engine restart |
 | `durability_pending` | gauge, 0/1 | `storage_durability_pending`: dirty bytes, flush runners, or commits remain |
 | `expiration_pause_count` | gauge | `storage_expiration_pause_count`: current nested pause depth, not cumulative events |
+
+`oldest_unflushed_seconds` shows how much a crash of the server or the machine
+can lose right now: acknowledged writes up to this age. It stays near the sum of
+`--flush-max-ms` and the time of one flush while the device keeps up, and grows
+when it does not. Alert on it when the loss window matters. A transaction is
+only safe after its commit record, which is a second flush, so its age can be
+the sum of two such times; `tx_commits_pending` counts the ones in between.
 
 A quiescent `durability_pending=0` certifies successful completion only when
 `durability_failed=0` too. Retrying capacity exhaustion remains pending without
@@ -781,14 +792,29 @@ jobs from starting but lets an already active job finish; queued candidates are
 woken by `RESUME`. Pausing defrag indefinitely can eventually prevent writes
 from reclaiming space on a nearly full device.
 
+Defrag normally compacts blocks that are at most half live. When a write would
+otherwise fail for lack of space, the limit rises in steps up to 87.5% live
+before the write is refused, and returns to 50% when space is available again.
+`INFO stats` shows it as `defrag_live_limit_permille`. A value above 500 means
+that the device is nearly full and that each reclaimed block costs more
+relocation I/O. Blocks that hold keys longer than 2,048 bytes always keep the 50%
+limit. `DEL` and `UNLINK` can also use part of the protected reserve,
+so they keep working after other writes are refused.
+
 - `lavik_storage_defrag_runs_total{result}`: completed defrag attempts,
   classified as `success`, `resource_exhausted`, or `error`.
 - `lavik_storage_defrag_active`: defrag jobs currently running.
 - `lavik_storage_defrag_pending`: workers waiting to start a defrag job.
 - `lavik_storage_capacity_bytes{device,path}`: usable data capacity.
 - `lavik_storage_available_bytes{device,path}`: space available to normal
-  writes after preserving the defrag reserve. This is the capacity metric to
-  alert on when Lavik is close to rejecting writes.
+  writes after preserving the protected reserve. This is eight blocks of 8 MiB,
+  1/128 of the device, or two blocks for each worker of the device but at most a
+  quarter of it, whichever is the most. This is the capacity metric to alert on
+  when Lavik is close to rejecting writes.
+- `lavik_storage_quarantined_blocks{device,path}`: free 8 MiB blocks that stay
+  unused until a restart because a read of them failed, at most 1% of the
+  device. Any value above zero is a reason to check the device. `INFO STATS`
+  reports the sum of all devices as `storage_quarantined_blocks`.
 - `lavik_filesystem_available_bytes{device,path}`: free space reported by
   the filesystem containing a regular data file. It is omitted for raw block
   devices. A preallocated data file can leave this value unchanged while

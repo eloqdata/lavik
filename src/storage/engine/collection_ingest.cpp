@@ -29,7 +29,7 @@ using IngestPhysical = std::tuple<std::uint64_t, std::uint64_t, std::uint32_t>;
 // actual commit/abort owner releases them, without retaining the ingest itself.
 struct IngestReceiptLease {
   RetainedMemoryCharge charge_;
-  std::shared_ptr<void> transaction_;
+  std::shared_ptr<TransactionLease> transaction_;
 };
 
 template <typename T>
@@ -71,10 +71,10 @@ Task<absl::StatusOr<RestoreRawResult>> StorageEngine::RestoreCollectionValue(
     std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
-  return impl_->RestoreCollectionValue(db_id, key, type, expire_at_ms, replace,
-                                       expected_items, std::move(reader),
-                                       replication, mutation_precondition);
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
+  return impl_->RestoreCollectionValue(
+      db_id, key, type, expire_at_ms, replace, expected_items,
+      std::move(reader), replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -83,10 +83,10 @@ StorageEngine::RestoreCollectionValueLocked(
     ValueType type, std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   return impl_->RestoreCollectionValueLocked(
       db_id, key, digest, type, expire_at_ms, replace, expected_items,
-      std::move(reader), tx, replication, mutation_precondition);
+      std::move(reader), tx, replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -95,14 +95,14 @@ StorageEngine::Impl::RestoreCollectionValue(
     std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   const auto digest = ComputeDigest(key);
   auto hold = co_await tx::CurrentTxShard().AcquireKey(
       db_id, tx::FingerprintOf(digest), tx::LockMode::kExclusive,
       lavik::storage::RedisSlot(key));
   co_return co_await RestoreCollectionValueLocked(
       db_id, key, digest, type, expire_at_ms, replace, expected_items,
-      std::move(reader), nullptr, replication, mutation_precondition);
+      std::move(reader), nullptr, replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -111,7 +111,7 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     ValueType type, std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     TxShardWrites* outer, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   if (db_id >= options_.database_count_ || digest != ComputeDigest(key) ||
       !reader ||
       (type != ValueType::kHash && type != ValueType::kSet &&
@@ -121,14 +121,18 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       (expected_items &&
        *expected_items > std::numeric_limits<std::uint32_t>::max()))
     co_return absl::InvalidArgumentError("invalid collection restore input");
-  const auto metadata = co_await ReadKeyMetadataLocked(db_id, key, digest);
+  if (now_ms == 0) now_ms = UnixTimeMillis();
+  const auto metadata =
+      co_await ReadKeyMetadataLocked(db_id, key, digest, nullptr, now_ms);
   if (!metadata.ok()) co_return metadata.status();
   const bool exists = metadata->exists_;
   if (exists && !replace) co_return RestoreRawResult{.busy_ = true};
-  if (expire_at_ms != 0 && expire_at_ms <= UnixTimeMillis()) {
+  if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
-    auto deleted = co_await DeleteLocked(db_id, key, digest, outer, replication,
-                                         mutation_precondition);
+    if (replication) replication->args_ = {"DEL", std::string(key)};
+    auto deleted =
+        co_await DeleteLocked(db_id, key, digest, outer, replication,
+                              mutation_precondition, nullptr, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     co_return RestoreRawResult{.changed_ = *deleted, .deleted_ = *deleted};
   }
@@ -220,7 +224,10 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       receipt_owner};
   writes.collect_undo_ = true;
   receipt_owner->transaction_ = writes.transaction_lease_;
-  writes.transaction_lease_ = receipt_owner;
+  // Keep naming the same lease: its state is the transaction's, whoever owns
+  // it.
+  writes.transaction_lease_ = std::shared_ptr<TransactionLease>(
+      receipt_owner, receipt_owner->transaction_.get());
   TxShardWrites batch;
   batch.txid_ =
       tx::TxRuntime::Get()->next_txid_.fetch_add(1, std::memory_order_relaxed);
@@ -681,11 +688,11 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     // guarantees that helper's first metadata admission can consume it.
     rollback_allowance.reset();
     const auto rolled_back = co_await RollbackTxLocal(
-        writes.txid_, outer != nullptr ? &writes : nullptr,
-        /*discard_uncommitted_absent=*/outer == nullptr, &prefix,
+        writes.txid_, outer != nullptr ? &writes : nullptr, &prefix,
         /*grouped_root_only=*/outer != nullptr);
+    // As in AbortTxLocal: nobody can finish a rollback that has failed.
     if (!rolled_back.ok()) {
-      store.write_failed_ = true;
+      LatchRuntimeFailure(store);
       if (writes.grouped_decision_) writes.grouped_decision_->FailPending();
       status = rolled_back;
     } else if (outer != nullptr) {
@@ -726,24 +733,10 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       writes.retirements_.resize(kept);
       writes.dataset_changes_ = previous_dataset_changes;
     } else {
-      for (const auto& receipt : writes.retirements_) {
-        if (!receipt.aborted_auxiliary_) continue;
-        const auto dead = co_await MarkRecordDead(
-            RetiredRecord{.block_id_ = receipt.block_id_,
-                          .allocation_epoch_ = receipt.allocation_epoch_,
-                          .total_disk_bytes_ = receipt.total_disk_bytes_,
-                          .block_owner_ = receipt.block_owner_,
-                          .record_offset_ = receipt.record_offset_,
-                          .tx_tagged_ = receipt.tx_tagged_,
-                          .dependent_extents_ = receipt.dependent_extents_,
-                          .immediate_extents_ = receipt.immediate_extents_,
-                          .extra_dependent_extents_ = {},
-                          .retained_owner_ = receipt.retained_owner_});
-        if (!dead.ok()) {
-          status = dead;
-          store.write_failed_ = true;
-          break;
-        }
+      const auto discarded = co_await DiscardAbortedAuxiliaries(writes);
+      if (!discarded.ok()) {
+        status = discarded;
+        LatchRuntimeFailure(store);
       }
     }
     // Rollback put the prefix into its existing map slot. Its cached Entry

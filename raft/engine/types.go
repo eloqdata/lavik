@@ -184,6 +184,7 @@ type Status struct {
 	RPCFailures      uint64
 	VoteRejections   uint64
 	VoteGrants       uint64
+	BeyondLog        uint64
 	FirstIndex       uint64
 	Failure          string
 	SnapshotFailures uint64

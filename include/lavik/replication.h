@@ -53,6 +53,11 @@ class ClusterRebuildCompletionState;
 class ClusterPromotionPrepareCompletionState;
 }  // namespace detail
 
+// A primary that knows this REPLCONF option names it in its reply instead of
+// answering OK. It then sends an explicit delete before it writes to a key that
+// has expired, and its replicas must keep expired keys until that delete.
+inline constexpr std::string_view kExplicitExpiryOption = "explicit-expiry";
+
 struct ReplicaOfConfig {
   std::string host_;
   std::uint16_t port_ = 0;
@@ -163,6 +168,7 @@ struct RedisSourceStatus {
   std::uint64_t offset_ = 0;
   bool link_up_ = false;
   bool dataset_valid_ = false;
+  std::string last_error_;
 };
 
 // Identity used to bind control sessions. The local source history may change

@@ -31,7 +31,7 @@ struct EncodedCommandReply;
 struct StringExecKey {
   storage::Digest digest_;
   std::uint16_t owner_ = 0;
-  std::uint16_t arg_ = 0;
+  std::uint32_t arg_ = 0;
 };
 
 void InitStringCommandStorage(storage::StorageEngine* engine);

@@ -319,6 +319,11 @@ CandidateState CurrentCandidateState(
     return omission_is_terminal ? UnavailableCandidate(true)
                                 : WarmupCandidate();
   }
+  // The session is still connected, so its heartbeats are only late. That does
+  // not end an authorized action either: the candidate has given up its replica
+  // history and cannot be selected again. The session deadline turns a node
+  // that stays silent into a disconnect.
+  if (action.authorization_.has_value()) return WarmupCandidate();
   return WarmupComplete(context) ? UnavailableCandidate() : WarmupCandidate();
 }
 
@@ -344,7 +349,11 @@ MetaFailoverCandidateAction CandidateActionFrom(
   action.candidate_ = {.node_id_ = candidate.node_id_,
                        .assignment_id_ = candidate.assignment_id_,
                        .boot_id_ = candidate.boot_incarnation_};
-  action.domain_ = CandidateCompatibilityDomain(candidate);
+  action.operator_recovery_ = candidate.operator_recovery_;
+  // Operator recovery has no source lineage to continue.
+  if (!action.operator_recovery_) {
+    action.domain_ = CandidateCompatibilityDomain(candidate);
+  }
   return action;
 }
 
@@ -565,6 +574,54 @@ absl::StatusOr<std::optional<MetaCommand>> SetUncontrolledAction(
   return MetaCommand{std::move(command)};
 }
 
+// The former Owner's readable population, when it is back with one that has no
+// valid Clean Shutdown Proof. With a proof it is an ordinary Candidate.
+std::optional<MetaCandidateProgressObs> FormerOwnerPopulation(
+    const MetaTopologyGroupView& group, const MetaCommittedFacts& facts,
+    const MetaObservationStore& observations, std::int64_t now_unix_ms) {
+  const auto session = observations.SessionStateFor(group.record_.owner_);
+  if (!session.has_value() || !session->connected_) return std::nullopt;
+  for (auto& population : observations.LiveCandidateProgressFor(
+           group.group_id_, facts, now_unix_ms,
+           /*include_operator_recovery=*/true)) {
+    if (population.node_id_ == group.record_.owner_ &&
+        population.operator_recovery_ &&
+        population.boot_incarnation_ == session->current_boot_id_) {
+      return std::move(population);
+    }
+  }
+  return std::nullopt;
+}
+
+// Missing means wait. When every Candidate is known to have missed writes that
+// the former Owner acknowledged, the former Owner goes first even without a
+// proof: a crash costs it at most its last unflushed writes. If it does not
+// come back in time, or cannot be prepared, the Group still gets an Owner.
+std::optional<MetaCandidateProgressObs> SelectUncontrolledCandidate(
+    const MetaTopologyGroupView& group,
+    const MetaFailoverTransition& transition, const MetaCommittedFacts& facts,
+    const MetaObservationStore& observations,
+    const MetaFailoverPlannerContext& context,
+    const std::optional<MetaFailoverCandidateAction>& failed) {
+  CandidatePlan plan = UncontrolledCandidatePlanFor(
+      group.group_id_, facts, observations, context.now_unix_ms_, failed);
+  if (!plan.selected_.has_value() ||
+      !IsKnownStaleCandidate(*plan.selected_, facts) ||
+      !context.await_former_owner_ ||
+      !context.await_former_owner_(group.group_id_,
+                                   transition.transition_id_)) {
+    return std::move(plan.selected_);
+  }
+  auto owner =
+      FormerOwnerPopulation(group, facts, observations, context.now_unix_ms_);
+  if (owner.has_value() && failed.has_value() && failed->operator_recovery_ &&
+      failed->candidate_.node_id_ == owner->node_id_ &&
+      failed->candidate_.boot_id_ == owner->boot_incarnation_) {
+    return std::move(plan.selected_);
+  }
+  return owner;
+}
+
 absl::StatusOr<std::optional<MetaCommand>> PlanUncontrolledTransition(
     const MetaFailoverPlanningView& view, const MetaTopologyGroupView& group,
     const MetaFailoverTransition& transition,
@@ -576,11 +633,11 @@ absl::StatusOr<std::optional<MetaCommand>> PlanUncontrolledTransition(
   }
   const auto& facts = view.facts_;
   if (!transition.candidate_action_.has_value()) {
-    const CandidatePlan plan = UncontrolledCandidatePlanFor(
-        group.group_id_, facts, observations, context.now_unix_ms_);
-    if (!plan.selected_.has_value()) return std::nullopt;
-    return SetUncontrolledAction(group.group_id_, transition, plan.selected_,
-                                 context);
+    auto selected = SelectUncontrolledCandidate(
+        group, transition, facts, observations, context, std::nullopt);
+    if (!selected.has_value()) return std::nullopt;
+    return SetUncontrolledAction(group.group_id_, transition,
+                                 std::move(selected), context);
   }
 
   const CandidateState candidate = CurrentCandidateState(
@@ -589,11 +646,11 @@ absl::StatusOr<std::optional<MetaCommand>> PlanUncontrolledTransition(
     return std::nullopt;
   }
   if (candidate.availability_ == CandidateAvailability::kUnavailable) {
-    const CandidatePlan replacement = UncontrolledCandidatePlanFor(
-        group.group_id_, facts, observations, context.now_unix_ms_,
-        transition.candidate_action_);
-    return SetUncontrolledAction(group.group_id_, transition,
-                                 replacement.selected_, context);
+    return SetUncontrolledAction(
+        group.group_id_, transition,
+        SelectUncontrolledCandidate(group, transition, facts, observations,
+                                    context, transition.candidate_action_),
+        context);
   }
 
   const auto& action = *transition.candidate_action_;
@@ -1022,6 +1079,39 @@ bycorf::Task<absl::Status> MetaFailoverReconciler::Run(
   detail::GroupProposalWindow proposals;
   std::map<std::string, std::chrono::steady_clock::time_point, std::less<>>
       retry_after;
+  struct FormerOwnerWait {
+    MetaFailoverTransitionId transition_id_;
+    std::chrono::steady_clock::time_point deadline_;
+    bool expired_ = false;
+  };
+  std::map<std::string, FormerOwnerWait, std::less<>> former_owner_waits;
+  const auto await_former_owner = [&](std::string_view group,
+                                      const MetaFailoverTransitionId& id) {
+    const auto steady_now = std::chrono::steady_clock::now();
+    auto wait = former_owner_waits.find(group);
+    if (wait == former_owner_waits.end() || wait->second.transition_id_ != id) {
+      wait = former_owner_waits
+                 .insert_or_assign(
+                     std::string(group),
+                     FormerOwnerWait{
+                         id, steady_now + core->options_.former_owner_wait_})
+                 .first;
+      if (core->options_.former_owner_wait_.count() > 0) {
+        spdlog::warn(
+            "failover group={} has only replicas that were away while the "
+            "former Owner served; preferring the former Owner for {} ms",
+            group, core->options_.former_owner_wait_.count());
+      }
+    }
+    if (steady_now < wait->second.deadline_) return true;
+    if (!std::exchange(wait->second.expired_, true)) {
+      spdlog::warn(
+          "failover group={} accepts a replica that was away while the former "
+          "Owner served; writes acknowledged in that time are lost",
+          group);
+    }
+    return false;
+  };
   while (!core->cancelled_ && context->IsCurrent()) {
     for (auto& completion : proposals.TakeCompleted()) {
       // Completion only requests a fresh view. Apply/CAS facts decide what is
@@ -1216,6 +1306,11 @@ bycorf::Task<absl::Status> MetaFailoverReconciler::Run(
                work->recovery_started_;
       });
     }
+    std::erase_if(former_owner_waits, [&](const auto& entry) {
+      return std::ranges::find(discovery.work_, entry.first,
+                               &MetaFailoverWork::group_id_) ==
+             discovery.work_.end();
+    });
     const std::int64_t now = core->options_.now_unix_ms_();
     if (proposals.Full()) {
       const auto waited =
@@ -1244,7 +1339,8 @@ bycorf::Task<absl::Status> MetaFailoverReconciler::Run(
          .group_in_flight_ =
              [&proposals, &retry_after](std::string_view group) {
                return proposals.Contains(group) || retry_after.contains(group);
-             }});
+             },
+         .await_former_owner_ = await_former_owner});
     if (!planned.ok()) {
       if (absl::IsAborted(planned.status())) {
         changed->store(true, std::memory_order_release);

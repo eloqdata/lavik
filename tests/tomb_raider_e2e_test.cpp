@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -75,7 +76,9 @@ class TombRaiderTestPeer {
     kPinned,
     kPrefixClaim,
     kRepeated,
-    kCancelledWait
+    kCancelledWait,
+    kTransactionBlock,
+    kRolledBackMark
   };
 
   static bycorf::Task<absl::Status> Run(StorageEngine& storage) {
@@ -88,6 +91,10 @@ class TombRaiderTestPeer {
 
   static void SetHook(StorageEngine& storage, Hook hook) {
     storage.impl_->tomb_raider_test_hook_ = std::move(hook);
+  }
+
+  static bool StoppedServing(const StorageEngine& storage) {
+    return storage.impl_->RuntimeFailureLatched();
   }
 
   static bycorf::Task<absl::Status> SealForSweep(StorageEngine& storage) {
@@ -374,6 +381,202 @@ class TombRaiderTestPeer {
     co_return absl::OkStatus();
   }
 
+  // Runs a task in the background so that a test can act while it is parked.
+  class Started {
+   public:
+    explicit Started(bycorf::Task<absl::Status> task)
+        : handle_(std::move(task).ReleaseHandle()), task_(handle_) {
+      task_.SetCompletionCallback(&finished_, [](void* context, auto) noexcept {
+        static_cast<bycorf::AsyncNotification*>(context)->NotifyAll(
+            *bycorf::ThisWorker().self_);
+      });
+      handle_.resume();
+    }
+    bool done() const { return task_.done(); }
+    bycorf::Task<absl::Status> Join() {
+      while (!task_.done()) co_await finished_.Wait();
+      co_return std::move(task_).TakeResult();
+    }
+
+   private:
+    using Handle =
+        decltype(std::declval<bycorf::Task<absl::Status>>().ReleaseHandle());
+    Handle handle_;
+    bycorf::Task<absl::Status> task_;
+    bycorf::AsyncNotification finished_;
+  };
+
+  // A committed value in a transaction block is replayed by recovery until the
+  // block's allocation bit is durably clear. Its key must keep its tombstone
+  // while the block is listed, and also while the block is being retired.
+  static bycorf::Task<absl::Status> VerifyTransactionBlockSweep(
+      StorageEngine& storage) {
+    auto* impl = storage.impl_.get();
+    auto& store = impl->CurrentStore();
+    auto& worker = *store.worker_;
+    // The test runs the only cleaner round itself.
+    impl->tx_cleaner_round_for_test_ = []() -> bycorf::Task<absl::Status> {
+      co_return absl::OkStatus();
+    };
+    auto status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kOff});
+    if (!status.ok()) co_return status;
+    status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kBlockSleep, .value_ = 0});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+
+    const std::string key = "transaction-old-value";
+    // A grouped value is always written through a transaction block.
+    const std::string value(16 * 1024, 'v');
+    auto wrote = co_await storage.Set(0, key, value);
+    if (!wrote.ok()) co_return wrote.status();
+    std::optional<std::uint64_t> block;
+    impl->ForEachOwnedBlock(store, [&](std::uint64_t id, BlockState& state) {
+      if (state.kind_ == BlockKind::kTransaction) block = id;
+    });
+    if (!block.has_value())
+      co_return absl::FailedPreconditionError("value has no transaction block");
+    auto removed = co_await storage.Delete(0, key);
+    if (!removed.ok()) co_return removed.status();
+
+    const auto require_kept =
+        [&](std::string_view context) -> bycorf::Task<absl::Status> {
+      auto kept = co_await IsTombstone(storage, 0, key);
+      if (!kept.ok()) co_return kept.status();
+      if (!*kept)
+        co_return absl::FailedPreconditionError(std::string(context) +
+                                                " lost a necessary tombstone");
+      co_return absl::OkStatus();
+    };
+    // First the value is still in the write buffer, then it is on disk.
+    status = co_await Run(storage);
+    if (status.ok()) status = co_await require_kept("staged transaction value");
+    if (status.ok()) status = co_await SealForSweep(storage);
+    if (status.ok()) status = co_await Run(storage);
+    if (status.ok())
+      status = co_await require_kept("durable transaction value");
+    if (!status.ok()) co_return status;
+
+    // An unreadable block can hold values that need any tombstone. The round
+    // keeps all of them and ends, but it is not a storage failure.
+    SetHook(storage, [](Point point) -> bycorf::Task<absl::Status> {
+      if (point == Point::kTransactionBlockRead)
+        co_return absl::UnknownError("fixture read failure");
+      co_return absl::OkStatus();
+    });
+    const auto unread = storage.TombRaiderStats();
+    status = co_await Run(storage);
+    SetHook(storage, {});
+    if (status.ok() && (storage.TombRaiderStats().rounds_ != unread.rounds_ ||
+                        storage.TombRaiderStats().reaped_ != unread.reaped_))
+      status = absl::FailedPreconditionError(
+          "round completed without reading a transaction block");
+    if (status.ok())
+      status = co_await require_kept("unreadable transaction value");
+    if (!status.ok()) co_return status;
+
+    // Park the retirement between dropping the runtime block and clearing its
+    // allocation bit.
+    auto& allocator =
+        *impl->device_allocators_[impl->DeviceIndexForBlock(*block)];
+    co_await allocator.mutex_.Lock();
+    Started cleaner(impl->RunTxCleaner());
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (status.ok() && impl->FindBlockState(store, *block) != nullptr &&
+           !cleaner.done() && std::chrono::steady_clock::now() < deadline) {
+      status = co_await bycorf::SleepFor(worker, std::chrono::milliseconds(1));
+    }
+    if (status.ok() && (impl->FindBlockState(store, *block) != nullptr ||
+                        !impl->BitmapBit(allocator, LocalBlockId(*block))))
+      status = absl::FailedPreconditionError(
+          "cleaner did not pause before durable retirement");
+    bool waited = false;
+    SetHook(storage, [&](Point point) -> bycorf::Task<absl::Status> {
+      if (point == Point::kBeforeRetirementWait) waited = true;
+      co_return absl::OkStatus();
+    });
+    const auto before = storage.TombRaiderStats();
+    std::optional<Started> round;
+    if (status.ok()) {
+      round.emplace(Run(storage));
+      while (status.ok() && !waited && !round->done() &&
+             std::chrono::steady_clock::now() < deadline) {
+        status =
+            co_await bycorf::SleepFor(worker, std::chrono::milliseconds(1));
+      }
+      if (status.ok() && (!waited || round->done()))
+        status = absl::FailedPreconditionError(
+            "sweep did not wait for transaction block retirement");
+      if (status.ok())
+        status = co_await require_kept("retiring transaction block");
+    }
+    // Always release the waiters before returning a failure.
+    allocator.mutex_.Unlock(worker);
+    auto cleaned = co_await cleaner.Join();
+    if (status.ok()) status = cleaned;
+    if (round.has_value()) {
+      auto finished = co_await round->Join();
+      if (status.ok()) status = finished;
+    }
+    SetHook(storage, {});
+    if (!status.ok()) co_return status;
+    // Nothing on disk can bring the value back now, so the same round reaps.
+    if (impl->BitmapBit(allocator, LocalBlockId(*block)) ||
+        store.pending_record_block_retirements_ != 0 ||
+        storage.TombRaiderStats().rounds_ != before.rounds_ + 1 ||
+        storage.TombRaiderStats().reaped_ != before.reaped_ + 1)
+      co_return absl::FailedPreconditionError(
+          "durable retirement did not permit reclamation");
+    co_return absl::OkStatus();
+  }
+
+  // A transaction replaces a marked tombstone, the sweep passes the older value
+  // of the key, and the transaction is rolled back. The restored tombstone must
+  // not keep a mark that says "nobody needs it".
+  static bycorf::Task<absl::Status> VerifyRolledBackMark(
+      StorageEngine& storage) {
+    auto* impl = storage.impl_.get();
+    auto& store = impl->CurrentStore();
+    auto status = co_await storage.ConfigureTombRaider(
+        {.action_ = TombRaiderConfigAction::kOff});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+    const std::string key = "rolled-back-tombstone";
+    const auto digest = ComputeDigest(key);
+    auto wrote = co_await storage.Set(0, key, "old");
+    if (!wrote.ok()) co_return wrote.status();
+    auto removed = co_await storage.Delete(0, key);
+    if (!removed.ok()) co_return removed.status();
+    auto& index = impl->PartitionForKey(store, key).indexes_[0];
+    auto marked = co_await impl->FindVerifiedEntry(store, index, digest, key);
+    if (!marked.ok()) co_return marked.status();
+    (*marked)->value_.set_unclaimed(true);
+
+    TxShardWrites writes;
+    storage.InitializeTxWrites(StorageEngine::AllocateWriteTxid(),
+                               std::span(&writes, 1));
+    writes.collect_undo_ = true;
+    auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
+        0, tx::FingerprintOf(digest), tx::LockMode::kExclusive);
+    auto staged =
+        co_await storage.SetLocked(0, key, digest, "aborted", {}, &writes);
+    if (!staged.ok()) co_return staged.status();
+    auto rolled = co_await storage.FinishTxLocal(writes, /*rollback=*/true);
+    if (!rolled.ok()) co_return rolled;
+    auto restored = co_await impl->FindVerifiedEntry(store, index, digest, key);
+    if (!restored.ok()) co_return restored.status();
+    if (*restored == nullptr ||
+        (*restored)->value_.kind() != RecordKind::kTombstone ||
+        (*restored)->value_.unclaimed())
+      co_return absl::FailedPreconditionError(
+          "rollback restored a stale tomb raider mark");
+    co_return absl::OkStatus();
+  }
+
   static bycorf::Task<absl::Status> FlushWhileReapWaitsForKey(
       StorageEngine& storage, std::uint8_t database, std::string_view key) {
     auto& worker = *bycorf::ThisWorker().self_;
@@ -584,6 +787,10 @@ class TombRaiderControllerService final : public bycorf::Service {
   bycorf::Task<absl::Status> ExerciseSelectedScenario() {
 #if LAVIK_FAULTS_ENABLED
     if (retirement_scenario_.has_value()) {
+      if (*retirement_scenario_ == Peer::RetirementScenario::kTransactionBlock)
+        co_return co_await Peer::VerifyTransactionBlockSweep(*storage_);
+      if (*retirement_scenario_ == Peer::RetirementScenario::kRolledBackMark)
+        co_return co_await Peer::VerifyRolledBackMark(*storage_);
       co_return co_await Peer::VerifyPendingBlockRetirement(
           *storage_, *retirement_scenario_);
     }
@@ -747,6 +954,10 @@ class TombRaiderControllerService final : public bycorf::Service {
     if (!status.ok()) co_return status;
 
 #if LAVIK_FAULTS_ENABLED
+    status = co_await ExerciseRefusedRead();
+    if (!status.ok()) co_return status;
+    status = co_await ExerciseOffDuringMemoryCheck();
+    if (!status.ok()) co_return status;
     status = co_await ExerciseFlushRaces();
     if (!status.ok()) co_return status;
 #endif
@@ -856,6 +1067,75 @@ class TombRaiderControllerService final : public bycorf::Service {
                                                 kind == FlushKind::kAllSync);
   }
 
+  // A busy device can refuse a read. Only that round is lost.
+  bycorf::Task<absl::Status> ExerciseRefusedRead() {
+    bool refused = false;
+    Peer::SetHook(*storage_,
+                  [&](Peer::Point point) -> bycorf::Task<absl::Status> {
+                    if (point == Peer::Point::kAfterMemoryCheck ||
+                        std::exchange(refused, true))
+                      co_return absl::OkStatus();
+                    co_return absl::UnavailableError("injected refused read");
+                  });
+    const auto rounds = storage_->TombRaiderStats().rounds_;
+    auto status = co_await storage_->ConfigureTombRaider(
+        {.action_ = Action::kInterval, .value_ = 1});
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (status.ok() && storage_->TombRaiderStats().rounds_ == rounds) {
+      if (Peer::StoppedServing(*storage_)) {
+        status =
+            absl::FailedPreconditionError("a refused read stopped serving");
+      } else if (std::chrono::steady_clock::now() >= deadline) {
+        status = absl::DeadlineExceededError("no round after a refused read");
+      } else {
+        status = co_await bycorf::SleepFor(*worker_, 1ms);
+      }
+    }
+    auto off =
+        co_await storage_->ConfigureTombRaider({.action_ = Action::kOff});
+    while (off.ok() && storage_->TombRaiderStats().running_)
+      off = co_await bycorf::SleepFor(*worker_, 1ms);
+    Peer::SetHook(*storage_, {});
+    if (!status.ok()) co_return status;
+    if (!off.ok()) co_return off;
+    if (!refused)
+      co_return absl::FailedPreconditionError("no read was refused");
+    co_return absl::OkStatus();
+  }
+
+  bycorf::Task<absl::Status> ExerciseOffDuringMemoryCheck() {
+    bool turned_off = false;
+    absl::Status off;
+    Peer::SetHook(
+        *storage_, [&](Peer::Point point) -> bycorf::Task<absl::Status> {
+          if (point != Peer::Point::kAfterMemoryCheck || turned_off)
+            co_return absl::OkStatus();
+          off =
+              co_await storage_->ConfigureTombRaider({.action_ = Action::kOff});
+          turned_off = true;
+          co_return absl::ResourceExhaustedError("injected memory pressure");
+        });
+    const auto rounds = storage_->TombRaiderStats().memory_rounds_;
+    // The scheduled round is far away, so only the memory check is due.
+    auto status = co_await storage_->ConfigureTombRaider(
+        {.action_ = Action::kInterval, .value_ = 60'000});
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (status.ok() && !turned_off) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        status = absl::DeadlineExceededError("no memory check");
+      else
+        status = co_await bycorf::SleepFor(*worker_, 1ms);
+    }
+    if (status.ok()) status = off;
+    if (status.ok() && storage_->TombRaiderStats().memory_rounds_ != rounds)
+      status = absl::FailedPreconditionError("a round started after OFF");
+    off = co_await storage_->ConfigureTombRaider({.action_ = Action::kOff});
+    while (off.ok() && storage_->TombRaiderStats().running_)
+      off = co_await bycorf::SleepFor(*worker_, 1ms);
+    Peer::SetHook(*storage_, {});
+    co_return status.ok() ? off : status;
+  }
+
   bycorf::Task<absl::Status> ExerciseFlushRaces() {
     using Point = Peer::Point;
     constexpr std::uint8_t kDb = 3;
@@ -954,11 +1234,12 @@ class TombRaiderControllerService final : public bycorf::Service {
         kDb, key, "lock-wait",
         {.expire_at_ms_ = static_cast<std::uint64_t>(expiry)});
     if (!wrote.ok()) co_return wrote.status();
+    // The tombstone of a value that was still valid would be kept.
+    status = co_await bycorf::SleepFor(*worker_, 300ms);
+    if (!status.ok()) co_return status;
     auto removed = co_await storage_->Delete(kDb, key);
     if (!removed.ok()) co_return removed.status();
     status = co_await Peer::SealForSweep(*storage_);
-    if (!status.ok()) co_return status;
-    status = co_await bycorf::SleepFor(*worker_, 300ms);
     if (!status.ok()) co_return status;
     const auto before_wait = storage_->TombRaiderStats();
     status = co_await Peer::FlushWhileReapWaitsForKey(*storage_, kDb, key);
@@ -1033,9 +1314,10 @@ void VerifyTombRaiderController(
 void VerifyRetirementRaces(const std::string& prefix) {
 #if LAVIK_FAULTS_ENABLED
   using Scenario = lavik::storage::TombRaiderTestPeer::RetirementScenario;
-  for (Scenario scenario : {Scenario::kBeforeSnapshot, Scenario::kAfterRead,
-                            Scenario::kPinned, Scenario::kPrefixClaim,
-                            Scenario::kRepeated, Scenario::kCancelledWait}) {
+  for (Scenario scenario :
+       {Scenario::kBeforeSnapshot, Scenario::kAfterRead, Scenario::kPinned,
+        Scenario::kPrefixClaim, Scenario::kRepeated, Scenario::kCancelledWait,
+        Scenario::kTransactionBlock, Scenario::kRolledBackMark}) {
     const std::string path = prefix + ".retirement-" +
                              std::to_string(static_cast<unsigned>(scenario));
     struct Cleanup {
@@ -1104,13 +1386,19 @@ class TombRaiderMultiworkerService final : public bycorf::Service {
             auto wrote =
                 co_await storage_.Set(kDb, keys_[owner], "old", options);
             if (!wrote.ok()) co_return wrote.status();
+            if (expiring) {
+              // The tombstone of a value that was still valid would be kept.
+              auto expired =
+                  co_await bycorf::SleepFor(*bycorf::ThisWorker().self_, 300ms);
+              if (!expired.ok()) co_return expired;
+            }
             auto deleted = co_await storage_.Delete(kDb, keys_[owner]);
             if (!deleted.ok()) co_return deleted.status();
             co_return co_await Peer::SealForSweep(storage_);
           });
       if (!status.ok()) co_return status;
     }
-    co_return co_await bycorf::SleepFor(*bycorf::ThisWorker().self_, 300ms);
+    co_return absl::OkStatus();
   }
 
   bycorf::Task<absl::Status> Exercise() {
@@ -1682,24 +1970,37 @@ int main(int argc, char** argv) {
       }
 
       // Reapable: the only older record expires on its own, after which
-      // nothing on disk needs the tombstone. Leave room for CI scheduling
+      // nothing on disk needs the tombstone.
+      constexpr auto ttl = 5000ms;
+      const std::string ttl_ms = std::to_string(ttl.count());
+      Expect(client.Command({"SET", "reapable", "v", "PX", ttl_ms}), "+OK",
+             "reapable SET");
+      // Not reapable yet: the clock may be ahead, and then the deleted value
+      // becomes valid again when it is corrected. Leave room for CI scheduling
       // delays between SET and DEL so expiration does not win the deletion.
-      constexpr auto reapable_ttl = 5000ms;
-      const std::string reapable_ttl_ms = std::to_string(reapable_ttl.count());
-      Expect(client.Command({"SET", "reapable", "v", "PX", reapable_ttl_ms}),
-             "+OK", "reapable SET");
-      Expect(client.Command({"DEL", "reapable"}), ":1", "reapable DEL");
+      Expect(client.Command({"SET", "recent", "v", "PX", ttl_ms}), "+OK",
+             "recent SET");
+      Expect(client.Command({"DEL", "recent"}), ":1", "recent DEL");
       // Not reapable: the buried value never expires, so the tombstone is
       // the only thing standing between it and resurrection.
       Expect(client.Command({"SET", "kept", "v"}), "+OK", "kept SET");
       Expect(client.Command({"DEL", "kept"}), ":1", "kept DEL");
+      // Neither are these: MSET and a large SET leave the buried value in a
+      // transaction block, which recovery replays as well.
+      Expect(client.Command({"MSET", "kept-mset", "v", "other-mset", "v"}),
+             "+OK", "kept MSET");
+      Expect(client.Command({"DEL", "kept-mset"}), ":1", "kept MSET DEL");
+      Expect(client.Command({"SET", "kept-large", std::string(16 * 1024, 'v')}),
+             "+OK", "kept large SET");
+      Expect(client.Command({"DEL", "kept-large"}), ":1", "kept large DEL");
       // Untouched live key, as a control across the restart below.
       Expect(client.Command({"SET", "control", "c"}), "+OK", "control SET");
 
-      // Let the buried TTL lapse, then require a round that started after
-      // that: its sweep must see the value as expired and reap exactly the
-      // one tombstone.
-      std::this_thread::sleep_for(reapable_ttl + 100ms);
+      // Let the TTLs lapse, then require a round that started after that: its
+      // sweep must see the values as expired and reap exactly the one
+      // tombstone.
+      std::this_thread::sleep_for(ttl + 100ms);
+      Expect(client.Command({"GET", "reapable"}), "$-1", "expired GET");
       long long rounds = AwaitRoundBeyond(client, 0);
       rounds = AwaitRoundBeyond(client, rounds);
       const auto deadline = std::chrono::steady_clock::now() + 30s;
@@ -1732,12 +2033,34 @@ int main(int argc, char** argv) {
       ServerProcess server(argv[1], port, data_path, log_path);
       RespClient client = Connect(port);
       Expect(client.Command({"GET", "kept"}), "$-1", "restart kept GET");
+      Expect(client.Command({"GET", "kept-mset"}), "$-1",
+             "restart kept MSET GET");
+      Expect(client.Command({"GET", "kept-large"}), "$-1",
+             "restart kept large GET");
       Expect(client.Command({"GET", "reapable"}), "$-1",
              "restart reapable GET");
       Expect(client.Command({"GET", "control"}), "$1\r\nc",
              "restart control GET");
+      Expect(client.Command({"GET", "recent"}), "$-1", "restart recent GET");
       server.Stop();
     }
+#if LAVIK_FAULTS_ENABLED
+    {
+      // The deleted value has been expired for long enough.
+      (void)::setenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS", "1", 1);
+      ServerProcess server(argv[1], port, data_path, log_path);
+      (void)::unsetenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS");
+      RespClient client = Connect(port);
+      const auto deadline = std::chrono::steady_clock::now() + 30s;
+      while (StatField(client, "tomb_raider_reaped") < 1) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          Fail("tombstone of a long expired value was never reaped");
+        }
+        std::this_thread::sleep_for(50ms);
+      }
+      server.Stop();
+    }
+#endif
     VerifyTombRaiderController(quiesce_path);
     VerifyTombRaiderController(quiesce_path, true);
     VerifyRetirementRaces(quiesce_path);

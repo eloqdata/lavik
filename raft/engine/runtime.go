@@ -107,6 +107,7 @@ type Runtime struct {
 	snapshotCandidate  bool
 	voteRejections     uint64
 	voteGrants         uint64
+	beyondLog          uint64
 	bulkQueue          []snapshotWork
 	preparedIncoming   *pb.Message
 	deferredTerm       *pb.Message
@@ -237,6 +238,9 @@ func (r *Runtime) Step(m *pb.Message) error {
 	defer r.admission.leave()
 	if m == nil || raft.IsLocalMsg(m.GetType()) || raft.IsLocalMsgTarget(m.GetFrom()) || m.GetTo() != r.cfg.Local.ID || m.GetFrom() == 0 || m.GetFrom() == r.cfg.Local.ID {
 		return errors.New("invalid remote Raft message")
+	}
+	if err := validateFrame(m); err != nil {
+		return err
 	}
 	size := uint64(proto.Size(m))
 	lane := messageLane(m)
@@ -373,6 +377,7 @@ func (r *Runtime) publish() {
 	s.GCFailures = r.gcFailures.Load()
 	s.VoteRejections = r.voteRejections
 	s.VoteGrants = r.voteGrants
+	s.BeyondLog = r.beyondLog
 	if n, ok := r.transport.(interface{ Failures() uint64 }); ok {
 		s.RPCFailures = n.Failures()
 	}
@@ -716,6 +721,10 @@ func (r *Runtime) step(m *pb.Message) error {
 	// Stable-term heartbeats consume no append task and remain admissible.
 	s := r.core.status()
 	if !r.knownPeer(m.GetFrom()) {
+		return nil
+	}
+	if m.GetTerm() >= s.Term && r.core.beyondLog(m) {
+		r.beyondLog++
 		return nil
 	}
 	if r.deferredTerm != nil && m.GetTerm() <= r.deferredTerm.GetTerm() {

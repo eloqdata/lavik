@@ -32,6 +32,7 @@
 #include <future>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -423,7 +424,7 @@ struct DiagnosticMetric {
   double divisor = 1;
 };
 
-constexpr std::array<DiagnosticMetric, 21> kDiagnostics{{
+constexpr std::array<DiagnosticMetric, 22> kDiagnostics{{
     {"tx_backlog_bytes", "tx_backlog_bytes_total"},
     {"tx_backlog_max_bytes", "tx_backlog_bytes_max"},
     {"tx_cleaner_rounds_total", "tx_cleaner_rounds", true},
@@ -444,6 +445,7 @@ constexpr std::array<DiagnosticMetric, 21> kDiagnostics{{
     {"dirty_staging_bytes", "storage_dirty_staging_bytes"},
     {"flushes_pending", "storage_flushes_pending"},
     {"tx_commits_pending", "storage_tx_commits_pending"},
+    {"oldest_device_write_ms", "storage_oldest_device_write_ms"},
     {"durability_failed", "storage_durability_failed"},
     {"durability_pending", "storage_durability_pending"},
     {"expiration_pause_count", "storage_expiration_pause_count"},
@@ -1071,6 +1073,43 @@ TEST_F(CommandResultsE2eTest, LuaVmAdmissionIsExcludedFromParentAndExecChild) {
     EXPECT_GT(std::stoull(held_stats.substr(held_stats.find(",usec=") + 6)),
               400000);
   }
+}
+
+// The read pause keeps each script in the worker's Lua VM long enough for all
+// later ones to queue behind it.
+TEST_F(CommandResultsE2eTest, ScriptsEnterTheLuaVmInArrivalOrder) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires list read pause hook";
+#endif
+  ASSERT_EQ(client_->Command({"LPUSH", "lua:held", "value"}), ":1");
+  client_.reset();
+  server_->Stop();
+  ASSERT_EQ(::setenv("LAVIK_LIST_READ_PAUSE_MS", "200", 1), 0);
+  server_ = std::make_unique<ServerProcess>(
+      g_lavik_binary, port_, metrics_port_, data_path_, log_path_, 1);
+  ::unsetenv("LAVIK_LIST_READ_PAUSE_MS");
+  client_ = std::make_unique<RespClient>(port_);
+  constexpr int kScripts = 6;
+  std::vector<std::unique_ptr<RespClient>> clients;
+  for (int i = 0; i < kScripts; ++i) {
+    clients.push_back(std::make_unique<RespClient>(port_));
+  }
+  std::mutex mutex;
+  std::vector<int> finished;
+  std::vector<std::future<void>> scripts;
+  for (int i = 0; i < kScripts; ++i) {
+    scripts.push_back(std::async(std::launch::async, [&, i] {
+      EXPECT_EQ(clients[i]->Command({"EVAL_RO",
+                                     "return redis.call('LINDEX',KEYS[1],0)",
+                                     "1", "lua:held"}),
+                "$5\r\nvalue");
+      std::lock_guard lock(mutex);
+      finished.push_back(i);
+    }));
+    std::this_thread::sleep_for(20ms);
+  }
+  for (auto& script : scripts) script.get();
+  EXPECT_EQ(finished, (std::vector<int>{0, 1, 2, 3, 4, 5}));
 }
 
 TEST_F(CommandResultsE2eTest, FunctionsObserveCaughtScriptChildren) {
@@ -1765,6 +1804,13 @@ TEST(MetricsE2eTest, StorageDiagnosticsRemainResponsiveDuringPausedFlush) {
   }));
   const auto blocked = HttpGet(http, "/metrics");
   EXPECT_GT(MetricValue(blocked, "lavik_storage_dirty_staging_bytes"), 0);
+  // Not part of the contract below: the age moves on between two samples.
+  EXPECT_GT(MetricNumber(blocked, "lavik_storage_oldest_unflushed_seconds"), 0);
+  EXPECT_NE(blocked.find("# TYPE lavik_storage_oldest_unflushed_seconds gauge"),
+            std::string::npos);
+  // The value is the oldest write at risk, so a crash loses younger ones too.
+  EXPECT_NE(blocked.find("can lose acknowledged writes up to this age"),
+            std::string::npos);
   EXPECT_EQ(MetricValue(blocked, "lavik_storage_flushes_pending"), 1);
   EXPECT_EQ(MetricValue(blocked, "lavik_storage_durability_pending"), 1);
   CheckDiagnosticContract(blocked, client.Command({"INFO", "STATS"}));
@@ -2156,6 +2202,10 @@ TEST(MetricsE2eTest, ExposesPrometheusCommandStorageAndDefragMetrics) {
             std::string_view::npos);
   EXPECT_GT(MetricValue(body, "lavik_storage_capacity_bytes"), 0);
   EXPECT_GT(MetricValue(body, "lavik_storage_available_bytes"), 0);
+  EXPECT_EQ(MetricValue(body, "lavik_storage_quarantined_blocks"), 0);
+  EXPECT_NE(client.Command({"INFO", "stats"})
+                .find("\r\nstorage_quarantined_blocks:0\r\n"),
+            std::string_view::npos);
   EXPECT_GT(MetricValue(body, "lavik_filesystem_available_bytes"), 0);
   EXPECT_NE(body.find("lavik_command_calls_total{command=\"ping\"} 1"),
             std::string_view::npos);

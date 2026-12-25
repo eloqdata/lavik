@@ -511,6 +511,13 @@ TEST(RedisConfigTest, AutomaticShardsAndExclusiveMetaCpu) {
 
   ASSERT_TRUE(
       ApplyRedisConfigDirective({"meta-exclusive-cpu", "yes"}, &options).ok());
+  EXPECT_TRUE(
+      ApplyRedisConfigDirective({"storage-stall-unready-ms", "0"}, &options)
+          .ok());
+  EXPECT_TRUE(
+      ApplyRedisConfigDirective({"storage-stall-unready-ms", "9000"}, &options)
+          .ok());
+  EXPECT_EQ(options.storage_stall_unready_ms_, 9000);
   options.shard_count_ = 0;
   if (cpus.size() == 1) {
     EXPECT_FALSE(lavik::ResolveAutomaticShardCount(&options).ok());
@@ -714,6 +721,7 @@ TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
       "registered-buffer-mb-per-worker 128\n"
       "storage-write-buffers-per-worker 3\n"
       "flush-depth 257\n"
+      "unflushed-write-max-ms 2000\n"
       "replication-publish-queue-mb-per-worker 12\n"
       "recv-buffers-per-worker 0\nreplicaof redis.local 6379\n");
   ServerOptions options;
@@ -725,6 +733,7 @@ TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
   EXPECT_EQ(options.registered_buffer_bytes_, 128ULL * 1024 * 1024);
   EXPECT_EQ(options.storage_write_buffer_count_, 3u);
   EXPECT_EQ(options.flush_depth_, 257u);
+  EXPECT_EQ(options.unflushed_write_max_ms_, 2000u);
   EXPECT_EQ(options.replication_publish_queue_bytes_, 12ULL * 1024 * 1024);
   EXPECT_EQ(options.recv_buffer_count_, 0u);
   ASSERT_TRUE(options.replicaof_.has_value());

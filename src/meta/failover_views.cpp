@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "lavik/meta/failover.h"
+#include "lavik/meta/replica_absence.h"
 #include "lavik/meta/state_machine.h"
 
 namespace lavik::meta {
@@ -101,6 +102,7 @@ MetaStateMachine::CaptureFailoverPlanningView(
     epoch = stores_.topology_.TopologyEpoch();
     active_nodes = stores_.identity_.ActiveNodeIds();
     groups = stores_.topology_.ObservationFacts();
+    JoinReplicaAbsence(stores_.operation_, group_id, groups);
   }
   // LatestForNode validates reports from every Group. Capture this complete
   // compact domain together with the target; a second capture could splice

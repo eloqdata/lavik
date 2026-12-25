@@ -111,8 +111,9 @@ absl::StatusOr<MetaCandidateProgressObs> ExactCandidateProgress(
     return Invalid("failover candidate action was disconnected");
   }
   if (action.operator_recovery_ && !action_is_committed &&
-      !observations.LiveCandidateProgressFor(group_id, facts, now_unix_ms)
-           .empty()) {
+      !OperatorRecoveryAllowed(group_id, action.candidate_.node_id_,
+                               action.candidate_.assignment_id_, facts,
+                               observations, now_unix_ms)) {
     return Invalid(
         "operator recovery requires no eligible automatic candidate");
   }

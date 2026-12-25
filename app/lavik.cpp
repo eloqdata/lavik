@@ -133,6 +133,11 @@ int main(int argc, char** argv) {
   }
   app.add_option("--meta-seed", options.meta_seeds_,
                  "Numeric Meta data-control endpoint; repeat for bootstrap");
+  app.add_option("--storage-stall-unready-ms",
+                 options.storage_stall_unready_ms_,
+                 "Report storage as not ready to Meta while a device write is "
+                 "older than this (0 only reports the stall)")
+      ->capture_default_str();
   app.add_option("--node-id", options.node_id_,
                  "40-character lowercase hex data-node identity");
   app.add_option("--announce-ip", options.announce_ip_,
@@ -350,6 +355,10 @@ int main(int argc, char** argv) {
                  "Maximum age of a partial write block before flush")
       ->capture_default_str()
       ->check(CLI::PositiveNumber);
+  app.add_option("--unflushed-write-max-ms", options.unflushed_write_max_ms_,
+                 "Let writes wait while the oldest unflushed write of the "
+                 "worker is older than this (0 disables)")
+      ->capture_default_str();
   app.add_option("--flush-size-kb", flush_size_kb,
                  "Dirty-byte flush trigger and defrag record-read chunk size "
                  "in KiB (does not delay "

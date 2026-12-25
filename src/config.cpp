@@ -172,6 +172,8 @@ constexpr ConfigOption kScalarOptions[] = {
     ScalarOption<&ServerOptions::shard_count_>("threads"),
     ScalarOption<&ServerOptions::shard_count_>("io-threads"),
     ScalarOption<&ServerOptions::meta_exclusive_cpu_>("meta-exclusive-cpu"),
+    ScalarOption<&ServerOptions::storage_stall_unready_ms_>(
+        "storage-stall-unready-ms", true),
     ScalarOption<&ServerOptions::max_clients_>("maxclients"),
     ScalarOption<&ServerOptions::announce_ip_>("announce-ip"),
     ScalarOption<&ServerOptions::node_id_>("node-id"),
@@ -199,6 +201,8 @@ constexpr ConfigOption kScalarOptions[] = {
     ScalarOption<&ServerOptions::spdk_max_completions_per_poll_>(
         "spdk-max-completions-per-poll", true),
     ScalarOption<&ServerOptions::flush_depth_>("flush-depth"),
+    ScalarOption<&ServerOptions::unflushed_write_max_ms_>(
+        "unflushed-write-max-ms", true),
     ScalarOption<&ServerOptions::storage_write_buffer_count_>(
         "storage-write-buffers-per-worker"),
     ScalarOption<&ServerOptions::lua_time_limit_ms_>("lua-time-limit", true),

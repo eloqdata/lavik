@@ -102,9 +102,10 @@ and the new Owner must serve. Messages during the gap are lost, not replayed.
 
 Retirement does not wait for slow clients to consume pending replies. A missing
 reply does not prove a write failed, and reconnecting does not make blind retries
-safe; use application-level idempotency where needed. Streaming KEYS retains its
-database gate until reply completion or disconnect; bounded SCAN requests remain
-preferable for routine inspection of large databases.
+safe; use application-level idempotency where needed. KEYS stops every other
+command in its database while it copies the names, and needs memory for all of
+them; bounded SCAN requests remain preferable for routine inspection of large
+databases.
 
 No seeds means the existing standalone recovery rules also apply to files last
 used by a managed node. There is no detach step or extra persisted management

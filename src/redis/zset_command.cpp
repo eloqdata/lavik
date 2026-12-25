@@ -41,6 +41,7 @@
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/worker.h"
 #include "cluster_gate.h"
+#include "exec_key.h"
 #include "lavik/command_table.h"
 #include "lavik/error_detail.h"
 #include "lavik/glob.h"
@@ -87,130 +88,6 @@ bool ParseInt(std::string_view input, T* value) {
   const auto parsed =
       std::from_chars(input.data(), input.data() + input.size(), *value);
   return parsed.ec == std::errc{} && parsed.ptr == input.data() + input.size();
-}
-
-// Scientific double conversion needs at most 17 significant digits; shortest
-// fixed conversion is no longer than that scientific representation. Redis's
-// notation rules can add at most seven zeroes to scientific digits. Including
-// signs and punctuation, 32 bytes covers either form in the caller's buffer.
-constexpr std::size_t kMaximumFormattedDoubleBytes = 32;
-
-std::string_view FormatDoubleTo(
-    double value, std::span<char, kMaximumFormattedDoubleBytes> output) {
-  if (value == 0) return std::signbit(value) ? "-0" : "0";
-  if (std::isnan(value)) return "nan";
-  if (std::isinf(value)) return value < 0 ? "-inf" : "inf";
-  char buffer[128];
-  constexpr double kSafeIntegerLimit =
-      static_cast<double>(std::numeric_limits<std::int64_t>::max() / 2);
-  if (std::isfinite(value) && value >= -kSafeIntegerLimit &&
-      value <= kSafeIntegerLimit && std::trunc(value) == value) {
-    const auto formatted =
-        std::to_chars(output.data(), output.data() + output.size(),
-                      static_cast<std::int64_t>(value));
-    return formatted.ec == std::errc{}
-               ? std::string_view(output.data(), formatted.ptr)
-               : std::string_view("0");
-  }
-
-  // Redis 7.2's fpconv_dtoa and std::to_chars agree on the shortest
-  // significant digits, but not on when to select fixed notation or how to
-  // spell the exponent. Normalize the shortest representation through
-  // fpconv's emit_digits rules so replies are byte-for-byte compatible.
-  const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), value);
-  if (formatted.ec != std::errc{}) return "0";
-  std::string_view shortest(buffer, formatted.ptr);
-  const bool negative = shortest.starts_with('-');
-  if (negative) shortest.remove_prefix(1);
-
-  const std::size_t exponent_at = shortest.find_first_of("eE");
-  const std::string_view mantissa = shortest.substr(0, exponent_at);
-  int explicit_exponent = 0;
-  if (exponent_at != std::string_view::npos) {
-    std::string_view exponent = shortest.substr(exponent_at + 1);
-    bool exponent_negative = false;
-    if (!exponent.empty() &&
-        (exponent.front() == '+' || exponent.front() == '-')) {
-      exponent_negative = exponent.front() == '-';
-      exponent.remove_prefix(1);
-    }
-    const auto parsed = std::from_chars(
-        exponent.data(), exponent.data() + exponent.size(), explicit_exponent);
-    if (parsed.ec != std::errc{} ||
-        parsed.ptr != exponent.data() + exponent.size()) {
-      return "0";
-    }
-    if (exponent_negative) explicit_exponent = -explicit_exponent;
-  }
-
-  const std::size_t decimal_at = mantissa.find('.');
-  const std::size_t decimal_position =
-      decimal_at == std::string_view::npos ? mantissa.size() : decimal_at;
-  char significant[128];
-  auto* significant_end = significant;
-  for (char digit : mantissa) {
-    if (digit != '.') *significant_end++ = digit;
-  }
-  std::string_view digits(significant, significant_end);
-  const std::size_t leading = digits.find_first_not_of('0');
-  if (leading == std::string_view::npos) return negative ? "-0" : "0";
-  digits.remove_prefix(leading);
-  const std::int64_t significant_decimal_position =
-      static_cast<std::int64_t>(decimal_position) -
-      static_cast<std::int64_t>(leading);
-  int k = explicit_exponent + static_cast<int>(significant_decimal_position) -
-          static_cast<int>(digits.size());
-  while (digits.size() > 1 && digits.back() == '0') {
-    digits.remove_suffix(1);
-    ++k;
-  }
-
-  const int ndigits = static_cast<int>(digits.size());
-  const int scientific_exponent = k + ndigits - 1;
-  const int exponent_magnitude = std::abs(scientific_exponent);
-  auto* end = output.data();
-  auto append = [&](std::string_view text) {
-    assert(text.size() <=
-           static_cast<std::size_t>(output.data() + output.size() - end));
-    if (!text.empty()) std::memcpy(end, text.data(), text.size());
-    end += text.size();
-  };
-  auto zeroes = [&](std::size_t count) {
-    assert(count <=
-           static_cast<std::size_t>(output.data() + output.size() - end));
-    std::memset(end, '0', count);
-    end += count;
-  };
-  if (negative) *end++ = '-';
-  if (k >= 0 && exponent_magnitude < ndigits + 7) {
-    append(digits);
-    zeroes(static_cast<std::size_t>(k));
-    return std::string_view(output.data(), end);
-  }
-  if (k < 0 && (k > -7 || exponent_magnitude < 4)) {
-    const int offset = ndigits - std::abs(k);
-    if (offset <= 0) {
-      append("0.");
-      zeroes(static_cast<std::size_t>(-offset));
-      append(digits);
-    } else {
-      append(digits.substr(0, static_cast<std::size_t>(offset)));
-      *end++ = '.';
-      append(digits.substr(static_cast<std::size_t>(offset)));
-    }
-    return std::string_view(output.data(), end);
-  }
-  *end++ = digits.front();
-  if (digits.size() > 1) {
-    *end++ = '.';
-    append(digits.substr(1));
-  }
-  *end++ = 'e';
-  *end++ = scientific_exponent < 0 ? '-' : '+';
-  const auto exponent =
-      std::to_chars(end, output.data() + output.size(), exponent_magnitude);
-  assert(exponent.ec == std::errc{});
-  return std::string_view(output.data(), exponent.ptr);
 }
 
 std::string FormatDouble(double value) {
@@ -473,13 +350,13 @@ Task<absl::Status> RunCompact(
         ClusterMutationPrecondition(request);
     co_return co_await g_storage->ExecuteCompact(
         request.db_id_, key, storage::ValueType::kSortedSet, read_only,
-        callback, 0, replication ? &*replication : nullptr,
+        callback, request.now_ms_, replication ? &*replication : nullptr,
         &mutation_precondition, {.diagnostics_ = request.latency_trace_});
   }
   co_return co_await g_storage->ExecuteCompactLocked(
       request.db_id_, key, *digest, storage::ValueType::kSortedSet, read_only,
-      callback, tx, 0, replication ? &*replication : nullptr, nullptr,
-      {.diagnostics_ = request.latency_trace_});
+      callback, tx, request.now_ms_, replication ? &*replication : nullptr,
+      nullptr, {.diagnostics_ = request.latency_trace_});
 }
 
 struct MultiPopShape {
@@ -565,7 +442,8 @@ ParseBlockingZSetDeadline(const CommandRequest& request) {
 
 Task<absl::StatusOr<storage::SortedSetResult>> PopZSetLocked(
     std::uint8_t db_id, std::string_view key, const storage::Digest& digest,
-    bool maximum, std::uint64_t count, storage::TxShardWrites* tx = nullptr,
+    bool maximum, std::uint64_t count, std::uint64_t now_ms,
+    storage::TxShardWrites* tx = nullptr,
     const CommandRequest* request = nullptr) {
   const storage::MutationPrecondition mutation_precondition =
       tx == nullptr && request != nullptr
@@ -578,6 +456,7 @@ Task<absl::StatusOr<storage::SortedSetResult>> PopZSetLocked(
       storage::SortedSetOperation{
           .diagnostics_ = request ? request->latency_trace_ : nullptr,
           .kind_ = storage::SortedSetOperationKind::kPop,
+          .now_ms_ = now_ms,
           .reverse_ = maximum,
           .pop_count_ = count},
       tx, nullptr, mutation_precondition_ptr);
@@ -620,7 +499,7 @@ Task<absl::Status> SingleShardPopCallback(void* opaque,
     auto popped = co_await PopZSetLocked(
         context->request_->db_id_, context->request_->args_[argument],
         locked->digest_, context->shape_->maximum_, context->shape_->count_,
-        nullptr, context->request_);
+        slice.now_ms_, nullptr, context->request_);
     if (!popped.ok()) co_return popped.status();
     if (!popped->members_.empty()) {
       context->selected_arg_ = argument;
@@ -664,31 +543,7 @@ Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
                             absl::StrCat("ERR ", parsed.status().message())));
   }
   const MultiPopShape shape = std::move(*parsed);
-  struct SnapshotAttemptGuard {
-    bool snapshot_active_ = false;
-    bool order_active_ = false;
-    ~SnapshotAttemptGuard() {
-      if (snapshot_active_) EndSnapshotTransaction();
-      if (order_active_) EndReplicationTransactionOrder();
-    }
-  } snapshot_attempt;
-  if (!request.replication_origin_ && request.spec_ != nullptr &&
-      (request.spec_->flags_ & kCmdMayBlock) != 0 &&
-      g_storage->ReplicationLogActive()) {
-    while (!TryBeginReplicationTransactionOrder()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) co_return Built(StorageError(builder, waited));
-    }
-    snapshot_attempt.order_active_ = true;
-    while (!TryBeginSnapshotTransaction()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) co_return Built(StorageError(builder, waited));
-    }
-    snapshot_attempt.snapshot_active_ = true;
-  }
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   for (std::size_t argument : shape.key_args_) {
     transaction.AddKey(
         g_storage->OwnerForKey(request.args_[argument]), request.db_id_,
@@ -760,8 +615,8 @@ Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
         g_storage->OwnerForKey(key),
         [db = request.db_id_, key = std::string(key), digest,
          maximum = shape.maximum_, count = shape.count_,
-         request_ptr = &request]() {
-          return PopZSetLocked(db, key, digest, maximum, count, nullptr,
+         now_ms = transaction.NowMs(), request_ptr = &request]() {
+          return PopZSetLocked(db, key, digest, maximum, count, now_ms, nullptr,
                                request_ptr);
         });
     if (!popped.ok()) {
@@ -1117,7 +972,8 @@ Task<CommandReply> ExecuteImpl(
   // can return the storage task directly.
   std::optional<storage::ReplicationCommandAppend> replication;
   storage::MutationPrecondition mutation_precondition;
-  auto run_sorted_set = [&](const storage::SortedSetOperation& operation) {
+  auto run_sorted_set = [&](storage::SortedSetOperation& operation) {
+    operation.now_ms_ = request.now_ms_;
     const bool write =
         operation.kind_ == storage::SortedSetOperationKind::kAdd ||
         operation.kind_ == storage::SortedSetOperationKind::kRemove ||
@@ -2205,10 +2061,14 @@ absl::Status ComputeMultiUnchecked(MultiContext* context) {
   const auto redis_aggregate_score = [](double score) {
     return std::isnan(score) ? 0.0 : score;
   };
-  std::map<std::string, double> scores;
+  struct Aggregate {
+    double score_ = 0;
+    std::size_t matches_ = 0;  // Intersected inputs that hold the member.
+  };
+  std::map<std::string, Aggregate> scores;
   const ZSet& first = context->inputs_[context->first_source_];
   for (const Element& element : first) {
-    scores[element.member_] = redis_aggregate_score(
+    scores[element.member_].score_ = redis_aggregate_score(
         element.score_ *
         context->weights_[source_offset(context->first_source_)]);
   }
@@ -2222,27 +2082,30 @@ absl::Status ComputeMultiUnchecked(MultiContext* context) {
   } else if (context->aggregate_ == MultiAggregate::kIntersection) {
     for (std::size_t arg = context->first_source_ + 1;
          arg <= context->last_source_; ++arg) {
-      const ZSet& input = context->inputs_[arg];
-      for (auto it = scores.begin(); it != scores.end();) {
-        const Element* element = Find(input, it->first);
-        if (!element) {
-          it = scores.erase(it);
+      // Inputs are in score order, so look their members up in the map. A
+      // member missing from an earlier input falls behind and stays out.
+      const std::size_t matches = source_offset(arg);
+      for (const Element& element : context->inputs_[arg]) {
+        const auto found = scores.find(element.member_);
+        if (found == scores.end() || found->second.matches_ + 1 != matches)
           continue;
-        }
+        found->second.matches_ = matches;
         // Redis 7.2 applies its historical NaN handling after combining
         // subsequent intersection sources, unlike the union path below.
-        const double weighted =
-            element->score_ * context->weights_[source_offset(arg)];
+        double& score = found->second.score_;
+        const double weighted = element.score_ * context->weights_[matches];
         if (context->score_aggregate_ == ScoreAggregate::kSum)
-          it->second += weighted;
+          score += weighted;
         else if (context->score_aggregate_ == ScoreAggregate::kMin)
-          it->second = std::min(it->second, weighted);
+          score = std::min(score, weighted);
         else
-          it->second = std::max(it->second, weighted);
-        it->second = redis_aggregate_score(it->second);
-        ++it;
+          score = std::max(score, weighted);
+        score = redis_aggregate_score(score);
       }
     }
+    std::erase_if(scores, [&](const auto& entry) {
+      return entry.second.matches_ != source_offset(context->last_source_);
+    });
   } else {
     for (std::size_t arg = context->first_source_ + 1;
          arg <= context->last_source_; ++arg) {
@@ -2252,19 +2115,20 @@ absl::Status ComputeMultiUnchecked(MultiContext* context) {
         auto [it, inserted] = scores.try_emplace(
             element.member_, redis_aggregate_score(weighted));
         if (!inserted) {
+          double& score = it->second.score_;
           if (context->score_aggregate_ == ScoreAggregate::kSum)
-            it->second += weighted;
+            score += weighted;
           else if (context->score_aggregate_ == ScoreAggregate::kMin)
-            it->second = std::min(it->second, weighted);
+            score = std::min(score, weighted);
           else
-            it->second = std::max(it->second, weighted);
-          it->second = redis_aggregate_score(it->second);
+            score = std::max(score, weighted);
+          score = redis_aggregate_score(score);
         }
       }
     }
   }
-  for (auto& [member, score] : scores) {
-    context->output_.push_back(Element{std::move(member), score});
+  for (auto& [member, aggregate] : scores) {
+    context->output_.push_back(Element{std::move(member), aggregate.score_});
   }
   Sort(&context->output_);
   return absl::OkStatus();
@@ -2333,7 +2197,7 @@ absl::Status ComputeMulti(MultiContext* context) {
 }
 
 Task<absl::Status> ReplaceMultiDestination(
-    MultiContext* context, const storage::Digest& digest,
+    MultiContext* context, const storage::Digest& digest, std::uint64_t now_ms,
     storage::TxShardWrites* writes = nullptr) {
   const auto& request = *context->request_;
   const std::size_t destination_arg =
@@ -2350,7 +2214,7 @@ Task<absl::Status> ReplaceMultiDestination(
   if (!encoded.ok()) co_return encoded.status();
   auto deleted = co_await g_storage->DeleteLocked(
       request.db_id_, destination, digest, writes, nullptr, nullptr,
-      request.latency_trace_);
+      request.latency_trace_, now_ms);
   if (!deleted.ok()) co_return deleted.status();
   if (context->output_.empty()) co_return absl::OkStatus();
   auto callback = [&](std::optional<storage::CompactValueView> value)
@@ -2371,7 +2235,7 @@ Task<absl::Status> ReplaceMultiDestination(
   };
   co_return co_await g_storage->ExecuteCompactLocked(
       request.db_id_, destination, digest, storage::ValueType::kSortedSet,
-      false, callback, writes, 0, nullptr, nullptr,
+      false, callback, writes, now_ms, nullptr, nullptr,
       {.diagnostics_ = request.latency_trace_});
 }
 
@@ -2393,7 +2257,8 @@ absl::Status DecodeRetainedInput(std::optional<storage::CompactValueView> value,
 
 Task<absl::StatusOr<ZSet>> ReadAggregateInputLocked(
     std::uint8_t db_id, std::string_view key, const storage::Digest& digest,
-    ZSetInputCharge* charge, OnlineLatencyTrace* diagnostics = nullptr) {
+    ZSetInputCharge* charge, std::uint64_t now_ms,
+    OnlineLatencyTrace* diagnostics = nullptr) {
   ZSet input;
   auto callback = [&](std::optional<storage::CompactValueView> value)
       -> absl::StatusOr<storage::CompactValueUpdate> {
@@ -2403,7 +2268,7 @@ Task<absl::StatusOr<ZSet>> ReadAggregateInputLocked(
   };
   absl::Status status = co_await g_storage->ExecuteCompactLocked(
       db_id, key, digest, storage::ValueType::kSortedSet, true, callback,
-      nullptr, 0, nullptr, nullptr, {.diagnostics_ = diagnostics});
+      nullptr, now_ms, nullptr, nullptr, {.diagnostics_ = diagnostics});
   if (status.ok()) co_return input;
   if (!status.message().starts_with("WRONGTYPE ")) co_return status;
 
@@ -2411,6 +2276,7 @@ Task<absl::StatusOr<ZSet>> ReadAggregateInputLocked(
   // the implicit score 1.0.
   storage::HashOperation operation;
   operation.diagnostics_ = diagnostics;
+  operation.now_ms_ = now_ms;
   operation.kind_ = storage::HashOperationKind::kKeys;
   auto members =
       co_await g_storage->ExecuteSetLocked(db_id, key, digest, operation);
@@ -2442,7 +2308,7 @@ Task<absl::StatusOr<ZSet>> ReadAggregateInputLocked(
 
 Task<absl::StatusOr<ZSet>> ReadZSetOnlyLocked(
     std::uint8_t db_id, std::string_view key, const storage::Digest& digest,
-    ZSetInputCharge* retained = nullptr,
+    std::uint64_t now_ms, ZSetInputCharge* retained = nullptr,
     OnlineLatencyTrace* diagnostics = nullptr) {
   ZSetInputCharge local_charge;
   auto* charge = retained ? retained : &local_charge;
@@ -2455,7 +2321,7 @@ Task<absl::StatusOr<ZSet>> ReadZSetOnlyLocked(
   };
   absl::Status status = co_await g_storage->ExecuteCompactLocked(
       db_id, key, digest, storage::ValueType::kSortedSet, true, callback,
-      nullptr, 0, nullptr, nullptr, {.diagnostics_ = diagnostics});
+      nullptr, now_ms, nullptr, nullptr, {.diagnostics_ = diagnostics});
   if (!status.ok()) co_return status;
   co_return input;
 }
@@ -2475,11 +2341,13 @@ Task<absl::Status> MultiReadShard(void* opaque, const tx::ShardSlice& slice) {
     if (zset_only) {
       input = co_await ReadZSetOnlyLocked(
           request.db_id_, request.args_[key.arg_index_], key.digest_,
-          &context->input_charges_[key.arg_index_], request.latency_trace_);
+          slice.now_ms_, &context->input_charges_[key.arg_index_],
+          request.latency_trace_);
     } else {
       input = co_await ReadAggregateInputLocked(
           request.db_id_, request.args_[key.arg_index_], key.digest_,
-          &context->input_charges_[key.arg_index_], request.latency_trace_);
+          &context->input_charges_[key.arg_index_], slice.now_ms_,
+          request.latency_trace_);
     }
     if (!input.ok()) co_return input.status();
     context->inputs_[key.arg_index_] = std::move(*input);
@@ -2490,7 +2358,7 @@ Task<absl::Status> MultiReadShard(void* opaque, const tx::ShardSlice& slice) {
     const storage::Digest destination = storage::ComputeDigest(
         request.args_[context->store_shape_->destination_arg_]);
     absl::Status replaced =
-        co_await ReplaceMultiDestination(context, destination);
+        co_await ReplaceMultiDestination(context, destination, slice.now_ms_);
     if (!replaced.ok()) {
       ClearMultiPayloads(context);
       if (!context->writes_.empty()) {
@@ -2516,7 +2384,8 @@ Task<absl::Status> MultiWriteShard(void* opaque, const tx::ShardSlice& slice) {
   for (const tx::TxKey& key : slice.keys_) {
     if (context->store_shape_ &&
         key.arg_index_ == context->store_shape_->destination_arg_)
-      co_return co_await ReplaceMultiDestination(context, key.digest_);
+      co_return co_await ReplaceMultiDestination(context, key.digest_,
+                                                 slice.now_ms_);
   }
   co_return absl::OkStatus();
 }
@@ -2586,9 +2455,9 @@ Task<CommandReply> ExecuteZSetCommand(
 
 Task<absl::StatusOr<std::vector<std::string>>> ZSetMembersSnapshotLocked(
     std::uint8_t db_id, std::string_view key, const storage::Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
-  auto elements =
-      co_await ReadZSetOnlyLocked(db_id, key, digest, nullptr, diagnostics);
+    std::uint64_t now_ms, OnlineLatencyTrace* diagnostics) {
+  auto elements = co_await ReadZSetOnlyLocked(db_id, key, digest, now_ms,
+                                              nullptr, diagnostics);
   if (!elements.ok()) co_return elements.status();
   Sort(&*elements);
   std::vector<std::string> members;
@@ -2738,7 +2607,7 @@ Task<CommandReply> ExecuteZSetMultiKey(const CommandRequest& request,
     }
   }
 
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   if (context.store_) {
     const std::size_t destination = context.store_shape_->destination_arg_;
     transaction.AddKey(
@@ -2868,15 +2737,15 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
         builder.outcome()};
   }
 
-  auto find_key = [&](std::size_t argument) -> const ZSetExecKey* {
-    for (const ZSetExecKey& key : locked_keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(locked_keys, argument);
   };
   if ((request.kind_ == CommandKind::kGeoRadius ||
        request.kind_ == CommandKind::kGeoRadiusByMember) &&
       !parsed_store->has_value()) {
+    // Nothing is stored. A replica could fail on this command, because it still
+    // holds a source that has expired here.
+    MarkReplicationCommandHandled(request);
     const ZSetExecKey* source = find_key(1);
     if (!source)
       co_return EncodedCommandReply{
@@ -3028,12 +2897,13 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
       absl::StatusOr<ZSet> input;
       if (zset_only) {
         input = co_await ReadZSetOnlyLocked(
-            request.db_id_, args[argument], key->digest_,
+            request.db_id_, args[argument], key->digest_, request.now_ms_,
             &context.input_charges_[argument], request.latency_trace_);
       } else {
         input = co_await ReadAggregateInputLocked(
             request.db_id_, args[argument], key->digest_,
-            &context.input_charges_[argument], request.latency_trace_);
+            &context.input_charges_[argument], request.now_ms_,
+            request.latency_trace_);
       }
       if (!input.ok()) co_return input.status();
       context.inputs_[argument] = std::move(*input);
@@ -3079,7 +2949,8 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
     destination_writes.collect_undo_ = true;
     auto write = [&]() -> Task<absl::Status> {
       co_return co_await ReplaceMultiDestination(
-          &context, destination->digest_, &tx_writes[destination->owner_]);
+          &context, destination->digest_, request.now_ms_,
+          &tx_writes[destination->owner_]);
     };
     absl::Status status;
     if (destination->owner_ == bycorf::ThisWorker().id_) {
@@ -3157,13 +3028,7 @@ Task<EncodedCommandReply> ExecuteZSetMultiPopLocked(
   }
   const MultiPopShape shape = std::move(*parsed);
   for (std::size_t argument : shape.key_args_) {
-    const ZSetExecKey* key = nullptr;
-    for (const ZSetExecKey& candidate : locked_keys) {
-      if (candidate.arg_ == argument) {
-        key = &candidate;
-        break;
-      }
-    }
+    const ZSetExecKey* key = FindExecKey(locked_keys, argument);
     if (key == nullptr) {
       co_return EncodedCommandReply{
           std::string(builder.AppendError("ERR Sorted Set key is missing")),
@@ -3172,7 +3037,7 @@ Task<EncodedCommandReply> ExecuteZSetMultiPopLocked(
     auto pop = [&]() {
       return PopZSetLocked(request.db_id_, request.args_[argument],
                            key->digest_, shape.maximum_, shape.count_,
-                           &tx_writes[key->owner_], &request);
+                           request.now_ms_, &tx_writes[key->owner_], &request);
     };
     // Keep worker selection outside a conditional expression containing two
     // co_await operands. GCC 13 can alias their coroutine-frame slots and

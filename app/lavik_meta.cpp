@@ -125,6 +125,7 @@ struct CliOptions {
   // also makes compaction observable in small process-level test clusters.
   int reserved_log_items_ = 0;
   int client_req_timeout_ms_ = 3000;
+  int former_owner_wait_ms_ = 60'000;
 };
 
 struct EndpointParts {
@@ -154,7 +155,8 @@ void PrintUsage(const char* program) {
       "N]\n"
       "          [--snapshot-distance N] [--reserved-log-items N]\n"
       "          [--metrics-port N] [--metrics-bind IP]\n"
-      "          [--client-req-timeout-ms N] [--version] "
+      "          [--client-req-timeout-ms N] [--former-owner-wait-ms N] "
+      "[--version] "
       "[--help]\n",
       program);
 }
@@ -339,6 +341,10 @@ absl::StatusOr<CliOptions> ParseCli(int argc, char** argv, const char* program,
       if (!ParseInt(value, 100, 600000, &options.client_req_timeout_ms_)) {
         return absl::Status(absl::StatusCode::kInvalidArgument,
                             "bad --client-req-timeout-ms");
+      }
+    } else if (name == "--former-owner-wait-ms") {
+      if (!ParseInt(value, 0, 86'400'000, &options.former_owner_wait_ms_)) {
+        return absl::InvalidArgumentError("bad --former-owner-wait-ms");
       }
     } else {
       return absl::Status(absl::StatusCode::kInvalidArgument,
@@ -777,6 +783,8 @@ int main(int argc, char** argv) {
   // evidence remain immediate; an exact source disconnect uses its independent
   // recovery grace.
   failover_options.observation_grace_ms_ = leader_observation_grace_ms;
+  failover_options.former_owner_wait_ =
+      std::chrono::milliseconds(options.former_owner_wait_ms_);
   failover_options.authority_exclusion_ms_ =
       2 * static_cast<std::uint64_t>(options.election_ms_low_);
   auto failover_reconciler =

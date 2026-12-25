@@ -98,6 +98,7 @@ Task<CommandReply> ExecuteHashCommandImpl(
   }
   storage::HashOperation operation;
   operation.diagnostics_ = request.latency_trace_;
+  operation.now_ms_ = request.now_ms_;
   switch (request.kind_) {
     case CommandKind::kHSet:
     case CommandKind::kHMSet:

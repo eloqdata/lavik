@@ -1141,7 +1141,7 @@ Task<absl::Status> StorageEngine::Impl::PersistCheckpointRootOnDeviceLocal(
         ? absl::InternalError("short checkpoint-root metadata write")
         : written.status();
   }
-  absl::Status synced = co_await bycorf::Fdatasync(
+  absl::Status synced = co_await SyncStorageFile(
       *store.worker_, store.files_[device.file_index_]);
   if (!synced.ok()) {
     epoch_metadata_failed_.store(true, std::memory_order_release);
@@ -1855,7 +1855,7 @@ Task<absl::Status> StorageEngine::Impl::PersistCheckpointBitmapOnDeviceLocal(
   // block writes together with the bitmap pages above. It is still required
   // when the bitmap is unchanged: reused block ids may contain a new
   // generation whose data has not otherwise crossed a durability barrier.
-  absl::Status synced = co_await bycorf::Fdatasync(
+  absl::Status synced = co_await SyncStorageFile(
       *store.worker_, store.files_[device.file_index_]);
   if (!synced.ok()) {
     allocator.checkpoint_bitmap_valid_ = false;

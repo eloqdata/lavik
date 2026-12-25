@@ -75,6 +75,11 @@ struct MetaFailoverPlannerContext {
   // Worker-local admission filter. An unresolved proposal owns its Group;
   // the planner skips it before consuming ids or planning another transition.
   std::function<bool(std::string_view)> group_in_flight_;
+  // Asked only while every automatic Candidate of this transition is known to
+  // have missed Owner writes. True means that the former Owner may still
+  // return with them; absent means that nothing is waited for.
+  std::function<bool(std::string_view, const MetaFailoverTransitionId&)>
+      await_former_owner_;
 };
 
 // A typed per-target capture, invoked only after discovery selects its Group.
@@ -108,6 +113,10 @@ struct MetaFailoverReconcilerOptions {
   // Production wires the same maximum lease + margin as lease handoff.
   // The default remains conservative for embeddings without a tighter bound.
   std::uint64_t authority_exclusion_ms_ = 2 * kMaximumAuthorityLeaseDurationMs;
+  // How long a transition whose Candidates are all known to have missed Owner
+  // writes waits for the former Owner before it accepts one of them. Counted
+  // by each leader from when it first finds the transition in that state.
+  std::chrono::milliseconds former_owner_wait_{60'000};
   std::function<std::int64_t()> now_lease_clock_ms_;
 };
 

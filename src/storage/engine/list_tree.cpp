@@ -562,9 +562,11 @@ Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteListLocked(
       found != nullptr && found->value_.kind() == RecordKind::kValue;
   // Non-expiring existing Lists keep the metadata-only clock-free path.
   // Creation/expiry needs one fixed observation time for later validation.
-  const auto now_ms =
-      stored_value && !found->value_.has_expiry() ? 0 : UnixTimeMillis();
-  const bool exists = stored_value && !IsExpired(*found, now_ms);
+  const auto now_ms = stored_value && !found->value_.has_expiry() ? 0
+                      : operation.now_ms_ != 0 ? operation.now_ms_
+                                               : UnixTimeMillis();
+  const bool exists = stored_value && !operation.replace_existing_ &&
+                      !IsExpired(*found, now_ms);
   if (!exists && stored_value && found->value_.grouped()) {
     auto metadata = co_await ReadKeyMetadataLocked(db_id, key, digest);
     if (!metadata.ok()) co_return metadata.status();
@@ -588,9 +590,11 @@ Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteListLocked(
   const ExtentManifest extents =
       exists ? ExtentsFor(store, found) : ExtentManifest{};
   const std::uint64_t expire_at_ms = exists ? location.expire_at_ms_ : 0;
-  if (replication)
+  if (replication) {
     replication->persistent_predecessor_ =
         exists && location.expire_at_ms_ == 0;
+    replication->absent_predecessor_ = !exists;
+  }
 
   ListResult result;
   result.key_exists_ = exists;
@@ -788,6 +792,7 @@ Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteListLocked(
         const bool left =
             operation.kind_ == ListOperationKind::kPushLeft ||
             operation.kind_ == ListOperationKind::kPushLeftIfExists;
+        const auto existing = static_cast<std::ptrdiff_t>(elements.size());
         for (std::string_view value : operation.values_) {
           if (unlocked_create && !elements.empty() &&
               elements.size() % 256 == 0)
@@ -796,10 +801,14 @@ Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteListLocked(
             co_return absl::OutOfRangeError(
                 "List element exceeds Redis-compatible 512 MiB limit");
           }
-          if (left)
-            elements.insert(elements.begin(), std::string(value));
-          else
-            elements.emplace_back(value);
+          elements.emplace_back(value);
+        }
+        if (left) {
+          // LPUSH leaves its last value at the head. Reorder once: inserting
+          // each value at the front would move all earlier ones every time.
+          std::reverse(elements.begin() + existing, elements.end());
+          std::rotate(elements.begin(), elements.begin() + existing,
+                      elements.end());
         }
         result.changed_ = !operation.values_.empty();
         result.key_exists_ = true;

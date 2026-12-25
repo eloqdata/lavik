@@ -195,6 +195,14 @@ std::string RespBulk(std::string_view value) {
          "\r\n";
 }
 
+// A follower sends this query before the sync request. The answer is that of a
+// source without the option.
+std::string ExplicitExpiryQuery() {
+  return "*3\r\n" + RespBulk("REPLCONF") +
+         RespBulk(lavik::kExplicitExpiryOption) + RespBulk("?");
+}
+constexpr std::string_view kNoExplicitExpiry = "+OK\r\n";
+
 std::string HexString(std::string_view value) {
   constexpr char kHex[] = "0123456789abcdef";
   std::string result;
@@ -292,6 +300,27 @@ class StallingNativeSource {
   }
 
  private:
+  static bool AnswerExplicitExpiry(int connection) {
+    const std::string query = ExplicitExpiryQuery();
+    std::string request;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (request.size() < query.size() &&
+           std::chrono::steady_clock::now() < deadline) {
+      pollfd peer{.fd = connection, .events = POLLIN, .revents = 0};
+      if (::poll(&peer, 1, 50) <= 0) continue;
+      char buffer[128];
+      const ssize_t received =
+          ::recv(connection, buffer,
+                 std::min(sizeof(buffer), query.size() - request.size()), 0);
+      if (received <= 0) return false;
+      request.append(buffer, static_cast<std::size_t>(received));
+    }
+    return request == query &&
+           ::send(connection, kNoExplicitExpiry.data(),
+                  kNoExplicitExpiry.size(), MSG_NOSIGNAL) ==
+               static_cast<ssize_t>(kNoExplicitExpiry.size());
+  }
+
   void AcceptConnections(std::stop_token stop) noexcept {
     while (!stop.stop_requested()) {
       pollfd listener{.fd = listener_, .events = POLLIN, .revents = 0};
@@ -322,6 +351,12 @@ class StallingNativeSource {
       connection_.store(connection, std::memory_order_release);
       const unsigned accepted =
           accepted_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      if (accepted <= lease_suspended_responses_ + 1 &&
+          !AnswerExplicitExpiry(connection)) {
+        error_.store(EPROTO, std::memory_order_release);
+        (void)::close(connection);
+        return;
+      }
       if (accepted <= lease_suspended_responses_) {
         const std::string_view kSuspended = busy_reply_.empty()
                                                 ? "-LVLEASESUSPENDED\r\n"
@@ -646,6 +681,16 @@ class FollowOwnerSource {
           return;
         }
         request.append(buffer, static_cast<std::size_t>(received));
+        if (request == ExplicitExpiryQuery()) {
+          request.clear();
+          if (::send(connection, kNoExplicitExpiry.data(),
+                     kNoExplicitExpiry.size(), MSG_NOSIGNAL) !=
+              static_cast<ssize_t>(kNoExplicitExpiry.size())) {
+            error_.store(errno == 0 ? EIO : errno, std::memory_order_release);
+            return;
+          }
+          continue;
+        }
         if (!replied && !control &&
             (request.find("LVPSYNC") != std::string::npos ||
              request.find("LVPARENT") != std::string::npos)) {
@@ -3273,6 +3318,10 @@ class RecoveryBoundaryDonor {
       line.resize(size);
       args.push_back(line);
     }
+    if (args[0] == "REPLCONF") {
+      if (Write(fd, kNoExplicitExpiry)) Serve(fd, stop);
+      return;
+    }
     if (parent_mode_ != 0) {
       if (args[0] == "LVPSYNC") {
         requested_full_.store(args.size() == 17 && args[4] == "?" &&
@@ -4060,7 +4109,7 @@ class CandidateRecoveryService final : public bycorf::Service {
       // stale FULL staging apply context left by clean recovery.
       lavik::ReplicatedCommand child;
       child.args_ = {"SET", "child-after-switch", "value"};
-      status = co_await lavik::ApplyReplicatedCommand(child);
+      status = co_await lavik::ApplyReplicatedCommand(child, 0);
       if (!status.ok()) co_return status;
     }
     co_return absl::OkStatus();
