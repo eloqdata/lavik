@@ -592,6 +592,53 @@ def slow_shutdown(binary, path):
         assert command(client, "DBSIZE") == b"%d" % count
 
 
+def buffered_shutdown(binary, path):
+    """Full write buffers ahead of the first commit do not fail a normal stop."""
+    path.mkdir()
+    with (path / "data").open("wb") as disk:
+        disk.truncate(512 * 1024 * 1024)
+    gate = path / "commit"
+    gates = [Path(f"{gate}.{name}") for name in ("pause", "flush-pause", "flush-slow")]
+    environment = {"LAVIK_TX_COMMIT_TEST_GATE": str(gate)}
+    # The ordinary records take more than 13 MiB. They must fit in two blocks,
+    # because a writer that needs a third one waits for the flush of the first.
+    records, transactions = 3400, 10
+    value = b"x" * 4096
+    with server(binary, path, checkpoint=False, environment=environment) as (
+        client,
+        process,
+    ):
+        # The stop releases the flushes and the queue. The flusher then needs at
+        # least 13 slow writes of 1 MiB before it reaches the transaction block.
+        for file in gates:
+            file.touch()
+        for first in range(0, records, 100):
+            assert (
+                client.batch(
+                    [[b"SET", b"r%d" % i, value] for i in range(first, first + 100)]
+                )
+                == [b"OK"] * 100
+            )
+        replies = client.batch(
+            [
+                part
+                for i in range(transactions)
+                for part in ([b"MULTI"], [b"SET", b"k%d" % i, b"v"], [b"EXEC"])
+            ]
+        )
+        assert replies[2::3] == [[b"OK"]] * transactions
+        assert stats(client)[b"storage_tx_commits_pending"] == b"%d" % transactions
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=120) == 0, (path / "server.log").read_text()
+        # Longer than the limit for a wait without any progress.
+        assert time.monotonic() - started > 5
+    for file in gates:
+        file.unlink()
+    with server(binary, path, checkpoint=False) as (client, _):
+        assert command(client, "DBSIZE") == b"%d" % (records + transactions)
+
+
 def waiting_shutdown(binary, path):
     """Grouped writes that wait for room in a full queue do not fail a stop."""
     path.mkdir()
@@ -1133,6 +1180,8 @@ def main():
         print("PASS backpressure shutdown", flush=True)
         slow_shutdown(args.binary, root / "slow-shutdown")
         print("PASS slow shutdown", flush=True)
+        buffered_shutdown(args.binary, root / "buffered-shutdown")
+        print("PASS buffered shutdown", flush=True)
         waiting_shutdown(args.binary, root / "waiting-shutdown")
         print("PASS waiting shutdown", flush=True)
     # Keep logs for CI diagnostics without retaining successful test devices.

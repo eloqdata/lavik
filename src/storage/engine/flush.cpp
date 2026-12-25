@@ -16,6 +16,7 @@
 
 #include "impl.h"
 #include "lavik/object_store/database_archive.h"
+#include "tx_commit_test_hook.h"
 
 namespace lavik::storage {
 
@@ -486,6 +487,21 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       const std::size_t chunk_bytes =
           std::min(options_.max_flush_write_bytes_, write_bytes - write_offset);
       LAVIK_FAULT_INJECT(
+          while (TxCommitTestGate(".flush-pause") &&
+                 !shutdown_started_.load(std::memory_order_acquire)) {
+            const auto waited = co_await bycorf::SleepFor(
+                *store->worker_, std::chrono::milliseconds(1));
+            if (!waited.ok()) break;
+          });
+      LAVIK_FAULT_INJECT({
+        // Stands for a disk that needs this long for each write.
+        if (TxCommitTestGate(".flush-slow")) {
+          const auto waited = co_await bycorf::SleepFor(
+              *store->worker_, std::chrono::milliseconds(700));
+          (void)waited;
+        }
+      });
+      LAVIK_FAULT_INJECT(
           if (std::getenv("LAVIK_TRACE_FLUSH_SUBMISSIONS") != nullptr)
               spdlog::info("test flush data submission bytes={}",
                            chunk_bytes););
@@ -500,6 +516,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
             absl::InternalError("short block flush write"));
       }
       write_offset += chunk_bytes;
+      flush_progress_.fetch_add(1, std::memory_order_relaxed);
     }
     // The header is the block's commit record, so it must land strictly
     // after the data it describes is durable. Otherwise a crash between the
@@ -509,6 +526,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     if (!synced.ok()) {
       co_return co_await fail_flush(synced);
     }
+    flush_progress_.fetch_add(1, std::memory_order_relaxed);
 
     const std::uint64_t slot_offset =
         block_offset + pending->slot_ * kBlockHeaderSlotBytes;
