@@ -327,8 +327,9 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     engine.tx_promotion_scan_for_test_ = [this] { return ScanPromotion(); };
   }
 
-  // Queues one block that is mostly garbage.
-  void QueueDefrag() {
+  // Queues one block with 1024 bytes of records, by default mostly garbage.
+  void QueueDefrag(std::uint32_t live_bytes = 64,
+                   std::uint64_t max_live_permille = 500) {
     PreparePromotion();
     InitWorkerMetrics(kWorkers);
     auto& engine = *storage_.impl_;
@@ -339,8 +340,8 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     engine.defrag_scan_for_test_ = [this] { return ScanPromotion(); };
     Store(0).tx_blocks_.clear();
     promotion_blocks_[0].kind_ = BlockKind::kRecords;
-    promotion_blocks_[0].live_bytes_ = 64;
-    engine.MaybeQueueDefrag(Store(0), 1);
+    promotion_blocks_[0].live_bytes_ = live_bytes;
+    engine.MaybeQueueDefrag(Store(0), 1, max_live_permille);
   }
 
   bool WritersIgnoreDefrag() { return storage_.impl_->DefragStarved(); }
@@ -1939,6 +1940,16 @@ TEST_F(TxCleanerPipelineTestPeer, DefragRetriesARefusedRead) {
   promotion_scan_result_ = absl::OkStatus();
   EXPECT_TRUE(PumpUntil([&] { return DefragIdle(); }));
   EXPECT_FALSE(WritersIgnoreDefrag());
+}
+
+TEST_F(TxCleanerPipelineTestPeer, DefragRetriesARefusedReadOfAFullerBlock) {
+  // Tomb Raider queues such blocks when memory is short. The usual limit is
+  // half of the bytes.
+  promotion_scan_result_ = absl::UnavailableError("fixture device is busy");
+  QueueDefrag(/*live_bytes=*/700, /*max_live_permille=*/875);
+  EXPECT_TRUE(PumpUntil([&] { return promotion_scans_ >= 2; }));
+  promotion_scan_result_ = absl::OkStatus();
+  EXPECT_TRUE(PumpUntil([&] { return DefragIdle(); }));
 }
 
 TEST_F(TxCleanerPipelineTestPeer, WritersWaitForDefragAfterARefusedRead) {

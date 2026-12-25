@@ -499,7 +499,9 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
     (refused ? defrag_refused_since_ : defrag_starved_since_)
         .compare_exchange_strong(not_starved, now, std::memory_order_acq_rel);
     if (refused) defrag_refused_until_.store(now, std::memory_order_release);
-    MaybeQueueDefrag(*store, candidate);
+    // The block may have come from QueueDefragUpTo, which takes fuller blocks
+    // than the current limit. Only a rollback can have made it fuller since.
+    MaybeQueueDefrag(*store, candidate, kDefragLiveLimits.back());
     // Each attempt reads the whole block again.
     constexpr std::uint32_t kStarvedSleepMs = 10;
     block_sleep_ms = std::max(block_sleep_ms, kStarvedSleepMs);
