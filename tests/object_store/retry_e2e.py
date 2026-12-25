@@ -290,8 +290,9 @@ def interrupted_check(binary, store, directory):
         try:
             with process(binary, directory / "check", "refused", extra=arguments):
                 started = True
-        except AssertionError:
-            pass  # The server exits before it is ready.
+        except AssertionError as error:
+            # The server exits before it is ready. It must not hang instead.
+            assert "readiness deadline" not in str(error), "the start hangs"
         assert not started and not store.pending(), store.failed
         # --load-rdb-replace works only as long as this key does not exist.
         assert "CURRENT" not in store.objects
