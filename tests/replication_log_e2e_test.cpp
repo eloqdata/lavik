@@ -1501,14 +1501,15 @@ class ReplicationLogService final : public bycorf::Service {
         kDb, {"ZADD", "late-zpop-second", "1", "x"}, ":1\r\n");
   }
 
+  static constexpr std::array<std::string_view, 10> kExpiringSources{
+      "late-list-source", "late-smove-source", "late-bit-a",  "late-bit-b",
+      "late-set-a",       "late-set-b",        "late-zset-a", "late-zset-b",
+      "late-pop-first",   "late-zpop-first"};
+
   bycorf::Task<absl::Status> ExpireSourceAfterImages() {
     constexpr std::uint8_t kDb = 7;
     absl::Status status;
-    constexpr std::array<std::string_view, 10> kSources{
-        "late-list-source", "late-smove-source", "late-bit-a",  "late-bit-b",
-        "late-set-a",       "late-set-b",        "late-zset-a", "late-zset-b",
-        "late-pop-first",   "late-zpop-first"};
-    for (std::string_view key : kSources) {
+    for (std::string_view key : kExpiringSources) {
       std::vector<std::string> expiry{"PEXPIRE", std::string(key), "2000"};
       status = co_await ExecuteClientCommand(kDb, std::move(expiry), ":1\r\n");
       if (!status.ok()) co_return status;
@@ -1681,7 +1682,15 @@ class ReplicationLogService final : public bycorf::Service {
     if (!status.ok()) co_return status;
     auto commands = co_await JournalSourceAfterImages();
     if (!commands.ok()) co_return commands.status();
-    co_return co_await ReplaySourceAfterImages(std::move(*commands));
+    status = co_await ReplaySourceAfterImages(std::move(*commands));
+    if (!status.ok()) co_return status;
+    // Active expiration needs up to ten seconds for a whole pass. Its DEL for
+    // one of these keys would be an extra command in the log of a later stage.
+    for (std::string_view key : kExpiringSources) {
+      auto removed = co_await storage_->Delete(7, key);
+      if (!removed.ok()) co_return removed.status();
+    }
+    co_return absl::OkStatus();
   }
 
   bycorf::Task<absl::Status> ExerciseFullSyncOverrides() {
@@ -3393,9 +3402,11 @@ class ReplicationLogService final : public bycorf::Service {
       lavik::RefreshMemoryStats();
       const auto pinned_bytes = lavik::GetMemoryStats().used_bytes_;
       const auto pinned = storage_->LocalReplicationLogInfo();
+      // Between the two measurements, background work can free the list of the
+      // old records of a replaced collection, which has more than 512 KiB here.
       Check(pinned.state_ == ReplicationLogState::kActive &&
                 pinned.log_epoch_ == epoch && pinned.block_count_ == 3 &&
-                pinned_bytes >= before_publication + 16 * kMiB &&
+                pinned_bytes >= before_publication + 15 * kMiB &&
                 !lavik::TryReserveMemory(1).has_value(),
             "continuation failed to publish or account its borrowed blocks");
       auto body = co_await ReadSinglePublishedCommand(3);
