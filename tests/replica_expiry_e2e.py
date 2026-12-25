@@ -28,8 +28,8 @@ import tempfile
 import threading
 import time
 
-from redis_follower_smoke import Client, H, process
-from replication_observability_e2e import wait
+from redis_follower_smoke import Client, H, process, reject
+from replication_observability_e2e import faults, wait
 
 SEEDS = {
     "string": ("SET", "{}", "10"),
@@ -80,6 +80,42 @@ for commands in WRITES.values():
     ]
 
 SCRIPT = "return redis.pcall(unpack(ARGV))"
+
+# The primary fails each transactional write to the key "fail" and each write of
+# a large collection to the key "store".
+FAULTS = {
+    "LAVIK_FAIL_TX_WRITE": "fail",
+    "LAVIK_FAIL_GROUP_AUX_KEY": "store",
+    "LAVIK_FAIL_GROUP_AUX_NTH": "1",
+}
+LARGE = [letter * 4096 for letter in "abc"]
+
+# Writes that prepare the keys, a command that fails after its first write and
+# is rolled back, and a write to the key that it restored.
+ROLLBACKS = [
+    (
+        [("RPUSH", "{}", "a")],
+        ("LMOVE", "{}", "fail", "LEFT", "RIGHT"),
+        ("RPUSH", "{}", "b"),
+    ),
+    ([("SADD", "{}", "a")], ("SMOVE", "{}", "fail", "a"), ("SADD", "{}", "b")),
+    (
+        [("SET", "{}", "old", "PX", "600000")],
+        ("MSET", "{}", "new", "fail", "new"),
+        ("APPEND", "{}", "x"),
+    ),
+    (
+        [("SET", "store", "old"), ("SADD", "{}", *LARGE)],
+        ("SUNIONSTORE", "store", "{}"),
+        ("APPEND", "store", "x"),
+    ),
+]
+ROLLBACK_SCRIPT = """
+local count = tonumber(ARGV[1])
+local failed = redis.pcall(unpack(ARGV, 2, count + 1))
+redis.call(unpack(ARGV, count + 2))
+return failed.err
+"""
 
 
 def fill(command, key):
@@ -338,6 +374,38 @@ def exercise_live(primary, replica):
     primary.call("DEL", *keys)
 
 
+def exercise_rollback(primary, replica):
+    """A command fails in a transaction, and a later one writes its key."""
+    for mode in ("multi", "script"):
+        for i, (seeds, failing, following) in enumerate(ROLLBACKS):
+            key = f"k:rollback:{mode}:{i}"
+            for command in seeds:
+                primary.call(*fill(command, key))
+            failing, following = fill(failing, key), fill(following, key)
+            if mode == "multi":
+                primary.call("MULTI")
+                primary.call(*failing)
+                primary.call(*following)
+                reject(primary, ("EXEC",), "injected")
+                # The client stops at the error, the first of the two replies.
+                assert primary.reader.readline()[:1] == b":", failing[0]
+            else:
+                error = primary.call(
+                    "EVAL",
+                    ROLLBACK_SCRIPT,
+                    3,
+                    key,
+                    "fail",
+                    "store",
+                    len(failing),
+                    *failing,
+                    *following,
+                )
+                assert error and "injected" in error, (failing[0], error)
+            synchronized(primary, replica, key)
+            compare(primary, replica, [key, "fail", "store"], (mode, failing[0]))
+
+
 def exercise(primary, replica, replica_log):
     cases = [
         (f"k:{mode}:{kind}:{i}", mode, kind, command)
@@ -389,6 +457,9 @@ def exercise(primary, replica, replica_log):
 
 
 def main():
+    with_faults = "--faults" in sys.argv
+    if with_faults:
+        sys.argv.remove("--faults")
     lavik = sys.argv[1]
     with tempfile.TemporaryDirectory(
         prefix="lavik-replica-expiry-", dir=os.environ.get("LAVIK_TEST_DATA_DIR")
@@ -444,6 +515,24 @@ def main():
                 exercise_live(primary, replica)
                 exercise(primary, replica, log)
             print(f"PASS: {name}", flush=True)
+        if with_faults:
+            with (
+                process(lavik, root / "rollback-replica", "replica") as (replica, _, _),
+                faults(**FAULTS),
+                process(lavik, root / "rollback-primary", "primary") as (
+                    primary,
+                    port,
+                    _,
+                ),
+            ):
+                replica.call("LAVIK.REPLICAOF", "127.0.0.1", port)
+                replica.call("READONLY")
+                wait(
+                    "replica is online",
+                    lambda: info(replica, "replication", "master_link_status") == "up",
+                )
+                exercise_rollback(primary, replica)
+            print("PASS: rollback", flush=True)
 
 
 if __name__ == "__main__":

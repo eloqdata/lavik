@@ -159,6 +159,8 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       outer != nullptr ? outer->retirements_.size() : 0;
   const auto previous_dataset_changes =
       outer != nullptr ? outer->dataset_changes_ : 0;
+  const auto previous_expiration_effects =
+      outer != nullptr ? outer->expiration_effects_.size() : 0;
   ReplicaValueStage stage{.db_id_ = db_id,
                           .expire_at_ms_ = expire_at_ms,
                           .value_type_ = type,
@@ -729,6 +731,7 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       }
       writes.retirements_.resize(kept);
       writes.dataset_changes_ = previous_dataset_changes;
+      writes.DropExpirationEffects(previous_expiration_effects);
     } else {
       for (const auto& receipt : writes.retirements_) {
         if (!receipt.aborted_auxiliary_) continue;

@@ -1436,6 +1436,13 @@ struct TxShardWrites {
   // before publication. Its charge outlives the actual vector/key buffers.
   RetainedMemoryCharge expiration_charge_;
   std::vector<ExpirationEffect> expiration_effects_;
+  // Drops the effects of a command that was rolled back inside a longer
+  // transaction, and those of the writes that restored its keys. The command
+  // is not published, so publication must not take them for the first writes
+  // to these keys. The charge stays until the transaction ends.
+  void DropExpirationEffects(std::size_t kept) {
+    if (expiration_effects_.size() > kept) expiration_effects_.resize(kept);
+  }
   // Collected under participant key locks, but invisible to full-sync
   // sessions until the coordinator has made the global commit decision.
   std::vector<FullSyncEffect> fullsync_effects_;
