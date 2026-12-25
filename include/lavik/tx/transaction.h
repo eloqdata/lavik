@@ -103,9 +103,9 @@ class Transaction {
               std::uint32_t arg_index, LockMode mode,
               std::uint16_t slot = storage::kLogicalStorageShards);
 
-  // Groups keys by shard and builds deduplicated lock sets using MergeLockModes
-  // so repeated keys retain every access requirement. No keys may be added
-  // afterwards (spans into the internal vectors are handed out).
+  // Groups keys by shard and builds each shard's duplicate-free lock set (see
+  // LockSetBuilder). No keys may be added afterwards (spans into the internal
+  // vectors are handed out).
   void Seal();
 
   bool single_shard() const { return shards_.size() == 1; }
@@ -160,10 +160,10 @@ class Transaction {
     TxWaiter node_;
     absl::Status status_;
     std::uint16_t shard_id_ = 0;
-    std::uint16_t key_begin_ = 0;
-    std::uint16_t key_count_ = 0;
-    std::uint16_t lock_begin_ = 0;
-    std::uint16_t lock_count_ = 0;
+    std::uint32_t key_begin_ = 0;
+    std::uint32_t key_count_ = 0;
+    std::uint32_t lock_begin_ = 0;
+    std::uint32_t lock_count_ = 0;
     Phase phase_ = Phase::kSchedule;
     bool schedule_failed_ = false;
     bool granted_ = false;

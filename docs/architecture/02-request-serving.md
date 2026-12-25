@@ -333,14 +333,13 @@ cross-worker registrations and liveness reads, so reset either waits and then
 dirties those registrations or wins first and makes WATCH reject its stale
 generation before registering. Each registration also retains that generation;
 EXEC treats a later generation mismatch as a watched-key modification even if
-the replacement has identical key liveness. Once KEYS has validated and
-committed its streamed reply, a later replacement waits for its exclusive
-database gate rather than disconnecting it mid-reply. A slowly draining KEYS
-client can therefore delay population replacement; the stream watchdog bounds
-lack of network progress, not total response duration. Opening a completed
-population publishes the role before the open bit. Trusted replication-origin
-commands bypass this client fence because they are the work that constructs
-the closed population.
+the replacement has identical key liveness. KEYS copies the matching names
+into a charged buffer under its exclusive database gate and reopens the gate
+before the first reply byte, so a replacement waits for that walk but never
+for the client; it does not disconnect a reply that is already being sent.
+Opening a completed population publishes the role before the open bit. Trusted
+replication-origin commands bypass this client fence because they are the work
+that constructs the closed population.
 
 Worker zero owns RDB backup scheduling. `SAVE`, `BGSAVE`, and `LASTSAVE`
 requests arriving on other workers submit their control step there, while an
@@ -394,7 +393,9 @@ before storage flush.
   socket write. Direct disk replies keep their read lease; composite replies
   own their fragments until all writes finish, and unbounded replies use a
   chunk source. A 30-second no-progress watchdog closes a connection that
-  stalls while a streamed reply holds a database gate.
+  stalls while a streamed reply retains its snapshot. `KEYS` fails with an OOM
+  error when its names do not fit in the memory left below `maxmemory`; `SCAN`
+  has no such limit.
   Negative-count random replies retain a charged, immutable command-time
   snapshot (including inside `EXEC`), without retaining DB/key locks during
   socket backpressure. Their encoder limits each output chunk to 1 MiB and
@@ -414,8 +415,8 @@ guard and can temporarily observe the per-worker transition.
 `FunctionCatalog` owns the deeper Function lifecycle. A mutation constructs a
 complete hidden runtime on every worker, verifies identical metadata, commits
 the canonical `FUNCTION DUMP` to storage, and only then swaps the runtime and
-process-global maps. Function invocations, reads, mutations, RDB installation,
-and promotion capture share its guard. Startup restores and validates the
+process-global maps. Function catalog reads, mutations, RDB installation, and
+promotion capture share its guard. Startup restores and validates the
 durable catalog before Redis readiness when one exists; a fresh set starts
 with the canonical empty catalog without allocating a durable root. Full
 ownership, persistence, replay, and failure behavior are described in the
@@ -425,7 +426,10 @@ ownership, persistence, replay, and failure behavior are described in the
 key set from `numkeys`. The command layer acquires those declared keys through
 one transaction before starting Lua. The `_RO` command variants use shared
 holds; ordinary `EVAL`, `EVALSHA`, and `FCALL` use exclusive holds regardless
-of the Function's runtime flags. Calls made through `redis.call` or
+of the declared runtime flags. A script declares its flags in an optional
+`#!lua flags=...` first line, and they are checked before it runs exactly like
+those of a Function. Without that line only its individual commands are
+checked. Calls made through `redis.call` or
 `redis.pcall` own arguments extracted from the Lua stack and transfer that
 owner into the command request for keyed execution inside those retained holds.
 Argument ownership survives VM suspension and cross-worker execution.
@@ -459,20 +463,42 @@ replication effects remain attached to the outer invocation rather than
 becoming independent commands.
 
 Cached closures share VM globals, so Lua invocations are serialized per worker
-even when a script yields to execute a command on another owner. The persistent
+even when a script yields to execute a command on another owner. They enter the
+worker's VM in arrival order, and only the next one polls for it. The persistent
 global table and its lookup metatable are recursively read-only; reads of
 absent globals fail instead of returning nil, matching the Redis sandbox and
 preventing scripts from probing disabled libraries. Ordinary commands do not
-take this worker-local Lua gate. Once an invocation exceeds
+take this worker-local Lua gate. An invocation holds its database admission
+and declared keys before it waits for the worker's VM. A newly compiled script
+is published to every worker under the process-wide Function guard while its
+invocation owns the VM, so nothing may wait for a VM while it holds that guard.
+`FCALL` does not take the guard. It resolves its Function in its worker's own
+runtime and avoids only the short swap to a new catalog: it gives the VM back
+until the swap has reached every worker, then queues again. A catalog change
+therefore holds up neither cached scripts nor Functions. Once an invocation
+exceeds
 `lua-time-limit`, however, a process-wide busy flag makes ordinary non-replay
 commands return `BUSY`; the matching `SCRIPT KILL` or `FUNCTION KILL` and
 `FUNCTION STATS` bypass the ordinary execution gates and remain admissible.
-Lua 5.1 cannot yield across a protected-call C boundary, however, so a script
-that repeatedly catches its instruction-hook error can monopolize its worker.
-A kill connection accepted by that same worker cannot be read until the
-invocation yields; callers must retry through another connection while this
-worker-affinity limitation remains. An invocation that has written or came
-from replication cannot be killed in a way that would expose partial effects.
+From then on the invocation gives its worker a turn after every 100,000 Lua
+instructions, so a kill can arrive on any connection. Only one long call of a C
+library function, such as a slow pattern match, holds the worker until it
+returns.
+
+Lua 5.1 cannot yield below a C function, so an invocation runs on a C stack of
+its own (`src/redis/script_stack.h`), which the worker reuses for the next one.
+`redis.call` and the instruction hook leave that stack for the worker's. Both
+therefore work at any depth of `pcall`, coroutines, library callbacks and
+metamethods, and all coroutines of an invocation share its instruction hook. An
+invocation that is destroyed while suspended drops its stack without unwinding
+it, so nothing on that stack may own memory.
+
+The global `pcall` follows Redis 7: a caught error table with an `err` field,
+such as an error of `redis.call`, is returned as that text.
+
+An invocation that has written or came from replication cannot be killed in a
+way that would expose partial effects. Process shutdown follows the same rule
+and waits for such an invocation.
 
 ## Pub/Sub mode
 
@@ -599,7 +625,11 @@ Replication publisher admission occurs before database gates and key locks so
 a slow replica cannot suspend a write while holding state required by
 `FLUSHDB` or a full-sync cut. Memory-growing commands use the sampled memory
 guard before execution. Graceful shutdown closes admission, drains active
-requests, and only then asks storage for its final durable flush. After Bycorf
+requests, and only then asks storage for its final durable flush. A client that
+does not read its reply or waits in a blocking command, or a script that only
+reads, cannot hold it back: after 5 seconds the client sockets are shut down and
+such scripts end with the `SCRIPT KILL` error. A script that has written still delays shutdown until it
+ends. After Bycorf
 has torn down a worker's I/O and coroutine frames, its native-thread service
 finalizer releases that worker's remaining `StorageEngine` state; worker-owned
 indexes are never destroyed from the shutdown thread.
@@ -637,7 +667,7 @@ real server executable.
 | Final logical-mutation precondition and WATCH/publication seam | `include/lavik/storage/engine.h`, `src/storage/engine/write.cpp`, `src/storage/engine/hash_tree.cpp` |
 | Type-family command handlers | `src/redis/string_command.cpp`, `src/redis/list_command.cpp`, `src/redis/hash_command.cpp`, `src/redis/set_command.cpp`, `src/redis/zset_command.cpp`, `src/redis/stream_command.cpp`, `src/redis/sort_command.cpp` |
 | Blocking waiter ownership and wakeups | `src/redis/blocking_wait.h`, `src/redis/blocking_wait.cpp` |
-| Worker-local Lua VM, script cache, Function runtime staging, invocation state, and command re-entry | `src/redis/lua_eval.h`, `src/redis/lua_eval.cpp`, `src/redis/command.cpp` |
+| Worker-local Lua VM, script cache, Function runtime staging, invocation state, and command re-entry | `src/redis/lua_eval.h`, `src/redis/lua_eval.cpp`, `src/redis/script_stack.h`, `src/redis/script_stack.cpp`, `src/redis/command.cpp` |
 | Durable process-global Function catalog lifecycle | `src/redis/function_catalog.h`, `src/redis/function_catalog.cpp`, `src/storage/engine/system_state.cpp` |
 | Pub/Sub session queues, worker-local registries, fan-out, and subscribed connection serving | `include/lavik/pubsub.h`, `src/redis/pubsub.cpp`, `src/redis/server.cpp` |
 | SLOWLOG shards, command-stat reset, and client/Sentinel administration | `include/lavik/slowlog.h`, `src/redis/slowlog.cpp`, `include/lavik/metrics.h`, `src/metrics.cpp`, `src/redis/command.cpp` |

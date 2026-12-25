@@ -30,6 +30,7 @@
 #include "absl/strings/str_cat.h"
 #include "bycorf/runtime/cross_core.h"
 #include "cluster_gate.h"
+#include "exec_key.h"
 #include "lavik/error_detail.h"
 #include "lavik/expiration.h"
 #include "lavik/latency_diagnostics.h"
@@ -1075,15 +1076,19 @@ absl::StatusOr<std::string_view> BuildLcsReply(std::string_view a,
   if (a.size() >= UINT32_MAX - 1 || b.size() >= UINT32_MAX - 1) {
     return absl::OutOfRangeError("String too long for LCS");
   }
+  // Every mode visits rows * columns cells without yielding, so the size of the
+  // full table also bounds the work. LEN needs only two rows of memory but must
+  // respect the same limit, or it can hold the worker for hours.
+  const std::uint64_t rows = a.size() + 1;
+  const std::uint64_t columns = b.size() + 1;
+  if (rows > storage::kMaxStringBytes / sizeof(std::uint32_t) / columns) {
+    return absl::ResourceExhaustedError(
+        "Insufficient memory, transient memory for LCS exceeds "
+        "proto-max-bulk-len");
+  }
   if (options.length_only_) {
     if (b.size() > a.size()) std::swap(a, b);
     const std::size_t row_cells = b.size() + 1;
-    if (row_cells > std::numeric_limits<std::size_t>::max() / 2 ||
-        row_cells * 2 > storage::kMaxStringBytes / sizeof(std::uint32_t)) {
-      return absl::ResourceExhaustedError(
-          "Insufficient memory, transient memory for LCS exceeds "
-          "proto-max-bulk-len");
-    }
     std::vector<std::uint32_t> previous;
     std::vector<std::uint32_t> current;
     try {
@@ -1104,18 +1109,7 @@ absl::StatusOr<std::string_view> BuildLcsReply(std::string_view a,
     }
     return IntegerReply(builder, previous.back());
   }
-  const std::uint64_t rows = a.size() + 1;
-  const std::uint64_t columns = b.size() + 1;
-  if (rows > std::numeric_limits<std::size_t>::max() / columns) {
-    return absl::ResourceExhaustedError(
-        "Insufficient memory, failed allocating transient memory for LCS");
-  }
   const std::size_t cells = static_cast<std::size_t>(rows * columns);
-  if (cells > storage::kMaxStringBytes / sizeof(std::uint32_t)) {
-    return absl::ResourceExhaustedError(
-        "Insufficient memory, transient memory for LCS exceeds "
-        "proto-max-bulk-len");
-  }
   std::vector<std::uint32_t> table;
   try {
     table.assign(cells, 0);
@@ -1587,11 +1581,8 @@ bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
       .output_ = {},
       .mutation_precondition_ = {},
   };
-  auto find_key = [&](std::size_t argument) -> const StringExecKey* {
-    for (const StringExecKey& key : locked_keys) {
-      if (key.arg_ == argument) return &key;
-    }
-    return nullptr;
+  auto find_key = [&](std::size_t argument) {
+    return FindExecKey(locked_keys, argument);
   };
   // Keep same-worker and cross-worker suspensions in separate statements.
   // GCC 13 can reuse the wrong coroutine-frame slot for co_await in both ?:
@@ -1685,13 +1676,7 @@ bycorf::Task<EncodedCommandReply> ExecuteLcsLocked(
   // Preserve the GCC 13 coroutine-frame invariant from BITOP: each possible
   // suspension remains in its own statement instead of a ?: expression.
   for (std::size_t argument = 1; argument <= 2; ++argument) {
-    const StringExecKey* key = nullptr;
-    for (const StringExecKey& candidate : locked_keys) {
-      if (candidate.arg_ == argument) {
-        key = &candidate;
-        break;
-      }
-    }
+    const StringExecKey* key = FindExecKey(locked_keys, argument);
     if (key == nullptr) co_return EncodeCommandError("ERR LCS key is missing");
     auto read = [&request, key, argument]() {
       return ReadOptionalStringLocked(request.db_id_, request.args_[argument],

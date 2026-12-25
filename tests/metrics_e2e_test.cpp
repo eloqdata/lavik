@@ -195,7 +195,6 @@ class RespClient {
     EXPECT_EQ(::close(std::exchange(fd_, -1)), 0);
   }
 
- private:
   void SendCommand(const std::vector<std::string_view>& args) {
     std::string request = "*" + std::to_string(args.size()) + "\r\n";
     for (const std::string_view arg : args) {
@@ -206,6 +205,10 @@ class RespClient {
     SendAll(fd_, request);
   }
 
+  // Reads the reply to SendCommand, or one line of MONITOR.
+  std::string ReadReply() { return ReadRawReply(); }
+
+ private:
   std::string ReadLine() {
     std::string line;
     for (;;) {
@@ -1070,6 +1073,47 @@ TEST_F(CommandResultsE2eTest, LuaVmAdmissionIsExcludedFromParentAndExecChild) {
     const auto held_stats = Stats("eval");
     EXPECT_GT(std::stoull(held_stats.substr(held_stats.find(",usec=") + 6)),
               400000);
+  }
+}
+
+// The read pause keeps each script in the worker's Lua VM long enough for all
+// later ones to queue behind it.
+TEST_F(CommandResultsE2eTest, ScriptsEnterTheLuaVmInArrivalOrder) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires list read pause hook";
+#endif
+  ASSERT_EQ(client_->Command({"LPUSH", "lua:held", "value"}), ":1");
+  client_.reset();
+  server_->Stop();
+  ASSERT_EQ(::setenv("LAVIK_LIST_READ_PAUSE_MS", "200", 1), 0);
+  server_ = std::make_unique<ServerProcess>(
+      g_lavik_binary, port_, metrics_port_, data_path_, log_path_, 1);
+  ::unsetenv("LAVIK_LIST_READ_PAUSE_MS");
+  client_ = std::make_unique<RespClient>(port_);
+  // The Function counts its calls, so a reply tells when the call entered the
+  // VM, no matter when the test gets to read it.
+  ASSERT_FALSE(
+      client_
+          ->Command({"FUNCTION", "LOAD",
+                     "#!lua name=order\nlocal calls = 0\n"
+                     "redis.register_function{function_name='position', "
+                     "callback=function(keys) calls = calls + 1; "
+                     "local position = calls; "
+                     "redis.call('LINDEX', keys[1], 0); return position end, "
+                     "flags={'no-writes'}}"})
+          .starts_with('-'));
+  RespClient monitor(port_);
+  ASSERT_EQ(monitor.Command({"MONITOR"}), "+OK");
+  std::vector<std::unique_ptr<RespClient>> clients;
+  for (int i = 0; i < 6; ++i) {
+    clients.push_back(std::make_unique<RespClient>(port_));
+    clients.back()->SendCommand({"FCALL_RO", "position", "1", "lua:held"});
+    // MONITOR shows a command when the server starts to run it. Send the next
+    // one only then.
+    ASSERT_NE(monitor.ReadReply().find("\"FCALL_RO\""), std::string::npos);
+  }
+  for (std::size_t i = 0; i < clients.size(); ++i) {
+    EXPECT_EQ(clients[i]->ReadReply(), ":" + std::to_string(i + 1) + "\r\n");
   }
 }
 

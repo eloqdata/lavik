@@ -185,7 +185,7 @@ Pass [`DBOptions`](../../include/lavik/db.h) to `DB::Open`.
 
 | Option | Default | Guidance |
 |---|---|---|
-| `data_files` | Required | Supply the complete set of preallocated files or block devices for exclusive use. Lavik holds the locks until worker teardown. |
+| `data_files` | Required | Supply the complete set of preallocated files or block devices for exclusive use. Lavik holds the locks until worker teardown. `Open` waits up to one second for a previous owner, then fails. |
 | `workers` | 1 | Choose a positive number of data workers. Application threads can share them. |
 | `max_memory_bytes` | 0 | Zero uses 80% of the smaller of host and cgroup capacity. Leave space outside this shared budget for the application, temporary allocations and replies. |
 | `busy_loop` | `false` | Reserve one CPU per worker for continuous polling. Application threads can still block in `Execute` and `Wait`. |

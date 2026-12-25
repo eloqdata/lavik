@@ -26,6 +26,7 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "lavik/memory.h"
@@ -973,6 +974,30 @@ TEST(RespParserTest, AcceptsResp3ScalarAndVerbatimArguments) {
             (CommandArgs{"SET", "key", "value", "42", "1.5", "1"}));
 }
 
+TEST(FormatDoubleTest, MatchesRedisSpelling) {
+  constexpr std::pair<double, std::string_view> kNumbers[] = {
+      {0.0, "0"},
+      {-0.0, "-0"},
+      {100000, "100000"},
+      {0.00001, "0.00001"},
+      {1.5e-9, "1.5e-9"},
+      {-1234567.891, "-1234567.891"},
+      {4611686018427387904.0, "4611686018427387904"},
+      {9223372036854775808.0, "9223372036854776000"},
+      {-1180591620717411303424.0, "-1180591620717411300000"},
+      {1e21, "1e+21"},
+      {std::numeric_limits<double>::max(), "1.7976931348623157e+308"},
+      {std::numeric_limits<double>::denorm_min(), "5e-324"},
+      {std::numeric_limits<double>::infinity(), "inf"},
+      {-std::numeric_limits<double>::infinity(), "-inf"},
+      {std::numeric_limits<double>::quiet_NaN(), "nan"},
+  };
+  for (const auto& [number, text] : kNumbers) {
+    std::array<char, kMaximumFormattedDoubleBytes> buffer;
+    EXPECT_EQ(FormatDoubleTo(number, buffer), text);
+  }
+}
+
 TEST(ReplyBuilderTest, EncodesScalarAndCompositeReplies) {
   ReplyBuilder builder;
 
@@ -983,6 +1008,9 @@ TEST(ReplyBuilderTest, EncodesScalarAndCompositeReplies) {
   EXPECT_EQ(builder.AppendError("ERR failed"), "-ERR failed\r\n");
   builder.Reset();
   EXPECT_EQ(builder.AppendError("ERR ", "failed"), "-ERR failed\r\n");
+  builder.Reset();
+  EXPECT_EQ(builder.AppendError("ERR bad 'a\r\n+OK\nb'"),
+            "-ERR bad 'a  +OK b'\r\n");
   builder.Reset();
 
   const char binary[] = {'a', '\0', 'b'};

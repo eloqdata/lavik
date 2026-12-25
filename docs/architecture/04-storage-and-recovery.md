@@ -257,7 +257,11 @@ range in the current v2 encoding. [BlockHeader definition](../../include/lavik/s
 
 Record flushes write odd header sequences to A and even sequences to B.
 Recovery validates both slots and chooses the highest allocation epoch, then
-the highest sequence within that epoch. A single valid slot suffices. Extents
+the highest sequence within that epoch. A single valid slot suffices. If the
+other slot is not zero and fails its checks, the valid one can be the older one.
+The scan then reads the page behind its committed end and logs a warning if a
+record of the same allocation starts there. If no slot is valid but one is not
+zero, the scan logs that it ignores the block. Extents
 and checkpoint chunks carry their payload length and checksum in the header.
 Redis export backlog blocks hold frames for an active full-sync session;
 startup reclaims them. [Block header codec](../../src/storage/format.cpp)
@@ -427,6 +431,24 @@ the canonical empty Function catalog and consumes no foreground block merely
 to record that absence. Catalog bodies and manifests use the ordinary
 foreground allocator; insufficient capacity rejects the state-changing
 operation without replacing the current durable or runtime catalog.
+
+One process owns a storage set at a time. `Prepare` locks every file and block
+device before it reads their contents. The kernel can complete a write after the
+process that issued it was killed, reaped, and has lost its locks. So `Prepare`
+also waits for these writes, and a successor never reads metadata that a
+predecessor can still change. A request in flight keeps a regular file open for
+writing, and the kernel grants a read lease only without a writer. A block device
+has to report no write in flight after it has been claimed. Startup waits up to
+10 seconds in total and then fails without touching the files. Offline restore
+does the same. Files that belong to another user or are on a filesystem without
+leases have the lock only. A filesystem without lock support logs a warning and
+leaves exclusive use to the operator. SPDK controllers are bound to one process
+instead.
+
+Startup then reads the label and the fixed metadata pages with ordinary file
+reads and drops each range from the page cache first. A direct write to a block
+device leaves a page alone that another program, such as udev, read while that
+write was in flight.
 
 Before labeling an uninitialized device, startup clears and persists its
 fixed metadata prefix. During expansion it also installs the epochs
@@ -1613,7 +1635,7 @@ current source code are authoritative for present storage behavior.
 | Checkpoint serialization, bitmap validation, generation publication and consumption, fallback, and block retirement | `src/storage/engine/checkpoint.cpp`, `src/storage/engine/flush.cpp`, `src/storage/engine/recovery/startup.cpp`, `src/storage/engine/recovery/scan.cpp` |
 | System-state manifest, catalog COW extents, full-sync fence, population token, promotion base, and one-use shutdown certificate | `src/storage/engine/system_state.cpp`, `include/lavik/storage/engine.h` |
 | Aligned buffer ownership, arena range allocation, registered-I/O fallback, chunked reads, and cross-worker lease return | `include/lavik/storage/buffer_pool.h`, `bycorf/include/bycorf/base/tlsf_range_allocator.h`, `src/storage/buffer_pool.cpp`, `src/storage/engine/read.cpp` |
-| Storage-path probing, device-set validation and expansion, controller/qpair affinity, metadata load, native-thread finalization, and shutdown flush | `src/storage/engine/init.cpp`, `src/storage/engine/device_affinity.h`, `src/storage/engine/impl.h` |
+| Storage-path probing, device-set validation and expansion, controller/qpair affinity, metadata load, native-thread finalization, and shutdown flush | `src/storage/engine/init.cpp`, `src/storage/data_file_lock.cpp`, `src/storage/engine/device_affinity.h`, `src/storage/engine/impl.h` |
 | Device-owner allocation, bitmap activation and cold-free retirement, epoch mirroring, reserves, and allocator fail-stop behavior | `src/storage/engine/alloc.cpp` |
 | Temporary Redis export block allocation, framed command stream, readback, release, and restart discard | `src/storage/engine/redis_export_backlog.cpp`, `src/storage/engine/recovery/scan.cpp` |
 | Worker initialization, parallel block scans, transaction decisions, winner selection, grouped reconstruction, live accounting and expiry repair | `src/storage/engine/recovery/startup.cpp`, `src/storage/engine/recovery/scan.cpp`, `src/storage/engine/recovery/apply.cpp`, `src/storage/engine/recovery/grouped.cpp`, `src/storage/engine/recovery/accounting.cpp`, `src/storage/engine/recovery/expiration.cpp` |

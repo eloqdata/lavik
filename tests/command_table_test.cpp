@@ -22,7 +22,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <random>
 #include <set>
 #include <string>
@@ -903,15 +902,55 @@ TEST(CommandTableTest, ResolvesStreamReadMovableKeys) {
   ASSERT_TRUE(group_keys.ok()) << group_keys.status();
   EXPECT_EQ(group_keys->first_, 7);
   EXPECT_EQ(group_keys->last_, 8);
+}
 
-  std::vector<std::string> oversized{"XREAD", "STREAMS"};
-  constexpr std::size_t kTooManyStreamKeys =
-      static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max());
-  oversized.reserve(2 + 2 * kTooManyStreamKeys);
-  for (std::size_t i = 0; i < kTooManyStreamKeys; ++i)
-    oversized.push_back("key");
-  for (std::size_t i = 0; i < kTooManyStreamKeys; ++i) oversized.push_back("0");
-  EXPECT_FALSE(DetermineKeys(*read, oversized).ok());
+TEST(CommandTableTest, KeyPositionsExceedSixteenBits) {
+  for (const std::uint32_t count :
+       {32767u, 32768u, 65533u, 65534u, 65535u, 65536u, 65537u, 70000u}) {
+    SCOPED_TRACE(count);
+    auto keys = DetermineKeys(*FindCommand("mget"), std::size_t{count} + 1);
+    ASSERT_TRUE(keys.ok()) << keys.status();
+    EXPECT_EQ(keys->first_, 1u);
+    EXPECT_EQ(keys->last_, count);
+    EXPECT_EQ(keys->count(), count);
+    keys = DetermineKeys(*FindCommand("mset"), 2 * std::size_t{count} + 1);
+    ASSERT_TRUE(keys.ok()) << keys.status();
+    EXPECT_EQ(keys->count(), count);
+
+    // Movable views: `before` arguments precede the keys.
+    const auto expect_movable = [&](std::vector<std::string> args,
+                                    std::vector<std::string> after) {
+      SCOPED_TRACE(args.front());
+      const auto first = static_cast<std::uint32_t>(args.size());
+      args.insert(args.end(), count, "key");
+      args.insert(args.end(), after.begin(), after.end());
+      const auto movable = DetermineKeys(*FindCommand(args.front()), args);
+      ASSERT_TRUE(movable.ok()) << movable.status();
+      EXPECT_EQ(movable->first_, first);
+      EXPECT_EQ(movable->last_, first + count - 1);
+      EXPECT_EQ(movable->count(), count);
+    };
+    const std::string numkeys = std::to_string(count);
+    expect_movable({"eval", "return 1", numkeys}, {"argument"});
+    expect_movable({"fcall", "function", numkeys}, {});
+    expect_movable({"sintercard", numkeys}, {"LIMIT", "1"});
+    expect_movable({"zinter", numkeys}, {"WITHSCORES"});
+    expect_movable({"zunionstore", "out", numkeys}, {});
+    expect_movable({"lmpop", numkeys}, {"LEFT"});
+    expect_movable({"bzmpop", "0", numkeys}, {"MIN"});
+    expect_movable({"xread", "STREAMS"}, std::vector<std::string>(count, "0"));
+  }
+
+  std::vector<std::string> sort{"sort", "source"};
+  for (std::size_t i = 0; i < 35000; ++i) {
+    sort.insert(sort.end(), {"GET", "#"});
+  }
+  sort.insert(sort.end(), {"STORE", "destination"});
+  const auto keys = DetermineKeys(*FindCommand("sort"), sort);
+  ASSERT_TRUE(keys.ok()) << keys.status();
+  EXPECT_EQ(keys->first_, 1u);
+  EXPECT_EQ(keys->last_, 70003u);
+  EXPECT_EQ(keys->count(), 2u);
 }
 
 TEST(CommandTableTest, ResolvesSortStoreDestination) {
@@ -1045,14 +1084,6 @@ TEST(CommandTableTest, ResolvesMovableListPopKeys) {
 
   const std::vector<std::string> invalid{"LMPOP", "3", "only-one", "LEFT"};
   EXPECT_FALSE(DetermineKeys(*lmpop, invalid).ok());
-
-  std::vector<std::string> overflowing;
-  overflowing.reserve(65538);
-  overflowing.push_back("LMPOP");
-  overflowing.push_back("65535");
-  for (std::size_t i = 0; i < 65535; ++i) overflowing.push_back("key");
-  overflowing.push_back("LEFT");
-  EXPECT_FALSE(DetermineKeys(*lmpop, overflowing).ok());
 }
 
 TEST(CommandTableTest, ResolvesMovableSortedSetPopKeys) {

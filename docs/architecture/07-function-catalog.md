@@ -28,9 +28,11 @@ a storage identity or a Lavik-specific catalog transition.
 The public module operations stage a complete target, snapshot its canonical
 `FUNCTION DUMP`, make that dump durable, swap the worker runtimes and global
 metadata, recover at startup, and expose the current local durability token.
-Callers share one Function operation guard with `FCALL`, catalog reads,
-catalog mutation, RDB installation, and promotion capture. Hidden staging is
-therefore never externally callable.
+Catalog reads, catalog mutation, RDB installation, and promotion capture share
+one Function operation guard. `FCALL` resolves its Function in its worker's
+visible runtime without that guard and never overlaps the swap, so a call that
+starts after another client has seen a new catalog sees it too. Hidden staging
+is never externally callable.
 
 The catalog is shared across logical databases and belongs to one local
 replicated dataset. Managed Single and Cluster authorize client catalog
@@ -61,7 +63,10 @@ catalog while holding the Function guard. Every worker receives a new hidden
 runtime containing the ordinary script cache plus all target Function
 libraries. Compilation, registration, flags, descriptions, and resulting
 metadata must agree on every worker. Any failure destroys all hidden runtimes
-and leaves the visible and durable catalog unchanged.
+and leaves the visible and durable catalog unchanged. A library that a client
+submits must finish its top-level code within a wall-clock limit. The limit
+does not apply to libraries that were accepted before: those already installed,
+and catalogs from startup recovery, replication or RDB.
 
 A successful primary mutation follows one commit order:
 
@@ -133,6 +138,16 @@ present. Before Redis becomes ready, the Function module decodes the selected
 dump, stages it on every worker, verifies consistent metadata, and swaps it
 into service; corruption or compilation divergence fails startup.
 
+The dump holds sources, so recovery runs the top-level code of every library
+again. A Lavik version with a stricter Lua sandbox can refuse a library that an
+earlier version stored. This concerns code that does one of the following while
+the library loads: it uses `getfenv`, `setfenv` or `newproxy`, changes the
+metatable of strings, reads the error value of `pcall` as a table, or calls
+`redis.call` in a coroutine. Startup then fails with an error that names the
+library, instead of dropping it. The stored catalog stays as it is: replace or
+delete the library with the earlier version before the upgrade. Replication and
+RDB import refuse such a library too.
+
 ## RDB and full synchronization
 
 RDB import retains its validate-functions, import-keys, install-functions
@@ -155,13 +170,13 @@ population activation and catalog readiness.
 Promotion first fences and drains replica applies while database admission is
 still open. It then closes and drains that admission before taking the Function
 guard, capturing the current `CatalogDurabilityToken`, crossing the storage
-durability barrier, and committing `PromotionBase`. The gate-before-Function-
-guard order matches FUNCTION/FCALL locking; with database admission closed, no
-new catalog mutation can enter before capture. If the catalog token does not
-still match at commit, preparation fails. Later primary Function mutations
-advance the catalog generation while preserving the base. Recovery accepts a
-catalog in the same system-state lineage only when it is not older than the
-base token.
+durability barrier, and committing `PromotionBase`. The
+gate-before-Function-guard order matches the locking of FUNCTION commands; with
+database admission closed, no new catalog mutation can enter before capture. If
+the catalog token does not still match at commit, preparation fails. Later
+primary Function mutations advance the catalog generation while preserving the
+base. Recovery accepts a catalog in the same system-state lineage only when it
+is not older than the base token.
 
 No transition identity or pre/post digest exists. Same-boot duplicate
 suppression belongs to replication history and next-event cursors; a restart

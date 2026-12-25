@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -38,7 +39,21 @@ enum LuaFunctionFlag : std::uint64_t {
   kLuaFunctionAllowStale = 1ULL << 2,
   kLuaFunctionNoCluster = 1ULL << 3,
   kLuaFunctionAllowCrossSlotKeys = 1ULL << 4,
+  // Internal: an EVAL script without a "#!" header. It declares nothing, so
+  // each of its commands is checked on its own instead of the whole script.
+  kLuaScriptWithoutHeader = 1ULL << 5,
 };
+
+struct LuaScriptHeader {
+  std::uint64_t flags_ = kLuaScriptWithoutHeader;
+  // Bytes before the Lua source. The newline stays with the source, so line
+  // numbers in error messages count the header.
+  std::size_t size_ = 0;
+};
+
+// Parses the optional "#!lua flags=..." first line of an EVAL script. Errors
+// carry the message that Redis sends.
+absl::StatusOr<LuaScriptHeader> ParseLuaScriptHeader(std::string_view script);
 
 struct LuaFunctionInfo {
   std::string name_;
@@ -96,9 +111,11 @@ struct LuaRunningInvocation {
 
 class LuaExecution {
  public:
+  // `script` starts after its header, whose flags are passed separately.
   static absl::StatusOr<std::unique_ptr<LuaExecution>> Create(
       std::string_view script, CommandArgsView keys, CommandArgsView argv,
-      RespVersion client_resp_version = RespVersion::k2);
+      RespVersion client_resp_version = RespVersion::k2,
+      std::uint64_t flags = kLuaScriptWithoutHeader);
   static absl::StatusOr<std::unique_ptr<LuaExecution>> CreateCached(
       std::string_view sha, CommandArgsView keys, CommandArgsView argv,
       RespVersion client_resp_version = RespVersion::k2);
@@ -123,7 +140,10 @@ class LuaExecution {
   // Returns false if SCRIPT KILL won the race before this write started.
   bool MarkWriteCommand();
   RespVersion resp_version() const;
-  std::uint64_t function_flags() const;
+  // Whether `key` is one of the `keys` given to Create*, which must stay valid.
+  bool DeclaresKey(std::string_view key);
+  // Declared by the Function registration or by the header of the script.
+  std::uint64_t flags() const;
 
  private:
   struct Impl;
@@ -139,7 +159,8 @@ std::string_view StoreLuaScript(std::string_view sha,
 
 // Each worker keeps a persistent Lua VM and one registry function per SHA.
 // The bytecode view refers to StoreLuaScript-owned immutable storage.
-bool CacheLuaScriptLocally(std::string_view sha, std::string_view bytecode);
+bool CacheLuaScriptLocally(std::string_view sha, std::string_view bytecode,
+                           std::uint64_t flags);
 std::optional<std::string_view> FindCachedLuaScript(std::string_view sha);
 void ClearLocalLuaScriptCache();
 void ClearStoredLuaScripts();
@@ -147,14 +168,25 @@ void ClearStoredLuaScripts();
 // with SCRIPT LOAD/EVAL insertion and SCRIPT FLUSH.
 std::size_t StoredLuaScriptCount();
 
+// Wall-clock time a client's FUNCTION command may spend running the top level
+// of one library. Loading blocks each worker in turn.
+inline constexpr std::chrono::milliseconds kLuaFunctionLoadLimit{500};
+
 // Builds a complete replacement Function registry in a hidden Lua runtime.
 // Callers commit only after every worker compiled the whole catalog and
 // registered identical metadata; commit is a non-failing pointer swap. An
 // execution retains the runtime that created its Lua thread, so replacing the
 // current catalog cannot invalidate a suspended EVAL or FCALL.
+//
+// load_limit bounds libraries this worker has not accepted before. Callers
+// pass nullopt for catalogs that were already accepted elsewhere (durable
+// recovery, replication, RDB): a slower or busier machine must not reject
+// them. Their errors name the library.
 absl::StatusOr<std::vector<LuaFunctionLibrary>>
 StageCompleteLuaFunctionCatalogLocally(
-    std::span<const std::string> library_codes);
+    std::span<const std::string> library_codes,
+    std::optional<std::chrono::milliseconds> load_limit =
+        kLuaFunctionLoadLimit);
 void CommitStagedLuaFunctionCatalogLocally();
 void AbortStagedLuaFunctionCatalogLocally();
 
@@ -162,6 +194,11 @@ void ReplaceStoredLuaFunctionCatalog(std::vector<LuaFunctionLibrary> libraries);
 std::vector<LuaFunctionLibrary> SnapshotLuaFunctionLibraries();
 
 LuaScriptKillResult RequestLuaScriptKill(bool function);
+// While set, client scripts end with the SCRIPT KILL error, those that start
+// later included. A script that already wrote runs on, because ending it would
+// commit part of its writes.
+// Callable from any thread.
+void SetLuaScriptsCancelled(bool cancelled);
 std::optional<LuaRunningInvocation> SnapshotLuaRunningInvocation();
 bool LuaScriptsBusy();
 void SetLuaScriptBusyThresholdMs(std::uint64_t milliseconds);
