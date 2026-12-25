@@ -1137,15 +1137,28 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
       if (!raised.ok()) co_return raised.status();
       if (*raised) continue;
     }
+    struct FreeCounts {
+      std::uint64_t ready_ = 0;
+      std::uint64_t cold_ = 0;
+      std::uint64_t pristine_ = 0;
+    };
     std::string devices;
     for (std::size_t d = 0; d < device_allocators_.size(); ++d) {
-      const DeviceAllocator& allocator = *device_allocators_[d];
+      // Only its owner may read the state of an allocator.
+      const FreeCounts free =
+          co_await bycorf::SubmitTo(device_allocators_[d]->owner_, [this, d] {
+            const DeviceAllocator& allocator = *device_allocators_[d];
+            return FreeCounts{
+                .ready_ = allocator.ready_blocks_.size(),
+                .cold_ = allocator.cold_free_.size(),
+                .pristine_ =
+                    devices_[d].capacity_blocks_ - allocator.next_pristine_,
+            };
+          });
       devices += " dev" + std::to_string(d) +
-                 " ready=" + std::to_string(allocator.ready_blocks_.size()) +
-                 " cold=" + std::to_string(allocator.cold_free_.size()) +
-                 " pristine=" +
-                 std::to_string(devices_[d].capacity_blocks_ -
-                                allocator.next_pristine_) +
+                 " ready=" + std::to_string(free.ready_) +
+                 " cold=" + std::to_string(free.cold_) +
+                 " pristine=" + std::to_string(free.pristine_) +
                  " reserve=" + std::to_string(DefragReserveForDevice(d));
     }
     spdlog::warn(
