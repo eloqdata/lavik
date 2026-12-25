@@ -149,6 +149,14 @@ connection worker. Namespaces on that controller share each worker's qpair.
 SPDK also requires DMA buffer registration and fails initialization when that
 registration or controller-qpair coverage is insufficient.
 
+A kernel device whose queue is momentarily full can refuse a data-file read or
+write (`EAGAIN`). The completion object of the request repeats it after short
+pauses, for about one second in total, while the owner keeps its buffer, pins
+and locks as for a single longer request. A shared read stays in its registry
+meanwhile, so requests can still join it. Only a request that is refused every
+time returns the error, and the failure rules below then apply to it. A refusal
+does not mark a block as unreadable.
+
 ### Device metadata layout
 
 Page numbers below are zero-based from the start of each device. Each page is
@@ -1755,6 +1763,7 @@ current source code are authoritative for present storage behavior.
 | System-state manifest, catalog COW extents, full-sync fence, population token, promotion base, and one-use shutdown certificate | `src/storage/engine/system_state.cpp`, `include/lavik/storage/engine.h` |
 | Aligned buffer ownership, arena range allocation, registered-I/O fallback, chunked reads, and cross-worker lease return | `include/lavik/storage/buffer_pool.h`, `bycorf/include/bycorf/base/tlsf_range_allocator.h`, `src/storage/buffer_pool.cpp`, `src/storage/engine/read.cpp` |
 | Storage-path probing, device-set validation and expansion, controller/qpair affinity, metadata load, native-thread finalization, and shutdown flush | `src/storage/engine/init.cpp`, `src/storage/data_file_lock.cpp`, `src/storage/engine/device_affinity.h`, `src/storage/engine/impl.h` |
+| Submission of data-file reads and writes and bounded repetition of refused requests | `include/lavik/storage/storage_io.h`, `src/storage/storage_io.cpp` |
 | Device-owner allocation, bitmap activation and cold-free retirement, epoch mirroring, reserves, and allocator fail-stop behavior | `src/storage/engine/alloc.cpp` |
 | Temporary Redis export block allocation, framed command stream, readback, release, and restart discard | `src/storage/engine/redis_export_backlog.cpp`, `src/storage/engine/recovery/scan.cpp` |
 | Worker initialization, parallel block scans, transaction decisions, winner selection, grouped reconstruction, live accounting and expiry repair | `src/storage/engine/recovery/startup.cpp`, `src/storage/engine/recovery/scan.cpp`, `src/storage/engine/recovery/apply.cpp`, `src/storage/engine/recovery/grouped.cpp`, `src/storage/engine/recovery/accounting.cpp`, `src/storage/engine/recovery/expiration.cpp` |

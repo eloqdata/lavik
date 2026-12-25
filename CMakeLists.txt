@@ -488,6 +488,7 @@ add_library(lavik_module
   src/storage/engine/list_tree.cpp
   src/storage/engine/metrics.cpp
   src/storage/device_writes.cpp
+  src/storage/storage_io.cpp
   src/storage/engine/read.cpp
   src/storage/engine/read_flight.cpp
   src/storage/engine/recovery/accounting.cpp

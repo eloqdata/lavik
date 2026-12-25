@@ -51,6 +51,7 @@
 #include "lavik/storage/read_flight.h"
 #include "lavik/storage/record_block_flush.h"
 #include "lavik/storage/sorted_set.h"
+#include "lavik/storage/storage_io.h"
 
 namespace bycorf {
 class Worker;
@@ -2520,6 +2521,7 @@ class StorageEngine::RemoteReadAwaitable {
     bycorf::Worker& worker_;
     bycorf::FixedFile file_;
     bool fixed_ = false;
+    RefusedIoRetry retry_;
     bycorf::FixedBuffer buffer_{};
     std::uint64_t offset_;
     ReadLatencyTrace* trace_;

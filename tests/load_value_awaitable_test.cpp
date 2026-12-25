@@ -3797,4 +3797,238 @@ TEST_F(BatchReadFlightTest,
   ExpectNoPageLeases();
 }
 
+#if LAVIK_FAULTS_ENABLED
+// The requests are real; the injection only turns their results into -EAGAIN.
+class RefusedStorageIoTest : public BatchReadFlightTest {
+ protected:
+  static constexpr std::size_t kWriteBytes = 4 * kKiB;
+  static constexpr std::uint64_t kAttempts = 1 + kRefusedIoPauses.size();
+  static constexpr std::uint64_t kLasting = std::uint64_t{1} << 32;
+
+  void TearDown() override {
+    Reads() = 0;
+    Writes() = 0;
+    if (file_ >= 0) close(file_);
+    BatchReadFlightTest::TearDown();
+  }
+  static std::atomic<std::uint64_t>& Reads() {
+    return fault_injection::StorageRefusals(false);
+  }
+  static std::atomic<std::uint64_t>& Writes() {
+    return fault_injection::StorageRefusals(true);
+  }
+  // Stops in the round that delivers the last injected refusal. That round only
+  // submits the timer, so the request is still waiting afterwards.
+  void RunUntilRefused(const std::atomic<std::uint64_t>& left) {
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (left.load() != 0 && std::chrono::steady_clock::now() < until)
+      RunReadRound();
+    ASSERT_EQ(left.load(), 0);
+  }
+  // file_ gives the test its own view of the data file.
+  void InstallWritableFile() {
+    char path[] = "/tmp/lavik-refused-XXXXXX";
+    file_ = mkstemp(path);
+    ASSERT_GE(file_, 0);
+    ASSERT_EQ(ftruncate(file_, kWriteBytes), 0);
+    OpenDataFile(path, O_RDWR | O_DIRECT);
+    unlink(path);
+  }
+
+  int file_ = -1;
+};
+
+TEST_F(RefusedStorageIoTest, ExclusiveReadSucceedsWithoutAHelper) {
+  ASSERT_NO_FATAL_FAILURE(InstallRecord());
+  Reads() = 2;
+  {
+    auto read = Read();
+    auto task = AwaitExisting(read);
+    Start(task);
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    ExpectValue(std::move(task).TakeResult());
+    EXPECT_FALSE(HasHelper(read));
+  }
+  EXPECT_EQ(Reads().load(), 0);
+  EXPECT_FALSE(TakeReadFailed());
+  ExpectNoPageLeases();
+}
+
+TEST_F(RefusedStorageIoTest, ExtentReadsSucceed) {
+  ASSERT_NO_FATAL_FAILURE(InstallExtent());
+  for (const bool chunked : {false, true}) {
+    SCOPED_TRACE(chunked);
+    std::optional<lavik::test::ScopedReadBufferAllocationFailure> failure;
+    if (chunked) failure.emplace();
+    Reads() = 2;
+    std::array<std::byte, 3> output{};
+    {
+      auto read = ExtentSlice(ExtentReference(), 2, output);
+      auto task = AwaitExtent(read);
+      Start(task);
+      ASSERT_NO_FATAL_FAILURE(Drain(task));
+      const auto status = std::move(task).TakeResult();
+      EXPECT_TRUE(status.ok()) << status;
+    }
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(output.data()),
+                               output.size()),
+              std::string_view(value_).substr(2, output.size()));
+    EXPECT_EQ(Reads().load(), 0);
+    ExpectNoPageLeases();
+  }
+}
+
+TEST_F(RefusedStorageIoTest, BatchReadsOutsideAFlightSucceed) {
+  ASSERT_NO_FATAL_FAILURE(InstallRecord());
+  // Without a sharing quota every request reads for itself.
+  auto quota = Pool().TryReserveSharedRead(Pool().read_capacity_bytes() / 4);
+  ASSERT_TRUE(quota.valid());
+  const auto before = worker_.storage_io_stats();
+  auto requests = Requests();
+  Reads() = 2 * requests.size();
+  auto batch = ReadBatch(requests);
+  Start(batch);
+  EXPECT_EQ(Flights().stats().joins, 0);
+  ASSERT_NO_FATAL_FAILURE(Drain(batch));
+  ExpectBatch(std::move(batch).TakeResult(), requests.size());
+  EXPECT_EQ(Reads().load(), 0);
+  EXPECT_EQ(
+      worker_.storage_io_stats().read_operations_ - before.read_operations_,
+      requests.size());
+  ExpectNoPageLeases();
+}
+
+TEST_F(RefusedStorageIoTest, RequestJoinsAFlightThatWaitsForItsRepeat) {
+  ASSERT_NO_FATAL_FAILURE(InstallRecord());
+  const auto before = worker_.storage_io_stats();
+  auto first = ReadCoalescedTask();
+  Reads() = 1;
+  Start(first);
+  ASSERT_NO_FATAL_FAILURE(RunUntilRefused(Reads()));
+  EXPECT_FALSE(first.done());
+  EXPECT_EQ(Flights().size(), 1);
+  EXPECT_EQ(block_.pin_count(), 1);
+  auto second = ReadCoalescedTask();
+  Start(second);
+  EXPECT_EQ(Flights().stats().joins, 1);
+  Reads() = 1;
+  ASSERT_NO_FATAL_FAILURE(Drain(first));
+  ASSERT_NO_FATAL_FAILURE(Drain(second));
+  ExpectValue(std::move(first).TakeResult());
+  ExpectValue(std::move(second).TakeResult());
+  EXPECT_EQ(Reads().load(), 0);
+  EXPECT_EQ(Flights().stats().leaders, 1);
+  EXPECT_EQ(Flights().size(), 0);
+  EXPECT_EQ(
+      worker_.storage_io_stats().read_operations_ - before.read_operations_, 1);
+  ExpectNoPageLeases();
+}
+
+TEST_F(RefusedStorageIoTest, AbandonedFlightStillReleasesItsPinAndBuffer) {
+  ASSERT_NO_FATAL_FAILURE(InstallRecord());
+  auto read = ReadCoalescedTask();
+  Reads() = 1;
+  Start(read);
+  ASSERT_NO_FATAL_FAILURE(RunUntilRefused(Reads()));
+  read = {};
+  EXPECT_EQ(Flights().pending_waiters(), 0);
+  EXPECT_EQ(block_.pin_count(), 1);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (Flights().size() != 0 && std::chrono::steady_clock::now() < until)
+    RunReadRound();
+  EXPECT_EQ(Flights().size(), 0);
+  ExpectNoPageLeases();
+}
+
+TEST_F(RefusedStorageIoTest, ShutdownDuringAPauseReleasesTheRead) {
+  ASSERT_NO_FATAL_FAILURE(InstallRecord());
+  {
+    auto read = Read();
+    auto task = AwaitExisting(read);
+    Reads() = 1;
+    Start(task);
+    ASSERT_NO_FATAL_FAILURE(RunUntilRefused(Reads()));
+    EXPECT_FALSE(task.done());
+    // The server closes the ring before it destroys suspended frames, too.
+    worker_.Shutdown();
+  }
+  ExpectNoPageLeases();
+}
+
+TEST_F(RefusedStorageIoTest, LastingRefusalAnswersEveryReaderWithinTheBound) {
+  ASSERT_NO_FATAL_FAILURE(InstallRecord());
+  Reads() = kLasting;
+  auto requests = Requests();
+  auto batch = ReadBatch(requests);
+  Start(batch);
+  ASSERT_NO_FATAL_FAILURE(Drain(batch));
+  const auto result = std::move(batch).TakeResult();
+  ASSERT_EQ(result.size(), requests.size());
+  for (const auto& item : result)
+    EXPECT_TRUE(absl::IsUnavailable(item.status())) << item.status();
+  // All of them shared one read.
+  EXPECT_EQ(kLasting - Reads().load(), kAttempts);
+  // A refusal says nothing about the block.
+  EXPECT_FALSE(TakeReadFailed());
+  ExpectNoPageLeases();
+}
+
+TEST_F(RefusedStorageIoTest, WritesAreIssuedAgain) {
+  ASSERT_NO_FATAL_FAILURE(InstallWritableFile());
+  auto lease = Pool().TryAcquireReadBuffer(kWriteBytes);
+  ASSERT_TRUE(lease.ok());
+  const auto buffer = lease->io_buffer();
+  const std::string zeros(kWriteBytes, '\0');
+  for (const bool registered : {true, false}) {
+    SCOPED_TRACE(registered);
+    const std::string expected(kWriteBytes, registered ? 'r' : 'p');
+    std::memcpy(buffer.data_, expected.data(), expected.size());
+    const auto before = worker_.storage_io_stats();
+    Writes() = 2;
+    auto task = WriteStorageBuffer(
+        worker_, {0}, std::span<const std::byte>(buffer.data_, kWriteBytes),
+        registered && lease->registered(), buffer, 0);
+    Start(task);
+    ASSERT_NO_FATAL_FAILURE(RunUntilRefused(Writes()));
+    EXPECT_FALSE(task.done());
+    EXPECT_NE(PendingDeviceWrites::Local().oldest_start_ns(), 0);
+    // The refused attempts did reach the file. Undo them, so that only another
+    // real write can store the bytes.
+    ASSERT_EQ(pwrite(file_, zeros.data(), zeros.size(), 0),
+              static_cast<ssize_t>(kWriteBytes));
+    ASSERT_NO_FATAL_FAILURE(Drain(task));
+    const auto written = std::move(task).TakeResult();
+    ASSERT_TRUE(written.ok()) << written.status();
+    EXPECT_EQ(*written, kWriteBytes);
+    std::string stored(kWriteBytes, '\0');
+    ASSERT_EQ(pread(file_, stored.data(), stored.size(), 0),
+              static_cast<ssize_t>(kWriteBytes));
+    EXPECT_EQ(stored, expected);
+    EXPECT_EQ(
+        worker_.storage_io_stats().write_operations_ - before.write_operations_,
+        1);
+    EXPECT_EQ(PendingDeviceWrites::Local().oldest_start_ns(), 0);
+  }
+}
+
+TEST_F(RefusedStorageIoTest, LastingRefusalFailsAWriteWithinTheBound) {
+  ASSERT_NO_FATAL_FAILURE(InstallWritableFile());
+  auto lease = Pool().TryAcquireReadBuffer(kWriteBytes);
+  ASSERT_TRUE(lease.ok());
+  const auto buffer = lease->io_buffer();
+  std::memset(buffer.data_, 0, kWriteBytes);
+  Writes() = kLasting;
+  auto task = WriteStorageBuffer(
+      worker_, {0}, std::span<const std::byte>(buffer.data_, kWriteBytes),
+      lease->registered(), buffer, 0);
+  Start(task);
+  ASSERT_NO_FATAL_FAILURE(Drain(task));
+  const auto written = std::move(task).TakeResult();
+  EXPECT_TRUE(absl::IsUnavailable(written.status())) << written.status();
+  EXPECT_EQ(kLasting - Writes().load(), kAttempts);
+  EXPECT_EQ(PendingDeviceWrites::Local().oldest_start_ns(), 0);
+}
+#endif
+
 }  // namespace lavik::storage

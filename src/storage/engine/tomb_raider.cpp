@@ -36,8 +36,9 @@ constexpr std::size_t kSweepReadChunkBytes = 256 * 1024;
 static_assert(kStorageBlockBytes % kSweepReadChunkBytes == 0);
 static_assert(kSweepReadChunkBytes % kDirectIoAlignment == 0);
 
-// A device under heavy load refuses single reads (EAGAIN). A sweep reads the
-// whole device, so without another try it might never reach the end.
+// A device under heavy load refuses single reads (EAGAIN). ReadStorageBuffer
+// repeats such a read for about a second. A sweep reads the whole device, so
+// if it gave up then, it might never reach the end.
 constexpr unsigned kRefusedReadTries = 100;
 constexpr auto kRefusedReadPause = std::chrono::milliseconds(10);
 

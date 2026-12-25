@@ -1421,17 +1421,18 @@ inline absl::StatusOr<StoragePathInfo> ProbeStoragePath(
   };
 }
 
-inline bycorf::SizeIoAwaitable ReadStorageBuffer(Worker& worker, FixedFile file,
-                                                 FixedBuffer buffer,
-                                                 bool registered,
-                                                 std::uint64_t offset) {
-  if (registered) {
-    return bycorf::ReadFixed(worker, file, buffer, offset);
-  }
-  return bycorf::Read(worker, file,
-                      std::span<std::byte>(buffer.data_, buffer.size_), offset);
+inline StorageIoAwaitable ReadStorageBuffer(Worker& worker, FixedFile file,
+                                            FixedBuffer buffer, bool registered,
+                                            std::uint64_t offset) {
+  return StorageIoAwaitable(worker, file, buffer, registered, offset,
+                            StorageIoKind::kRead);
 }
 
+// A write that a busy device refuses is repeated. A part of it can already be
+// on the device then, but the repeat puts the same bytes in the same place: the
+// caller owns the buffer and does not change it before this task completes.
+// Nothing can depend on the part either, because only after this task may a
+// caller sync the file, read the range back, or write what refers to it.
 inline Task<absl::StatusOr<std::size_t>> WriteStorageBuffer(
     Worker& worker, FixedFile file, std::span<const std::byte> buffer,
     bool registered, FixedBuffer registered_buffer, std::uint64_t offset) {
@@ -1448,10 +1449,17 @@ inline Task<absl::StatusOr<std::size_t>> WriteStorageBuffer(
                              "invalid registered write buffer");
     }
     PendingDeviceWrites::Scope pending(PendingDeviceWrites::Local());
-    co_return co_await bycorf::WriteFixed(worker, file, target, offset);
+    co_return co_await StorageIoAwaitable(worker, file, target, true, offset,
+                                          StorageIoKind::kWrite);
   }
   PendingDeviceWrites::Scope pending(PendingDeviceWrites::Local());
-  co_return co_await bycorf::Write(worker, file, buffer, offset);
+  const FixedBuffer source = {
+      .data_ = const_cast<std::byte*>(buffer.data()),
+      .size_ = buffer.size(),
+      .index_ = 0,
+  };
+  co_return co_await StorageIoAwaitable(worker, file, source, false, offset,
+                                        StorageIoKind::kWrite);
 }
 
 inline Task<absl::Status> SyncStorageFile(Worker& worker, FixedFile file) {
@@ -3942,6 +3950,7 @@ class StorageEngine::Impl {
     std::size_t read_bytes_ = 0;
     std::uint8_t db_id_;
     bool coalesce_;
+    RefusedIoRetry retry_;
     BlockState* pinned_ = nullptr;
     ReadFlightRegistry* flights_ = nullptr;
     std::size_t flight_hash_ = 0;
@@ -3970,6 +3979,7 @@ class StorageEngine::Impl {
     bool await_ready() const noexcept { return ready_.has_value(); }
     std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting);
     absl::Status await_resume();
+    void Complete(bycorf::Worker& worker, int result, unsigned flags) override;
 
    private:
     friend class LoadValueAwaitableTestPeer;
@@ -3985,7 +3995,7 @@ class StorageEngine::Impl {
     };
     void PrepareBuffer();
     std::coroutine_handle<> SuspendRead(std::coroutine_handle<> awaiting);
-    bool SubmitRead(std::coroutine_handle<> awaiting);
+    absl::Status SubmitRead();
     bool DecodeHeader(std::span<const std::byte, kBlockHeaderBytes> bytes,
                       BlockHeader& header) const;
     Task<absl::Status> ReadInChunks();
@@ -3994,6 +4004,7 @@ class StorageEngine::Impl {
     WorkerStore& store_;
     ExtentRef ref_;
     std::uint32_t extent_index_;
+    RefusedIoRetry retry_;
     std::size_t source_offset_;
     std::span<std::byte> destination_;
     ReadLatencyTrace* trace_ = nullptr;

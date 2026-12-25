@@ -43,6 +43,7 @@ struct BatchReadOperation final : ReadFlightWaiter {
   FixedBuffer buffer_{};
   std::uint64_t offset_ = 0;
   bool registered_ = false;
+  RefusedIoRetry retry_;
   bool joined_ = false;
   bool completed_ = false;
   bool pending_in_batch_ = false;
@@ -160,6 +161,11 @@ void BatchReadOperation::Finish(Worker& worker, int result) {
 }
 
 void BatchReadOperation::Complete(Worker& worker, int result, unsigned) {
+  if (retry_.Handle(worker, result, StorageIoKind::kRead, this, [this] {
+        return SubmitStorageRead(*worker_, file_, buffer_, registered_, offset_,
+                                 this);
+      }))
+    return;
   if (result >= 0) worker.RecordStorageReadCompletion(result);
   Finish(worker, result);
 }
@@ -578,6 +584,11 @@ void StorageEngine::RemoteReadAwaitable::TracedReadIo::FinishTrace() {
 }
 void StorageEngine::RemoteReadAwaitable::TracedReadIo::Complete(
     bycorf::Worker& worker, int result, unsigned flags) {
+  if (retry_.Handle(worker, result, StorageIoKind::kRead, this, [this] {
+        return SubmitStorageRead(worker_, file_, buffer_, fixed_, offset_,
+                                 this);
+      }))
+    return;
   if (result >= 0) worker.RecordStorageReadCompletion(result);
   FinishTrace();
   OneShotIoAwaitable::Complete(worker, result, flags);
@@ -1815,23 +1826,26 @@ std::coroutine_handle<> StorageEngine::Impl::ReadExtentAwaitable::SuspendRead(
     return child;
   }
   if (ready_) return awaiting;
-  return SubmitRead(awaiting) ? std::noop_coroutine() : awaiting;
+  if (trace_) [[unlikely]]
+    io_start_ns_ = trace_->NowNanos();
+  return Suspend(awaiting, SubmitRead()) ? std::noop_coroutine() : awaiting;
 }
 
-bool StorageEngine::Impl::ReadExtentAwaitable::SubmitRead(
-    std::coroutine_handle<> awaiting) {
+absl::Status StorageEngine::Impl::ReadExtentAwaitable::SubmitRead() {
   auto buffer = lease_.io_buffer();
   buffer.size_ = read_bytes_;
   const auto [file_id, offset] = engine_.FileOffset(ref_.block_id_);
-  if (trace_) [[unlikely]]
-    io_start_ns_ = trace_->NowNanos();
-  return Suspend(
-      awaiting, lease_.registered()
-                    ? store_.worker_->SubmitReadFixed(store_.files_[file_id],
-                                                      buffer, offset, this)
-                    : store_.worker_->SubmitRead(
-                          store_.files_[file_id],
-                          std::span(buffer.data_, buffer.size_), offset, this));
+  return SubmitStorageRead(*store_.worker_, store_.files_[file_id], buffer,
+                           lease_.registered(), offset, this);
+}
+
+void StorageEngine::Impl::ReadExtentAwaitable::Complete(bycorf::Worker& worker,
+                                                        int result,
+                                                        unsigned flags) {
+  if (retry_.Handle(worker, result, StorageIoKind::kRead, this,
+                    [this] { return SubmitRead(); }))
+    return;
+  OneShotIoAwaitable::Complete(worker, result, flags);
 }
 
 absl::Status StorageEngine::Impl::ReadExtentAwaitable::await_resume() {
@@ -2590,6 +2604,16 @@ std::coroutine_handle<> StorageEngine::Impl::LoadValueAwaitable::SuspendRead(
 void StorageEngine::Impl::LoadValueAwaitable::Complete(bycorf::Worker& worker,
                                                        int bytes,
                                                        unsigned flags) {
+  // Only a read without a flight completes here, so the lease and the pin are
+  // still this awaitable's. A flight repeats its read itself.
+  if (retry_.Handle(worker, bytes, StorageIoKind::kRead, this, [this] {
+        auto buffer = lease_.io_buffer();
+        buffer.size_ = read_bytes_;
+        return SubmitStorageRead(*store_.worker_, store_.files_[file_id_],
+                                 buffer, lease_.registered(), aligned_offset_,
+                                 this);
+      }))
+    return;
   if (bytes >= 0) worker.RecordStorageReadCompletion(bytes);
   FinishCompletion(worker, bytes, flags);
 }
