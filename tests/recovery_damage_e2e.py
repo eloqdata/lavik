@@ -37,7 +37,7 @@ def wait_for(predicate, description, timeout=60):
 
 
 @contextlib.contextmanager
-def server(binary, path, *options, stop=signal.SIGKILL):
+def server(binary, path, *options, stop=signal.SIGKILL, faults={}):
     """Yields a client, or None if the server refused to start."""
     port, metrics = free_ports()
     log_path = path.with_suffix(".log")
@@ -59,6 +59,7 @@ def server(binary, path, *options, stop=signal.SIGKILL):
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
+            env={**os.environ, **faults},
         )
     client = None
 
@@ -169,6 +170,17 @@ def main():
             assert command(client, "GET", "deleted") == b"old"
         (line,) = warnings(path)
         assert "newest header" in line and str(newest // BLOCK * BLOCK) in line
+
+        # Only the message needs the page behind the older one. If the page
+        # cannot be read, the server starts and says that writes can be missing.
+        fault = "LAVIK_FAIL_RECOVERY_TAIL_READ"
+        if fault.encode() in Path(binary).read_bytes():
+            flip(path, image, newest + 40)
+            with server(binary, path, faults={fault: "1"}) as client:
+                assert client is not None, path.with_suffix(".log").read_text()[-4000:]
+                assert command(client, "GET", "deleted") == b"old"
+            (line,) = warnings(path)
+            assert "cannot be read" in line and "writes can be missing" in line, line
 
         # The older header is not needed.
         flip(path, image, older + 40)

@@ -360,11 +360,18 @@ Task<absl::Status> StorageEngine::Impl::ScanAssignedBlocks(
         // behind its end were flushed after it was written.
         auto tail = co_await ReadRecoveryHeaders(store, block_id, end,
                                                  kDirectIoAlignment);
-        // The root pass does not read the records of blocks from the checkpoint
-        // and of indirect keys. Only this message needs the page then.
-        if (!tail.ok() && !from_checkpoint &&
-            block.kind_ != BlockKind::kIndirectKeys)
-          co_return tail.status();
+        if (LAVIK_FAULT_MATCHES("LAVIK_FAIL_RECOVERY_TAIL_READ", "1"))
+          tail = absl::UnavailableError("injected read failure");
+        // Only the messages here need this page. The scan reads the block again
+        // below if it needs its records.
+        if (!tail.ok()) {
+          spdlog::warn(
+              "recovery: the newest header of the block at offset {} of {} can "
+              "be damaged, and the page behind byte {} of the block cannot be "
+              "read: writes can be missing, and older values or deleted keys "
+              "can be back: {}",
+              block_offset, device.path_, end, tail.status().message());
+        }
         RecordHeader next{};
         std::string_view next_key;
         if (tail.ok() && DecodeRecordHeader(*tail, &next, &next_key) &&
