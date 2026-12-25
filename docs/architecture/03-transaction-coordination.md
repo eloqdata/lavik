@@ -240,6 +240,11 @@ it, so nothing that replaces one of its records may survive alone:
   ID, and recovery keeps or drops it with the rest. The write waits for nothing.
   Pages of the replaced value can belong to the version before the transaction
   too, so their space is released only after the transaction is durable.
+  The write needs space in the transaction stream. While a full device keeps
+  the commit record waiting, it can be refused with `out of disk space`, also
+  if it is a `DEL` or `PEXPIRE`. The transaction keeps its values, and the same
+  command succeeds after the commit record has found space. Writes to other
+  keys can still use the open block of the ordinary stream.
 - A transaction that replaces such a record notes the pending one as its
   predecessor. Its commit record is appended only when the predecessor is
   durable or when it follows the predecessor's commit record in the same block.
