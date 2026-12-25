@@ -116,9 +116,11 @@ void MetaConnectSchedule::SessionEnded(
 void MetaConnectSchedule::PeerWentSilent(const MetaControlEndpoint& peer) {
   ++next_attempt_;
   for (Candidate& candidate : candidates_) {
-    // The same address can be listed as a seed and as a learned member.
-    if (candidate.endpoint_.host_ == peer.host_ &&
-        candidate.endpoint_.port_ == peer.port_) {
+    // The same member can be listed as a seed and as a learned member.
+    if ((candidate.endpoint_.host_ == peer.host_ &&
+         candidate.endpoint_.port_ == peer.port_) ||
+        (peer.server_id_ != 0 &&
+         candidate.endpoint_.server_id_ == peer.server_id_)) {
       candidate.last_attempt_ = next_attempt_;
     }
   }
