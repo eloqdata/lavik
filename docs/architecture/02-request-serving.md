@@ -604,8 +604,14 @@ guard before execution. Graceful shutdown closes admission, drains active
 requests, and only then asks storage for its final durable flush. A client that
 does not read its reply or waits in a blocking command, or a script that only
 reads, cannot hold it back: after 5 seconds the client sockets are shut down and
-such scripts end with the `SCRIPT KILL` error. A script that has written still delays shutdown until it
-ends. After Bycorf
+such scripts end with the `SCRIPT KILL` error. A script that has written still
+delays shutdown until it ends. So does an `EVAL`, `EVALSHA`, or `FCALL` that
+declares keys and shares its `EXEC` with another command that may write, even if
+it has not written yet: `EXEC` continues after a failed command and would commit
+without the writes of the script. Another script counts as a command that may
+write, unless it is a read-only variant. `SCRIPT KILL` and `FUNCTION KILL` do end
+such a script as long as it has not written, and the `EXEC` then continues.
+After Bycorf
 has torn down a worker's I/O and coroutine frames, its native-thread service
 finalizer releases that worker's remaining `StorageEngine` state; worker-owned
 indexes are never destroyed from the shutdown thread.

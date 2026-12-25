@@ -488,8 +488,8 @@ class RedisService final : public TcpService, public ClientLimit {
   bool WaitForRequestsDrained(std::chrono::milliseconds limit) const noexcept;
   void WaitForRequestsDrained() const noexcept;
   // Lets remaining commands finish without their clients: sockets shut down and
-  // scripts that have not written end with an error. Requires
-  // StopAcceptingRequests.
+  // scripts end with an error, except where that would commit a part of the
+  // writes (SetLuaScriptsCancelled). Requires StopAcceptingRequests.
   void AbortRequests() noexcept;
   absl::Status WaitForReplicationQuiesced();
   std::uint64_t max_clients() const noexcept override {
@@ -2579,8 +2579,8 @@ int RunServer(ServerOptions options) {
     if (!redis.WaitForRequestsDrained(kShutdownDrainLimit)) {
       spdlog::warn(
           "commands are still running {} seconds after the shutdown signal; "
-          "closing client connections and cancelling scripts that have not "
-          "written",
+          "closing client connections and cancelling the scripts that can end "
+          "without a partial write",
           kShutdownDrainLimit.count());
       redis.AbortRequests();
       redis.WaitForRequestsDrained();

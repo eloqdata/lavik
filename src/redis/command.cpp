@@ -8762,7 +8762,7 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
     std::vector<storage::TxShardWrites>* tx_writes,
     const std::shared_ptr<BlockingNotificationCapture>& notifications,
     CapturedReplicationCommands* effects, ConnectionContext* connection,
-    std::uint64_t* admission_ticks) {
+    std::uint64_t* admission_ticks, bool in_writing_exec = false) {
   auto key_view = DetermineKeys(*request.spec_, request.args_);
   if (!key_view.ok()) {
     co_return EncodeCommandError(
@@ -8877,7 +8877,7 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
           ->Start(request.replication_origin_,
                   source_kind ? std::string_view(sha)
                               : std::string_view(request.args_[1]),
-                  request.args_);
+                  request.args_, in_writing_exec);
   for (;;) {
     if (!request.replication_origin_)
       for (const auto& error : step.errors_)
@@ -10920,6 +10920,10 @@ Task<CommandReply> ExecuteExecBody(
 
     const bool contains_eval =
         std::any_of(queued.begin(), queued.end(), IsLuaInvocationCommand);
+    // Cancelling one of several writing commands commits the EXEC in part.
+    const bool several_writes =
+        contains_eval &&
+        std::count_if(queued.begin(), queued.end(), ExecCommandMayWrite) > 1;
     if (owners.size() == 1 && !contains_eval) {
       std::unique_ptr<ReplicationTransactionGuard> replication;
       if (replication_request != nullptr) {
@@ -11188,7 +11192,9 @@ Task<CommandReply> ExecuteExecBody(
           replies[i] = co_await MeasureCommandReply(
               ExecuteEvalWithTransaction(cmd, &txn, &tx_writes,
                                          blocking_notifications, &effects, &ctx,
-                                         &admission_ticks),
+                                         &admission_ticks,
+                                         /*in_writing_exec=*/several_writes &&
+                                             ExecCommandMayWrite(cmd)),
               execution_span(i));
           exclude_child_admission(cmd, admission_ticks);
           StoreEvalReplicationEffects(cmd, std::move(effects));

@@ -113,9 +113,12 @@ class LuaExecution {
   // lua_dump output for the user chunk. It can be loaded into another
   // lua_State created by this binary without parsing the source again.
   std::string_view bytecode() const;
+  // `in_writing_exec` says that the script may write and belongs to an EXEC in
+  // which another command may write too; see SetLuaScriptsCancelled.
   LuaExecutionStep Start(bool replication_origin,
                          std::string_view script_name = "user_script",
-                         CommandArgsView invocation_command = {});
+                         CommandArgsView invocation_command = {},
+                         bool in_writing_exec = false);
   // Preserve error provenance across redis.call/pcall and Lua error objects.
   LuaExecutionStep Resume(std::string_view command_reply,
                           bool error_already_counted = false);
@@ -164,7 +167,8 @@ std::vector<LuaFunctionLibrary> SnapshotLuaFunctionLibraries();
 LuaScriptKillResult RequestLuaScriptKill(bool function);
 // While set, client scripts end with the SCRIPT KILL error, those that start
 // later included. A script that already wrote runs on, because ending it would
-// commit part of its writes.
+// commit part of its writes. So does a script started with `in_writing_exec`:
+// its EXEC would continue and commit without the writes of the script.
 // Callable from any thread.
 void SetLuaScriptsCancelled(bool cancelled);
 std::optional<LuaRunningInvocation> SnapshotLuaRunningInvocation();

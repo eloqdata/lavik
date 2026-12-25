@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from defrag_payload_e2e import Client
-from tx_commit_retry_e2e import command, server
+from tx_commit_retry_e2e import command, server, wait_for
 
 BIG = b"x" * (32 << 20)
 COMMANDS = {
@@ -26,6 +26,28 @@ SCRIPTS = {
     "for i = 1, tonumber(ARGV[1]) do end redis.call('SET', KEYS[2], 'v')",
 }
 DRAIN_LIMIT = 5
+ENDLESS = "while true do end"
+LOOPS = "loops"  # replaced by a count that takes longer than the deadline
+# Each runs in one EXEC, which goes on after a failed command.
+TRANSACTIONS = {
+    # The first script writes only after the deadline, and the second one starts
+    # after it. All four writes must be saved together.
+    "exec-write": [
+        ["SET", "{x}first", "v"],
+        [
+            "EVAL",
+            "for i = 1, tonumber(ARGV[1]) do end redis.call('SET', KEYS[1], 'v')",
+            "1",
+            "{x}second",
+            LOOPS,
+        ],
+        ["EVAL", "redis.call('SET', KEYS[1], 'v')", "1", "{x}third"],
+        ["SET", "{x}last", "v"],
+    ],
+    # Nothing else in these writes, so the script must not delay the shutdown.
+    "exec-read": [["GET", "{x}first"], ["EVAL", ENDLESS, "1", "{x}second"]],
+    "exec-script": [["EVAL", ENDLESS, "1", "{x}first"]],
+}
 
 
 def loops_for(client, seconds):
@@ -34,6 +56,11 @@ def loops_for(client, seconds):
     count = 20_000_000
     command(client, "EVAL", "for i = 1, tonumber(ARGV[1]) do end", "0", str(count))
     return int(count * seconds / (time.monotonic() - started))
+
+
+def script_is_busy(client):
+    client.socket.sendall(b"*1\r\n$6\r\nDBSIZE\r\n")
+    return client.stream.readline().startswith(b"-BUSY")
 
 
 def check(binary, path, case):
@@ -49,11 +76,27 @@ def check(binary, path, case):
             if case in SCRIPTS:
                 args = ["EVAL", SCRIPTS[case], "2", "{w}first", "{w}last"]
                 args.append(str(loops_for(client, 3 * DRAIN_LIMIT)))
+            commands = [args]
+            if case in TRANSACTIONS:
+                loops = str(loops_for(client, 3 * DRAIN_LIMIT))
+                queued = [
+                    [loops if a == LOOPS else a for a in args]
+                    for args in TRANSACTIONS[case]
+                ]
+                commands = [["MULTI"], *queued, ["EXEC"]]
+                # Other clients see BUSY as soon as the script runs this long.
+                command(client, "CONFIG", "SET", "lua-time-limit", "10")
             busy.socket.sendall(
-                b"*%d\r\n" % len(args)
-                + b"".join(b"$%d\r\n%s\r\n" % (len(a), a.encode()) for a in args)
+                b"".join(
+                    b"*%d\r\n" % len(args)
+                    + b"".join(b"$%d\r\n%s\r\n" % (len(a), a.encode()) for a in args)
+                    for args in commands
+                )
             )
-            time.sleep(1)
+            if case in TRANSACTIONS:
+                wait_for(lambda: script_is_busy(client), "the script did not start")
+            else:
+                time.sleep(1)
             started = time.monotonic()
             process.send_signal(signal.SIGTERM)
             assert process.wait(timeout=60) == 0
@@ -67,12 +110,15 @@ def check(binary, path, case):
         written = b"v" if case == "write-script" else None
         for key in ("{w}first", "{w}last"):
             assert command(client, "GET", key) == written
+        written = b"v" if case == "exec-write" else None
+        for key in ("{x}first", "{x}second", "{x}third", "{x}last"):
+            assert command(client, "GET", key) == written, key
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(
         prefix="lavik-shutdown-", dir=os.environ.get("LAVIK_TEST_DATA_DIR")
     ) as directory:
-        for case in (*COMMANDS, *SCRIPTS):
+        for case in (*COMMANDS, *SCRIPTS, *TRANSACTIONS):
             check(str(Path(sys.argv[1]).resolve()), Path(directory) / case, case)
     print("PASS shutdown deadline")
