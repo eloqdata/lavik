@@ -244,8 +244,8 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
     WorkerStore& store, std::uint64_t session_id,
     WorkerStore::PartitionStore& partition, std::uint8_t db_id,
     std::string_view key, const Digest& digest, RecordLocation location,
-    ExtentManifest root_extents, std::uint64_t* encoded_bytes) {
-  if (!location.grouped() || encoded_bytes == nullptr)
+    ExtentManifest root_extents) {
+  if (!location.grouped())
     co_return absl::InvalidArgumentError("invalid full-sync collection source");
   auto object = partition.grouped_objects_[db_id].Lookup(
       key, GroupedObjectVersion{
@@ -283,7 +283,7 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
     stream->saved_.grouped_ = std::move(*object);
     stream->charge_.Adopt(&*reservation, budget);
   }
-  // A pre-scan is not in pinned_values_ yet. Keep it visible to shutdown from
+  // The source is not in pinned_values_ yet. Keep it visible to shutdown from
   // BEFORE the first owner hop until publication or a registered release task
   // takes ownership. Declaration order keeps that handoff continuously counted.
   active_settlements_.fetch_add(1, std::memory_order_acq_rel);
@@ -311,10 +311,43 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
   if (!prepared.ok()) co_return prepared;
   auto pinned = co_await PinRdbSnapshotValue(&stream->saved_);
   if (!pinned.ok()) co_return pinned;
+  capture = partition.fullsync_subscribers_.find(session_id);
+  if (!stream->Valid(*this) ||
+      capture == partition.fullsync_subscribers_.end() ||
+      capture->second.next_pinned_value_id_ == 0)
+    co_return absl::CancelledError(
+        "full-sync capture ended while pinning a collection");
+  const auto id = capture->second.next_pinned_value_id_;
+  // Revalidate/admit the table only after the last suspension: other snapshot
+  // readers can publish sources while this one pins its blocks. Capacity
+  // belongs to the capture, not an individual value released by ACK.
+  auto map_prepared = PrepareFullSyncPinnedValueInsert(capture->second);
+  if (!map_prepared.ok()) co_return map_prepared;
+  {
+    auto [_, inserted] = capture->second.pinned_values_.emplace(
+        id, WorkerStore::FullSyncCapture::PinnedValue{
+                .extents_ = {}, .collection_ = stream, .value_bytes_ = 0});
+    if (!inserted)
+      co_return absl::InternalError("duplicate full-sync collection source id");
+  }
+  ++capture->second.next_pinned_value_id_;
+  published = true;
+  co_return id;
+}
+
+Task<absl::StatusOr<std::uint64_t>>
+StorageEngine::Impl::MeasureFullSyncCollection(
+    std::shared_ptr<FullSyncCollection> stream) {
+  if (!stream->Valid(*this) || stream->reading_ || stream->encoder_.has_value())
+    co_return absl::FailedPreconditionError(
+        "full-sync collection cannot be measured in this state");
+  SourceReadGuard reading(&stream->reading_);
+  const auto& location = stream->saved_.location_;
   LAVIK_FAULT_INJECT(if (LAVIK_FAULT_MATCHES(
-                             "LAVIK_PAUSE_FULLSYNC_COLLECTION_SCAN_KEY", key)) {
-    spdlog::info("paused full-sync collection pre-scan key={}", key);
-    auto waited = co_await bycorf::SleepFor(*store.worker_,
+                             "LAVIK_PAUSE_FULLSYNC_COLLECTION_SCAN_KEY",
+                             stream->key_)) {
+    spdlog::info("paused full-sync collection pre-scan key={}", stream->key_);
+    auto waited = co_await bycorf::SleepFor(*stream->store_->worker_,
                                             std::chrono::milliseconds(5000));
     if (!waited.ok()) co_return waited;
   });
@@ -344,29 +377,7 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
   stream->encoder_.emplace(std::move(*encoder));
   stream->encoded_bytes_ = bytes;
   stream->ResetCursor();
-  capture = partition.fullsync_subscribers_.find(session_id);
-  if (!stream->Valid(*this) ||
-      capture == partition.fullsync_subscribers_.end() ||
-      capture->second.next_pinned_value_id_ == 0)
-    co_return absl::CancelledError(
-        "full-sync capture ended during collection scan");
-  const auto id = capture->second.next_pinned_value_id_;
-  // Revalidate/admit the table only after the last suspension: other snapshot
-  // readers can publish sources while this stream measures its pages. Capacity
-  // belongs to the capture, not an individual value released by ACK.
-  auto map_prepared = PrepareFullSyncPinnedValueInsert(capture->second);
-  if (!map_prepared.ok()) co_return map_prepared;
-  {
-    auto [_, inserted] = capture->second.pinned_values_.emplace(
-        id, WorkerStore::FullSyncCapture::PinnedValue{
-                .extents_ = {}, .collection_ = stream, .value_bytes_ = bytes});
-    if (!inserted)
-      co_return absl::InternalError("duplicate full-sync collection source id");
-  }
-  ++capture->second.next_pinned_value_id_;
-  *encoded_bytes = bytes;
-  published = true;
-  co_return id;
+  co_return bytes;
 }
 
 Task<absl::StatusOr<std::string>>

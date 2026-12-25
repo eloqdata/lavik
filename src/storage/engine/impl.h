@@ -271,6 +271,14 @@ inline bool IsExpired(const RecordIndex::Entry& entry,
   return location.has_expiry() && IsExpired(location, UnixTimeMillis());
 }
 
+// Same decision for a caller that fixed one time for several lookups. Zero
+// means that it did not.
+[[gnu::always_inline]] inline bool IsExpiredAt(const RecordIndex::Entry& entry,
+                                               std::uint64_t now_ms) noexcept {
+  return entry.value_.has_expiry() &&
+         IsExpired(entry, now_ms != 0 ? now_ms : UnixTimeMillis());
+}
+
 inline absl::StatusOr<std::shared_ptr<const std::vector<ExtentRef>>>
 DecodeManifest(std::span<const std::byte> payload, std::uint64_t logical_size,
                bool validate_logical_bytes = true) {
@@ -917,6 +925,11 @@ inline absl::Status ReadExactlyAt(const std::string& path,
                         "open storage path for read failed: " + path + ": " +
                             std::strerror(errno));
   }
+  // The engine writes with O_DIRECT. On a block device that does not remove a
+  // page that another program, such as udev, read while the write was still in
+  // flight. Drop the range from the page cache, so that this reads the device.
+  ::posix_fadvise(fd, static_cast<off_t>(offset),
+                  static_cast<off_t>(output.size()), POSIX_FADV_DONTNEED);
   absl::Status status = ReadExactlyAt(fd, output, offset);
   const int close_error = ::close(fd);
   if (status.ok() && close_error != 0) {
@@ -1727,6 +1740,13 @@ class StorageEngine::Impl {
         std::shared_ptr<const ReplicationCommandAppend> command_;
         std::optional<SnapshotRecord> record_;
       };
+      struct QueuedRecord {
+        std::uint64_t id_ = 0;
+        // Latest effect that the item stands for. A deleted key has no other
+        // source for the sequence of its tombstone.
+        std::uint64_t mutation_sequence_ = 0;
+      };
+      using QueuedRecordMap = absl::flat_hash_map<std::string, QueuedRecord>;
 
       std::array<std::uint64_t, kLogicalDatabaseCount> db_epochs_{};
       std::size_t reserved_memory_bytes_ = 0;
@@ -1735,8 +1755,14 @@ class StorageEngine::Impl {
           publish_queue_{RetainedAllocator<PendingCommand>(
               RetainedAllocationDomain{.externally_admitted_ = true,
                                        .externally_accounted_ = true})};
-      // One fixed owner-local budget covers this session's FIFO, shared
-      // command references, and retained ring high-water capacity.
+      // The after-image of each key that waits in the FIFO and has not been
+      // read yet. The read returns the value of that moment, so a later effect
+      // on the key needs no item of its own. Without this, a collection that is
+      // written faster than it is sent would cross the wire once per write.
+      std::array<QueuedRecordMap, kLogicalDatabaseCount> queued_records_;
+      // One fixed owner-local budget covers this session's FIFO, its key
+      // lookup, shared command references, and retained ring high-water
+      // capacity.
       RetainedMemoryCharge publisher_staging_charge_;
       std::size_t publish_queue_bytes_ = 0;
       std::size_t publisher_admitted_bytes_ = 0;
@@ -1749,6 +1775,18 @@ class StorageEngine::Impl {
       absl::flat_hash_map<std::uint32_t, std::uint32_t> unstarted_admissions_;
       AsyncNotification publisher_capacity_ready_;
       bool db_epoch_invalidated_ = false;
+      // The queue is final. Later writes belong to the backlog alone.
+      bool sealed_ = false;
+      struct SealedRecord {
+        RetainedMemoryCharge charge_;
+        SnapshotRecord record_;
+      };
+      // The after-images of a sealed queue, in its order.
+      std::deque<SealedRecord> sealed_records_;
+
+      bool Capturing() const noexcept {
+        return !db_epoch_invalidated_ && !sealed_;
+      }
     };
 
     struct PartitionStore {
@@ -2114,6 +2152,7 @@ class StorageEngine::Impl {
     std::deque<ExpireCandidate> expired_candidates_;
   };
 
+  absl::Status LockDataFiles();
   absl::Status Prepare(unsigned worker_count);
 
   Task<absl::Status> InitializeWorker(Worker& worker);
@@ -2146,7 +2185,8 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<DiskValue>> GetLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       ReadLatencyTrace* trace,
-      std::optional<std::uint16_t> routed_partition_id = std::nullopt);
+      std::optional<std::uint16_t> routed_partition_id = std::nullopt,
+      std::uint64_t now_ms = 0);
 
   // Shared implementation for ordinary and transaction-owned reads. Keeping
   // conditional lock acquisition in this coroutine avoids a nested Task frame
@@ -2154,11 +2194,12 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<DiskValue>> GetWithLockState(
       std::uint8_t db_id, std::string_view key, Digest digest,
       ReadLatencyTrace* trace, std::optional<std::uint16_t> routed_partition_id,
-      bool acquire_key_lock, bool optimistic_read = false);
+      bool acquire_key_lock, bool optimistic_read = false,
+      std::uint64_t now_ms = 0);
 
   Task<std::vector<BatchGetValue>> BatchGetLocked(
       std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
 
   Task<absl::StatusOr<std::uint64_t>> StringLength(
       std::uint8_t db_id, std::string_view key,
@@ -2167,7 +2208,7 @@ class StorageEngine::Impl {
   // Caller holds the key lock (shared); see GetLocked.
   Task<absl::StatusOr<std::uint64_t>> StringLengthLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
 
   Task<absl::StatusOr<SetResult>> Set(
       std::uint8_t db_id, std::string_view key, std::string_view value,
@@ -2659,7 +2700,7 @@ class StorageEngine::Impl {
       OnlineLatencyTrace* diagnostics = nullptr);
   Task<absl::StatusOr<ExpirationInfo>> ReadKeyMetadataLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   // Multi-field reads retain only requested output and one encoded group at a
   // time; the request views and immutable directory outlive the awaited call.
   Task<absl::StatusOr<HashResult>> ReadGroupedHashFields(
@@ -2692,43 +2733,47 @@ class StorageEngine::Impl {
       bool* retry_exclusive = nullptr);
   Task<ExpirationInfo> GetExpirationLocked(std::uint8_t db_id,
                                            std::string_view key,
-                                           const Digest& digest);
+                                           const Digest& digest,
+                                           std::uint64_t now_ms = 0);
 
   Task<absl::StatusOr<RawValue>> ReadRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   Task<absl::StatusOr<RawValue>> ReadRawValue(std::uint8_t db_id,
                                               std::string_view key);
   Task<absl::StatusOr<TransferValue>> ReadValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       std::optional<StreamRangeAccess> stream_range = std::nullopt,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   Task<absl::Status> WriteValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const TransferValue& value, TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   Task<absl::StatusOr<RestoreRawResult>> RestoreRawValue(
       std::uint8_t db_id, std::string_view key, const RawValue& value,
       bool replace, ReplicationCommandAppend* replication,
-      const MutationPrecondition* mutation_precondition);
+      const MutationPrecondition* mutation_precondition, std::uint64_t now_ms);
   Task<absl::StatusOr<RestoreRawResult>> RestoreCollectionValue(
       std::uint8_t db_id, std::string_view key, ValueType type,
       std::uint64_t expire_at_ms, bool replace,
       std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
       ReplicationCommandAppend* replication,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition, std::uint64_t now_ms);
   Task<absl::StatusOr<RestoreRawResult>> RestoreCollectionValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       ValueType type, std::uint64_t expire_at_ms, bool replace,
       std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
       TxShardWrites* tx, ReplicationCommandAppend* replication,
-      const MutationPrecondition* mutation_precondition);
+      const MutationPrecondition* mutation_precondition,
+      std::uint64_t now_ms = 0);
   Task<absl::StatusOr<RestoreRawResult>> RestoreRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const RawValue& value, bool replace, TxShardWrites* tx,
       ReplicationCommandAppend* replication,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
 
   Task<absl::Status> WriteRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
@@ -2740,7 +2785,7 @@ class StorageEngine::Impl {
       std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
       ExpirationCondition condition, ReplicationCommandAppend* replication,
       const MutationPrecondition* mutation_precondition,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics, std::uint64_t now_ms);
 
   // Caller holds the key lock (exclusive); takes store_state_mutex internally.
   Task<absl::StatusOr<bool>> UpdateExpirationLocked(
@@ -2749,7 +2794,7 @@ class StorageEngine::Impl {
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
 
   Task<absl::StatusOr<bool>> Delete(
       std::uint8_t db_id, std::string_view key,
@@ -2763,7 +2808,7 @@ class StorageEngine::Impl {
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
 
   // Freezes the keyspace against expiration writes for stable-count scans
   // (KEYS): client writes are already excluded by the closed database gate;
@@ -2918,7 +2963,7 @@ class StorageEngine::Impl {
   }
 
   Task<bool> KeyLive(std::uint8_t db_id, std::string_view key,
-                     const Digest& digest);
+                     const Digest& digest, std::uint64_t now_ms = 0);
 
   Task<absl::StatusOr<bool>> StringPin(std::uint8_t db_id, std::string_view key,
                                        PinAction action);
@@ -2926,7 +2971,7 @@ class StorageEngine::Impl {
 
   // Caller holds the key lock (shared); see GetLocked.
   Task<bool> ExistsLocked(std::uint8_t db_id, std::string_view key,
-                          const Digest& digest);
+                          const Digest& digest, std::uint64_t now_ms = 0);
 
   // Owned by one commit drain. Only decisions already appended by that drain
   // may bypass a predecessor wait, and only within the same physical prefix.
@@ -3249,6 +3294,11 @@ class StorageEngine::Impl {
       std::uint64_t session_id);
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
+  void SealFullSyncSession(std::uint64_t session_id);
+  Task<absl::Status> ReadSealedFullSyncRecords(std::uint64_t session_id);
+  Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncValue(
+      std::uint64_t session_id, std::uint16_t partition_id,
+      std::uint64_t source_id);
 
   absl::StatusOr<PartitionReplicationStart> BeginPartitionReplication(
       std::uint64_t session_id, std::uint16_t partition_id,
@@ -3568,6 +3618,9 @@ class StorageEngine::Impl {
       RecordIndex& index, std::uint8_t db_id, const std::string* key,
       std::uint64_t session_id, std::uint64_t baseline_version,
       std::optional<SnapshotRecord>* output, SnapshotReadJoin* join);
+  // Reads what an item of the publish queue stands for at this moment.
+  Task<absl::StatusOr<SnapshotRecord>> ReadQueuedFullSyncRecord(
+      std::uint64_t session_id, const SnapshotRecord& requested);
   Task<absl::StatusOr<SnapshotRecord>> ReadFullSyncOverrideRecord(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       std::uint64_t session_id, const SnapshotRecord& requested);
@@ -4479,6 +4532,11 @@ class StorageEngine::Impl {
   bool TryEnqueueFullSyncCommand(
       WorkerStore& store, std::uint64_t session_id,
       std::shared_ptr<const ReplicationCommandAppend> command);
+  static void EraseQueuedFullSyncRecord(
+      WorkerStore::FullSyncSessionState& session, std::uint8_t db_id,
+      WorkerStore::FullSyncSessionState::QueuedRecordMap::iterator queued);
+  // Queues the after-image of one key, or lets the item that already waits for
+  // this key stand for the new effect too.
   bool TryEnqueueFullSyncRecord(WorkerStore& store, std::uint64_t session_id,
                                 const SnapshotRecord& record);
   bool TryConsumeFullSyncCoverageCredit(WorkerStore& store,
@@ -4506,7 +4564,12 @@ class StorageEngine::Impl {
       WorkerStore& store, std::uint64_t session_id,
       WorkerStore::PartitionStore& partition, std::uint8_t db_id,
       std::string_view key, const Digest& digest, RecordLocation location,
-      ExtentManifest root_extents, std::uint64_t* encoded_bytes);
+      ExtentManifest root_extents);
+  // Reads a pinned collection once to learn its wire length, which has to be
+  // known before the first chunk. The pins keep the value, so writes to the key
+  // may go on meanwhile.
+  Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncCollection(
+      std::shared_ptr<FullSyncCollection> collection);
   Task<absl::StatusOr<std::string>> ReadFullSyncCollectionChunk(
       std::shared_ptr<FullSyncCollection> collection, std::uint64_t offset,
       std::size_t max_bytes);

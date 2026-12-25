@@ -41,6 +41,7 @@
 #include "lavik/set_trace.h"
 #include "lavik/storage/buffer_pool.h"
 #include "lavik/storage/collection_page.h"
+#include "lavik/storage/data_file_lock.h"
 #include "lavik/storage/detail/record_location.h"
 #include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
@@ -71,6 +72,11 @@ struct StorageEngineOptions {
   // durable and replication epoch metadata retain all 16 database slots.
   std::uint8_t database_count_ = kLogicalDatabaseCount;
   std::vector<std::string> data_files_{"lavik.data"};
+  // Locks on data_files_ when the caller already took them. Otherwise the
+  // engine takes them, waiting this long for a previous owner. The wait covers
+  // writes that a killed process left in the kernel; past it, startup fails.
+  std::shared_ptr<const DataFileLocks> data_file_locks_;
+  std::chrono::milliseconds data_file_lock_wait_{10'000};
   // Logically resets every configured device by erasing its fixed metadata
   // before assigning a fresh storage-set identity. Data blocks are left
   // physically intact but become unreachable.
@@ -678,6 +684,8 @@ struct SetOptions {
   // Absolute Unix time in milliseconds. Zero clears the TTL unless
   // keep_ttl is set.
   std::uint64_t expire_at_ms_ = 0;
+  // Time at which the old value must be live. Zero uses the current clock.
+  std::uint64_t now_ms_ = 0;
   bool keep_ttl_ = false;
   bool return_old_value_ = false;
 };
@@ -697,6 +705,9 @@ struct ReplicationCommandAppend {
   // Set by in-place mutations that observed a live, persistent predecessor
   // under key admission. Retries must use the new incarnation's observation.
   bool persistent_predecessor_ = false;
+  // Set by the same mutations when they found no live key. A replica can still
+  // hold an expired one, so the event has to delete it first.
+  bool absent_predecessor_ = false;
   std::uint64_t partition_sequence_ = 0;
   // Lifetime-only ownership of already-admitted canonical storage. Shared
   // full-sync copies keep the same charge alive without re-admitting it;
@@ -735,6 +746,10 @@ struct FullSyncPublishItem {
 };
 
 struct FullSyncPublishQueueInfo {
+  std::size_t queued_items_ = 0;
+  // The part of `queued_items_` that has to be read before it can be sent.
+  std::size_t queued_records_ = 0;
+  // Includes the credit of replacements that are still outside the queue.
   std::size_t queued_bytes_ = 0;
   std::size_t admitted_bytes_ = 0;
   std::size_t capacity_bytes_ = 0;
@@ -882,6 +897,8 @@ struct ListOperation {
   std::uint64_t count_ = 0;
   std::int64_t rank_ = 1;
   std::uint64_t max_length_ = 0;
+  // Zero uses the current clock.
+  std::uint64_t now_ms_ = 0;
   bool count_provided_ = false;
   bool max_length_provided_ = false;
   // Only a single-key command retaining its key intent and database admission
@@ -1255,6 +1272,8 @@ struct StringSegmentOperation {
   std::int64_t start_ = 0;
   std::int64_t stop_ = -1;
   std::string_view value_;
+  // Zero uses the current clock.
+  std::uint64_t now_ms_ = 0;
   bool bit_ = false;
 };
 
@@ -1417,6 +1436,13 @@ struct TxShardWrites {
   // before publication. Its charge outlives the actual vector/key buffers.
   RetainedMemoryCharge expiration_charge_;
   std::vector<ExpirationEffect> expiration_effects_;
+  // Drops the effects of a command that was rolled back inside a longer
+  // transaction, and those of the writes that restored its keys. The command
+  // is not published, so publication must not take them for the first writes
+  // to these keys. The charge stays until the transaction ends.
+  void DropExpirationEffects(std::size_t kept) {
+    if (expiration_effects_.size() > kept) expiration_effects_.resize(kept);
+  }
   // Collected under participant key locks, but invisible to full-sync
   // sessions until the coordinator has made the global commit decision.
   std::vector<FullSyncEffect> fullsync_effects_;
@@ -1457,6 +1483,9 @@ class StorageEngine {
   // per-worker state. It does not create, extend, truncate, or preallocate a
   // configured file; the parallel data-block scan begins in InitializeWorker.
   absl::Status Prepare(unsigned worker_count);
+  // Takes the data-file locks unless they are already held. Prepare does this
+  // itself; a caller that reads the files earlier must call it first.
+  absl::Status LockDataFiles();
   // Decodes the system manifest for physical restore, verifying its root
   // generation and returning the catalog extents in durable order.
   static absl::StatusOr<std::vector<ExtentRef>> SystemCatalogExtents(
@@ -1668,6 +1697,15 @@ class StorageEngine {
       std::uint64_t session_id);
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
+  // Ends the capture of writes on the current worker. The queue stays, but
+  // nothing can join it any more. Call it while no write is admitted.
+  void SealFullSyncSession(std::uint64_t session_id);
+  // Reads the after-images that the queue of a sealed session refers to, and
+  // keeps them for MaterializeFullSyncPublishRecord. Commands carry their own
+  // data. Once this returns, writes can be admitted again although the queue
+  // has not been sent.
+  bycorf::Task<absl::Status> ReadSealedFullSyncRecords(
+      std::uint64_t session_id);
 
   // Source-side full-sync primitives. A partition scans one DB at a time;
   // only that DB owns a temporary ScanHashMap<KeyPhase>. Writes to an unseen
@@ -1698,12 +1736,20 @@ class StorageEngine {
   ReadPartitionFullSyncOverrides(
       std::uint64_t session_id, std::uint16_t partition_id, std::size_t count,
       std::size_t max_bytes = kReplicationTransferBytes);
+  // Reads the newest value of the record at the front of the queue, or returns
+  // the one that was read when the session was sealed. A value that has to be
+  // streamed is only pinned: call MeasureFullSyncValue before sending it.
   bycorf::Task<absl::StatusOr<SnapshotRecord>> MaterializeFullSyncPublishRecord(
       std::uint64_t session_id, std::uint16_t partition_id,
       const SnapshotRecord& requested);
   bycorf::Task<absl::StatusOr<std::string>> ReadFullSyncValueChunk(
       std::uint64_t session_id, std::uint16_t partition_id,
       std::uint64_t source_id, std::uint64_t offset, std::size_t max_bytes);
+  // Returns the wire length of a pinned value. The first call for a collection
+  // reads the whole value. Writes to its key may go on meanwhile.
+  bycorf::Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncValue(
+      std::uint64_t session_id, std::uint16_t partition_id,
+      std::uint64_t source_id);
   void ReleaseFullSyncValue(std::uint64_t session_id,
                             std::uint16_t partition_id,
                             std::uint64_t source_id);
@@ -2011,7 +2057,7 @@ class StorageEngine {
       ExpirationCondition condition,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<bool>> Delete(
       std::uint8_t db_id, std::string_view key,
       ReplicationCommandAppend* replication = nullptr,
@@ -2039,9 +2085,14 @@ class StorageEngine {
   // record that makes the transaction survive recovery, and only then lets
   // the superseded records leave their blocks' accounting. Without a commit,
   // recovery drops every tagged record — all-or-nothing.
+  //
+  // now_ms, here or as now_ms_ in an operation, is the time that decides
+  // whether a key has expired. A caller whose lookups form one command,
+  // transaction, or script passes the same value to each of them, so that no
+  // key expires between two of its steps. Zero uses the current clock.
   bycorf::Task<absl::StatusOr<DiskValue>> GetLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      ReadLatencyTrace* trace = nullptr);
+      ReadLatencyTrace* trace = nullptr, std::uint64_t now_ms = 0);
 
   // Caller holds the key intent (exclusive for writes). Grouped Strings read
   // and replace only intersecting fixed-size segments, publishing one root.
@@ -2052,10 +2103,10 @@ class StorageEngine {
       const MutationPrecondition* mutation_precondition = nullptr);
   bycorf::Task<std::vector<BatchGetValue>> BatchGetLocked(
       std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<std::uint64_t>> StringLengthLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<SetResult>> SetLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       std::string_view value, SetOptions options = {},
@@ -2092,7 +2143,8 @@ class StorageEngine {
       CompactAccessOptions access = {});
   bycorf::Task<ExpirationInfo> GetExpirationLocked(std::uint8_t db_id,
                                                    std::string_view key,
-                                                   const Digest& digest);
+                                                   const Digest& digest,
+                                                   std::uint64_t now_ms = 0);
   // Checked metadata for externally observable TYPE/TTL/EXISTS replies.
   // Missing/expired is an OK exists_=false result; an indeterminate grouped
   // transaction is an error, never an invented absence or partial metadata.
@@ -2102,10 +2154,10 @@ class StorageEngine {
       OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<ExpirationInfo>> ReadKeyMetadataLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<RawValue>> ReadRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<RawValue>> ReadRawValue(std::uint8_t db_id,
                                                       std::string_view key);
   // Captures a graph under the caller's key intent. The returned reader pins
@@ -2116,16 +2168,18 @@ class StorageEngine {
   bycorf::Task<absl::StatusOr<TransferValue>> ReadValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       std::optional<StreamRangeAccess> stream_range = std::nullopt,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::Status> WriteValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const TransferValue& value, TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<RestoreRawResult>> RestoreRawValue(
       std::uint8_t db_id, std::string_view key, const RawValue& value,
       bool replace, ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   // Atomically replaces a collection from bounded pages, accepting arbitrary
   // Sorted Set input order while rejecting duplicate fields/members. No
   // aggregate compact value is built. A busy result does not consume reader.
@@ -2136,7 +2190,8 @@ class StorageEngine {
       std::uint64_t expire_at_ms, bool replace,
       std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   // Borrows the caller's exclusive key lock and optional outer transaction.
   // Its independent command decision is committed only at complete EOF.
   bycorf::Task<absl::StatusOr<RestoreRawResult>> RestoreCollectionValueLocked(
@@ -2145,12 +2200,14 @@ class StorageEngine {
       std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<RestoreRawResult>> RestoreRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const RawValue& value, bool replace, TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
-      const MutationPrecondition* mutation_precondition = nullptr);
+      const MutationPrecondition* mutation_precondition = nullptr,
+      std::uint64_t now_ms = 0);
   bycorf::Task<absl::Status> WriteRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const RawValue& value, TxShardWrites* tx = nullptr,
@@ -2162,15 +2219,16 @@ class StorageEngine {
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<absl::StatusOr<bool>> DeleteLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr);
+      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
   bycorf::Task<bool> ExistsLocked(std::uint8_t db_id, std::string_view key,
-                                  const Digest& digest);
+                                  const Digest& digest,
+                                  std::uint64_t now_ms = 0);
 
   // Appends the commit record for a transaction whose shard writes all
   // succeeded. Runs on any worker; fences and retirements come from the
@@ -2314,7 +2372,7 @@ class StorageEngine {
   // Non-suspending index probe for WATCH: whether the key currently holds a
   // live (non-tombstone, unexpired) value. Must run on OwnerForKey(key).
   bycorf::Task<bool> KeyLive(std::uint8_t db_id, std::string_view key,
-                             const Digest& digest);
+                             const Digest& digest, std::uint64_t now_ms = 0);
 
  private:
   friend class ExpirationAuthorityTestPeer;

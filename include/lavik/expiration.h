@@ -27,6 +27,11 @@
 
 namespace lavik {
 
+// Given as the time of a command that a replica replays. The replica keeps a
+// key whose deadline has passed until its primary removes it, so no key expires
+// at this time. Only the deadline 1, which stands for "remove now", has passed.
+inline constexpr std::uint64_t kReplayTimeMs = 1;
+
 enum class PastExpirationPolicy : std::uint8_t {
   kExpireImmediately,
   kRejectNonPositive,
@@ -39,9 +44,12 @@ inline std::uint64_t RedisUnixTimeMillis() noexcept {
   return value > 0 ? static_cast<std::uint64_t>(value) : 0;
 }
 
+// A relative value starts at now_ms. An absolute one has passed at expiry_ms,
+// which differs from now_ms only while a replica replays a command.
 inline absl::StatusOr<std::uint64_t> ParseRedisExpirationDeadline(
     std::string_view text, bool seconds, bool absolute,
-    std::string_view command, PastExpirationPolicy past_policy) {
+    std::string_view command, PastExpirationPolicy past_policy,
+    std::uint64_t now_ms, std::uint64_t expiry_ms) {
   std::int64_t value = 0;
   if (!ParseRedisInt64(text, &value)) {
     return absl::InvalidArgumentError(
@@ -60,14 +68,15 @@ inline absl::StatusOr<std::uint64_t> ParseRedisExpirationDeadline(
   }
   if (seconds) value *= 1000;
 
-  const std::int64_t now = static_cast<std::int64_t>(RedisUnixTimeMillis());
+  const std::int64_t now = static_cast<std::int64_t>(now_ms);
   if (!absolute) {
     if (value > std::numeric_limits<std::int64_t>::max() - now) {
       return invalid();
     }
     value += now;
   }
-  if (past_policy == PastExpirationPolicy::kExpireImmediately && value <= now) {
+  if (past_policy == PastExpirationPolicy::kExpireImmediately &&
+      value <= static_cast<std::int64_t>(expiry_ms)) {
     // Storage uses zero for persistence, so an elapsed deadline needs a
     // positive sentinel that the write path immediately converts to a tomb.
     return std::uint64_t{1};

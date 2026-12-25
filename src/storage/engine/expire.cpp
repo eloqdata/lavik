@@ -358,6 +358,16 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   if (!matches_candidate(current)) {
     co_return absl::OkStatus();
   }
+  // A flush publishes its epoch before it detaches the index. In between, an
+  // indexed grouped key still has the object of the old epoch.
+  const auto flushed = [&] {
+    const auto object =
+        partition.grouped_objects_[candidate.db_id_].CurrentForMutation(
+            candidate.key_);
+    return object != nullptr &&
+           object->version().db_epoch_ !=
+               EffectiveRecordDbEpoch(partition, candidate.db_id_);
+  };
   // FULL already captures the tombstone as an after-image. Live replicas
   // hide expired values but need an ordered DEL to retire their index entry.
   // Both deletion paths publish under the key hold, before any replacement.
@@ -400,7 +410,9 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
 #if LAVIK_FAULTS_ENABLED
   }
 #endif
-  if (IsExpirationAuthorityCancellation(durable)) co_return absl::OkStatus();
+  if (IsExpirationAuthorityCancellation(durable) ||
+      (absl::IsDataLoss(durable) && flushed()))
+    co_return absl::OkStatus();
   if (durable.ok()) {
     replicate_delete(committed_sequence);
     co_return durable;
@@ -434,7 +446,10 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
             .replication_epoch_ = partition.replication_epoch_,
             .index_generation_ =
                 partition.grouped_generations_[candidate.db_id_]});
-    if (!view.ok()) co_return view.status();
+    if (!view.ok()) {
+      if (flushed()) co_return absl::OkStatus();
+      co_return view.status();
+    }
     if (*view == nullptr)
       co_return absl::DataLossError("missing expired grouped view");
     grouped = std::move(*view);

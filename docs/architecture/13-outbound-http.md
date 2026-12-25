@@ -41,7 +41,10 @@ caller regains ownership of its upload buffer.
 
 One deadline covers the entire exchange. The worker checks it before sending
 and closes the stream if it expires during I/O. A timeout after a write can
-leave the remote outcome unknown. The caller decides whether to retry.
+leave the remote outcome unknown. A transient error is marked with what the
+caller may repeat: any request if this one was never sent or only reads, and
+otherwise a request that does no harm when it takes effect again later. The
+caller decides whether to retry.
 
 The response retains the final status and ordered header fields, including
 duplicates. The client incrementally reads fixed-length, chunked and

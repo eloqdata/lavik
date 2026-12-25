@@ -241,11 +241,19 @@ class ReplicaAbortReclaimService final : public bycorf::Service {
       auto guard = co_await storage_->SetLocked(0, guard_key, guard_digest,
                                                 "prefix", {}, &writes);
       if (!guard.ok()) co_return guard.status();
-      auto failed = co_await storage_->RestoreCollectionValueLocked(
-          0, key, digest, type, 0, true, 258, reader('x', true), &writes);
-      Check(!failed.ok(), "late ordinary ingest page unexpectedly succeeded");
-      Check(StorageEngine::ValidateTxCommit(std::span(&writes, 1)).ok(),
-            "recoverable ingest failure poisoned its outer transaction");
+      const auto effects = writes.expiration_effects_.size();
+      // The missing page fails before the first write, the wrong count after
+      // the last one.
+      for (const bool written : {false, true}) {
+        auto failed = co_await storage_->RestoreCollectionValueLocked(
+            0, key, digest, type, 0, true, written ? 259 : 258,
+            reader('x', !written), &writes);
+        Check(!failed.ok(), "late ordinary ingest page unexpectedly succeeded");
+        Check(StorageEngine::ValidateTxCommit(std::span(&writes, 1)).ok(),
+              "recoverable ingest failure poisoned its outer transaction");
+        Check(writes.expiration_effects_.size() == effects,
+              "failed ingest left expiration effects in its transaction");
+      }
       auto tail = co_await storage_->SetLocked(0, guard_key, guard_digest,
                                                "tail", {}, &writes);
       if (!tail.ok()) co_return tail.status();

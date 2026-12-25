@@ -61,7 +61,8 @@ def read_frame(reader):
 
 
 @contextmanager
-def online_peer(port):
+def full_peer(port):
+    """Peer whose flow was accepted for FULL and has read none of it yet."""
     with ExitStack() as stack:
 
         def connection():
@@ -99,6 +100,12 @@ def online_peer(port):
         assert reader.readline().decode().strip() == (
             f"+LVFLOW {words[1]} 0 FULL ACKRANGE"
         )
+        yield control, control_reader, flow, reader
+
+
+@contextmanager
+def online_peer(port):
+    with full_peer(port) as (_, control_reader, flow, reader):
         while True:
             kind, payload = read_frame(reader)
             if kind == 1:  # RESET has no session-local sequence.

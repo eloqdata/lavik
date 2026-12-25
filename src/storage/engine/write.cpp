@@ -231,7 +231,7 @@ Task<absl::StatusOr<SetResult>> StorageEngine::Impl::SetWithLockState(
   // Expiry metadata is out-of-line and uncommon in the no-TTL workload. Do
   // not read wall time for the ordinary overwrite path; it is irrelevant when
   // the index entry cannot expire.
-  if (exists && found->value_.has_expiry() && IsExpiredNow(*found)) {
+  if (exists && IsExpiredAt(*found, options.now_ms_)) {
     exists = false;
   }
   if (trace != nullptr && !trace->diagnostics_)
@@ -293,7 +293,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpiration(
     std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
     ExpirationCondition condition, ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   const Digest digest = ComputeDigest(key);
   TraceSpanScope key_wait(diagnostics, TraceStage::kKeyLock);
@@ -301,9 +301,9 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpiration(
       db_id, tx::FingerprintOf(digest), tx::LockMode::kExclusive,
       lavik::storage::RedisSlot(key));
   key_wait.End();
-  co_return co_await UpdateExpirationLocked(db_id, key, digest, expire_at_ms,
-                                            condition, nullptr, replication,
-                                            mutation_precondition, diagnostics);
+  co_return co_await UpdateExpirationLocked(
+      db_id, key, digest, expire_at_ms, condition, nullptr, replication,
+      mutation_precondition, diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
@@ -311,7 +311,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
     std::uint64_t expire_at_ms, ExpirationCondition condition,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   if (!diagnostics && tx) diagnostics = tx->diagnostics_;
   auto write_detail = MakeSetTrace(diagnostics);
@@ -334,7 +334,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
     }
     found = *resolved;
   }
-  const std::uint64_t now_ms = UnixTimeMillis();
+  if (now_ms == 0) now_ms = UnixTimeMillis();
   if (found == nullptr || found->value_.kind() != RecordKind::kValue ||
       IsExpired(*found, now_ms)) {
     co_return false;
@@ -363,6 +363,8 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
 
   lookup.End();
   if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
+    // The deadline can pass after the command was prepared.
+    if (replication) replication->args_ = {"DEL", std::string(key)};
     absl::Status status = co_await AppendLocked(
         store, partition, db_id, key, digest, {}, RecordKind::kTombstone,
         ValueType::kNone, 0, tx, 0, nullptr, nullptr, replication, true,
@@ -435,7 +437,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::DeleteLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   if (!diagnostics && tx) diagnostics = tx->diagnostics_;
   auto detail = MakeSetTrace(diagnostics);
   assert(db_id < kLogicalDatabaseCount);
@@ -462,7 +464,11 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::DeleteLocked(
     co_return false;
   }
   lookup.End();
-  const bool expired = IsExpiredNow(*found);
+  const bool expired = IsExpiredAt(*found, now_ms);
+  // A transaction publishes only the keys that existed for it. Leave an expired
+  // one to active expiration, which also deletes it on the replicas.
+  if (expired && tx != nullptr && CurrentExpirationAuthority(store) != nullptr)
+    co_return false;
   absl::Status status = co_await AppendLocked(
       store, partition, db_id, key, digest, {}, RecordKind::kTombstone,
       ValueType::kNone, 0, tx, 0, nullptr, nullptr, replication, true, nullptr,
@@ -496,7 +502,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRawValueLocked(
 Task<absl::StatusOr<RestoreRawResult>> StorageEngine::Impl::RestoreRawValue(
     std::uint8_t db_id, std::string_view key, const RawValue& value,
     bool replace, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   const Digest digest = ComputeDigest(key);
   auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
@@ -504,7 +510,7 @@ Task<absl::StatusOr<RestoreRawResult>> StorageEngine::Impl::RestoreRawValue(
       lavik::storage::RedisSlot(key));
   co_return co_await RestoreRawValueLocked(db_id, key, digest, value, replace,
                                            nullptr, replication,
-                                           mutation_precondition);
+                                           mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -512,13 +518,16 @@ StorageEngine::Impl::RestoreRawValueLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     const RawValue& value, bool replace, TxShardWrites* tx,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
-  const bool exists = co_await ExistsLocked(db_id, key, digest);
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
+  if (now_ms == 0) now_ms = UnixTimeMillis();
+  const bool exists = co_await ExistsLocked(db_id, key, digest, now_ms);
   if (exists && !replace) co_return RestoreRawResult{.busy_ = true};
-  if (value.expire_at_ms_ != 0 && value.expire_at_ms_ <= UnixTimeMillis()) {
+  if (value.expire_at_ms_ != 0 && value.expire_at_ms_ <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
-    auto deleted = co_await DeleteLocked(db_id, key, digest, tx, replication,
-                                         mutation_precondition);
+    if (replication) replication->args_ = {"DEL", std::string(key)};
+    auto deleted =
+        co_await DeleteLocked(db_id, key, digest, tx, replication,
+                              mutation_precondition, nullptr, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     co_return RestoreRawResult{.changed_ = *deleted, .deleted_ = *deleted};
   }
@@ -2318,9 +2327,15 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
   std::shared_ptr<ReplicationCommandAppend> fullsync_command;
   if (replication != nullptr) {
     // FULL replay cannot inherit persistence from the source predecessor.
-    // Its canonical mutation or a companion must establish the final TTL.
-    if (!replication->persistent_predecessor_ || expire_at_ms != 0 ||
-        !partition.fullsync_subscribers_.empty()) {
+    // Its canonical mutation or a companion must establish the final TTL. A
+    // delete does so for a key that has none afterwards.
+    const bool deletes_first =
+        replication->absent_predecessor_ && kind == RecordKind::kValue &&
+        PrependReplicationDelete(&replication->args_, db_id, key);
+    if (deletes_first
+            ? expire_at_ms != 0
+            : !replication->persistent_predecessor_ || expire_at_ms != 0 ||
+                  !partition.fullsync_subscribers_.empty()) {
       AppendReplicationExpirationEffect(
           &replication->args_, db_id, db_id, key, kind == RecordKind::kValue,
           kind == RecordKind::kValue ? expire_at_ms : 0);
@@ -2717,7 +2732,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
     std::shared_ptr<const ReplicationCommandAppend> command) {
   const auto active_session = store.fullsync_sessions_.find(session_id);
   if (active_session == store.fullsync_sessions_.end() ||
-      active_session->second.db_epoch_invalidated_) {
+      !active_session->second.Capturing()) {
     return;
   }
   const auto db_phase = capture.db_phases_[record.db_id_];
@@ -2729,7 +2744,15 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
       db_phase == WorkerStore::FullSyncCapture::DbPhase::kTailing ||
       phase != nullptr;
   if (has_ordered_base) {
-    if (command != nullptr) {
+    // The first copy of this key was read, but it may still wait behind this
+    // FIFO. The target would run a command without it, keep the result under
+    // the newer sequence, and then skip the first copy as older. An after-image
+    // does not need the first copy.
+    const bool first_copy_pending =
+        phase != nullptr &&
+        phase->value_ ==
+            WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight;
+    if (command != nullptr && !first_copy_pending) {
       (void)TryEnqueueFullSyncCommand(store, session_id, std::move(command));
     } else {
       // Once this key has a baseline, every later effect shares its FIFO,
@@ -2802,7 +2825,7 @@ bool StorageEngine::Impl::TryEnqueueFullSyncCommand(
                 kReplicationPublisherItemMetadataBytes);
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_ || command == nullptr ||
+      !session->second.Capturing() || command == nullptr ||
       command->args_.empty()) {
     return false;
   }
@@ -2850,10 +2873,25 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
     const SnapshotRecord& record) {
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_) {
+      !session->second.Capturing()) {
     return false;
   }
   auto& state = session->second;
+  auto& queued_records = state.queued_records_[record.db_id_];
+  if (auto queued = queued_records.find(record.key_);
+      queued != queued_records.end()) {
+    // Commands for this key between the two effects stay correct: the target
+    // skips a command whose sequence the record already covers.
+    queued->second.mutation_sequence_ = record.mutation_sequence_;
+    return true;
+  }
+  // The charge below covers the item, its lookup entry at the lowest load
+  // factor after growth, and both copies of the key.
+  static_assert(sizeof(WorkerStore::FullSyncSessionState::PendingCommand) +
+                    2 * (sizeof(WorkerStore::FullSyncSessionState::
+                                    QueuedRecordMap::value_type) +
+                         1) <=
+                kFullSyncReplacementMetadataBytes);
   std::size_t logical_bytes = kFullSyncReplacementMetadataBytes;
   if (record.key_.size() >
           (std::numeric_limits<std::size_t>::max() - logical_bytes) / 2 ||
@@ -2886,7 +2924,20 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
       .record_ = record,
   };
   state.publish_queue_.push_back_prepared(std::move(pending));
+  queued_records.emplace(
+      record.key_,
+      WorkerStore::FullSyncSessionState::QueuedRecord{
+          .id_ = id, .mutation_sequence_ = record.mutation_sequence_});
   return true;
+}
+
+void StorageEngine::Impl::EraseQueuedFullSyncRecord(
+    WorkerStore::FullSyncSessionState& session, std::uint8_t db_id,
+    WorkerStore::FullSyncSessionState::QueuedRecordMap::iterator queued) {
+  auto& queued_records = session.queued_records_[db_id];
+  queued_records.erase(queued);
+  // The items that paid for a grown table are gone.
+  if (queued_records.empty()) queued_records.rehash(0);
 }
 
 void StorageEngine::Impl::PublishCommittedFullSyncEffects(

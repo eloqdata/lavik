@@ -180,7 +180,8 @@ The externally reported roles are `master`, `connecting`, `syncing`, and
 replica are LOADING: ordinary commands cannot observe a partial rebuild. A
 disconnected Redis follower with a valid dataset retains read-only access. A configured replica does not perform
 authoritative active expiration; it applies the source's absolute deadlines
-and replicated deletion effects instead.
+and replicated deletion effects instead. Its clients do not see an expired
+value, but the source's [commands still do](#expired-keys-during-replay).
 
 Only an unfenced master can accept ordinary native LVPSYNC/LVFLOW.
 An online follower rejects those source handshakes because cascading is not
@@ -766,8 +767,43 @@ in-place update can inherit persistence from a live persistent key. During
 transaction settlement the source considers the predecessor of the first write
 to each database/key pair and the canonical effects in replay order. FULL
 capture requires the effects themselves to establish the final TTL, since its
-baseline can differ from the predecessor seen by the source. Updates that can
-recreate an expired key carry its absolute deadline for delayed replay.
+baseline can differ from the predecessor seen by the source.
+
+### Expired keys during replay
+
+The source alone decides whether a key still exists for a command. The target
+usually applies the command later, when more deadlines have passed, so its own
+clock would give another result: `RENAME` would fail, and `APPEND` or `PERSIST`
+would lose the value. Replay therefore treats an expired value as existing, and
+the source publishes `DEL` as the first child of an envelope when an in-place
+mutation, or the first in-place child of a transaction, creates a key. That
+removes an expired value which the target may still hold. Commands that replace
+the value, such as `SET`, `MSET` and `RESTORE`, need no `DEL`. A mutation that
+gives a key an elapsed deadline publishes its deletion, and active expiration
+publishes a `DEL` for each key that it removes. Until that arrives, a target
+stores the expired value, which only trusted replay can observe.
+
+A target asks for this rule before the control hello with `REPLCONF
+explicit-expiry ?`, and a source that follows it answers `+explicit-expiry`.
+Sources without the option answer `+OK`; the target then decides with its own
+clock, as those sources expect. A target without the option applies the `DEL`
+as an ordinary child. Redis sources always follow the rule, so an import also
+keeps the expired keys of an RDB until the source deletes them.
+
+A process does not remember the answer. After a restart, records that the target
+had received and not yet applied are replayed with its own clock until the
+next control handshake.
+
+A command of a transaction or script that changes nothing is not published. It
+could fail on an expired value of the target, and the leading `DEL` relies on
+the first published in-place command to be one that wrote.
+A command that fails and is rolled back inside a transaction or script is not
+published either. The source also drops the expiration effects of its writes and
+of the writes that restore its keys. Otherwise a restored key would look like
+one that the next in-place command creates, and the leading `DEL` would remove
+its value on the target.
+A transaction or script that deletes an expired key leaves it to active
+expiration.
 
 Canonical commands use the LRC1 command-body encoding: a four-byte magic,
 one-byte version, one-byte logical database, argument count, per-argument
@@ -847,6 +883,8 @@ so every participant of a cross-flow transaction can reach its rendezvous;
 socket backpressure bounds outstanding output. A full-sync flow that stalls, or
 an online flow with unacknowledged work whose ACK cursor stops advancing, is
 eventually cancelled. A progressing full sync has no overall wall-clock limit.
+A peer host that answers nothing at the TCP level for a minute is treated as
+gone and disconnected without waiting for those progress deadlines.
 
 ## Runtime backlog and backpressure
 
@@ -994,10 +1032,27 @@ Each `(partition, database)` moves through `unstarted`, `scanning`, and
 - a covered key, or any key in a tailing database, enters the ordered session
   command FIFO.
 
+A covered key whose first copy is not acknowledged yet enters the FIFO as an
+after-image instead of a command. The FIFO is served during the scan and can
+overtake the batch that holds the first copy, and a command needs the old value.
+
 Storage-origin mutations without a replayable command, including active
 expiration, enter that FIFO as after-images whenever the key is covered or
 its database is tailing. A covered key stays ordered even while other keys in
 the database are still scanning; it never returns to replacement capture.
+A replacement that a newer effect supersedes before its ACK also covers its key,
+and the newer effect joins the FIFO.
+
+An after-image is read when the FIFO reaches it, so it holds the latest value.
+Further effects on its key need no FIFO item until then.
+
+The scan of a flow and its FIFO take turns of equal length. A turn of the FIFO
+sends only what was queued when it began, so a key that is written all the time
+cannot hold the scan. Above the high watermark the FIFO gets up to three times as
+long as the scan, until it reaches the low watermark. The scan never stops: when
+writes arrive faster than the target applies them, writers wait for room in the
+FIFO.
+
 Publisher admission is independent of the reusable coverage reservation owned
 by the database currently being scanned.
 
@@ -1037,7 +1092,8 @@ physical source version with the incoming sequence, including expired records
 and tombstones. An equal or newer record covers that key's effects before Redis
 type checks or non-idempotent operations run. Canonical envelope children share
 a pre-execution coverage decision per `(database, key)`, so the mutation and its
-absolute-expiration or persistence companion are applied or skipped together.
+deletion, absolute-expiration or persistence companions are applied or skipped
+together.
 The serialized partition flow and LOADING admission preserve those decisions
 through execution; commands retain their session-bound source sequence.
 
@@ -1086,8 +1142,8 @@ frontier, so its cut cannot strand an ephemeral publication on the old owner.
 Function libraries live outside the storage snapshot. Catalog mutations
 therefore remain in online history but are projected out of full-sync command
 FIFOs; a mixed EXEC retains its non-Function effects. At the final native cut,
-flow zero sends one exact, fragmentable `FUNCTION RESTORE ... FLUSH` catalog
-command after draining its command FIFO and before fencing the online backlog.
+flow zero dumps the exact catalog before fencing the online backlog. It sends the
+dump as one fragmentable `FUNCTION RESTORE ... FLUSH` command after its FIFO.
 
 Before any target partition reset or frame apply, every flow waits for one
 idempotent durable full-sync invalidation. It clears the old population token,
@@ -1174,21 +1230,28 @@ The handoff ledger is not durable and has no partition-level resend protocol.
 A failed FULL session follows the existing whole-attempt recovery rules.
 A flow cannot reach the final cut until every partition is acknowledged.
 After scanning, it continues draining live writes while awaiting
-handoff and peer-flow completion.
+handoff and peer-flow completion. The cut begins once no flow has more than 1,024
+after-images in its FIFO, because the cut has to read them. This limit grows by
+1,024 for each second that a flow waits, so writes that change keys faster than
+their values are sent cannot put off the cut forever.
 
 At the final cut, the source closes and drains snapshot-transaction admission,
 closes and drains command database gates, quiesces active expiration on every
-worker, drains replacement and session queues, fences each
-shared backlog, pins each returned stable cursor, stops capture on every flow,
-and reopens foreground admission before waiting for the network cut ACK.
+worker, drains replacement queues, stops capture on every flow, fences each
+shared backlog, pins each returned stable cursor, reads the after-images that
+the session FIFOs still refer to, and reopens foreground admission. The FIFOs are
+final now, and large values in them are only pinned. Each flow sends the rest of
+its FIFO and then its cut while clients write again, so a slow target does not
+hold them up. Those writes are in the retained backlog, which grows until the
+target has applied the cut.
 Expiration resumes after all source captures stop, and every abort path
 releases the expiration pause and foreground gates. The native stall watchdog
-uses session progress for flows waiting at these all-flow barriers; active
-transfers keep independent progress deadlines, and a wholly stalled session
-still times out. The target waits for every flow's cut, closes its own command
-gates, validates every partition, drains staged storage writes, persists the
-new database epochs, removes sync state, and only then becomes eligible to go
-online.
+uses session progress for flows that wait at these all-flow barriers or for the
+answer to their cut, which needs the cuts of all flows; active transfers keep
+independent progress deadlines, and a wholly stalled session still times out.
+The target waits for every flow's cut, closes its own command gates, validates
+every partition, drains staged storage writes, persists the new database epochs,
+removes sync state, and only then becomes eligible to go online.
 Each flow follows a local protocol phase machine: FULL rebuild frames
 are accepted only before its cut, the first online cursor must match the
 installed stable cut, and later reset/snapshot/cut frames are rejected;
@@ -1281,6 +1344,12 @@ joins both flow-local coroutines and every detached transaction task before
 replacement, so no task can retain the old stream or storage mutation
 lifetime.
 
+An event that a closing session drops before its apply began changed nothing,
+so the applied cursors still describe the dataset. It is not an apply failure:
+the next session continues from these cursors, and a cluster target keeps its
+ready proof. A transaction whose apply fails records the failure itself, because
+after a disconnect no flow reads its result.
+
 Multi-participant writes carry a binary V1 `LTX1` metadata argument on every
 participant flow. Its little-endian layout is the four-byte magic, transaction
 ID (`u64`), payload flow (`u16`), participant-bitmap length (`u16`), and the
@@ -1315,9 +1384,12 @@ before the publication-order slot, like other multi-participant writes. It relea
 the slot as soon as every participant marker is queued rather than holding it
 across storage I/O. Database-control publication uses the same ordering boundary:
 `FLUSH` acquires it before closing database gates, while a full-sync cut closes
-and drains snapshot-transaction admission before database gates. These gates
-do not have one global acquisition order, so the remaining hold-and-wait risk
-is documented under [current limitations](#invariants-failures-and-current-limitations).
+and drains snapshot-transaction admission before database gates. Every command,
+including each attempt of a blocking one, therefore enters them in one order:
+publisher admission, the publication-order slot, snapshot-transaction admission,
+database admission, key locks. Waiting for an earlier gate while holding a later
+one would keep these drains from finishing. A command returns the two transaction
+gates while its database is closed, because they serve every database.
 
 ## Redis interoperability
 
@@ -1328,7 +1400,9 @@ listening port and PSYNC2 capability, and requests either its process-local
 replid/offset or a fresh full synchronization. FULLRESYNC receives a
 length-delimited RDB into a temporary file. Import is serialized, closes and
 drains command database gates, resets the source-owned slots, validates
-ownership, and restores values.
+ownership, and restores values. Until the follower is online it sends the source
+one newline per second, so a load longer than the source's `repl-timeout` does
+not cost the connection.
 Collection input is prevalidated and then consumed as admitted pages on the
 key owner, with one atomic ingest decision per complete key rather than a
 whole-object compact buffer. Packed collections and quicklist nodes are
@@ -1348,22 +1422,29 @@ Function opcode is rejected because it is not safely skippable.
 
 The online stream handles `SELECT`, `PING`, `REPLCONF GETACK`, `PUBLISH`,
 Function mutations, keyed writes, and strict `MULTI`/`EXEC`. `PUBLISH` is
-delivered locally without being forwarded again. The offset advances only
-after successful apply. Ordinary commands transfer the parser's argument
-owner into one request retained through source-slot validation and awaited
-execution. Transaction buffering owns its commands independently until `EXEC`.
-In standalone Redis PSYNC compatibility mode, one Lavik process can follow
-multiple masters of one Redis Cluster; these are sources for one imported
-dataset, not multiple cluster-managed replication groups. Each source must be
-a slot-owning master, and `ADDREPLICAOF` accepts only a source with disjoint
-slots and the same master count and slot grouping. The caller is responsible
-for selecting sources from the same Redis Cluster: node identities and replica
-membership are not compared. The topology monitor follows a replacement master
-for the same slot group without requiring the user to add it again. The node becomes online only when
-registered sources cover all 16,384 slots, the source count matches the
-topology's master count, every source dataset is valid, and the topology is not
-faulted. Two consecutive incompatible topology observations fault the topology
-and return the node to loading.
+delivered locally without being forwarded again, and `SPUBLISH` is skipped
+because Lavik has no sharded subscribers. Any other command, for example
+`PFADD` or `SWAPDB`, ends the connection before its offset, and reconnects meet
+it again: later writes do not arrive until a new full synchronization starts
+after that command. `INFO replication` then names the command in
+`lavik_redis_source<N>_last_error`. The offset advances only after successful
+apply. While commands arrive, the follower acknowledges the offset every
+second, so a backlog does not cost the connection either. Ordinary commands
+transfer the parser's argument owner into one request retained through
+source-slot validation and awaited execution. Transaction buffering owns its
+commands independently until `EXEC`. In standalone Redis PSYNC compatibility
+mode, one Lavik process can follow multiple masters of one Redis Cluster; these
+are sources for one imported dataset, not multiple cluster-managed replication
+groups. Each source must be a slot-owning master, and `ADDREPLICAOF` accepts
+only a source with disjoint slots and the same master count and slot grouping.
+The caller is responsible for selecting sources from the same Redis Cluster:
+node identities and replica membership are not compared. The topology monitor
+follows a replacement master for the same slot group without requiring the user
+to add it again. The node becomes online only when registered sources cover all
+16,384 slots, the source count matches the topology's master count, every
+source dataset is valid, and the topology is not faulted. Two consecutive
+incompatible topology observations fault the topology and return the node to
+loading.
 
 ### Redis PSYNC export
 
@@ -1397,6 +1478,10 @@ exclusive entry lease so different keys cannot interleave bytes, including
 across streamed collection pages. The queue holds bounded encoded fragments.
 After RDB EOF, another short gate and publisher fence fix the disk stream's end
 cursors.
+Active expiration publishes without passing the command gates. It is paused
+while the snapshot starts, so that the `DEL` of a key in the RDB follows the
+first cursors. At the end it keeps running: the disk stream can go past the end
+cursors, and the live stream continues from the cursors that it reached.
 A nonzero FULLRESYNC initial offset and an initial ACK after EOF separate the
 RDB from incremental bytes without depending on TCP packet boundaries. ACKs
 may include Redis's optional FACK durability offset; it is validated but does
@@ -1585,19 +1670,16 @@ connection metrics.
   draining all command database gates before import, then keeping the entire
   population unreadable until the unified cut completes. It does not acquire
   those gates for each record. ONLINE command replay uses command database
-  gates, preserving KEYS's two-pass response and FLUSHDB's exclusivity.
+  gates, preserving KEYS's consistent cut and FLUSHDB's exclusivity.
 - Malformed, gapped, or divergent online command ingress, including frame
   identity/order, fragment reassembly, LRC1 decode, rendezvous, and
   command-apply failures, invalidates the whole continuation domain. Serving
   closes immediately, every flow is cancelled and joined, and a standalone
   target selects a fresh all-flow FULL; a cluster target discards the ready
   proof and waits for a fresh directive identity.
-- The global publication-order slot has no fairness deadline. `MSET` can still
-  acquire database admission before snapshot-transaction admission, other
-  multi-shard paths can acquire database admission before the order slot, and
-  `FLUSH` acquires the order slot before draining database gates. These inverse
-  orders still admit hold-and-wait cycles, so replication is not documented as
-  deadlock-free.
+- The global publication-order slot has no fairness deadline, so one slow holder
+  delays every later cross-worker write. A read-only `EXEC` with pattern keys
+  needs the slot and every database at once and retries both without waiting.
 - Redis PSYNC cursors and native continuation cursors do not survive restart.
   Durable target data does not imply crash-resumable replication history.
 - A Meta-managed `ReplicationGroup`, its reset capability, and its ready token
@@ -1625,7 +1707,7 @@ cluster-create and failover gates cover TLS, restart, authority withdrawal,
 and recovery. Internal manager integration verifies DB15 export independently
 of Meta management; the storage suite covers reset and disabled-DB recovery.
 Managed Single gates verify all-DB isolation, cross-database COPY, stale reads,
-FULL replacement of old database epochs, and the existing KEYS drain lifecycle.
+FULL replacement of old database epochs, and promotion with a slow KEYS reader.
 The shared failover, Candidate Recovery and population-recovery gates carry
 nonzero-DB values, copied collections and Stream consumer-group state through
 restart, promotion and reparent.

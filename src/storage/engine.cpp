@@ -29,6 +29,8 @@ absl::Status StorageEngine::Prepare(unsigned worker_count) {
   return impl_->Prepare(worker_count);
 }
 
+absl::Status StorageEngine::LockDataFiles() { return impl_->LockDataFiles(); }
+
 Task<absl::Status> StorageEngine::InitializeWorker(Worker& worker) {
   return impl_->InitializeWorker(worker);
 }
@@ -346,6 +348,21 @@ bool StorageEngine::FullSyncSessionValid(
 
 void StorageEngine::EndFullSyncSession(std::uint64_t session_id) {
   impl_->EndFullSyncSession(session_id);
+}
+
+void StorageEngine::SealFullSyncSession(std::uint64_t session_id) {
+  impl_->SealFullSyncSession(session_id);
+}
+
+Task<absl::Status> StorageEngine::ReadSealedFullSyncRecords(
+    std::uint64_t session_id) {
+  return impl_->ReadSealedFullSyncRecords(session_id);
+}
+
+Task<absl::StatusOr<std::uint64_t>> StorageEngine::MeasureFullSyncValue(
+    std::uint64_t session_id, std::uint16_t partition_id,
+    std::uint64_t source_id) {
+  return impl_->MeasureFullSyncValue(session_id, partition_id, source_id);
 }
 
 absl::StatusOr<PartitionReplicationStart>
@@ -737,10 +754,10 @@ Task<absl::StatusOr<bool>> StorageEngine::UpdateExpiration(
     std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
     ExpirationCondition condition, ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   return impl_->UpdateExpiration(db_id, key, expire_at_ms, condition,
                                  replication, mutation_precondition,
-                                 diagnostics);
+                                 diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Delete(
@@ -758,20 +775,20 @@ Task<bool> StorageEngine::Exists(std::uint8_t db_id, std::string_view key) {
 
 Task<absl::StatusOr<DiskValue>> StorageEngine::GetLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    ReadLatencyTrace* trace) {
-  return impl_->GetLocked(db_id, key, digest, trace);
+    ReadLatencyTrace* trace, std::uint64_t now_ms) {
+  return impl_->GetLocked(db_id, key, digest, trace, std::nullopt, now_ms);
 }
 
 Task<std::vector<BatchGetValue>> StorageEngine::BatchGetLocked(
     std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-    OnlineLatencyTrace* diagnostics) {
-  return impl_->BatchGetLocked(db_id, requests, diagnostics);
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+  return impl_->BatchGetLocked(db_id, requests, diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::StringLengthLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
-  return impl_->StringLengthLocked(db_id, key, digest, diagnostics);
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+  return impl_->StringLengthLocked(db_id, key, digest, diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<SetResult>> StorageEngine::SetLocked(
@@ -833,14 +850,15 @@ Task<absl::Status> StorageEngine::ExecuteCompactLocked(
 
 Task<ExpirationInfo> StorageEngine::GetExpirationLocked(std::uint8_t db_id,
                                                         std::string_view key,
-                                                        const Digest& digest) {
-  return impl_->GetExpirationLocked(db_id, key, digest);
+                                                        const Digest& digest,
+                                                        std::uint64_t now_ms) {
+  return impl_->GetExpirationLocked(db_id, key, digest, now_ms);
 }
 
 Task<absl::StatusOr<RawValue>> StorageEngine::ReadRawValueLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
-  return impl_->ReadRawValueLocked(db_id, key, digest, diagnostics);
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+  return impl_->ReadRawValueLocked(db_id, key, digest, diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<RawValue>> StorageEngine::ReadRawValue(
@@ -851,18 +869,19 @@ Task<absl::StatusOr<RawValue>> StorageEngine::ReadRawValue(
 Task<absl::StatusOr<RestoreRawResult>> StorageEngine::RestoreRawValue(
     std::uint8_t db_id, std::string_view key, const RawValue& value,
     bool replace, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   return impl_->RestoreRawValue(db_id, key, value, replace, replication,
-                                mutation_precondition);
+                                mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>> StorageEngine::RestoreRawValueLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     const RawValue& value, bool replace, TxShardWrites* tx,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   return impl_->RestoreRawValueLocked(db_id, key, digest, value, replace, tx,
-                                      replication, mutation_precondition);
+                                      replication, mutation_precondition,
+                                      now_ms);
 }
 
 Task<absl::Status> StorageEngine::WriteRawValueLocked(
@@ -879,24 +898,25 @@ Task<absl::StatusOr<bool>> StorageEngine::UpdateExpirationLocked(
     std::uint64_t expire_at_ms, ExpirationCondition condition,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics) {
-  return impl_->UpdateExpirationLocked(db_id, key, digest, expire_at_ms,
-                                       condition, tx, replication,
-                                       mutation_precondition, diagnostics);
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+  return impl_->UpdateExpirationLocked(
+      db_id, key, digest, expire_at_ms, condition, tx, replication,
+      mutation_precondition, diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::DeleteLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
     const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   return impl_->DeleteLocked(db_id, key, digest, tx, replication,
-                             mutation_precondition, diagnostics);
+                             mutation_precondition, diagnostics, now_ms);
 }
 
 Task<bool> StorageEngine::ExistsLocked(std::uint8_t db_id, std::string_view key,
-                                       const Digest& digest) {
-  return impl_->ExistsLocked(db_id, key, digest);
+                                       const Digest& digest,
+                                       std::uint64_t now_ms) {
+  return impl_->ExistsLocked(db_id, key, digest, now_ms);
 }
 
 Task<absl::Status> StorageEngine::CommitTxWrites(
@@ -965,8 +985,8 @@ Task<absl::Status> StorageEngine::DiscardTxUndoLocal(std::uint64_t txid) {
 }
 
 Task<bool> StorageEngine::KeyLive(std::uint8_t db_id, std::string_view key,
-                                  const Digest& digest) {
-  return impl_->KeyLive(db_id, key, digest);
+                                  const Digest& digest, std::uint64_t now_ms) {
+  return impl_->KeyLive(db_id, key, digest, now_ms);
 }
 
 }  // namespace lavik::storage

@@ -1930,6 +1930,32 @@ TEST(ListE2eTest, CommandsLargeKeyTransactionsAndCrashRecovery) {
     EXPECT_EQ(client.Command({"LPUSH", "list", "z", "y"}), ":7");
     EXPECT_EQ(client.Command({"LRANGE", "list", "0", "-1"}),
               BulkArray({"y", "z", "a", "b", "c", "b", "d"}));
+    {
+      // One LPUSH that creates the list, larger than the batch after which a
+      // creation yields, in the compact and in the grouped encoding.
+      std::vector<std::string> values;
+      for (int i = 0; i < 600; ++i) values.push_back(std::to_string(i));
+      for (const std::string& suffix : {std::string(), std::string(64, 'x')}) {
+        const std::string key = "pushed-" + std::to_string(suffix.size());
+        std::vector<std::string> elements;
+        for (const std::string& value : values)
+          elements.push_back(value + suffix);
+        std::vector<std::string_view> push{"LPUSH", key};
+        push.insert(push.end(), elements.begin(), elements.end());
+        EXPECT_EQ(client.Command(push), ":600");
+        std::reverse(elements.begin(), elements.end());
+        EXPECT_EQ(client.Command({"LRANGE", key, "0", "-1"}),
+                  BulkArray({elements.begin(), elements.end()}));
+        // These do not fit next to the others in one record, so the compact
+        // list is rebuilt with the new values in front.
+        const std::string low(4096, 'l');
+        const std::string high(4096, 'h');
+        EXPECT_EQ(client.Command({"LPUSH", key, low, high}), ":602");
+        elements.insert(elements.begin(), {high, low});
+        EXPECT_EQ(client.Command({"LRANGE", key, "0", "-1"}),
+                  BulkArray({elements.begin(), elements.end()}));
+      }
+    }
     EXPECT_EQ(client.Command({"LINDEX", "list", "-2"}), Bulk("b"));
     EXPECT_EQ(client.Command({"LSET", "list", "2", "A"}), "+OK");
     EXPECT_EQ(client.Command({"LINSERT", "list", "BEFORE", "c", "before"}),
@@ -2026,6 +2052,26 @@ TEST(ListE2eTest, CommandsLargeKeyTransactionsAndCrashRecovery) {
         ":2");
     EXPECT_EQ(multi_waiter.get(), "*2\r\n" + Bulk("blocking-multi-b") + "\r\n" +
                                       BulkArray({"multi-1", "multi-2"}));
+
+    // Repeated names count once, and serving the wait removes it from every
+    // key it named.
+    auto many_waiter = std::async(std::launch::async, [port] {
+      RespClient waiting(port);
+      std::vector<std::string> command{"BLPOP"};
+      for (int repeat = 0; repeat < 2; ++repeat) {
+        for (int i = 0; i < 1500; ++i) {
+          command.push_back("blocking-many-" + std::to_string(i));
+        }
+      }
+      command.push_back("5");
+      return waiting.Command({command.begin(), command.end()});
+    });
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(client.Command({"RPUSH", "blocking-many-1499", "last"}), ":1");
+    EXPECT_EQ(many_waiter.get(),
+              "*2\r\n" + Bulk("blocking-many-1499") + "\r\n" + Bulk("last"));
+    EXPECT_EQ(client.Command({"RPUSH", "blocking-many-0", "kept"}), ":1");
+    EXPECT_EQ(client.Command({"LPOP", "blocking-many-0"}), Bulk("kept"));
 
     auto move_waiter = std::async(std::launch::async, [port] {
       RespClient waiting(port);
@@ -2457,6 +2503,32 @@ TEST(ListE2eTest, SortsCollectionsAndStoresResultsAtomically) {
             BulkArray({"a", "b", "c"}));
   EXPECT_EQ(client.Command({"SORT", "missing", "STORE", "stored"}), ":0");
   EXPECT_EQ(client.Command({"EXISTS", "stored"}), ":0");
+  // The destination is also read through a pattern, so its lock is upgraded.
+  EXPECT_EQ(client.Command({"SORT", "ids", "BY", "weight_*", "GET", "weight_*",
+                            "STORE", "weight_b"}),
+            ":3");
+  EXPECT_EQ(client.Command({"LRANGE", "weight_b", "0", "-1"}),
+            BulkArray({"1", "2", "3"}));
+
+  // Every element names its own weight and label keys, across all workers.
+  constexpr int kManyPatternKeys = 1500;
+  std::vector<std::string> many_ids{"RPUSH", "many-ids"};
+  std::vector<std::string> many_values{"MSET"};
+  std::string many_sorted = "*" + std::to_string(2 * kManyPatternKeys);
+  for (int i = 0; i < kManyPatternKeys; ++i) {
+    const std::string id = std::to_string(i);
+    many_ids.push_back(id);
+    many_values.insert(many_values.end(), {"many-weight-" + id, "-" + id,
+                                           "many-label-" + id, "label-" + id});
+    const std::string expected = std::to_string(kManyPatternKeys - 1 - i);
+    many_sorted += "\r\n" + Bulk(expected) + "\r\n" + Bulk("label-" + expected);
+  }
+  EXPECT_EQ(client.Command({many_ids.begin(), many_ids.end()}),
+            ":" + std::to_string(kManyPatternKeys));
+  EXPECT_EQ(client.Command({many_values.begin(), many_values.end()}), "+OK");
+  EXPECT_EQ(client.Command({"SORT", "many-ids", "BY", "many-weight-*", "GET",
+                            "#", "GET", "many-label-*"}),
+            many_sorted);
 
   EXPECT_EQ(client.Command({"SET", "wrong-type", "value"}), "+OK");
   EXPECT_EQ(client.Command({"SORT", "wrong-type"}),
@@ -4258,6 +4330,48 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
     EXPECT_EQ(client.Command({"ZADD", "z2", "4", "one", "5", "four"}), ":2");
     EXPECT_EQ(client.Command({"ZINTER", "2", "z", "z2", "WITHSCORES"}),
               "*2\r\n" + Bulk("one") + "\r\n" + Bulk("5"));
+    {
+      // Three inputs of different sizes and orders: only multiples of 6 below
+      // 600 are in all of them. Weighted sums reverse the order of the result.
+      std::vector<std::vector<std::string>> adds{
+          {"ZADD", "inter-a"}, {"ZADD", "inter-b"}, {"ZADD", "inter-c"}};
+      for (int i = 0; i < 1200; ++i) {
+        const std::string member = "m" + std::to_string(i);
+        if (i < 600) adds[0].insert(adds[0].end(), {std::to_string(i), member});
+        if (i % 2 == 0)
+          adds[1].insert(adds[1].end(), {std::to_string(-i), member});
+        if (i % 3 == 0) adds[2].insert(adds[2].end(), {"1", member});
+      }
+      for (const auto& add : adds) {
+        const std::vector<std::string_view> command(add.begin(), add.end());
+        EXPECT_EQ(client.Command(command),
+                  ":" + std::to_string((add.size() - 2) / 2));
+      }
+      std::vector<std::string> weighted;
+      std::vector<std::string> maximum;
+      for (int i = 594; i >= 0; i -= 6) {
+        const std::string member = "m" + std::to_string(i);
+        weighted.insert(weighted.end(), {member, std::to_string(5 - i)});
+      }
+      // Scores of the maximum are i, except for 0 where the 1 of the last
+      // input wins.
+      for (int i = 0; i < 600; i += 6) {
+        const std::string member = "m" + std::to_string(i);
+        maximum.insert(maximum.end(), {member, std::to_string(i ? i : 1)});
+      }
+      EXPECT_EQ(client.Command({"ZINTER", "3", "inter-a", "inter-b", "inter-c",
+                                "WEIGHTS", "1", "2", "5", "WITHSCORES"}),
+                BulkArray({weighted.begin(), weighted.end()}));
+      EXPECT_EQ(client.Command({"ZINTERSTORE", "inter-out", "3", "inter-a",
+                                "inter-b", "inter-c", "AGGREGATE", "MAX"}),
+                ":100");
+      EXPECT_EQ(
+          client.Command({"ZRANGE", "inter-out", "0", "-1", "WITHSCORES"}),
+          BulkArray({maximum.begin(), maximum.end()}));
+      EXPECT_EQ(
+          client.Command({"ZINTERCARD", "3", "inter-a", "inter-b", "inter-c"}),
+          ":100");
+    }
     EXPECT_EQ(client.Command({"ZUNIONSTORE", "zout", "2", "z", "z2"}), ":4");
     EXPECT_TRUE(
         client.Command({"ZINTERCARD", "2", "z", "z2", "AGGREGATE", "MAX"})
@@ -5213,6 +5327,21 @@ TEST(CollectionE2eTest, StringCommandsRecover) {
                   Bulk("len") + "\r\n:3");
     EXPECT_EQ(client.Command({"LCS", cross_a, cross_a}), Bulk("abcXYZ"));
     EXPECT_EQ(client.Command({"LCS", "missing-a", "missing-b"}), Bulk(""));
+    // LEN keeps two rows but visits as many cells as the other modes, so all of
+    // them refuse the same rows * columns product.
+    EXPECT_EQ(client.Command({"SETRANGE", "lcs-long", "16383", "x"}), ":16384");
+    EXPECT_EQ(client.Command({"SETRANGE", "lcs-short", "8190", "y"}), ":8191");
+    EXPECT_EQ(client.Command({"SET", "lcs-tiny", "x"}), "+OK");
+    EXPECT_EQ(client.Command({"LCS", "lcs-long", "lcs-tiny", "LEN"}), ":1");
+    for (const auto& [first, second] :
+         {std::pair{"lcs-long", "lcs-short"}, {"lcs-short", "lcs-long"}}) {
+      const std::string too_large =
+          "-ERR Insufficient memory, transient memory for LCS exceeds "
+          "proto-max-bulk-len";
+      EXPECT_EQ(client.Command({"LCS", first, second}), too_large);
+      EXPECT_EQ(client.Command({"LCS", first, second, "IDX"}), too_large);
+      EXPECT_EQ(client.Command({"LCS", first, second, "LEN"}), too_large);
+    }
     EXPECT_EQ(client.Command({"RPUSH", "not-string", "x"}), ":1");
     EXPECT_EQ(client.Command({"LCS", "not-string", cross_b}),
               "-ERR The specified keys must contain string values");

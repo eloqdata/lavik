@@ -15,6 +15,7 @@
  */
 
 #include <future>
+#include <map>
 
 #include "lavik/storage/detail/collection_limits.h"
 #include "write_e2e_support.h"
@@ -425,6 +426,142 @@ TEST(GroupedStreamE2e, RewoundNoAckAndForceClaimPreserveUnloadedPending) {
   EXPECT_EQ(client.Command({"XACK", "s", "g", "1-0", "50-0", "100-0"}).text_,
             "3");
   EXPECT_EQ(client.Command({"XLEN", "s"}).text_, "200");
+}
+
+// Commands that name many pending entries at once, in any order and with
+// repeats, on a compact and on a grouped Stream.
+TEST(GroupedStreamE2e, BatchedPendingEditsApplyToEveryNamedEntry) {
+  PrivateDisk disk;
+  const std::vector<unsigned> sizes{40, 1000};
+  // Owner and delivery count of each pending entry, per Stream.
+  std::map<unsigned, std::map<unsigned, std::pair<std::string, std::string>>>
+      expected;
+  auto id = [](unsigned number) { return std::to_string(number) + "-0"; };
+  auto check = [&](Client& client, unsigned size) {
+    const auto rows = client.Command(
+        {"XPENDING", "s" + std::to_string(size), "g", "-", "+", "10000"});
+    ASSERT_EQ(rows.items_.size(), expected[size].size()) << rows.text_;
+    auto row = rows.items_.begin();
+    for (const auto& [number, state] : expected[size]) {
+      EXPECT_EQ(row->items_[0].text_, id(number));
+      EXPECT_EQ(row->items_[1].text_, state.first) << number;
+      EXPECT_EQ(row->items_[3].text_, state.second) << number;
+      ++row;
+    }
+  };
+  {
+    Server server(disk);
+    Client client(server.port());
+    for (const unsigned size : sizes) {
+      SCOPED_TRACE(size);
+      const std::string key = "s" + std::to_string(size);
+      auto& pending = expected[size];
+      PopulateStream(client, key, size, 20);
+      // The group is rewound after its first delivery. The second one puts new
+      // entries before those that are pending already, and takes those over.
+      ASSERT_EQ(
+          client.Command({"XGROUP", "CREATE", key, "g", id(size / 4)}).text_,
+          "OK");
+      auto deliver = [&](const std::string& consumer, unsigned count) {
+        EXPECT_EQ(client
+                      .Command({"XREADGROUP", "GROUP", "g", consumer, "COUNT",
+                                std::to_string(count), "STREAMS", key, ">"})
+                      .kind_,
+                  '*');
+      };
+      deliver("z", size / 2);
+      for (unsigned i = size / 4 + 1; i <= size * 3 / 4; ++i)
+        pending[i] = {"z", "1"};
+      check(client, size);
+      ASSERT_EQ(client.Command({"XGROUP", "SETID", key, "g", "0"}).text_, "OK");
+      deliver("a", size / 2);
+      for (unsigned i = 1; i <= size / 2; ++i) pending[i] = {"a", "1"};
+      check(client, size);
+      // Leave only the entries of the second delivery.
+      std::vector<std::string> ack{"XACK", key, "g"};
+      for (unsigned i = size / 2 + 1; i <= size * 3 / 4; ++i) {
+        ack.push_back(id(i));
+        pending.erase(i);
+      }
+      ASSERT_EQ(client.Command(ack).text_, std::to_string(size / 4));
+      check(client, size);
+
+      // Backwards over owned and unowned entries, then one of each again and
+      // an ID without a message.
+      std::vector<std::string> command{"XCLAIM", key, "g", "b", "0"};
+      std::vector<unsigned> claimed;
+      for (unsigned i = size * 3 / 4; i > size / 4; --i) claimed.push_back(i);
+      claimed.push_back(size / 2 + 1);
+      claimed.push_back(size / 2);
+      for (const unsigned i : claimed) command.push_back(id(i));
+      command.insert(command.end(), {id(size * 2), "FORCE", "JUSTID"});
+      auto reply = client.Command(command);
+      ASSERT_EQ(reply.items_.size(), claimed.size()) << reply.text_;
+      for (std::size_t i = 0; i < claimed.size(); ++i) {
+        EXPECT_EQ(reply.items_[i].text_, id(claimed[i]));
+        pending[claimed[i]] = {"b", "1"};
+      }
+      check(client, size);
+
+      // History shows deleted messages as nil and counts the others again.
+      command = {"XDEL", key};
+      for (unsigned i = 5; i <= size; i += 5) command.push_back(id(i));
+      ASSERT_EQ(client.Command(command).text_, std::to_string(size / 5));
+      reply = client.Command(
+          {"XREADGROUP", "GROUP", "g", "b", "STREAMS", key, "0"});
+      ASSERT_EQ(reply.kind_, '*') << reply.text_;
+      const auto& history = reply.items_[0].items_[1].items_;
+      ASSERT_EQ(history.size(), size / 2);
+      for (unsigned i = 0; i < size / 2; ++i) {
+        const unsigned number = size / 4 + 1 + i;
+        EXPECT_EQ(history[i].items_[0].text_, id(number));
+        EXPECT_EQ(history[i].items_[1].items_.empty(), number % 5 == 0);
+        if (number % 5 != 0) pending[number].second = "2";
+      }
+      check(client, size);
+
+      // XCLAIM and XAUTOCLAIM drop the entries whose message is gone.
+      command = {"XCLAIM", key, "g", "c", "0"};
+      for (unsigned i = size / 4; i != 0; --i) {
+        command.push_back(id(i));
+        pending[i] = {"c", "1"};
+        if (i % 5 == 0) pending.erase(i);
+      }
+      command.push_back(id(5));
+      command.push_back("JUSTID");
+      ASSERT_EQ(client.Command(command).items_.size(), size / 4 - size / 20);
+      check(client, size);
+      reply = client.Command({"XAUTOCLAIM", key, "g", "c", "0", id(size / 4),
+                              "COUNT", "10000", "JUSTID"});
+      ASSERT_EQ(reply.items_.size(), 3) << reply.text_;
+      EXPECT_EQ(reply.items_[0].text_, "0-0");
+      EXPECT_EQ(reply.items_[1].items_.size(), size / 2 - size / 10);
+      ASSERT_EQ(reply.items_[2].items_.size(), size / 10);
+      for (unsigned i = 0; i < size / 10; ++i) {
+        const unsigned number = size / 4 + 5 + 5 * i;
+        EXPECT_EQ(reply.items_[2].items_[i].text_, id(number));
+        pending.erase(number);
+      }
+      for (auto& [number, state] : pending) state.first = "c";
+      check(client, size);
+
+      command = {"XACK", key, "g", id(size * 2)};
+      unsigned removed = 0;
+      for (unsigned i = size; i > 1; --i) {
+        if (i % 3 == 0) continue;
+        command.push_back(id(i));
+        removed += pending.erase(i);
+      }
+      command.push_back(id(size / 2 + 2));  // Named twice.
+      EXPECT_EQ(client.Command(command).text_, std::to_string(removed));
+      check(client, size);
+    }
+    client.Durable();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  Server recovered(disk, 3);
+  Client client(recovered.port());
+  for (const unsigned size : sizes) check(client, size);
 }
 
 TEST(GroupedStreamE2e, ExpirationDeletionAndFlushCannotResurrectOldGraphs) {

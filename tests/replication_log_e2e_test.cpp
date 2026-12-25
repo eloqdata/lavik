@@ -343,18 +343,49 @@ class ReplicationLogService final : public bycorf::Service {
       if (!status.ok()) co_return status;
       auto pending = storage_->PeekFullSyncPublishItems(session_id, 8);
       if (!pending.ok()) co_return pending.status();
-      Check(pending->size() == 3 && (*pending)[0].command_ != nullptr &&
-                (*pending)[1].record_.has_value() &&
-                (*pending)[1].record_->kind_ ==
-                    lavik::storage::SnapshotRecord::Kind::kDelete &&
-                (*pending)[2].command_ != nullptr,
-            "scanned-key deletion left the FIFO and reordered a type change");
-      const auto& hash_effect = (*pending)[0].command_->args_;
-      Check(hash_effect == std::vector<std::string>(
-                               {std::string(lavik::kReplicatedExecCommand), "2",
-                                "0", "4", "HSET", key, "pending", "value", "0",
-                                "2", "PERSIST", key}),
-            "FULL capture lost the hash persistence companion");
+      using RecordKind = lavik::storage::SnapshotRecord::Kind;
+      if (acknowledge_baseline) {
+        Check(pending->size() == 3 && (*pending)[1].record_.has_value() &&
+                  (*pending)[1].record_->kind_ == RecordKind::kDelete,
+              "scanned-key deletion left the FIFO and reordered a type change");
+        Check((*pending)[0].command_ != nullptr &&
+                  (*pending)[2].command_ != nullptr,
+              "a key with an acknowledged first copy lost its commands");
+        const auto& hash_effect = (*pending)[0].command_->args_;
+        Check(hash_effect == std::vector<std::string>(
+                                 {std::string(lavik::kReplicatedExecCommand),
+                                  "2", "0", "4", "HSET", key, "pending",
+                                  "value", "0", "2", "PERSIST", key}),
+              "FULL capture lost the hash persistence companion");
+      } else {
+        // The FIFO may be sent before the first copy. A command would then run
+        // on a missing key, and the target would skip the first copy.
+        // All three effects share one after-image.
+        Check(pending->size() == 1 && pending->front().command_ == nullptr &&
+                  pending->front().record_.has_value() &&
+                  pending->front().record_->kind_ == RecordKind::kValue,
+              "a command overtook the first copy of its key");
+        auto latest = co_await storage_->MaterializeFullSyncPublishRecord(
+            session_id, partition_id, *pending->front().record_);
+        if (!latest.ok()) co_return latest.status();
+        Check(latest->value_type_ == lavik::storage::ValueType::kList &&
+                  latest->logical_size_ == 1 &&
+                  latest->mutation_sequence_ >
+                      baseline->records_[0].mutation_sequence_,
+              "the after-image is not newer than the first copy");
+        storage_->ReleaseFullSyncValue(session_id, partition_id,
+                                       latest->source_id_);
+        // Once the target has the first copy, commands are safe again.
+        storage_->AcknowledgePartitionSnapshotRecords(session_id, partition_id,
+                                                      baseline->records_);
+        std::vector<std::string> next{"LPUSH", key, "second"};
+        status = co_await ExecuteClientCommand(kDb, std::move(next), ":2\r\n");
+        if (!status.ok()) co_return status;
+        pending = storage_->PeekFullSyncPublishItems(session_id, 8);
+        if (!pending.ok()) co_return pending.status();
+        Check(pending->size() == 2 && pending->back().command_ != nullptr,
+              "an acknowledged first copy did not enable commands");
+      }
       auto overrides = co_await storage_->ReadPartitionFullSyncOverrides(
           session_id, partition_id, 8);
       if (!overrides.ok()) co_return overrides.status();
@@ -455,6 +486,276 @@ class ReplicationLogService final : public bycorf::Service {
     storage_->EndFullSyncSession(kSession);
     Check(lavik::GetMemoryStats().fullsync_reserved_bytes_ == reserved_before,
           "tailing mutation fixture leaked coverage credit");
+    co_return co_await storage_->DisableReplicationLog();
+  }
+
+  // Waits until the tomb raider has completed two whole rounds from here on.
+  bycorf::Task<absl::Status> RunTombRaiderRounds() {
+    using Action = lavik::storage::TombRaiderConfigAction;
+    for (const lavik::storage::TombRaiderConfigUpdate update :
+         {lavik::storage::TombRaiderConfigUpdate{.action_ = Action::kBlockSleep,
+                                                 .value_ = 0},
+          {.action_ = Action::kInterval, .value_ = 10},
+          {.action_ = Action::kOn}}) {
+      absl::Status status = co_await storage_->ConfigureTombRaider(update);
+      if (!status.ok()) co_return status;
+    }
+    // A round that runs already may have passed the key.
+    const auto rounds = storage_->TombRaiderStats().rounds_ + 3;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (storage_->TombRaiderStats().rounds_ < rounds) {
+      Check(std::chrono::steady_clock::now() < deadline,
+            "the tomb raider completes no rounds");
+      auto status =
+          co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(10));
+      if (!status.ok()) co_return status;
+    }
+    auto status =
+        co_await storage_->ConfigureTombRaider({.action_ = Action::kOff});
+    if (!status.ok()) co_return status;
+    while (storage_->TombRaiderStats().running_) {
+      status =
+          co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(1));
+      if (!status.ok()) co_return status;
+    }
+    co_return absl::OkStatus();
+  }
+
+  bycorf::Task<absl::Status> ExerciseQueuedAfterImageCoalescing() {
+    using lavik::storage::SnapshotRecord;
+    constexpr std::uint64_t kSession = 853;
+    constexpr std::uint8_t kDb = 0;
+    const std::string hot = "queued-hot{coalesce}";
+    const std::string other = "queued-other{coalesce}";
+    const auto partition_id = lavik::storage::RedisSlot(hot);
+    auto enabled = co_await storage_->EnableReplicationLog(kSession, 8 * kMiB);
+    if (!enabled.ok()) co_return enabled;
+    auto session = storage_->BeginFullSyncSession(kSession);
+    if (!session.ok()) co_return session.status();
+    auto start = storage_->BeginPartitionReplication(kSession, partition_id, 1);
+    if (!start.ok()) co_return start.status();
+    auto skipped = storage_->TrySkipEmptyPartitionDbReplication(
+        kSession, partition_id, kDb);
+    if (!skipped.ok()) co_return skipped.status();
+    Check(*skipped, "coalescing fixture partition is not empty");
+    auto status =
+        storage_->CompletePartitionReplication(kSession, partition_id);
+    if (!status.ok()) co_return status;
+
+    // Direct storage writes stand for all effects without a command, such as
+    // grouped collection writes and transactions.
+    // The values expire, so that the tomb raider can forget the key below.
+    const auto expire_at =
+        std::chrono::system_clock::now() + std::chrono::seconds(2);
+    lavik::storage::SetOptions expiring;
+    expiring.expire_at_ms_ =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            expire_at.time_since_epoch())
+            .count();
+    for (const char* value : {"1", "2", "3"}) {
+      auto written = co_await storage_->Set(kDb, hot, value, expiring);
+      if (!written.ok()) co_return written.status();
+    }
+    auto written = co_await storage_->Set(kDb, other, "1", {});
+    if (!written.ok()) co_return written.status();
+    std::vector<std::string> command{"SET", hot, "4", "PXAT",
+                                     std::to_string(expiring.expire_at_ms_)};
+    status = co_await ExecuteClientCommand(kDb, std::move(command), "+OK\r\n");
+    if (!status.ok()) co_return status;
+    const auto queued_bytes =
+        storage_->LocalReplicationLogInfo().fullsync_publish_queue_bytes_;
+    auto removed = co_await storage_->Delete(kDb, hot);
+    if (!removed.ok()) co_return removed.status();
+    auto queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 3 && (*queued)[0].record_.has_value() &&
+              (*queued)[0].record_->key_ == hot &&
+              (*queued)[1].record_.has_value() &&
+              (*queued)[1].record_->key_ == other &&
+              (*queued)[2].command_ != nullptr,
+          "a key was queued once per write while its after-image waited");
+    Check(storage_->LocalReplicationLogInfo().fullsync_publish_queue_bytes_ ==
+              queued_bytes,
+          "a coalesced after-image was charged again");
+
+    // The item is older than the queued SET but stands for the deletion after
+    // it. Its tombstone must cover that SET, or the target would revive the
+    // key. The sequence cannot come from the index, which forgets the key here.
+    const auto reaped = storage_->TombRaiderStats().reaped_;
+    while (std::chrono::system_clock::now() <= expire_at) {
+      status =
+          co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(20));
+      if (!status.ok()) co_return status;
+    }
+    status = co_await RunTombRaiderRounds();
+    if (!status.ok()) co_return status;
+    Check(storage_->TombRaiderStats().reaped_ > reaped,
+          "the tomb raider did not remove the deleted key");
+    auto read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[0].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->kind_ == SnapshotRecord::Kind::kDelete &&
+              read->mutation_sequence_ >
+                  (*queued)[2].command_->partition_sequence_,
+          "a coalesced deletion did not cover the command queued before it");
+
+    // The value has been read, so the next effect needs a new item, and the
+    // ACK of the old item must not release the new one.
+    for (const char* value : {"5", "6"}) {
+      written = co_await storage_->Set(kDb, hot, value, {});
+      if (!written.ok()) co_return written.status();
+    }
+    const auto item_id = queued->front().id_;
+    queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 4 && (*queued)[3].record_.has_value() &&
+              (*queued)[3].record_->key_ == hot,
+          "an effect after the read was lost in the item that had been read");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, item_id);
+    written = co_await storage_->Set(kDb, hot, "7", {});
+    if (!written.ok()) co_return written.status();
+    queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 3 && (*queued)[2].record_.has_value() &&
+              (*queued)[2].record_->key_ == hot,
+          "an effect after the read did not queue exactly one new item");
+    read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[2].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->value_ == "7", "the new item does not hold the newest value");
+
+    // An item that is dropped without a read must not absorb later effects.
+    for (const auto& item : *queued)
+      storage_->AcknowledgeFullSyncPublishItem(kSession, item.id_);
+    Check(
+        storage_->LocalReplicationLogInfo().fullsync_publish_queue_bytes_ == 0,
+        "coalesced after-images leaked queue credit");
+    written = co_await storage_->Set(kDb, other, "2", {});
+    if (!written.ok()) co_return written.status();
+    queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 1 && queued->front().record_.has_value() &&
+              queued->front().record_->key_ == other,
+          "an effect was lost behind an item that had left the queue");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, queued->front().id_);
+    storage_->EndPartitionReplication(kSession, partition_id);
+    storage_->EndFullSyncSession(kSession);
+    co_return co_await storage_->DisableReplicationLog();
+  }
+
+  // Everything that a queue stands for at the cut must survive later writes.
+  bycorf::Task<absl::Status> ExerciseSealedPublishQueue() {
+    using lavik::storage::SnapshotRecord;
+    constexpr std::uint64_t kSession = 854;
+    constexpr std::uint8_t kDb = 0;
+    const std::string small = "sealed-small{cut}";
+    const std::string large = "sealed-large{cut}";
+    const std::string gone = "sealed-gone{cut}";
+    const std::string command_key = "sealed-command{cut}";
+    const auto partition_id = lavik::storage::RedisSlot(small);
+    auto status = co_await storage_->EnableReplicationLog(kSession, 32 * kMiB);
+    if (!status.ok()) co_return status;
+    auto session = storage_->BeginFullSyncSession(kSession);
+    if (!session.ok()) co_return session.status();
+    auto start = storage_->BeginPartitionReplication(kSession, partition_id, 1);
+    if (!start.ok()) co_return start.status();
+    auto skipped = storage_->TrySkipEmptyPartitionDbReplication(
+        kSession, partition_id, kDb);
+    if (!skipped.ok()) co_return skipped.status();
+    Check(*skipped, "sealed queue fixture partition is not empty");
+    status = storage_->CompletePartitionReplication(kSession, partition_id);
+    if (!status.ok()) co_return status;
+
+    // Two records in memory, one that has to be pinned, and one command.
+    const std::string large_value(3 * kMiB, 'c');
+    for (const auto& [key, value] :
+         {std::pair{small, std::string("cut")}, std::pair{large, large_value},
+          std::pair{gone, std::string("cut")}}) {
+      auto written = co_await storage_->Set(kDb, key, value, {});
+      if (!written.ok()) co_return written.status();
+    }
+    auto removed = co_await storage_->Delete(kDb, gone);
+    if (!removed.ok()) co_return removed.status();
+    std::vector<std::string> command{"SET", command_key, "cut"};
+    status = co_await ExecuteClientCommand(kDb, std::move(command), "+OK\r\n");
+    if (!status.ok()) co_return status;
+    auto info = storage_->GetFullSyncPublishQueueInfo(kSession);
+    if (!info.ok()) co_return info.status();
+    Check(info->queued_items_ == 4 && info->queued_records_ == 3,
+          "queue information does not tell records from commands");
+
+    storage_->SealFullSyncSession(kSession);
+    status = co_await storage_->ReadSealedFullSyncRecords(kSession);
+    if (!status.ok()) co_return status;
+    for (const std::string& key : {small, large, gone}) {
+      auto written = co_await storage_->Set(kDb, key, "after", {});
+      if (!written.ok()) co_return written.status();
+    }
+    std::vector<std::string> later{"SET", command_key, "after"};
+    status = co_await ExecuteClientCommand(kDb, std::move(later), "+OK\r\n");
+    if (!status.ok()) co_return status;
+
+    auto priority = lavik::storage::NextReplicationPublisherPriority();
+    if (!priority.ok()) co_return priority.status();
+    lavik::storage::ReplicationPublisherWaiter waiter{.priority_ = *priority};
+    auto admission =
+        storage_->TryAcquireReplicationPublisherAdmission(waiter, 1);
+    if (!admission.ok()) co_return admission.status();
+    Check(admission->has_value() && (*admission)->fullsync_session_ids_.empty(),
+          "a publisher waits for room in a sealed queue");
+    storage_->ReleaseReplicationPublisherAdmission(**admission, 1);
+    storage_->FinishReplicationPublisherAdmission(waiter);
+
+    auto queued = storage_->PeekFullSyncPublishItems(kSession, 16);
+    if (!queued.ok()) co_return queued.status();
+    Check(queued->size() == 4 && (*queued)[0].record_.has_value() &&
+              (*queued)[1].record_.has_value() &&
+              (*queued)[2].record_.has_value() &&
+              (*queued)[3].command_ != nullptr &&
+              (*queued)[3].command_->args_[2] == "cut",
+          "a write after the cut changed the sealed queue");
+    auto read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[0].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == small && read->value_ == "cut",
+          "a sealed record does not hold the value of the cut");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[0].id_);
+
+    read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[1].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == large && read->source_id_ != 0,
+          "a large sealed record was copied instead of pinned");
+    auto measured = co_await storage_->MeasureFullSyncValue(
+        kSession, partition_id, read->source_id_);
+    if (!measured.ok()) co_return measured.status();
+    Check(*measured == large_value.size(),
+          "a pinned value has the wrong wire length");
+    std::string streamed;
+    while (streamed.size() < *measured) {
+      auto chunk = co_await storage_->ReadFullSyncValueChunk(
+          kSession, partition_id, read->source_id_, streamed.size(), 2 * kMiB);
+      if (!chunk.ok()) co_return chunk.status();
+      streamed += *chunk;
+    }
+    Check(streamed == large_value,
+          "a pinned value changed with a write after the cut");
+    storage_->ReleaseFullSyncValue(kSession, partition_id, read->source_id_);
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[1].id_);
+
+    read = co_await storage_->MaterializeFullSyncPublishRecord(
+        kSession, partition_id, *(*queued)[2].record_);
+    if (!read.ok()) co_return read.status();
+    Check(read->key_ == gone && read->kind_ == SnapshotRecord::Kind::kDelete,
+          "a key that was deleted before the cut came back");
+    storage_->AcknowledgeFullSyncPublishItem(kSession, (*queued)[2].id_);
+    storage_->EndPartitionReplication(kSession, partition_id);
+    storage_->EndFullSyncSession(kSession);
+    for (const std::string& key : {small, large, gone, command_key}) {
+      removed = co_await storage_->Delete(kDb, key);
+      if (!removed.ok()) co_return removed.status();
+    }
     co_return co_await storage_->DisableReplicationLog();
   }
 
@@ -808,7 +1109,7 @@ class ReplicationLogService final : public bycorf::Service {
     status = co_await DispatchClientCommand(connection, std::move(restore_args),
                                             "+OK\r\n");
     if (!status.ok()) co_return status;
-    status = co_await lavik::ApplyReplicatedCommand(body);
+    status = co_await lavik::ApplyReplicatedCommand(body, lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     std::vector<std::string> get_args{"GET", first};
     status = co_await DispatchClientCommand(connection, std::move(get_args),
@@ -1155,14 +1456,15 @@ class ReplicationLogService final : public bycorf::Service {
         kDb, {"ZADD", "late-zpop-second", "1", "x"}, ":1\r\n");
   }
 
+  static constexpr std::array<std::string_view, 10> kExpiringSources{
+      "late-list-source", "late-smove-source", "late-bit-a",  "late-bit-b",
+      "late-set-a",       "late-set-b",        "late-zset-a", "late-zset-b",
+      "late-pop-first",   "late-zpop-first"};
+
   bycorf::Task<absl::Status> ExpireSourceAfterImages() {
     constexpr std::uint8_t kDb = 7;
     absl::Status status;
-    constexpr std::array<std::string_view, 10> kSources{
-        "late-list-source", "late-smove-source", "late-bit-a",  "late-bit-b",
-        "late-set-a",       "late-set-b",        "late-zset-a", "late-zset-b",
-        "late-pop-first",   "late-zpop-first"};
-    for (std::string_view key : kSources) {
+    for (std::string_view key : kExpiringSources) {
       std::vector<std::string> expiry{"PEXPIRE", std::string(key), "2000"};
       status = co_await ExecuteClientCommand(kDb, std::move(expiry), ":1\r\n");
       if (!status.ok()) co_return status;
@@ -1246,18 +1548,24 @@ class ReplicationLogService final : public bycorf::Service {
       commands.push_back(ReplicationTransactionBody(std::move(*decoded)));
     }
 
-    const auto list_source_effect = ReplicatedEffectAt(commands[0], 0);
-    Check(list_source_effect ==
+    // Both destinations are created, so a DEL comes first.
+    Check(ReplicatedEffectAt(commands[0], 0) ==
+              std::vector<std::string>({"DEL", "late-list-destination"}),
+          "LMOVE did not delete an expired destination");
+    Check(ReplicatedEffectAt(commands[0], 1) ==
               std::vector<std::string>({"RPOP", "late-list-source"}),
           "LMOVE source effect was not deterministic");
-    Check(ReplicatedEffectAt(commands[0], 1) ==
+    Check(ReplicatedEffectAt(commands[0], 2) ==
               std::vector<std::string>(
                   {"LPUSH", "late-list-destination", "moved"}),
           "LMOVE destination effect omitted the moved value");
     Check(ReplicatedEffectAt(commands[1], 0) ==
+              std::vector<std::string>({"DEL", "late-smove-destination"}),
+          "SMOVE did not delete an expired destination");
+    Check(ReplicatedEffectAt(commands[1], 1) ==
               std::vector<std::string>({"SREM", "late-smove-source", "moved"}),
           "SMOVE source effect was not deterministic");
-    Check(ReplicatedEffectAt(commands[1], 1) ==
+    Check(ReplicatedEffectAt(commands[1], 2) ==
               std::vector<std::string>(
                   {"SADD", "late-smove-destination", "moved"}),
           "SMOVE destination effect omitted the moved member");
@@ -1299,7 +1607,8 @@ class ReplicationLogService final : public bycorf::Service {
         co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(2100));
     if (!status.ok()) co_return status;
     for (const ReplicatedCommand& command : commands) {
-      status = co_await lavik::ApplyReplicatedCommand(command);
+      status =
+          co_await lavik::ApplyReplicatedCommand(command, lavik::kReplayTimeMs);
       if (!status.ok()) co_return status;
     }
     status = co_await ExecuteClientCommand(
@@ -1335,7 +1644,15 @@ class ReplicationLogService final : public bycorf::Service {
     if (!status.ok()) co_return status;
     auto commands = co_await JournalSourceAfterImages();
     if (!commands.ok()) co_return commands.status();
-    co_return co_await ReplaySourceAfterImages(std::move(*commands));
+    status = co_await ReplaySourceAfterImages(std::move(*commands));
+    if (!status.ok()) co_return status;
+    // Active expiration needs up to ten seconds for a whole pass. Its DEL for
+    // one of these keys would be an extra command in the log of a later stage.
+    for (std::string_view key : kExpiringSources) {
+      auto removed = co_await storage_->Delete(7, key);
+      if (!removed.ok()) co_return removed.status();
+    }
+    co_return absl::OkStatus();
   }
 
   bycorf::Task<absl::Status> ExerciseFullSyncOverrides() {
@@ -1442,32 +1759,46 @@ class ReplicationLogService final : public bycorf::Service {
     storage_->AcknowledgePartitionFullSyncOverrides(kFirstSession, partition_id,
                                                     stale.records_);
 
+    // The first target now has a baseline of this key. The newer effect must
+    // survive the ACK, but in the ordered FIFO: as a replacement it could hold
+    // the scan forever when every ACK arrives after the next write.
     auto first_latest_result =
         co_await storage_->ReadPartitionFullSyncOverrides(kFirstSession,
                                                           partition_id, 16);
     if (!first_latest_result.ok()) co_return first_latest_result.status();
+    auto first_queued = storage_->PeekFullSyncPublishItems(kFirstSession, 16);
+    if (!first_queued.ok()) co_return first_queued.status();
     auto second_latest_result =
         co_await storage_->ReadPartitionFullSyncOverrides(kSecondSession,
                                                           partition_id, 16);
     if (!second_latest_result.ok()) co_return second_latest_result.status();
-    PartitionFullSyncBatch first_latest = std::move(*first_latest_result);
     PartitionFullSyncBatch second_latest = std::move(*second_latest_result);
-    Check(first_latest.records_.size() == 1 &&
-              first_latest.records_.front().value_ == "second",
-          "an old full-sync ACK removed a newer override");
+    Check(first_latest_result->records_.empty() && first_queued->size() == 1 &&
+              first_queued->front().record_.has_value() &&
+              first_queued->front().record_->key_ == uncovered_key &&
+              first_queued->front().record_->mutation_sequence_ >
+                  stale.records_.front().mutation_sequence_,
+          "an old full-sync ACK did not hand the newer effect to the FIFO");
+    auto first_latest = co_await storage_->MaterializeFullSyncPublishRecord(
+        kFirstSession, partition_id, *first_queued->front().record_);
+    if (!first_latest.ok()) co_return first_latest.status();
+    Check(first_latest->value_ == "second",
+          "the superseded replacement lost the newer value");
     Check(second_latest.records_.size() == 1 &&
               second_latest.records_.front().value_ == "second",
           "full-sync sessions did not coalesce independently");
 
-    storage_->AcknowledgePartitionFullSyncOverrides(kFirstSession, partition_id,
-                                                    first_latest.records_);
+    storage_->AcknowledgeFullSyncPublishItem(kFirstSession,
+                                             first_queued->front().id_);
     storage_->AcknowledgePartitionFullSyncOverrides(
         kSecondSession, partition_id, second_latest.records_);
     auto first_empty = co_await storage_->ReadPartitionFullSyncOverrides(
         kFirstSession, partition_id, 16);
     if (!first_empty.ok()) co_return first_empty.status();
-    Check(first_empty->records_.empty(),
-          "full-sync ACK did not release the first session override");
+    first_queued = storage_->PeekFullSyncPublishItems(kFirstSession, 16);
+    if (!first_queued.ok()) co_return first_queued.status();
+    Check(first_empty->records_.empty() && first_queued->empty(),
+          "full-sync ACK did not release the first session's effect");
     auto second_empty = co_await storage_->ReadPartitionFullSyncOverrides(
         kSecondSession, partition_id, 16);
     if (!second_empty.ok()) co_return second_empty.status();
@@ -2155,6 +2486,10 @@ class ReplicationLogService final : public bycorf::Service {
     queue_capacity =
         co_await storage_->SetReplicationPublishQueueCapacity(kMiB);
     if (!queue_capacity.ok()) co_return queue_capacity;
+    // The later tests count log entries. A DEL for an expired key of an earlier
+    // test must not appear among them.
+    quiesced = co_await storage_->QuiesceExpiration();
+    if (!quiesced.ok()) co_return quiesced;
 
     storage_->EndPartitionReplication(kSession, partition_id);
     storage_->EndFullSyncSession(kSession);
@@ -2655,7 +2990,8 @@ class ReplicationLogService final : public bycorf::Service {
         co_await storage_->Set(2, "replica-flush-victim", "gone", {});
     if (!replica_victim.ok()) co_return replica_victim.status();
     flush_command->args_[2] = std::to_string(storage_->DbEpoch(2) + 1);
-    status = co_await lavik::ApplyReplicatedCommand(*flush_command);
+    status = co_await lavik::ApplyReplicatedCommand(*flush_command,
+                                                    lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     Check(!co_await storage_->Exists(2, "replica-flush-victim") &&
               co_await storage_->Exists(3, "flush-survivor"),
@@ -2709,7 +3045,8 @@ class ReplicationLogService final : public bycorf::Service {
       flushall_command->args_[2 + db_id] =
           std::to_string(storage_->DbEpoch(db_id) + 1);
     }
-    status = co_await lavik::ApplyReplicatedCommand(*flushall_command);
+    status = co_await lavik::ApplyReplicatedCommand(*flushall_command,
+                                                    lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     for (const std::uint8_t db_id :
          {std::uint8_t{0}, std::uint8_t{3}, std::uint8_t{15}}) {
@@ -3033,9 +3370,11 @@ class ReplicationLogService final : public bycorf::Service {
       lavik::RefreshMemoryStats();
       const auto pinned_bytes = lavik::GetMemoryStats().used_bytes_;
       const auto pinned = storage_->LocalReplicationLogInfo();
+      // Between the two measurements, background work can free the list of the
+      // old records of a replaced collection, which has more than 512 KiB here.
       Check(pinned.state_ == ReplicationLogState::kActive &&
                 pinned.log_epoch_ == epoch && pinned.block_count_ == 3 &&
-                pinned_bytes >= before_publication + 16 * kMiB &&
+                pinned_bytes >= before_publication + 15 * kMiB &&
                 !lavik::TryReserveMemory(1).has_value(),
             "continuation failed to publish or account its borrowed blocks");
       auto body = co_await ReadSinglePublishedCommand(3);
@@ -3412,6 +3751,40 @@ class ReplicationLogService final : public bycorf::Service {
     co_return absl::OkStatus();
   }
 
+  // Rotating a List with one element changes nothing. A pop and a push would
+  // remove the key on the replica, and its TTL with it.
+  bycorf::Task<absl::Status> ExerciseRotationOfSingleElement() {
+    constexpr std::uint8_t kDb = 4;
+    const std::string key = "journal-rotation";
+    const std::string script =
+        "return redis.call('LMOVE', KEYS[1], KEYS[1], 'RIGHT', 'LEFT')";
+    std::vector<std::vector<std::string>> rotations;
+    rotations.push_back({"LMOVE", key, key, "RIGHT", "LEFT"});
+    rotations.push_back({"RPOPLPUSH", key, key});
+    rotations.push_back({"EVAL", script, "1", key});
+
+    std::vector<std::string> push{"RPUSH", key, "x"};
+    auto status = co_await ExecuteClientCommand(kDb, std::move(push), ":1\r\n");
+    if (!status.ok()) co_return status;
+    std::vector<std::string> expire{"PEXPIRE", key, "600000"};
+    status = co_await ExecuteClientCommand(kDb, std::move(expire), ":1\r\n");
+    if (!status.ok()) co_return status;
+    status = co_await storage_->EnableReplicationLog(39, 8 * kMiB);
+    if (!status.ok()) co_return status;
+    for (auto& rotation : rotations) {
+      status = co_await ExecuteClientCommand(kDb, std::move(rotation),
+                                             "$1\r\nx\r\n");
+      if (!status.ok()) co_return status;
+    }
+    std::vector<std::string> next{"PERSIST", key};
+    status = co_await ExecuteClientCommand(kDb, next, ":1\r\n");
+    if (!status.ok()) co_return status;
+    auto command = co_await ReadSinglePublishedCommand(1);
+    if (!command.ok()) co_return command.status();
+    Check(command->args_ == next, "rotation of one element was published");
+    co_return co_await storage_->DisableReplicationLog();
+  }
+
   bycorf::Task<absl::Status> ExerciseCanonicalArgumentsWithoutCapture() {
     auto status = co_await storage_->DisableReplicationLog();
     if (!status.ok()) co_return status;
@@ -3456,7 +3829,7 @@ class ReplicationLogService final : public bycorf::Service {
             {"PEXPIREAT", key, deadline},
             {"XADD", stream, "1-0", "field", "value"}};
         ReplicationLogCursor cursor;
-        for (const auto& effect : expected) {
+        for (std::size_t i = 0; i < expected.size(); ++i) {
           auto batch = co_await storage_->ReadReplicationLog(cursor, kMiB, 1);
           if (!batch.ok()) co_return batch.status();
           Check(batch->frames_.size() == 1,
@@ -3464,10 +3837,12 @@ class ReplicationLogService final : public bycorf::Service {
           auto decoded =
               lavik::DecodeReplicationCommand(batch->frames_.front().payload_);
           if (!decoded.ok()) co_return decoded.status();
-          Check(
-              ReplicatedEffectAt(
-                  ReplicationTransactionBody(std::move(*decoded)), 0) == effect,
-              "standalone journal lost canonical arguments without capture");
+          const auto body = ReplicationTransactionBody(std::move(*decoded));
+          // XADD creates its key, so a DEL precedes it.
+          Check(ReplicatedEffectAt(body, i) == expected[i] &&
+                    (i == 0 || ReplicatedEffectAt(body, 0) ==
+                                   std::vector<std::string>({"DEL", stream})),
+                "standalone journal lost canonical arguments without capture");
           cursor = batch->next_;
         }
       }
@@ -3621,7 +3996,8 @@ class ReplicationLogService final : public bycorf::Service {
     if (!removed_set.ok()) co_return removed_set.status();
     if (!removed_large.ok()) co_return removed_large.status();
     for (const ReplicatedCommand& command : commands) {
-      status = co_await lavik::ApplyReplicatedCommand(command);
+      status =
+          co_await lavik::ApplyReplicatedCommand(command, lavik::kReplayTimeMs);
       if (!status.ok()) {
         (void)co_await ReportStorageFailure("published String replay",
                                             command.db_id_, command.args_);
@@ -3675,7 +4051,8 @@ class ReplicationLogService final : public bycorf::Service {
     if (!status.ok()) co_return status;
     auto recreated = co_await storage_->Set(2, "replication-set", "again", {});
     if (!recreated.ok()) co_return recreated.status();
-    status = co_await lavik::ApplyReplicatedCommand(*del_command);
+    status = co_await lavik::ApplyReplicatedCommand(*del_command,
+                                                    lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     Check(!co_await storage_->Exists(2, "replication-set"),
           "replica DEL did not remove the key");
@@ -3769,16 +4146,16 @@ class ReplicationLogService final : public bycorf::Service {
     Check(family_commands.size() == expected_names.size(),
           "single-key command journal count changed");
     for (std::size_t i = 0; i < expected_names.size(); ++i) {
-      const auto effect = ReplicatedEffectAt(family_commands[i], 0);
-      Check(family_commands[i].db_id_ == 4 && !effect.empty() &&
+      // The first four create their key. The replica can still hold an expired
+      // one, so a DEL comes first.
+      const std::size_t position = i < 4 ? 1 : 0;
+      const auto effect = ReplicatedEffectAt(family_commands[i], position);
+      Check(family_commands[i].db_id_ == 4 && effect.size() > 1 &&
                 effect.front() == expected_names[i],
             "single-key command journal order changed");
-    }
-    for (std::size_t i = 0; i < 4; ++i) {
-      const auto create = ReplicatedEffectAt(family_commands[i], 0);
-      Check(ReplicatedEffectAt(family_commands[i], 1) ==
-                std::vector<std::string>({"PERSIST", create[1]}),
-            "collection creation lost its final persistence effect");
+      Check(position == 0 || ReplicatedEffectAt(family_commands[i], 0) ==
+                                 std::vector<std::string>({"DEL", effect[1]}),
+            "collection creation did not delete an expired predecessor");
     }
     const std::vector<std::vector<std::string>> persistent_updates{
         {"HSET", "journal-hash", "old", "extra"},
@@ -3809,7 +4186,8 @@ class ReplicationLogService final : public bycorf::Service {
       if (!removed.ok()) co_return removed.status();
     }
     for (const ReplicatedCommand& command : family_commands) {
-      status = co_await lavik::ApplyReplicatedCommand(command);
+      status =
+          co_await lavik::ApplyReplicatedCommand(command, lavik::kReplayTimeMs);
       if (!status.ok()) co_return status;
     }
     status =
@@ -3879,7 +4257,8 @@ class ReplicationLogService final : public bycorf::Service {
     status =
         co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(250));
     if (!status.ok()) co_return status;
-    status = co_await lavik::ApplyReplicatedCommand(late_command);
+    status = co_await lavik::ApplyReplicatedCommand(late_command,
+                                                    lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     Check(!co_await storage_->Exists(5, "late-ttl"),
           "delayed collection replay resurrected an expired key");
@@ -3898,7 +4277,8 @@ class ReplicationLogService final : public bycorf::Service {
                   "INCR", "strict-counter", "6", "4", "HSET",
                   "strict-wrongtype", "field", "value"},
     };
-    status = co_await lavik::ApplyReplicatedCommand(strict_exec);
+    status = co_await lavik::ApplyReplicatedCommand(strict_exec,
+                                                    lavik::kReplayTimeMs);
     Check(!status.ok(), "replicated EXEC acknowledged a child command error");
     status = co_await ExecuteClientCommand(6, {"GET", "strict-counter"},
                                            "$1\r\n1\r\n");
@@ -3978,12 +4358,12 @@ class ReplicationLogService final : public bycorf::Service {
     const std::string script =
         "redis.call('HSET', KEYS[1], 'a', '1'); "
         "return redis.call('HSET', KEYS[1], 'b', '2')";
-    Case create{
-        {"EVAL", script, "1", hash},
-        ":1\r\n",
-        lavik::EncodeReplicationCommandEffects({{db, {"HSET", hash, "a", "1"}},
-                                                {db, {"HSET", hash, "b", "2"}},
-                                                {db, {"PERSIST", hash}}})};
+    Case create{{"EVAL", script, "1", hash},
+                ":1\r\n",
+                lavik::EncodeReplicationCommandEffects(
+                    {{db, {"DEL", hash}},
+                     {db, {"HSET", hash, "a", "1"}},
+                     {db, {"HSET", hash, "b", "2"}}})};
     co_return co_await check(create);
   }
 
@@ -4102,7 +4482,8 @@ class ReplicationLogService final : public bycorf::Service {
     } while (cursor.lsn_ == 1);
     auto command = lavik::DecodeReplicationCommand(encoded);
     if (!command.ok()) co_return command.status();
-    Check(command->db_id_ == kDb && ReplicatedEffectAt(*command, 0) == args,
+    // Effect 0 is the DEL that precedes the creation of a key.
+    Check(command->db_id_ == kDb && ReplicatedEffectAt(*command, 1) == args,
           "wide-argument SADD lost arguments in the replication log");
 
     status = co_await storage_->DisableReplicationLog();
@@ -4110,7 +4491,8 @@ class ReplicationLogService final : public bycorf::Service {
     auto removed = co_await storage_->Delete(kDb, key);
     if (!removed.ok()) co_return removed.status();
     Check(*removed, "wide-argument SADD did not create its source key");
-    status = co_await lavik::ApplyReplicatedCommand(*command);
+    status =
+        co_await lavik::ApplyReplicatedCommand(*command, lavik::kReplayTimeMs);
     if (!status.ok()) co_return status;
     std::vector<std::string> replayed_cardinality_args{"SCARD", key};
     status = co_await ExecuteClientCommand(
@@ -4126,6 +4508,7 @@ class ReplicationLogService final : public bycorf::Service {
     constexpr std::uint64_t kSession = 0x534852494e4b;
     constexpr std::size_t kKeys = 256;
     constexpr std::size_t kPermanent = 16;
+    storage_->ResumeExpiration();
     std::vector<std::string> keys;
     const auto expire_at =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -4250,8 +4633,8 @@ class ReplicationLogService final : public bycorf::Service {
                                                             sequence);
     if (!begun.ok()) co_return begun;
     ReplicatedCommand command{.db_id_ = database, .args_ = std::move(args)};
-    auto applied = co_await lavik::ApplyFullSyncCommand(command, session,
-                                                        partition, sequence);
+    auto applied = co_await lavik::ApplyFullSyncCommand(
+        command, session, partition, sequence, lavik::kReplayTimeMs);
     auto ended =
         co_await storage_->EndReplicaTailCommand(session, partition, sequence);
     co_return applied.ok() ? ended : applied;
@@ -4701,12 +5084,14 @@ class ReplicationLogService final : public bycorf::Service {
       auto apply = [&]() -> bycorf::Task<absl::Status> {
         started = true;
         if (kind == 0) {
-          replay = co_await lavik::ApplyReplicatedCommand(native_command);
+          replay = co_await lavik::ApplyReplicatedCommand(native_command,
+                                                          lavik::kReplayTimeMs);
         } else if (kind == 1) {
           replay =
               co_await lavik::ApplyRedisReplicatedTransaction(redis_commands);
         } else {
-          replay = co_await lavik::ApplyReplicatedCommand(copy_command);
+          replay = co_await lavik::ApplyReplicatedCommand(copy_command,
+                                                          lavik::kReplayTimeMs);
         }
         finished = true;
         co_return absl::OkStatus();
@@ -4757,6 +5142,10 @@ class ReplicationLogService final : public bycorf::Service {
     status = co_await ExerciseTailingMutationDuringNextPartitionScan();
     if (!status.ok()) co_return status;
     current_stage_ = "empty FULL databases";
+    status = co_await ExerciseQueuedAfterImageCoalescing();
+    if (!status.ok()) co_return status;
+    status = co_await ExerciseSealedPublishQueue();
+    if (!status.ok()) co_return status;
     status = co_await ExerciseEmptyFullSyncDbs();
     if (!status.ok()) co_return status;
     current_stage_ = "shared-history quota";
@@ -4776,6 +5165,10 @@ class ReplicationLogService final : public bycorf::Service {
 
     current_stage_ = "canonical arguments without capture";
     status = co_await ExerciseCanonicalArgumentsWithoutCapture();
+    if (!status.ok()) co_return status;
+
+    current_stage_ = "rotation of a single List element";
+    status = co_await ExerciseRotationOfSingleElement();
     if (!status.ok()) co_return status;
 
     current_stage_ = "published String commands";

@@ -71,10 +71,10 @@ Task<absl::StatusOr<RestoreRawResult>> StorageEngine::RestoreCollectionValue(
     std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
-  return impl_->RestoreCollectionValue(db_id, key, type, expire_at_ms, replace,
-                                       expected_items, std::move(reader),
-                                       replication, mutation_precondition);
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
+  return impl_->RestoreCollectionValue(
+      db_id, key, type, expire_at_ms, replace, expected_items,
+      std::move(reader), replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -83,10 +83,10 @@ StorageEngine::RestoreCollectionValueLocked(
     ValueType type, std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   return impl_->RestoreCollectionValueLocked(
       db_id, key, digest, type, expire_at_ms, replace, expected_items,
-      std::move(reader), tx, replication, mutation_precondition);
+      std::move(reader), tx, replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -95,14 +95,14 @@ StorageEngine::Impl::RestoreCollectionValue(
     std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   const auto digest = ComputeDigest(key);
   auto hold = co_await tx::CurrentTxShard().AcquireKey(
       db_id, tx::FingerprintOf(digest), tx::LockMode::kExclusive,
       lavik::storage::RedisSlot(key));
   co_return co_await RestoreCollectionValueLocked(
       db_id, key, digest, type, expire_at_ms, replace, expected_items,
-      std::move(reader), nullptr, replication, mutation_precondition);
+      std::move(reader), nullptr, replication, mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -111,7 +111,7 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     ValueType type, std::uint64_t expire_at_ms, bool replace,
     std::optional<std::uint64_t> expected_items, CollectionPageReader reader,
     TxShardWrites* outer, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   if (db_id >= options_.database_count_ || digest != ComputeDigest(key) ||
       !reader ||
       (type != ValueType::kHash && type != ValueType::kSet &&
@@ -121,14 +121,18 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       (expected_items &&
        *expected_items > std::numeric_limits<std::uint32_t>::max()))
     co_return absl::InvalidArgumentError("invalid collection restore input");
-  const auto metadata = co_await ReadKeyMetadataLocked(db_id, key, digest);
+  if (now_ms == 0) now_ms = UnixTimeMillis();
+  const auto metadata =
+      co_await ReadKeyMetadataLocked(db_id, key, digest, nullptr, now_ms);
   if (!metadata.ok()) co_return metadata.status();
   const bool exists = metadata->exists_;
   if (exists && !replace) co_return RestoreRawResult{.busy_ = true};
-  if (expire_at_ms != 0 && expire_at_ms <= UnixTimeMillis()) {
+  if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
-    auto deleted = co_await DeleteLocked(db_id, key, digest, outer, replication,
-                                         mutation_precondition);
+    if (replication) replication->args_ = {"DEL", std::string(key)};
+    auto deleted =
+        co_await DeleteLocked(db_id, key, digest, outer, replication,
+                              mutation_precondition, nullptr, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     co_return RestoreRawResult{.changed_ = *deleted, .deleted_ = *deleted};
   }
@@ -155,6 +159,8 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       outer != nullptr ? outer->retirements_.size() : 0;
   const auto previous_dataset_changes =
       outer != nullptr ? outer->dataset_changes_ : 0;
+  const auto previous_expiration_effects =
+      outer != nullptr ? outer->expiration_effects_.size() : 0;
   ReplicaValueStage stage{.db_id_ = db_id,
                           .expire_at_ms_ = expire_at_ms,
                           .value_type_ = type,
@@ -725,6 +731,7 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       }
       writes.retirements_.resize(kept);
       writes.dataset_changes_ = previous_dataset_changes;
+      writes.DropExpirationEffects(previous_expiration_effects);
     } else {
       for (const auto& receipt : writes.retirements_) {
         if (!receipt.aborted_auxiliary_) continue;
