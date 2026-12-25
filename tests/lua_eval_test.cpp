@@ -226,6 +226,26 @@ TEST(LuaEvalTest, FunctionLoadLimitSkipsAcceptedLibraries) {
       lavik::StageCompleteLuaFunctionCatalogLocally(both, kLimit).ok());
 }
 
+TEST(LuaEvalTest, RefusedStoredLibraryIsNamed) {
+  LuaCatalogReset reset;
+  // Versions with a more permissive sandbox accepted and stored such code.
+  for (const std::string_view body :
+       {"local floor = getfenv(0).math.floor\n",
+        "getmetatable('').__mod = string.format\n"}) {
+    const std::vector<std::string> catalog{
+        "#!lua name=good\n"
+        "redis.register_function('good', function() return 1 end)",
+        "#!lua name=stored\n" + std::string(body) +
+            "redis.register_function('stored', function() return 1 end)"};
+    const auto staged =
+        lavik::StageCompleteLuaFunctionCatalogLocally(catalog, std::nullopt);
+    ASSERT_FALSE(staged.ok()) << body;
+    EXPECT_TRUE(
+        staged.status().message().starts_with("Function library 'stored': "))
+        << staged.status();
+  }
+}
+
 TEST(LuaEvalTest, ErrorTextCannotForgeReplies) {
   EXPECT_EQ(RunScript("error('a\\r\\n+OK')"),
             "-ERR Error running script: user_script:1: a  +OK\r\n");

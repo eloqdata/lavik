@@ -138,6 +138,16 @@ present. Before Redis becomes ready, the Function module decodes the selected
 dump, stages it on every worker, verifies consistent metadata, and swaps it
 into service; corruption or compilation divergence fails startup.
 
+The dump holds sources, so recovery runs the top-level code of every library
+again. A Lavik version with a stricter Lua sandbox can refuse a library that an
+earlier version stored. This concerns code that does one of the following while
+the library loads: it uses `getfenv`, `setfenv` or `newproxy`, changes the
+metatable of strings, reads the error value of `pcall` as a table, or calls
+`redis.call` in a coroutine. Startup then fails with an error that names the
+library, instead of dropping it. The stored catalog stays as it is: replace or
+delete the library with the earlier version before the upgrade. Replication and
+RDB import refuse such a library too.
+
 ## RDB and full synchronization
 
 RDB import retains its validate-functions, import-keys, install-functions
