@@ -311,6 +311,112 @@ def replication_keepalives(lavik, redis, root):
                 proxy.close()
 
 
+def slow_import(lavik, redis, root):
+    """The source keeps the link while the import outlasts its repl-timeout."""
+    with (
+        process(
+            redis,
+            root / "slow-redis",
+            "source",
+            redis=True,
+            extra=("--repl-timeout", "2"),
+        ) as (source, port, _),
+        slow_redis_import(),
+        process(lavik, root / "slow-target", "target") as (target, _, log),
+    ):
+        for index in range(60):
+            source.call("SET", f"key:{index}", index)
+        # The faulted import takes 100 ms per key, six seconds in all.
+        target.call("REPLICAOF", "127.0.0.1", port)
+        H.wait_until(
+            "import longer than repl-timeout",
+            30,
+            lambda: "Redis PSYNC follower online" in log.read_text(),
+        )
+        source.call("SET", "tail", "after-import")
+        H.wait_until(
+            "stream after a slow import",
+            10,
+            lambda: target.call("GET", "tail") == "after-import",
+        )
+        stats = source.call("INFO", "stats")
+        assert "sync_full:1\r" in stats, stats
+        assert "sync_partial_ok:0\r" in stats, stats
+
+
+def acknowledge_while_busy(lavik, redis, root):
+    """The follower reports its offset without a PING from the source."""
+    with (
+        process(
+            redis,
+            root / "busy-redis",
+            "source",
+            redis=True,
+            extra=("--repl-ping-replica-period", "3600"),
+        ) as (source, port, _),
+        process(lavik, root / "busy-target", "target") as (target, _, _),
+    ):
+        target.call("REPLICAOF", "127.0.0.1", port)
+
+        def acknowledged():
+            source.call("INCR", "counter")
+            lines = source.call("INFO", "replication").splitlines()
+            slave = next((x for x in lines if x.startswith("slave0:")), "offset=0")
+            return int(slave.split("offset=")[1].split(",")[0])
+
+        H.wait_until("follower is online", 20, lambda: acknowledged() > 0)
+        first = acknowledged()
+        H.wait_until("follower acknowledges", 20, lambda: acknowledged() > first)
+
+
+@contextmanager
+def slow_redis_import():
+    os.environ["LAVIK_SLOW_REDIS_IMPORT"] = "1"
+    try:
+        yield
+    finally:
+        del os.environ["LAVIK_SLOW_REDIS_IMPORT"]
+
+
+def unsupported_commands(lavik, redis, root):
+    with (
+        process(redis, root / "unsupported-redis", "source", redis=True) as (
+            source,
+            port,
+            _,
+        ),
+        process(lavik, root / "unsupported-target", "target") as (target, _, log),
+    ):
+        source.call("SET", "before", "1")
+        target.call("REPLICAOF", "127.0.0.1", port)
+        H.wait_until("source online", 20, lambda: target.call("GET", "before") == "1")
+
+        # A sharded message has no effect on the data, alone or in MULTI.
+        source.call("SPUBLISH", "channel", "message")
+        source.call("MULTI")
+        source.call("SET", "in-multi", "1")
+        source.call("SPUBLISH", "channel", "message")
+        source.call("EXEC")
+        source.call("SET", "after", "1")
+        H.wait_until(
+            "writes after SPUBLISH", 10, lambda: target.call("GET", "after") == "1"
+        )
+        assert target.call("GET", "in-multi") == "1"
+        text = log.read_text()
+        assert " ended: " not in text, text
+
+        source.call("PFADD", "sketch", "element")
+        expected = (
+            "lavik_redis_source0_last_error:"
+            "the Redis source sent 'PFADD', which Lavik cannot replicate"
+        )
+        H.wait_until(
+            "status names the unsupported command",
+            10,
+            lambda: expected in target.call("INFO", "replication"),
+        )
+
+
 def changing_endpoint(lavik, redis, root, managed_port=None):
     with ExitStack() as stack:
         if managed_port is None:
@@ -412,6 +518,8 @@ def unavailable_startup(lavik, redis, root):
 
 
 def exercise(lavik, redis, root):
+    from gate_cluster_create import has_fault
+
     def tomb_stats(client):
         return dict(
             line.split(":", 1)
@@ -494,12 +602,14 @@ def exercise(lavik, redis, root):
                 lambda: target.call("GET", "reaped-delete") == "buried",
             )
             assert source.call("DEL", "reaped-delete") == 1
-            H.wait_until(
-                "standalone replica physically reaps replicated delete",
-                20,
-                lambda: int(tomb_stats(target)["tomb_raider_reaped"]) > reaped_before,
-            )
-            assert target.call("GET", "reaped-delete") is None
+            # Without test faults the tombstone stays for a day.
+            if has_fault(lavik, b"LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"):
+                H.wait_until(
+                    "standalone replica physically reaps replicated delete",
+                    20,
+                    lambda: int(tomb_stats(target)["tomb_raider_reaped"])
+                    > reaped_before,
+                )
             assert source.call("MULTI") == "OK"
             assert source.call("SET", "tx-a", "a") == "QUEUED"
             assert source.call("SET", "tx-b", "b") == "QUEUED"
@@ -509,6 +619,8 @@ def exercise(lavik, redis, root):
                 10,
                 lambda: target.call("MGET", "tx-a", "tx-b") == ["a", "b"],
             )
+            # The transaction follows the DEL, so that one is applied as well.
+            assert target.call("GET", "reaped-delete") is None
             reject(target, ("REPLICAOF", "127.0.0.1", native_port), "ERR")
             reject(target, ("REPLICAOF", "127.0.0.1", H.free_port()), "ERR")
             assert target.call("GET", "baseline") == "db15"
@@ -678,6 +790,8 @@ def authenticated_startup(lavik, redis, root):
 
 if __name__ == "__main__":
     fragmented_disconnect()
+    # The tests delete live keys with a TTL and wait for the tombstones to go.
+    os.environ["LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"] = "1"
     with tempfile.TemporaryDirectory(
         prefix="lavik-redis-follower-", dir=os.environ.get("LAVIK_TEST_DATA_DIR")
     ) as directory:
@@ -685,6 +799,9 @@ if __name__ == "__main__":
         exercise(sys.argv[1], sys.argv[2], Path(directory))
         authenticated_startup(sys.argv[1], sys.argv[2], Path(directory))
         replication_keepalives(sys.argv[1], sys.argv[2], Path(directory))
+        slow_import(sys.argv[1], sys.argv[2], Path(directory))
+        acknowledge_while_busy(sys.argv[1], sys.argv[2], Path(directory))
+        unsupported_commands(sys.argv[1], sys.argv[2], Path(directory))
         changing_endpoint(sys.argv[1], sys.argv[2], Path(directory))
         if len(sys.argv) >= 5:
             managed_native_rejection(

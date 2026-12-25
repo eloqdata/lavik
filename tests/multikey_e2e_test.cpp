@@ -499,6 +499,41 @@ bool WaitForCleanerBlockRetirement(RespClient& client, std::uint64_t baseline) {
   return WaitForCleanerStat(client, "tx_cleaner_retired_blocks:", baseline);
 }
 
+// Argument indexes and lock counts must not wrap at 16 bits. With 65536 keys
+// the index of the last one used to wrap to zero, which means "no keys".
+void CheckKeyCountAboveSixteenBits(RespClient& client) {
+  constexpr std::size_t kKeys = 65536;
+  const std::string all = ":" + std::to_string(kKeys);
+  std::vector<std::string> names;
+  names.reserve(kKeys);
+  for (std::size_t i = 0; i < kKeys; ++i) {
+    names.push_back("wide:" + std::to_string(i));
+  }
+  const auto over_keys = [&](std::vector<std::string_view> args) {
+    args.insert(args.end(), names.begin(), names.end());
+    return args;
+  };
+  std::vector<std::string_view> mset{"MSET"};
+  for (const std::string& name : names) mset.insert(mset.end(), {name, "v"});
+
+  Expect(client.Command(mset), "+OK", "wide MSET");
+  Expect(client.Command(over_keys({"EXISTS"})), all, "wide EXISTS");
+  Expect(client.Command(over_keys({"UNLINK"})), all, "wide UNLINK");
+  Expect(client.Command(over_keys({"SINTERSTORE"})), ":0", "wide SINTERSTORE");
+  Expect(
+      client.Command(over_keys(
+          {"EVAL", "return redis.call('SET', KEYS[#KEYS], #KEYS)", "65536"})),
+      "+OK", "wide EVAL");
+  Expect(client.Command({"GET", names.back()}), Bulk("65536"),
+         "last key of wide EVAL");
+
+  Expect(client.Command({"MULTI"}), "+OK", "wide MULTI");
+  Expect(client.Command(mset), "+QUEUED", "wide queued MSET");
+  Expect(client.Command(over_keys({"DEL"})), "+QUEUED", "wide queued DEL");
+  Expect(client.Command({"EXEC"}), "*2\r\n+OK\r\n" + all, "wide EXEC");
+  Expect(client.Command({"DBSIZE"}), ":0", "DBSIZE after wide EXEC");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -790,6 +825,10 @@ int main(int argc, char** argv) {
       Fail("mixed streamed/encoded pipeline reordered replies");
     }
     Expect(client.Command({"DEL", "large", "small"}), ":2", "DEL large");
+
+    Expect(client.Command({"SELECT", "14"}), "+OK", "select wide-key db");
+    CheckKeyCountAboveSixteenBits(client);
+    Expect(client.Command({"SELECT", "0"}), "+OK", "leave wide-key db");
 
     // ---- KEYS / SCAN TYPE ----
     Expect(client.Command(

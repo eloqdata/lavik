@@ -257,7 +257,11 @@ range in the current v2 encoding. [BlockHeader definition](../../include/lavik/s
 
 Record flushes write odd header sequences to A and even sequences to B.
 Recovery validates both slots and chooses the highest allocation epoch, then
-the highest sequence within that epoch. A single valid slot suffices. Extents
+the highest sequence within that epoch. A single valid slot suffices. If the
+other slot is not zero and fails its checks, the valid one can be the older one.
+The scan then reads the page behind its committed end and logs a warning if a
+record of the same allocation starts there. If no slot is valid but one is not
+zero, the scan logs that it ignores the block. Extents
 and checkpoint chunks carry their payload length and checksum in the header.
 Redis export backlog blocks hold frames for an active full-sync session;
 startup reclaims them. [Block header codec](../../src/storage/format.cpp)
@@ -427,6 +431,24 @@ the canonical empty Function catalog and consumes no foreground block merely
 to record that absence. Catalog bodies and manifests use the ordinary
 foreground allocator; insufficient capacity rejects the state-changing
 operation without replacing the current durable or runtime catalog.
+
+One process owns a storage set at a time. `Prepare` locks every file and block
+device before it reads their contents. The kernel can complete a write after the
+process that issued it was killed, reaped, and has lost its locks. So `Prepare`
+also waits for these writes, and a successor never reads metadata that a
+predecessor can still change. A request in flight keeps a regular file open for
+writing, and the kernel grants a read lease only without a writer. A block device
+has to report no write in flight after it has been claimed. Startup waits up to
+10 seconds in total and then fails without touching the files. Offline restore
+does the same. Files that belong to another user or are on a filesystem without
+leases have the lock only. A filesystem without lock support logs a warning and
+leaves exclusive use to the operator. SPDK controllers are bound to one process
+instead.
+
+Startup then reads the label and the fixed metadata pages with ordinary file
+reads and drops each range from the page cache first. A direct write to a block
+device leaves a page alone that another program, such as udev, read while that
+write was in flight.
 
 Before labeling an uninitialized device, startup clears and persists its
 fixed metadata prefix. During expansion it also installs the epochs
@@ -999,8 +1021,10 @@ old live-byte accounting while the read finishes. Defrag closes remote pin
 admission before inspecting the count; the last pin on a pending block asks its
 owner to reconsider reclamation. Flush uses the same close-before-count order
 when retiring a sealed staging buffer: either it releases the buffer immediately
-or the last pin notifies the owner to finish the release. Local fallback reads
-retain their existing pin rules. Database/replication epoch and population-generation
+or the last pin notifies the owner to finish the release. A backup or full sync
+pins the blocks of its index snapshot and reads them later. The owner therefore
+admits new local pins on a record block whose release has begun for as long as
+another pin holds it, and refuses them once none is left. Database/replication epoch and population-generation
 changes invalidate an in-flight payload read. Worker shutdown drains I/O and
 destroys suspended frames on all workers before destroying any remotely
 referenced index, arena or block state. After that all-worker barrier, storage
@@ -1220,6 +1244,15 @@ cursor is derived from currently set bitmap bits, not a durable historical
 high-water mark; a retired tail can retain old records after restart. Unused
 ready-pool entries therefore have no recoverable header from an earlier life.
 
+A block with a failed device read is not placed in either free pool again while
+the process lives, because values written to it could be accepted and then be
+unreadable. A reader sets the mark before it releases its pin, so the owner sees
+it before it can free the block. The same holds for a checkpoint block that
+could not be read at startup before the fallback to the record scan. The mark is
+runtime state: the allocation bit is clear, so recovery neither reads nor
+remembers the block. At most 1% of the blocks of a device, and at least one, are
+held back; beyond that, blocks are reused and the limit is logged.
+
 A destructive replica reset makes the prior records logically obsolete by
 epoch; it does not make their blocks immediately allocatable. Partial-attempt
 blocks and retired-but-unreclaimed blocks remain excluded from reported
@@ -1317,25 +1350,34 @@ round. Complete, usable populations are eligible on standalone and Meta-managed
 nodes, including replicas disconnected from their source. Owner leases,
 physical roles, and transport connectivity do not grant or revoke this local
 maintenance capability. Tomb Raider marks tombstones and shielding values as
-initially unclaimed, sweeps all ordinary record blocks, claims candidates for
-which an older unexpired value still exists, and only then clears stale
-shielding or erases unclaimed tombstones. Each worker captures its blocks'
-durable and append boundaries, scans their unflushed staging tails, and then
-reads the corresponding disk prefixes. A staging scan pins one buffer across
-key lookups and claim batches, releasing it before disk-prefix scanning or
-retirement waits. A captured tail whose buffer was already returned is durable
-and is scanned from disk instead. The sweep neither forces a flush nor seals
-streams; its two ranges cover older values that could otherwise survive
-premature tombstone removal. Runtime block removal can precede durable
-allocation-bitmap retirement, so an absent runtime block alone never proves
-that its old values are unrecoverable. Before capturing its local block set, a sweep waits for
-pending record-block retirements to become durable. If a captured block is
-being retired, the sweep waits for that retirement, then skips the obsolete
-allocation and continues the same round. Claims already made from that block
-remain conservative: they can retain a tombstone for another round, but cannot
-permit premature deletion. The round state is process-local. A crash or shutdown
-can forfeit a round because recovery reconstructs the conservative tombstone
-and shielding state and the next round repeats the proof.
+initially unclaimed, sweeps all ordinary and transaction record blocks, claims
+candidates for which an older unexpired value still exists, and only then
+clears stale shielding or erases unclaimed tombstones. A value whose deadline
+passed less than a day ago also claims candidates with the shielding bit,
+because it becomes valid again if the wall clock was ahead and is corrected.
+The tombstone of a value that expired by itself does not have that bit. Each
+worker captures its blocks' durable and append boundaries, scans their
+unflushed staging tails, and then reads the corresponding disk prefixes. A
+staging scan pins one buffer across key lookups and claim batches, releasing it
+before disk-prefix scanning or retirement waits. A disk-prefix read pins its
+block only while the read runs. A captured tail whose buffer was already
+returned is durable and is scanned from disk instead. The sweep
+neither forces a flush nor seals streams; its two ranges cover older values
+that could otherwise survive premature tombstone removal. Runtime block removal
+can precede durable allocation-bitmap retirement, so an absent runtime block
+alone never proves that its old values are unrecoverable. Before capturing its
+local block set, a sweep waits for pending record-block retirements to become
+durable. If a captured block is being retired, the sweep waits for that
+retirement, then skips the obsolete allocation and continues the same round.
+Claims already made from that block remain conservative: they can retain a
+tombstone for another round, but cannot permit premature deletion. A
+transaction block that cannot be read ends the round without removing anything,
+because its values are unknown; tombstones stay until a later round reads or no
+longer needs that block. The same applies when the separately stored long key of
+a value in a transaction block cannot be read, and when any block contains a
+damaged record. The round state is process-local.
+A crash or shutdown can forfeit a round because recovery reconstructs the
+conservative tombstone and shielding state and the next round repeats the proof.
 
 Index capacity follows removal from the in-memory index: replacing a value with a
 tombstone retains its slot, while erasing the entry enables incremental bucket
@@ -1444,6 +1486,15 @@ state remains unchanged, checks retirement conditions in memory, and retains
 any outstanding destination durability obligations. Accounting or dependency
 progress permits another scan; rollback that restores earlier winners also
 invalidates remembered scans before those winners can be overlooked.
+
+A Tx block whose records, or the separately stored long keys they name, cannot
+be read or decoded stays allocated together with the commit decisions it needs.
+The cleaner logs the failure, counts it, leaves that block alone for one
+cooldown, and goes on with the other blocks, so damage to one block does not
+refuse later grouped writes. The shutdown drain reads the block once more
+without waiting for the cooldown. If that fails too, no shutdown checkpoint is
+published, and the next start scans every allocated block and refuses to serve
+until the block is readable again.
 
 Each worker keeps one transaction append stream. The active append block does
 not count toward the reported sealed Tx-record backlog. That backlog describes
@@ -1613,7 +1664,7 @@ current source code are authoritative for present storage behavior.
 | Checkpoint serialization, bitmap validation, generation publication and consumption, fallback, and block retirement | `src/storage/engine/checkpoint.cpp`, `src/storage/engine/flush.cpp`, `src/storage/engine/recovery/startup.cpp`, `src/storage/engine/recovery/scan.cpp` |
 | System-state manifest, catalog COW extents, full-sync fence, population token, promotion base, and one-use shutdown certificate | `src/storage/engine/system_state.cpp`, `include/lavik/storage/engine.h` |
 | Aligned buffer ownership, arena range allocation, registered-I/O fallback, chunked reads, and cross-worker lease return | `include/lavik/storage/buffer_pool.h`, `bycorf/include/bycorf/base/tlsf_range_allocator.h`, `src/storage/buffer_pool.cpp`, `src/storage/engine/read.cpp` |
-| Storage-path probing, device-set validation and expansion, controller/qpair affinity, metadata load, native-thread finalization, and shutdown flush | `src/storage/engine/init.cpp`, `src/storage/engine/device_affinity.h`, `src/storage/engine/impl.h` |
+| Storage-path probing, device-set validation and expansion, controller/qpair affinity, metadata load, native-thread finalization, and shutdown flush | `src/storage/engine/init.cpp`, `src/storage/data_file_lock.cpp`, `src/storage/engine/device_affinity.h`, `src/storage/engine/impl.h` |
 | Device-owner allocation, bitmap activation and cold-free retirement, epoch mirroring, reserves, and allocator fail-stop behavior | `src/storage/engine/alloc.cpp` |
 | Temporary Redis export block allocation, framed command stream, readback, release, and restart discard | `src/storage/engine/redis_export_backlog.cpp`, `src/storage/engine/recovery/scan.cpp` |
 | Worker initialization, parallel block scans, transaction decisions, winner selection, grouped reconstruction, live accounting and expiry repair | `src/storage/engine/recovery/startup.cpp`, `src/storage/engine/recovery/scan.cpp`, `src/storage/engine/recovery/apply.cpp`, `src/storage/engine/recovery/grouped.cpp`, `src/storage/engine/recovery/accounting.cpp`, `src/storage/engine/recovery/expiration.cpp` |

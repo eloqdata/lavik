@@ -42,6 +42,19 @@ Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero
 starts in off mode.
 
+A tombstone of a key that was deleted before its TTL ended stays until one day
+after that deadline, in case the system clock is ahead.
+This extra day ends early when the server restarts after the deadline and scans
+the records, because recovery then treats the deleted value as expired. A
+restart from a shutdown checkpoint keeps the extra day.
+
+Recovery judges the deadline by the system clock too. If the clock is already
+ahead when the server scans the records, for example when a machine boots after a
+crash, tombstones of deleted values that look expired do not get the extra day.
+A round can then remove them, and after the clock is corrected another restart
+that scans the records can return a deleted value until its original deadline.
+Make sure that the clock is synchronized before the server starts.
+
 ## Population availability
 
 Cleanup requires a complete, usable local population. A complete replica can
@@ -56,7 +69,9 @@ Cleanup resumes automatically only after that population change completes,
 including all native flow cuts or all sources in a Redis Cluster import.
 Failed or interrupted rebuilds remain blocked. These transitions never turn
 the user configuration OFF. Shutdown drains cleanup before freezing storage;
-a fatal storage error prevents further rounds.
+a fatal storage error prevents further rounds. A round that lacks memory, or
+whose read a busy device refuses (`EAGAIN`), ends early, and the next one starts
+as scheduled.
 
 `FLUSHDB` and `FLUSHALL` may overlap cleanup. Their epoch and index-generation
 changes invalidate the current round, which finishes any committed retirement
@@ -66,6 +81,10 @@ Concurrent defrag may temporarily delay a sweep while record-block retirement
 becomes durable. The sweep then skips that old allocation and continues the
 same round, preserving its progress and the configured schedule. A tombstone
 already claimed before its older block retired may remain until the next round.
+
+A round also ends early, without removing any tombstone, when it cannot read a
+transaction block or the separately stored long key of a value in one, or when
+it finds a damaged record in any block. The server log names the reason.
 
 ## Inspecting progress
 

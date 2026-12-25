@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -266,16 +267,16 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     engine.tx_promotion_scan_for_test_ = [this] { return ScanPromotion(); };
   }
 
-  void ResetPromotionSource(std::uint64_t epoch) {
+  void ResetPromotionSource(std::uint64_t epoch, std::uint64_t block_id = 1) {
     On(0);
-    auto& source = promotion_blocks_[0];
+    auto& source = promotion_blocks_[block_id - 1];
     source.Reset(0, epoch);
     source.allocated_ = true;
     source.kind_ = BlockKind::kTransaction;
     source.committed_bytes_ = kBlockHeaderBytes + 1024;
     source.live_bytes_ = 1024;
-    Store(0).tx_blocks_.erase(1);
-    auto& runtime = Store(0).tx_blocks_[1];
+    Store(0).tx_blocks_.erase(block_id);
+    auto& runtime = Store(0).tx_blocks_[block_id];
     runtime.allocation_epoch_ = epoch;
     runtime.live_tagged_bytes_ = 1024;
     runtime.counted_backlog_ = true;
@@ -294,7 +295,85 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     promotion_continue_.NotifyAll(workers_[0]);
   }
 
-  Task<absl::Status> Promotion(std::uint64_t epoch = 7) {
+  // Two sealed blocks whose records can only move into maintenance space. The
+  // first promoted block fits; the space is gone for every later one.
+  void PreparePromotionWithSpaceForOne() {
+    PreparePromotion();
+    auto& engine = *storage_.impl_;
+    auto allocator = std::make_unique<DeviceAllocator>();
+    allocator->owner_ = 0;
+    // The bits are already clear, so retirement needs no metadata write.
+    allocator->scan_bitmap_.resize(1);
+    allocator->read_failed_ = std::vector<std::atomic<bool>>(3);
+    allocator->next_pristine_ = 3;
+    engine.device_allocators_.push_back(std::move(allocator));
+    promotion_blocks_[1].Reset(0, 7);
+    promotion_blocks_[1].allocated_ = true;
+    promotion_blocks_[1].kind_ = BlockKind::kTransaction;
+    promotion_blocks_[1].committed_bytes_ = kBlockHeaderBytes + 1024;
+    promotion_blocks_[1].live_bytes_ = 1024;
+    auto second = Store(0).tx_blocks_[1];
+    Store(0).tx_blocks_[2] = std::move(second);
+    Store(0).tx_backlog_bytes_.store(2048);
+    engine.tx_promotion_scan_for_test_ = [this]() -> Task<absl::Status> {
+      if (++promotion_scans_ != 1)
+        co_return absl::ResourceExhaustedError("promotion fixture is full");
+      const std::uint64_t id = promotion_blocks_[0].defragging_ ? 1 : 2;
+      storage_.impl_->DropTaggedRecordLocal(Store(0), id, 7, 1024);
+      co_return absl::OkStatus();
+    };
+  }
+
+  // The scan of the first block fails; the records of the second one move.
+  void FailScanOfFirstBlock(absl::Status error) {
+    storage_.impl_->tx_promotion_scan_for_test_ =
+        [this, error = std::move(error)]() -> Task<absl::Status> {
+      ++promotion_scans_;
+      if (promotion_blocks_[0].defragging_) co_return error;
+      storage_.impl_->DropTaggedRecordLocal(Store(0), 2, 7, 1024);
+      co_return absl::OkStatus();
+    };
+  }
+
+  std::size_t ReclaimedBlocks() const {
+    return storage_.impl_->device_allocators_[0]->cold_free_.size();
+  }
+
+  void NoteReadError(std::uint64_t block_id, const absl::Status& status) {
+    storage_.impl_->NoteReadError(block_id, status);
+  }
+
+  absl::Status ReturnBlock(std::uint64_t block_id) {
+    auto task = storage_.impl_->ReturnColdBlocks({block_id});
+    StartTask(task, 0);
+    if (!PumpUntil([&] { return task.done(); }))
+      return absl::DeadlineExceededError("block was not returned");
+    return std::move(task).TakeResult();
+  }
+
+  absl::Status RefillFreeBlocks() {
+    auto task = storage_.impl_->RefillReadyBlocksLocal(
+        0, *storage_.impl_->device_allocators_[0]);
+    StartTask(task, 0);
+    if (!PumpUntil([&] { return task.done(); }))
+      return absl::DeadlineExceededError("free blocks were not refilled");
+    return std::move(task).TakeResult();
+  }
+
+  bool AnotherRoundRequested() const {
+    return storage_.impl_->tx_cleaner_dirty_.load();
+  }
+
+  absl::Status CleanerRound() {
+    auto task = storage_.impl_->RunTxCleaner();
+    StartTask(task, 0);
+    if (!PumpUntil([&] { return task.done(); }))
+      return absl::DeadlineExceededError("cleaner round did not finish");
+    return std::move(task).TakeResult();
+  }
+
+  Task<absl::Status> Promotion(std::uint64_t epoch = 7,
+                               bool shutdown_drain = false) {
     // Keep the inspected snapshot alive across the real promotion's waits.
     const TxCleanerBlock inspected{
         .block_id_ = 1,
@@ -304,7 +383,22 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     };
     co_return co_await storage_.impl_->PromoteTxBlockLocal(
         Store(0), inspected,
-        std::make_shared<const absl::flat_hash_set<std::uint64_t>>(), false);
+        std::make_shared<const absl::flat_hash_set<std::uint64_t>>(),
+        shutdown_drain);
+  }
+
+  absl::Status PromoteAtShutdown() {
+    auto task = Promotion(7, true);
+    StartPromotion(task);
+    return FinishPromotion(task);
+  }
+
+  absl::Status DrainAtShutdown() {
+    auto drain = storage_.impl_->DrainTxCleanerForShutdown();
+    StartTask(drain, 0);
+    if (!PumpUntil([&] { return drain.done(); }))
+      return absl::DeadlineExceededError("shutdown drain did not finish");
+    return std::move(drain).TakeResult();
   }
 
   void StartPromotion(Task<absl::Status>& task) {
@@ -326,6 +420,24 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     StartPromotion(task);
     return FinishPromotion(task);
   }
+
+  // Runs the production round; only the scan of each source is substituted.
+  absl::Status CleanWithRealRound() {
+    storage_.impl_->tx_cleaner_round_for_test_ = {};
+    auto round = storage_.impl_->MaybeRunTxCleaner(true);
+    StartTask(round, 0);
+    if (!PumpUntil([&] { return round.done(); }))
+      return absl::DeadlineExceededError("cleaner round did not finish");
+    return std::move(round).TakeResult();
+  }
+
+  void StartRealRunner() {
+    storage_.impl_->tx_cleaner_round_for_test_ = {};
+    Store(0).tx_backlog_bytes_.store(1024);
+    RequestCleaning();
+  }
+
+  std::size_t TxBlocks() { return Store(0).tx_blocks_.size(); }
 
   bool PinPromotionDependency() {
     On(0);
@@ -633,7 +745,7 @@ TEST_F(TxCleanerPipelineTestPeer,
     ASSERT_TRUE(store.buffers_.Init(workers_[owner], options).ok());
     store.read_flights_ = ReadFlightRegistry::TryCreate(
         workers_[owner], store.buffers_, nullptr,
-        [](void*, std::uint64_t, unsigned, bool) noexcept {}, 1);
+        [](void*, std::uint64_t, unsigned, int, bool) noexcept {}, 1);
     ASSERT_NE(store.read_flights_, nullptr);
     auto lease = store.buffers_.TryAcquireReadBuffer(4096);
     ASSERT_TRUE(lease.ok());
@@ -1464,10 +1576,10 @@ TEST_F(TxCleanerPipelineTestPeer, RollbackDuringScanRequiresRescan) {
   EXPECT_EQ(promotion_scans_, 2);
 }
 
-TEST_F(TxCleanerPipelineTestPeer, FailedOrCancelledScanIsRetried) {
+TEST_F(TxCleanerPipelineTestPeer, ExhaustedOrCancelledScanIsRetried) {
   PreparePromotion();
-  promotion_scan_result_ = absl::DataLossError("promotion fixture failure");
-  EXPECT_TRUE(absl::IsDataLoss(Promote()));
+  promotion_scan_result_ = absl::ResourceExhaustedError("fixture is full");
+  EXPECT_TRUE(absl::IsResourceExhausted(Promote()));
   promotion_scan_result_ = absl::CancelledError("promotion fixture shutdown");
   EXPECT_TRUE(absl::IsCancelled(Promote()));
   promotion_scan_result_ = absl::OkStatus();
@@ -1475,6 +1587,117 @@ TEST_F(TxCleanerPipelineTestPeer, FailedOrCancelledScanIsRetried) {
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(promotion_scans_, 3);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, FullDeviceStillRetiresPromotedBlocks) {
+  ASSERT_TRUE(storage_.ConfigureTxCleanerCooldown(0).ok());
+  PreparePromotionWithSpaceForOne();
+
+  // Retiring the emptied block is what makes room for the other one.
+  EXPECT_EQ(CleanerRound(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+  EXPECT_EQ(Store(0).tx_blocks_.size(), 1);
+  EXPECT_EQ(ReclaimedBlocks(), 1);
+  EXPECT_TRUE(AnotherRoundRequested());
+
+  // A round without any progress reports the reason.
+  EXPECT_TRUE(absl::IsResourceExhausted(CleanerRound()));
+  EXPECT_EQ(Store(0).tx_blocks_.size(), 1);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, BlockWithReadErrorIsNotReused) {
+  PreparePromotionWithSpaceForOne();
+  // These say nothing about the medium.
+  NoteReadError(1, absl::CancelledError("fixture"));
+  NoteReadError(1, absl::ResourceExhaustedError("fixture"));
+  NoteReadError(1, absl::InternalError("fixture"));
+  ASSERT_EQ(ReturnBlock(1), absl::OkStatus());
+  EXPECT_EQ(ReclaimedBlocks(), 1);
+  EXPECT_EQ(storage_.QuarantinedBlocks(), 0);
+
+  // An error that is reported when the block is already free still counts.
+  NoteReadError(1, absl::UnknownError("fixture read failure"));
+  ASSERT_EQ(RefillFreeBlocks(), absl::OkStatus());
+  EXPECT_EQ(ReclaimedBlocks(), 0);
+  EXPECT_EQ(storage_.QuarantinedBlocks(), 1);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, QuarantineIsBounded) {
+  PreparePromotionWithSpaceForOne();
+  NoteReadError(1, absl::UnknownError("fixture read failure"));
+  NoteReadError(2, absl::UnknownError("fixture read failure"));
+  ASSERT_EQ(ReturnBlock(1), absl::OkStatus());
+  EXPECT_EQ(ReclaimedBlocks(), 0);
+  EXPECT_EQ(storage_.QuarantinedBlocks(), 1);
+
+  // A device this small gives up one block, not all of them.
+  ASSERT_EQ(ReturnBlock(2), absl::OkStatus());
+  EXPECT_EQ(ReclaimedBlocks(), 1);
+  EXPECT_EQ(storage_.QuarantinedBlocks(), 1);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockWaitsForCooldown) {
+  PreparePromotion();
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+  EXPECT_TRUE(absl::IsFailedPrecondition(Promote()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(Promote()));
+  EXPECT_EQ(promotion_scans_, 1);
+
+  // The next attempt after the cooldown can succeed and ends the wait.
+  promotion_scan_result_ = absl::OkStatus();
+  ASSERT_TRUE(storage_.ConfigureTxCleanerCooldown(1).ok());
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  EXPECT_EQ(Promote(), absl::OkStatus());
+  EXPECT_EQ(Promote(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, ShutdownReadsUnreadableBlockOnceMore) {
+  PreparePromotion();
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+  EXPECT_TRUE(absl::IsFailedPrecondition(Promote()));
+  // The cooldown does not hold up the drain, and one more failure ends it.
+  EXPECT_TRUE(absl::IsFailedPrecondition(DrainAtShutdown()));
+  EXPECT_EQ(promotion_scans_, 2);
+
+  // The block is readable again before the cooldown ends.
+  promotion_scan_result_ = absl::OkStatus();
+  EXPECT_EQ(PromoteAtShutdown(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 3);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockDoesNotStopOthersOrWrites) {
+  PreparePromotion();
+  ResetPromotionSource(7, 2);
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+
+  EXPECT_EQ(CleanWithRealRound(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+  EXPECT_EQ(TxBlocks(), 2);
+  EXPECT_EQ(PrepareWrite(), absl::OkStatus());
+}
+
+TEST_F(TxCleanerPipelineTestPeer, BlockNamingDamagedKeyDoesNotStopRetirement) {
+  ASSERT_TRUE(storage_.ConfigureTxCleanerCooldown(0).ok());
+  PreparePromotionWithSpaceForOne();
+  // Loading a separately stored key with a damaged header reports this.
+  FailScanOfFirstBlock(
+      absl::AbortedError("record does not match in-memory location"));
+
+  EXPECT_EQ(CleanerRound(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 2);
+  EXPECT_EQ(ReclaimedBlocks(), 1);
+  EXPECT_EQ(TxBlocks(), 1);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, UnreadableBacklogIsPolledSlowly) {
+  PreparePromotion();
+  promotion_scan_result_ = absl::UnknownError("fixture read failure");
+  StartRealRunner();
+
+  ASSERT_TRUE(PumpUntil([&] { return !retry_delays_.empty(); }));
+  EXPECT_EQ(retry_delays_.front(), 1000);
+  EXPECT_EQ(promotion_scans_, 1);
 }
 
 TEST_F(TxCleanerPipelineTestPeer, RollbackInvalidatesCompletedPromotion) {

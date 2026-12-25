@@ -34,7 +34,7 @@ absl::Status SetStreamNodeMaxEntries(std::uint64_t value);
 struct StreamExecKey {
   storage::Digest digest_;
   std::uint16_t owner_ = 0;
-  std::uint16_t arg_ = 0;
+  std::uint32_t arg_ = 0;
 };
 
 // A supplied compact snapshot bypasses storage only for standalone read-only

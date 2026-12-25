@@ -399,6 +399,14 @@ struct alignas(32) BlockState {
                                          std::memory_order_acquire,
                                          std::memory_order_relaxed);
   }
+  // Whether the owner may take a pin in the same step. A record or key block
+  // whose release has begun is destroyed by its owner in the step that finds no
+  // pin left, so a snapshot that holds one can still read it.
+  // Extents never get there with a pin: they stay closed once freeing.
+  bool AcceptsLocalPin() const noexcept {
+    return allocated_ && (!freeing_ || (kind_ != BlockKind::kPayloadExtent &&
+                                        pin_count() != 0));
+  }
   void CloseRemotePins() noexcept {
     pins_.fetch_or(kRemoteClosed, std::memory_order_acq_rel);
   }
@@ -917,6 +925,11 @@ inline absl::Status ReadExactlyAt(const std::string& path,
                         "open storage path for read failed: " + path + ": " +
                             std::strerror(errno));
   }
+  // The engine writes with O_DIRECT. On a block device that does not remove a
+  // page that another program, such as udev, read while the write was still in
+  // flight. Drop the range from the page cache, so that this reads the device.
+  ::posix_fadvise(fd, static_cast<off_t>(offset),
+                  static_cast<off_t>(output.size()), POSIX_FADV_DONTNEED);
   absl::Status status = ReadExactlyAt(fd, output, offset);
   const int close_error = ::close(fd);
   if (status.ok() && close_error != 0) {
@@ -1218,6 +1231,14 @@ struct DeviceAllocator {
   std::uint64_t next_allocation_epoch_ = 1;
   std::vector<std::uint64_t> ready_blocks_;
   std::vector<std::uint64_t> cold_free_;
+  // One flag per block of the device: a read of it failed on the device. Any
+  // worker sets it, normally under its read pin; the owner tests it before the
+  // block can be allocated again. It describes the medium, not one allocation,
+  // so nothing clears it before a restart.
+  std::vector<std::atomic<bool>> read_failed_;
+  // Blocks kept out of the free pools because of that flag. Owner-written.
+  std::atomic<std::uint64_t> quarantined_blocks_{0};
+  bool quarantine_full_ = false;
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
   // This is a discovery index for one-shot shutdown checkpoint blocks. It is
@@ -1727,6 +1748,13 @@ class StorageEngine::Impl {
         std::shared_ptr<const ReplicationCommandAppend> command_;
         std::optional<SnapshotRecord> record_;
       };
+      struct QueuedRecord {
+        std::uint64_t id_ = 0;
+        // Latest effect that the item stands for. A deleted key has no other
+        // source for the sequence of its tombstone.
+        std::uint64_t mutation_sequence_ = 0;
+      };
+      using QueuedRecordMap = absl::flat_hash_map<std::string, QueuedRecord>;
 
       std::array<std::uint64_t, kLogicalDatabaseCount> db_epochs_{};
       std::size_t reserved_memory_bytes_ = 0;
@@ -1735,8 +1763,14 @@ class StorageEngine::Impl {
           publish_queue_{RetainedAllocator<PendingCommand>(
               RetainedAllocationDomain{.externally_admitted_ = true,
                                        .externally_accounted_ = true})};
-      // One fixed owner-local budget covers this session's FIFO, shared
-      // command references, and retained ring high-water capacity.
+      // The after-image of each key that waits in the FIFO and has not been
+      // read yet. The read returns the value of that moment, so a later effect
+      // on the key needs no item of its own. Without this, a collection that is
+      // written faster than it is sent would cross the wire once per write.
+      std::array<QueuedRecordMap, kLogicalDatabaseCount> queued_records_;
+      // One fixed owner-local budget covers this session's FIFO, its key
+      // lookup, shared command references, and retained ring high-water
+      // capacity.
       RetainedMemoryCharge publisher_staging_charge_;
       std::size_t publish_queue_bytes_ = 0;
       std::size_t publisher_admitted_bytes_ = 0;
@@ -1749,6 +1783,18 @@ class StorageEngine::Impl {
       absl::flat_hash_map<std::uint32_t, std::uint32_t> unstarted_admissions_;
       AsyncNotification publisher_capacity_ready_;
       bool db_epoch_invalidated_ = false;
+      // The queue is final. Later writes belong to the backlog alone.
+      bool sealed_ = false;
+      struct SealedRecord {
+        RetainedMemoryCharge charge_;
+        SnapshotRecord record_;
+      };
+      // The after-images of a sealed queue, in its order.
+      std::deque<SealedRecord> sealed_records_;
+
+      bool Capturing() const noexcept {
+        return !db_epoch_invalidated_ && !sealed_;
+      }
     };
 
     struct PartitionStore {
@@ -2029,6 +2075,9 @@ class StorageEngine::Impl {
         if (++promotion_generation_ == 0) ++promotion_generation_;
         scanned_promotion_generation_ = 0;
       }
+      // Time of the last scan that could not read or decode this block; 0 if
+      // none. Cleaning leaves the block alone for one cooldown after it.
+      std::int64_t scan_failed_ms_ = 0;
       std::int64_t last_append_ms_ = 0;
       bool counted_backlog_ = false;
       std::uint32_t backlog_bytes_ = 0;
@@ -2114,6 +2163,7 @@ class StorageEngine::Impl {
     std::deque<ExpireCandidate> expired_candidates_;
   };
 
+  absl::Status LockDataFiles();
   absl::Status Prepare(unsigned worker_count);
 
   Task<absl::Status> InitializeWorker(Worker& worker);
@@ -3249,6 +3299,11 @@ class StorageEngine::Impl {
       std::uint64_t session_id);
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
+  void SealFullSyncSession(std::uint64_t session_id);
+  Task<absl::Status> ReadSealedFullSyncRecords(std::uint64_t session_id);
+  Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncValue(
+      std::uint64_t session_id, std::uint16_t partition_id,
+      std::uint64_t source_id);
 
   absl::StatusOr<PartitionReplicationStart> BeginPartitionReplication(
       std::uint64_t session_id, std::uint16_t partition_id,
@@ -3568,6 +3623,9 @@ class StorageEngine::Impl {
       RecordIndex& index, std::uint8_t db_id, const std::string* key,
       std::uint64_t session_id, std::uint64_t baseline_version,
       std::optional<SnapshotRecord>* output, SnapshotReadJoin* join);
+  // Reads what an item of the publish queue stands for at this moment.
+  Task<absl::StatusOr<SnapshotRecord>> ReadQueuedFullSyncRecord(
+      std::uint64_t session_id, const SnapshotRecord& requested);
   Task<absl::StatusOr<SnapshotRecord>> ReadFullSyncOverrideRecord(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       std::uint64_t session_id, const SnapshotRecord& requested);
@@ -3968,6 +4026,25 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<ReservedBlock>> AllocateFromDevice(
       std::size_t device_index, AllocationPurpose purpose);
 
+  // Remembers that a read of this block failed. Only errors of the device
+  // count; cancellation, exhausted resources and invalid requests have status
+  // codes of their own.
+  void NoteReadError(std::uint64_t block_id,
+                     const absl::Status& status) noexcept {
+    if (!absl::IsUnknown(status)) return;
+    device_allocators_[DeviceIndexForBlock(block_id)]
+        ->read_failed_[LocalBlockId(block_id)]
+        .store(true, std::memory_order_release);
+  }
+  std::uint64_t QuarantinedBlocks() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& allocator : device_allocators_)
+      total += allocator->quarantined_blocks_.load(std::memory_order_relaxed);
+    return total;
+  }
+  // Whether a free block must stay out of the free pools.
+  bool QuarantineLocal(std::size_t device_index, DeviceAllocator& allocator,
+                       std::uint64_t block_id);
   Task<absl::Status> ReturnColdBlocksLocal(
       std::size_t device_index, std::vector<std::uint64_t> block_ids);
 
@@ -4479,6 +4556,11 @@ class StorageEngine::Impl {
   bool TryEnqueueFullSyncCommand(
       WorkerStore& store, std::uint64_t session_id,
       std::shared_ptr<const ReplicationCommandAppend> command);
+  static void EraseQueuedFullSyncRecord(
+      WorkerStore::FullSyncSessionState& session, std::uint8_t db_id,
+      WorkerStore::FullSyncSessionState::QueuedRecordMap::iterator queued);
+  // Queues the after-image of one key, or lets the item that already waits for
+  // this key stand for the new effect too.
   bool TryEnqueueFullSyncRecord(WorkerStore& store, std::uint64_t session_id,
                                 const SnapshotRecord& record);
   bool TryConsumeFullSyncCoverageCredit(WorkerStore& store,
@@ -4506,7 +4588,12 @@ class StorageEngine::Impl {
       WorkerStore& store, std::uint64_t session_id,
       WorkerStore::PartitionStore& partition, std::uint8_t db_id,
       std::string_view key, const Digest& digest, RecordLocation location,
-      ExtentManifest root_extents, std::uint64_t* encoded_bytes);
+      ExtentManifest root_extents);
+  // Reads a pinned collection once to learn its wire length, which has to be
+  // known before the first chunk. The pins keep the value, so writes to the key
+  // may go on meanwhile.
+  Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncCollection(
+      std::shared_ptr<FullSyncCollection> collection);
   Task<absl::StatusOr<std::string>> ReadFullSyncCollectionChunk(
       std::shared_ptr<FullSyncCollection> collection, std::uint64_t offset,
       std::size_t max_bytes);
@@ -4904,6 +4991,8 @@ class StorageEngine::Impl {
     Digest digest_{};
     std::string key_;
     std::uint8_t db_id_ = 0;
+    bool expired_ = false;
+    bool transaction_ = false;
   };
 
   // Captured before marking. No task outlives the round; cross-worker claims
@@ -4927,6 +5016,7 @@ class StorageEngine::Impl {
     kAfterStagingPin,
     kAfterStagingSweep,
     kAfterSweepRead,
+    kTransactionBlockRead,
     kBeforeRetirementWait,
   };
   using TombRaiderTestHook =
@@ -5346,6 +5436,8 @@ class StorageEngine::Impl {
 #endif
   std::atomic<std::int64_t> tx_cleaner_next_run_ms_{0};
   std::atomic<bool> tx_cleaner_dirty_{true};
+  // The current round left a block in place because its records are unreadable.
+  std::atomic<bool> tx_cleaner_unreadable_{false};
   std::atomic<bool> tx_cleaner_running_{false};
   // Completion changes even if another physical round starts immediately;
   // allocator waiters must not mistake running false->true for the same round.

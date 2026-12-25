@@ -29,6 +29,8 @@ absl::Status StorageEngine::Prepare(unsigned worker_count) {
   return impl_->Prepare(worker_count);
 }
 
+absl::Status StorageEngine::LockDataFiles() { return impl_->LockDataFiles(); }
+
 Task<absl::Status> StorageEngine::InitializeWorker(Worker& worker) {
   return impl_->InitializeWorker(worker);
 }
@@ -235,6 +237,10 @@ Task<absl::Status> StorageEngine::ConfigureDefrag(DefragConfigUpdate update) {
   return impl_->ConfigureDefrag(update);
 }
 
+std::uint64_t StorageEngine::QuarantinedBlocks() const noexcept {
+  return impl_->QuarantinedBlocks();
+}
+
 TxCleanerTotals StorageEngine::TxCleanerStats() const noexcept {
   return impl_->TxCleanerStats();
 }
@@ -346,6 +352,21 @@ bool StorageEngine::FullSyncSessionValid(
 
 void StorageEngine::EndFullSyncSession(std::uint64_t session_id) {
   impl_->EndFullSyncSession(session_id);
+}
+
+void StorageEngine::SealFullSyncSession(std::uint64_t session_id) {
+  impl_->SealFullSyncSession(session_id);
+}
+
+Task<absl::Status> StorageEngine::ReadSealedFullSyncRecords(
+    std::uint64_t session_id) {
+  return impl_->ReadSealedFullSyncRecords(session_id);
+}
+
+Task<absl::StatusOr<std::uint64_t>> StorageEngine::MeasureFullSyncValue(
+    std::uint64_t session_id, std::uint16_t partition_id,
+    std::uint64_t source_id) {
+  return impl_->MeasureFullSyncValue(session_id, partition_id, source_id);
 }
 
 absl::StatusOr<PartitionReplicationStart>

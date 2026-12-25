@@ -2156,6 +2156,10 @@ TEST(MetricsE2eTest, ExposesPrometheusCommandStorageAndDefragMetrics) {
             std::string_view::npos);
   EXPECT_GT(MetricValue(body, "lavik_storage_capacity_bytes"), 0);
   EXPECT_GT(MetricValue(body, "lavik_storage_available_bytes"), 0);
+  EXPECT_EQ(MetricValue(body, "lavik_storage_quarantined_blocks"), 0);
+  EXPECT_NE(client.Command({"INFO", "stats"})
+                .find("\r\nstorage_quarantined_blocks:0\r\n"),
+            std::string_view::npos);
   EXPECT_GT(MetricValue(body, "lavik_filesystem_available_bytes"), 0);
   EXPECT_NE(body.find("lavik_command_calls_total{command=\"ping\"} 1"),
             std::string_view::npos);

@@ -851,7 +851,8 @@ void AppendStorageDiagnostics(
       cleaner.tx_backlog_bytes_max_);
   append("tx_cleaner_rounds_total", "counter", "Tx cleaner rounds started.",
          cleaner.rounds_);
-  append("tx_cleaner_failures_total", "counter", "Failed Tx cleaner rounds.",
+  append("tx_cleaner_failures_total", "counter",
+         "Failed Tx cleaner rounds and failed attempts to clean one Tx block.",
          cleaner.failures_);
   append("tx_cleaner_retired_blocks_total", "counter",
          "Tx blocks retired by the cleaner.", cleaner.retired_blocks_);
@@ -1269,6 +1270,9 @@ bycorf::Task<absl::Status> RenderPrometheusMetrics(
       "# HELP lavik_storage_available_bytes Space available to foreground "
       "writes after preserving the defrag reserve.\n"
       "# TYPE lavik_storage_available_bytes gauge\n"
+      "# HELP lavik_storage_quarantined_blocks Free blocks that stay unused "
+      "until a restart because a read of them failed.\n"
+      "# TYPE lavik_storage_quarantined_blocks gauge\n"
       "# HELP lavik_filesystem_available_bytes Space available on the data "
       "file's filesystem.\n"
       "# TYPE lavik_filesystem_available_bytes gauge\n");
@@ -1497,7 +1501,9 @@ bycorf::Task<absl::Status> RenderPrometheusMetrics(
     AppendMetricText(&output, "lavik_storage_capacity_bytes{", labels, "} ",
                      device.capacity_bytes_, "\n",
                      "lavik_storage_available_bytes{", labels, "} ",
-                     device.available_bytes_, "\n");
+                     device.available_bytes_, "\n",
+                     "lavik_storage_quarantined_blocks{", labels, "} ",
+                     device.quarantined_blocks_, "\n");
     if (device.filesystem_available_bytes_.has_value()) {
       AppendMetricText(&output, "lavik_filesystem_available_bytes{", labels,
                        "} ", *device.filesystem_available_bytes_, "\n");

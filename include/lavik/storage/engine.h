@@ -41,6 +41,7 @@
 #include "lavik/set_trace.h"
 #include "lavik/storage/buffer_pool.h"
 #include "lavik/storage/collection_page.h"
+#include "lavik/storage/data_file_lock.h"
 #include "lavik/storage/detail/record_location.h"
 #include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
@@ -71,6 +72,11 @@ struct StorageEngineOptions {
   // durable and replication epoch metadata retain all 16 database slots.
   std::uint8_t database_count_ = kLogicalDatabaseCount;
   std::vector<std::string> data_files_{"lavik.data"};
+  // Locks on data_files_ when the caller already took them. Otherwise the
+  // engine takes them, waiting this long for a previous owner. The wait covers
+  // writes that a killed process left in the kernel; past it, startup fails.
+  std::shared_ptr<const DataFileLocks> data_file_locks_;
+  std::chrono::milliseconds data_file_lock_wait_{10'000};
   // Logically resets every configured device by erasing its fixed metadata
   // before assigning a fresh storage-set identity. Data blocks are left
   // physically intact but become unreachable.
@@ -352,6 +358,8 @@ struct StorageDeviceMetrics {
   std::uint64_t capacity_bytes_ = 0;
   // Space available to foreground writes after preserving the defrag reserve.
   std::uint64_t available_bytes_ = 0;
+  // Free blocks that stay unused until a restart because of a read error.
+  std::uint64_t quarantined_blocks_ = 0;
   std::optional<std::uint64_t> filesystem_available_bytes_;
 };
 
@@ -735,6 +743,10 @@ struct FullSyncPublishItem {
 };
 
 struct FullSyncPublishQueueInfo {
+  std::size_t queued_items_ = 0;
+  // The part of `queued_items_` that has to be read before it can be sent.
+  std::size_t queued_records_ = 0;
+  // Includes the credit of replacements that are still outside the queue.
   std::size_t queued_bytes_ = 0;
   std::size_t admitted_bytes_ = 0;
   std::size_t capacity_bytes_ = 0;
@@ -1457,6 +1469,9 @@ class StorageEngine {
   // per-worker state. It does not create, extend, truncate, or preallocate a
   // configured file; the parallel data-block scan begins in InitializeWorker.
   absl::Status Prepare(unsigned worker_count);
+  // Takes the data-file locks unless they are already held. Prepare does this
+  // itself; a caller that reads the files earlier must call it first.
+  absl::Status LockDataFiles();
   // Decodes the system manifest for physical restore, verifying its root
   // generation and returning the catalog extents in durable order.
   static absl::StatusOr<std::vector<ExtentRef>> SystemCatalogExtents(
@@ -1668,6 +1683,15 @@ class StorageEngine {
       std::uint64_t session_id);
   bool FullSyncSessionValid(std::uint64_t session_id) const noexcept;
   void EndFullSyncSession(std::uint64_t session_id);
+  // Ends the capture of writes on the current worker. The queue stays, but
+  // nothing can join it any more. Call it while no write is admitted.
+  void SealFullSyncSession(std::uint64_t session_id);
+  // Reads the after-images that the queue of a sealed session refers to, and
+  // keeps them for MaterializeFullSyncPublishRecord. Commands carry their own
+  // data. Once this returns, writes can be admitted again although the queue
+  // has not been sent.
+  bycorf::Task<absl::Status> ReadSealedFullSyncRecords(
+      std::uint64_t session_id);
 
   // Source-side full-sync primitives. A partition scans one DB at a time;
   // only that DB owns a temporary ScanHashMap<KeyPhase>. Writes to an unseen
@@ -1698,12 +1722,20 @@ class StorageEngine {
   ReadPartitionFullSyncOverrides(
       std::uint64_t session_id, std::uint16_t partition_id, std::size_t count,
       std::size_t max_bytes = kReplicationTransferBytes);
+  // Reads the newest value of the record at the front of the queue, or returns
+  // the one that was read when the session was sealed. A value that has to be
+  // streamed is only pinned: call MeasureFullSyncValue before sending it.
   bycorf::Task<absl::StatusOr<SnapshotRecord>> MaterializeFullSyncPublishRecord(
       std::uint64_t session_id, std::uint16_t partition_id,
       const SnapshotRecord& requested);
   bycorf::Task<absl::StatusOr<std::string>> ReadFullSyncValueChunk(
       std::uint64_t session_id, std::uint16_t partition_id,
       std::uint64_t source_id, std::uint64_t offset, std::size_t max_bytes);
+  // Returns the wire length of a pinned value. The first call for a collection
+  // reads the whole value. Writes to its key may go on meanwhile.
+  bycorf::Task<absl::StatusOr<std::uint64_t>> MeasureFullSyncValue(
+      std::uint64_t session_id, std::uint16_t partition_id,
+      std::uint64_t source_id);
   void ReleaseFullSyncValue(std::uint64_t session_id,
                             std::uint16_t partition_id,
                             std::uint64_t source_id);
@@ -2300,6 +2332,8 @@ class StorageEngine {
   DefragTotals DefragStats() const noexcept;
   bycorf::Task<absl::Status> ConfigureDefrag(DefragConfigUpdate update);
   TxCleanerTotals TxCleanerStats() const noexcept;
+  // Free blocks of all devices that stay unused because of a read error.
+  std::uint64_t QuarantinedBlocks() const noexcept;
   std::uint32_t TxCleanerCooldownMs() const noexcept;
   absl::Status ConfigureTxCleanerCooldown(std::uint64_t cooldown_ms);
   bycorf::Task<StorageDurabilityStats> DurabilityStats() const;

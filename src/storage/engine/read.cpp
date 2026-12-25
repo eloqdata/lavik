@@ -482,9 +482,11 @@ ReadFlightRegistry* StorageEngine::Impl::ReadFlights(WorkerStore& store) {
     store.read_flights_attempted_ = true;
     store.read_flights_ = ReadFlightRegistry::TryCreate(
         *store.worker_, store.buffers_, this,
-        [](void* context, std::uint64_t block_id, unsigned owner,
+        [](void* context, std::uint64_t block_id, unsigned owner, int result,
            bool quiesced) noexcept {
           auto& engine = *static_cast<Impl*>(context);
+          if (result < 0) [[unlikely]]
+            engine.NoteReadError(block_id, BatchReadError(-result));
           auto& block = engine.BlockStateAt(block_id);
           if (quiesced) {
             // Stores may already be gone after the all-worker barrier. The
@@ -633,6 +635,7 @@ StorageEngine::RemoteReadAwaitable::await_resume() {
   auto read = io_->await_resume();
   auto& engine = *pin_.engine_;
   if (!read.ok() || *read != read_bytes_) {
+    if (!read.ok()) engine.NoteReadError(pin_.block_id_, read.status());
     if (!Current(engine) || (!read.ok() && absl::IsAborted(read.status())))
       return std::nullopt;
     return read.ok() ? absl::InternalError("short compact record read")
@@ -1048,7 +1051,7 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
       const std::size_t read_bytes =
           (record_span + direct_io_alignment_ - 1) & ~direct_io_mask;
       auto* state = FindBlockState(store, location.block_id());
-      if (!state || !state->allocated_ || state->freeing_ ||
+      if (!state || !state->AcceptsLocalPin() ||
           state->allocation_epoch_ != location.allocation_epoch() ||
           !state->IsDurable(location)) {
         fallbacks.push_back(candidate.result_index_);
@@ -1138,7 +1141,9 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
         continue;
       }
       if (operation.result_ < 0) {
-        results[index] = BatchReadError(-operation.result_);
+        absl::Status failed = BatchReadError(-operation.result_);
+        NoteReadError(pending->candidate_.location_.block_id(), failed);
+        results[index] = std::move(failed);
         continue;
       }
       if (static_cast<std::size_t>(operation.result_) != pending->read_bytes_) {
@@ -1834,7 +1839,10 @@ absl::Status StorageEngine::Impl::ReadExtentAwaitable::await_resume() {
     trace_->RecordIo(io_start_ns_, trace_->NowNanos());
   auto read =
       Resume(lease_.registered() ? "fixed-buffer read failed" : "read failed");
-  if (!read.ok()) return read.status();
+  if (!read.ok()) {
+    engine_.NoteReadError(ref_.block_id_, read.status());
+    return read.status();
+  }
   store_.worker_->RecordStorageReadCompletion(*read);
   if (static_cast<std::size_t>(*read) != read_bytes_)
     return absl::InternalError("short extent block read");
@@ -1896,7 +1904,10 @@ Task<absl::Status> StorageEngine::Impl::ReadExtentAwaitable::ReadInChunks() {
         });
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->NowNanos());
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(ref_.block_id_, read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short extent block read");
@@ -1937,7 +1948,10 @@ Task<absl::Status> StorageEngine::Impl::ReadExtentAwaitable::ReadInChunks() {
         });
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->NowNanos());
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(ref_.block_id_, read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short extent block read");
@@ -1972,7 +1986,7 @@ absl::StatusOr<LocalIndirectKeyHandle> StorageEngine::Impl::PinRecordKey(
     WorkerStore& store, const RecordLocation& location) {
   assert(location.block_owner() == store.worker_->id());
   auto* state = FindBlockState(store, location.block_id());
-  if (state == nullptr || !state->allocated_ || state->freeing_ ||
+  if (state == nullptr || !state->AcceptsLocalPin() ||
       state->allocation_epoch_ != location.allocation_epoch())
     return absl::AbortedError("indirect key record moved");
   auto block = store.indirect_key_references_.find(
@@ -2350,7 +2364,7 @@ void StorageEngine::Impl::LoadValueAwaitable::PrepareLocal() {
   // flush/defrag retire it. The staged copy itself never suspends, so only
   // disk I/O needs a physical pin.
   auto* state = engine_.FindBlockState(store_, location_.block_id());
-  if (!state || !state->allocated_ || state->freeing_ ||
+  if (!state || !state->AcceptsLocalPin() ||
       state->allocation_epoch_ != location_.allocation_epoch()) {
     ready_.emplace(absl::AbortedError("stale index block epoch"));
     return;
@@ -2424,7 +2438,10 @@ StorageEngine::Impl::LoadValueAwaitable::ReadInChunks() {
       trace_->io_complete_ns_ = trace_->NowNanos();
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->io_complete_ns_);
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(location_.block_id(), read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short compact record read");
@@ -2622,12 +2639,25 @@ StorageEngine::Impl::LoadValueAwaitable::Result
 StorageEngine::Impl::LoadValueAwaitable::await_resume() {
   // Fence successful reads here, after the scheduling gap following the CQE.
   // Completion only needs this check when deciding whether to start a retry.
-  if (PopulationChanged()) return absl::NotFoundError("key not found");
+  if (PopulationChanged()) {
+    // The change that hides the value also frees its block, so a failed device
+    // read must still be remembered. A helper task has done that itself, and
+    // ready_ never holds a device error.
+    if (!slow_.valid() && !ready_) {
+      const auto read = Resume("read failed");
+      if (!read.ok())
+        engine_.NoteReadError(location_.block_id(), read.status());
+    }
+    return absl::NotFoundError("key not found");
+  }
   if (slow_.valid()) return std::move(slow_).TakeResult();
   if (ready_) return std::move(*ready_);
   auto read =
       Resume(lease_.registered() ? "fixed-buffer read failed" : "read failed");
-  if (!read.ok()) return read.status();
+  if (!read.ok()) {
+    engine_.NoteReadError(location_.block_id(), read.status());
+    return read.status();
+  }
   if (static_cast<std::size_t>(*read) != read_bytes_)
     return absl::InternalError("short compact record read");
   const auto* data = (completed_buffer_.valid() ? completed_buffer_.io_data()

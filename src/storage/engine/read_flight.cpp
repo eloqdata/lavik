@@ -271,7 +271,8 @@ void ReadFlightRegistry::Complete(ReadFlight& flight, int result,
     ReadResultBuffer buffer(std::move(flight.lease));
     if (flight.owns_pin) {
       flight.owns_pin = false;
-      release_pin_(pin_context_, flight.key.block, flight.pin_owner, false);
+      release_pin_(pin_context_, flight.key.block, flight.pin_owner, result,
+                   false);
     }
     Recycle(flight);
     if (waiter) waiter->ReceiveRead(worker_, std::move(buffer), result, flags);
@@ -302,7 +303,8 @@ void ReadFlightRegistry::CompleteShared(ReadFlight& flight, int result,
       std::move(flight.sharing).Publish(std::move(flight.lease));
   if (flight.owns_pin) {
     flight.owns_pin = false;
-    release_pin_(pin_context_, flight.key.block, flight.pin_owner, false);
+    release_pin_(pin_context_, flight.key.block, flight.pin_owner, result,
+                 false);
   }
   Recycle(flight);
   // Each callback stores its handle and enqueues its continuation. Keep the
@@ -330,7 +332,7 @@ void ReadFlightRegistry::FinalizeQuiesced() noexcept {
     // Request destructors detached every waiter before the all-worker barrier.
     assert(!flight.head && !flight.consumers);
     if (flight.owns_pin) {
-      release_pin_(pin_context_, flight.key.block, flight.pin_owner, true);
+      release_pin_(pin_context_, flight.key.block, flight.pin_owner, 0, true);
       flight.owns_pin = false;
     }
     pool_.ReclaimReadAfterQuiesce(std::move(flight.lease));

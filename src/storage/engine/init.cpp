@@ -282,6 +282,15 @@ absl::Status InitializeAddedDeviceMetadata(
 
 }  // namespace
 
+absl::Status StorageEngine::Impl::LockDataFiles() {
+  if (options_.data_file_locks_ != nullptr) return absl::OkStatus();
+  auto locks = DataFileLocks::Acquire(options_.data_files_,
+                                      options_.data_file_lock_wait_);
+  if (!locks.ok()) return locks.status();
+  options_.data_file_locks_ = *std::move(locks);
+  return absl::OkStatus();
+}
+
 absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   // Cross-owner recovery tests must retain their tagged source until the
   // client explicitly enables cleaning. Pausing after the listener opens can
@@ -341,6 +350,10 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         "alignment (",
         direct_io_alignment, " bytes) and at most 8 MiB"));
   }
+
+  // Nothing above depends on file contents. Everything below does.
+  absl::Status locked = LockDataFiles();
+  if (!locked.ok()) return locked;
 
   // Bootstrap reads borrow worker zero's maintenance image before workers or
   // registered pools exist. That exact allocation remains with the worker for
@@ -831,6 +844,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     auto& allocator = device_allocators_[device_index];
     allocator->data_block_begin_ = device.data_block_begin_;
     allocator->next_pristine_ = device.data_block_begin_;
+    allocator->read_failed_ =
+        std::vector<std::atomic<bool>>(device.capacity_blocks_);
     allocator->scan_bitmap_.resize(bitmap_bytes, std::byte{0});
     allocator->bitmap_pages_.resize(bitmap_page_count);
     allocator->checkpoint_bitmap_.resize(bitmap_bytes, std::byte{0});

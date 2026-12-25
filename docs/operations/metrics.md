@@ -676,7 +676,7 @@ is emitted. After a latched runtime storage failure withdraws readiness,
 | `tx_backlog_bytes` | gauge, bytes | `tx_backlog_bytes_total`: sum of sealed unreclaimed Tx record bytes |
 | `tx_backlog_max_bytes` | gauge, bytes | `tx_backlog_bytes_max`: largest worker's amount |
 | `tx_cleaner_rounds_total` | counter | `tx_cleaner_rounds`: rounds started, including failed attempts |
-| `tx_cleaner_failures_total` | counter | `tx_cleaner_failures` |
+| `tx_cleaner_failures_total` | counter | `tx_cleaner_failures`: failed rounds, plus one for each attempt to clean a block that cannot be read or decoded. Such an attempt does not end the round, so this value can grow faster than the rounds |
 | `tx_cleaner_retired_blocks_total` | counter | `tx_cleaner_retired_blocks` |
 | `tx_cleaner_running` | gauge, 0/1 | `tx_cleaner_running` |
 | `tx_cleaner_cooldown_seconds` | gauge, seconds | `tx_cleaner_cooldown_ms` divided by 1000; zero disables online cleaning |
@@ -789,6 +789,10 @@ from reclaiming space on a nearly full device.
 - `lavik_storage_available_bytes{device,path}`: space available to normal
   writes after preserving the defrag reserve. This is the capacity metric to
   alert on when Lavik is close to rejecting writes.
+- `lavik_storage_quarantined_blocks{device,path}`: free 8 MiB blocks that stay
+  unused until a restart because a read of them failed, at most 1% of the
+  device. Any value above zero is a reason to check the device. `INFO STATS`
+  reports the sum of all devices as `storage_quarantined_blocks`.
 - `lavik_filesystem_available_bytes{device,path}`: free space reported by
   the filesystem containing a regular data file. It is omitted for raw block
   devices. A preallocated data file can leave this value unchanged while

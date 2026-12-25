@@ -788,6 +788,7 @@ Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteListLocked(
         const bool left =
             operation.kind_ == ListOperationKind::kPushLeft ||
             operation.kind_ == ListOperationKind::kPushLeftIfExists;
+        const auto existing = static_cast<std::ptrdiff_t>(elements.size());
         for (std::string_view value : operation.values_) {
           if (unlocked_create && !elements.empty() &&
               elements.size() % 256 == 0)
@@ -796,10 +797,14 @@ Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteListLocked(
             co_return absl::OutOfRangeError(
                 "List element exceeds Redis-compatible 512 MiB limit");
           }
-          if (left)
-            elements.insert(elements.begin(), std::string(value));
-          else
-            elements.emplace_back(value);
+          elements.emplace_back(value);
+        }
+        if (left) {
+          // LPUSH leaves its last value at the head. Reorder once: inserting
+          // each value at the front would move all earlier ones every time.
+          std::reverse(elements.begin() + existing, elements.end());
+          std::rotate(elements.begin(), elements.begin() + existing,
+                      elements.end());
         }
         result.changed_ = !operation.values_.empty();
         result.key_exists_ = true;
