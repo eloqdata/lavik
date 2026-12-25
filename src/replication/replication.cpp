@@ -8524,6 +8524,13 @@ auto ReplicationManager::ReplicationGroup::RegisterReplicaTransactionOnOwner(
     arrival->applying_ = true;
     start_apply = true;
   }
+  LAVIK_FAULT_INJECT(if (replication_observe_transaction_arrival_ != nullptr) {
+    // Lets a process test break the link when the replica knows exactly
+    // this much of a transaction.
+    spdlog::info("transaction marker received: id={} flow={} arrived={}/{}",
+                 arrival->id_, prepared.flow_id_, arrival->arrival_count_,
+                 arrival->participants_.size());
+  });
 
   if (start_apply) {
     session->active_transaction_applies_.fetch_add(1,

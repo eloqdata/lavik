@@ -3128,6 +3128,8 @@ class ReplicationManager::ReplicationGroup {
       std::getenv("LAVIK_REPLICATION_PAUSE_BEFORE_TRANSACTION_APPLY_MS");
   const char* const replication_pause_before_control_apply_ms_ =
       std::getenv("LAVIK_REPLICATION_PAUSE_BEFORE_CONTROL_APPLY_MS");
+  const char* const replication_observe_transaction_arrival_ =
+      std::getenv("LAVIK_REPLICATION_OBSERVE_TRANSACTION_ARRIVAL");
   std::atomic<bool> replication_fault_drop_used_{false};
   std::atomic<bool> replication_control_response_fault_drop_used_{false};
   std::atomic<bool> replication_transaction_fault_drop_used_{false};
