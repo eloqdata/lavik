@@ -4,6 +4,7 @@
 #include "lavik/meta/admin_views.h"
 
 #include "lavik/meta/failover.h"
+#include "lavik/meta/replica_absence.h"
 #include "lavik/meta/state_machine.h"
 
 namespace lavik::meta {
@@ -72,6 +73,7 @@ MetaPromoteView MetaStateMachine::CapturePromote(
     authority = stores_.topology_.AuthorityFor(group_id);
     nodes = stores_.identity_.ActiveNodeIds();
     groups = stores_.topology_.ObservationFacts();
+    JoinReplicaAbsence(stores_.operation_, group_id, groups);
   }
   // Global facts are needed for absence proofs and cross-Group freshness.
   // Their lookup indices are built only after releasing the state lock.

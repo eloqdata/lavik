@@ -117,8 +117,11 @@ The endpoint is reachable but storage startup or runtime health is not ready.
 Inspect startup/recovery logs and storage failure diagnostics; compare elapsed
 recovery with the expected dataset-specific window. Do not repeatedly restart a
 recovering process. If a runtime storage failure is latched, diagnose and repair
-it before restarting. Recovery requires `lavik_server_ready=1` and the recovery
-window. This does not establish authority or FULL population readiness.
+it before restarting. A standalone server stays up in this state until it is
+restarted. A Meta-managed node fences its authority, logs `stopping the process`
+and exits with status 1, so it shows as target down instead. Recovery requires
+`lavik_server_ready=1` and the recovery window. This does not establish authority
+or FULL population readiness.
 
 ## Worker admission
 

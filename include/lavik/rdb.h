@@ -112,9 +112,10 @@ class DumpReader {
 
 // Applies a streamed or ordinary file entry on its key owner. The reader and
 // entry are borrowed until completion; a collection import is atomic at EOF.
+// A key that has expired at now_ms (zero: the current clock) is dropped.
 bycorf::Task<absl::StatusOr<storage::RestoreRawResult>> RestoreFileEntry(
     storage::StorageEngine* storage, FileReader* reader, const FileEntry& entry,
-    bool replace = false);
+    bool replace = false, std::uint64_t now_ms = 0);
 
 // Encodes and decodes the value-only payload used by Redis DUMP/RESTORE.
 // Expiration is deliberately supplied by RESTORE and is not part of payload.
@@ -137,6 +138,10 @@ std::string EncodeFunctionLibraryEntry(std::string_view code);
 std::optional<std::size_t> FunctionDumpEncodedSize(
     std::span<const std::string> libraries) noexcept;
 std::string EncodeFunctionDump(std::span<const std::string> libraries);
+// Returns the memory DecodeFunctionDump would allocate, read from the lengths
+// in the payload without expanding compressed sources. Does not check the
+// CRC64.
+absl::StatusOr<std::size_t> MeasureFunctionDump(std::string_view payload);
 absl::StatusOr<std::vector<std::string>> DecodeFunctionDump(
     std::string_view payload);
 

@@ -397,9 +397,10 @@ absl::Status Pristine(const RawDisk& disk) {
   }
   return absl::OkStatus();
 }
-absl::StatusOr<RawSet> PrepareTargets(const std::vector<std::string>& paths,
-                                      unsigned workers,
-                                      std::string_view source_identity) {
+absl::StatusOr<RawSet> PrepareTargets(
+    const std::vector<std::string>& paths, unsigned workers,
+    std::string_view source_identity,
+    std::shared_ptr<const DataFileLocks> locks) {
   bool format = false;
   RawSet labeled;
   for (const auto& path : paths) {
@@ -428,6 +429,7 @@ absl::StatusOr<RawSet> PrepareTargets(const std::vector<std::string>& paths,
     }
     StorageEngineOptions options;
     options.data_files_ = paths;
+    options.data_file_locks_ = std::move(locks);
     StorageEngine storage(std::move(options));
     auto status = storage.Prepare(workers);
     if (!status.ok()) return status;
@@ -637,11 +639,14 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   if (!source_identity.ok()) return source_identity.status();
   status = CheckArchivePaths(paths);
   if (!status.ok()) return status;
+  auto locks = DataFileLocks::Acquire(
+      paths, StorageEngineOptions{}.data_file_lock_wait_);
+  if (!locks.ok()) return locks.status();
   if (options.restore_local)
     return RestoreLocal(net, client, *source, *source_layout, paths,
                         *source_identity, options.weights);
 
-  auto targets = PrepareTargets(paths, workers, *source_identity);
+  auto targets = PrepareTargets(paths, workers, *source_identity, *locks);
   if (!targets.ok()) return targets.status();
   const auto identity = SetIdentity(*targets);
   auto layout = MakeLayout(*targets, options.weights);

@@ -917,7 +917,8 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
       found != nullptr && found->value_.kind() == RecordKind::kValue;
   const std::uint64_t now_ms =
       operation.now_ms_ == 0 ? UnixTimeMillis() : operation.now_ms_;
-  const bool exists = stored_value && !IsExpired(*found, now_ms);
+  const bool exists = stored_value && !operation.replace_existing_ &&
+                      !IsExpired(*found, now_ms);
   if (retry_exclusive &&
       (!exists || !found->key_complete() || !found->value_.grouped() ||
        found->value_.value_type() != value_type ||
@@ -955,9 +956,11 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
   const ExtentManifest extents =
       exists ? ExtentsFor(store, found) : ExtentManifest{};
   const std::uint64_t expire_at_ms = exists ? location.expire_at_ms_ : 0;
-  if (replication)
+  if (replication) {
     replication->persistent_predecessor_ =
         exists && location.expire_at_ms_ == 0;
+    replication->absent_predecessor_ = !exists;
+  }
   GroupedObject::Handle grouped;
   if (exists && location.grouped()) {
     auto view = partition.grouped_objects_[db_id].Lookup(

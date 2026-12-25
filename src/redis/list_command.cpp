@@ -179,13 +179,14 @@ struct SingleShardListOutcome {
   absl::Status status_;
   std::string key_;
   std::vector<std::string> values_;
+  bool changed_ = true;
 };
 
 Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
     std::uint8_t db_id, std::vector<std::string> keys, bool move,
     bool source_left, bool destination_left, bool pop_left,
     std::uint64_t pop_count, ReplicationTransactionGuard* replication,
-    storage::MutationPrecondition mutation_precondition,
+    storage::MutationPrecondition mutation_precondition, std::uint64_t now_ms,
     OnlineLatencyTrace* diagnostics) {
   std::vector<tx::KeyRef> locks;
   locks.reserve(keys.size());
@@ -210,6 +211,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   auto guard = co_await tx::CurrentTxShard().AcquireKeys(locks);
   key_wait.End();
   if (replication != nullptr) replication->EnterCurrentShard();
+  if (now_ms == 0) now_ms = RedisUnixTimeMillis();
 
   if (!move) {
     for (const std::string& key : keys) {
@@ -219,6 +221,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
                            : storage::ListOperationKind::kPopRight;
       pop.count_ = pop_count;
       pop.count_provided_ = true;
+      pop.now_ms_ = now_ms;
       auto result = co_await g_storage->ExecuteListLocked(
           db_id, key, storage::ComputeDigest(key), pop, nullptr, nullptr,
           &mutation_precondition);
@@ -246,6 +249,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
     operation.kind_ = storage::ListOperationKind::kMoveWithin;
     operation.first_ = source_left ? 1 : 0;
     operation.second_ = destination_left ? 1 : 0;
+    operation.now_ms_ = now_ms;
     auto result = co_await g_storage->ExecuteListLocked(
         db_id, source, storage::ComputeDigest(source), operation, &writes);
     if (!result.ok()) {
@@ -264,15 +268,17 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
       co_return SingleShardListOutcome(std::move(committed));
     }
     (void)co_await g_storage->FinishTxLocal(writes);
-    if (replication != nullptr) {
+    if (replication != nullptr && result->changed_) {
       replication->SetCommandArgs(
           EncodeListMoveEffects(db_id, source, destination, source_left,
                                 destination_left, result->values_.front()));
       replication->SetFinalExpirations(
           std::span<const storage::TxShardWrites>(&writes, 1));
     }
-    co_return SingleShardListOutcome(absl::OkStatus(), {},
-                                     std::move(result->values_));
+    SingleShardListOutcome outcome(absl::OkStatus(), {},
+                                   std::move(result->values_));
+    outcome.changed_ = result->changed_;
+    co_return outcome;
   }
 
   const std::uint64_t txid = storage::StorageEngine::AllocateWriteTxid();
@@ -285,6 +291,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   pop.kind_ = source_left ? storage::ListOperationKind::kPopLeft
                           : storage::ListOperationKind::kPopRight;
   pop.count_ = 1;
+  pop.now_ms_ = now_ms;
   auto popped = co_await g_storage->ExecuteListLocked(
       db_id, source, storage::ComputeDigest(source), pop, &writes);
   if (!popped.ok()) {
@@ -299,6 +306,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   push.kind_ = destination_left ? storage::ListOperationKind::kPushLeft
                                 : storage::ListOperationKind::kPushRight;
   push.values_.push_back(popped->values_.front());
+  push.now_ms_ = now_ms;
   auto pushed = co_await g_storage->ExecuteListLocked(
       db_id, destination, storage::ComputeDigest(destination), push, &writes);
   if (!pushed.ok()) {
@@ -342,6 +350,7 @@ Task<CommandReply> ExecuteSingleListCommandImpl(
   const auto& args = request.args_;
   storage::ListOperation op;
   op.diagnostics_ = request.latency_trace_;
+  op.now_ms_ = request.now_ms_;
   switch (request.kind_) {
     case CommandKind::kLPush:
     case CommandKind::kLPushX:
@@ -668,36 +677,6 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     single_shard &= ShardForKey(args[arg]) == first_owner;
     keys.emplace_back(args[arg]);
   }
-  struct SnapshotAttemptGuard {
-    bool snapshot_active_ = false;
-    bool order_active_ = false;
-    ~SnapshotAttemptGuard() {
-      if (snapshot_active_) EndSnapshotTransaction();
-      if (order_active_) EndReplicationTransactionOrder();
-    }
-  } snapshot_attempt;
-  if (!request.replication_origin_ && request.spec_ != nullptr &&
-      (request.spec_->flags_ & kCmdMayBlock) != 0 &&
-      g_storage->ReplicationLogActive()) {
-    while (!TryBeginReplicationTransactionOrder()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) {
-        co_return BuiltReply(reply_builder.AppendError(
-            CommandErrorReasonForStatus(waited), "ERR ", waited.message()));
-      }
-    }
-    snapshot_attempt.order_active_ = true;
-    while (!TryBeginSnapshotTransaction()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) {
-        co_return BuiltReply(reply_builder.AppendError(
-            CommandErrorReasonForStatus(waited), "ERR ", waited.message()));
-      }
-    }
-    snapshot_attempt.snapshot_active_ = true;
-  }
   if (single_shard) {
     ReplicationTransactionGuard replication(request,
                                             std::vector<unsigned>{first_owner});
@@ -722,7 +701,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
           co_return co_await ExecuteSingleShardListMulti(
               db_id, std::move(keys), move, source_left, destination_left,
               pop_left, pop_count, replication, mutation_precondition,
-              request.latency_trace_);
+              request.now_ms_, request.latency_trace_);
         });
     if (!outcome.status_.ok()) {
       if (IsClusterAuthorityChanged(outcome.status_)) {
@@ -741,7 +720,9 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
       replication.SetCommandArgs(
           EncodeListPopEffect(outcome.key_, pop_left, outcome.values_.size()));
     }
-    replication.Commit();
+    // Moving the only element of a List within it changes nothing. A pop and a
+    // push would remove the key and its TTL on the replica.
+    if (outcome.changed_) replication.Commit();
     for (std::size_t arg : key_args) {
       NotifyListBlockingKey(request, args[arg]);
     }
@@ -756,7 +737,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     }));
   }
 
-  tx::Transaction txn(request.latency_trace_);
+  tx::Transaction txn(request.latency_trace_, request.now_ms_);
   for (std::size_t arg : key_args) {
     txn.AddKey(ShardForKey(args[arg]), request.db_id_,
                storage::ComputeDigest(args[arg]),
@@ -804,6 +785,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
                           : storage::ListOperationKind::kPopRight;
       op.count_ = pop_count;
       op.count_provided_ = true;
+      op.now_ms_ = txn.NowMs();
       const storage::Digest digest = storage::ComputeDigest(args[arg]);
       auto popped = co_await bycorf::SubmitTaskTo(
           ShardForKey(args[arg]),
@@ -850,6 +832,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     op.kind_ = storage::ListOperationKind::kMoveWithin;
     op.first_ = source_left ? 1 : 0;
     op.second_ = destination_left ? 1 : 0;
+    op.now_ms_ = txn.NowMs();
     const storage::Digest digest = storage::ComputeDigest(source_key);
     auto moved = co_await bycorf::SubmitTaskTo(
         ShardForKey(source_key),
@@ -864,7 +847,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
       co_return BuiltReply(AppendStorageError(reply_builder, moved.status()));
     }
     if (moved->values_.empty() && unavailable != nullptr) *unavailable = true;
-    if (!moved->values_.empty()) replication.Commit();
+    if (!moved->values_.empty() && moved->changed_) replication.Commit();
     co_return BuiltReply(
         moved->values_.empty()
             ? NullReply(reply_builder)
@@ -883,6 +866,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
   pop.kind_ = source_left ? storage::ListOperationKind::kPopLeft
                           : storage::ListOperationKind::kPopRight;
   pop.count_ = 1;
+  pop.now_ms_ = txn.NowMs();
   const storage::Digest source_digest = storage::ComputeDigest(source_key);
   const unsigned source_owner = ShardForKey(source_key);
   auto popped = co_await bycorf::SubmitTaskTo(
@@ -904,6 +888,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
   push.kind_ = destination_left ? storage::ListOperationKind::kPushLeft
                                 : storage::ListOperationKind::kPushRight;
   push.values_.push_back(popped->values_.front());
+  push.now_ms_ = txn.NowMs();
   const storage::Digest destination_digest =
       storage::ComputeDigest(destination_key);
   const unsigned destination_owner = ShardForKey(destination_key);
@@ -1057,10 +1042,8 @@ Task<CommandReply> ExecuteBlockingListCommand(const CommandRequest& request,
   };
 
   std::vector<BlockingWaitSpec> specs;
+  // RegisterBlockingWait drops repeated keys.
   auto register_key = [&](std::string_view key) {
-    for (const BlockingWaitSpec& spec : specs) {
-      if (spec.key_ == key) return;
-    }
     specs.push_back(BlockingWaitSpec{
         .key_ = std::string(key),
         .lane_ = {},

@@ -55,6 +55,9 @@ class RemoteGetTestPeer : public testing::Test {
     engine.remote_replication_epochs_[OwnerId()].store(1);
     engine.devices_.push_back(StorageDevice{.capacity_blocks_ = 2});
     engine.block_state_lookup_.push_back({&block_, 1, 2});
+    auto allocator = std::make_unique<DeviceAllocator>();
+    allocator->read_failed_ = std::vector<std::atomic<bool>>(2);
+    engine.device_allocators_.push_back(std::move(allocator));
     engine.stores_[0]->files_.push_back(bycorf::FixedFile{});
     block_.Reset(OwnerId(), 7);
     block_.PublishDurableBytes(kStorageBlockBytes);
@@ -277,6 +280,11 @@ class RemoteGetTestPeer : public testing::Test {
                                                read.pin_.owns_, io);
     ASSERT_EQ(admission.outcome, ReadFlightRegistry::Outcome::kJoined);
     io.Joined();
+  }
+  // Whether a device read error was remembered for the block; forgets it.
+  bool TakeReadFailed() {
+    return storage_.impl_->device_allocators_[0]->read_failed_[1].exchange(
+        false);
   }
   bool HasBuffer(Awaitable& read) { return read.lease_.valid(); }
   void ChangeExpectedKey(Awaitable& read, std::string_view key) {
@@ -821,9 +829,34 @@ TEST_F(RemoteGetTestPeer, CorruptShortAndFailedReadsReleaseResources) {
       ASSERT_TRUE(result.has_value());
       EXPECT_FALSE(result->ok());
     }
+    EXPECT_EQ(TakeReadFailed(), completion == -EIO);
     EXPECT_EQ(block_.pin_count(), 0);
     EXPECT_EQ(Pool().available_read_buffers(), 1);
   }
+}
+
+TEST_F(RemoteGetTestPeer, RefusedReadIsSubmittedAgain) {
+  {
+    auto read = Read();
+    ASSERT_FALSE(read.await_ready());
+    ASSERT_NO_FATAL_FAILURE(Complete(read, -EAGAIN));
+    EXPECT_EQ(trace_.io_complete_ns_, 0);
+    EXPECT_EQ(block_.pin_count(), 1);
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (trace_.io_complete_ns_ == 0 &&
+           std::chrono::steady_clock::now() < until)
+      worker_.RunOnce(false);
+    ASSERT_NE(trace_.io_complete_ns_, 0);
+    // This fixture opens no data file. The error of the second submission
+    // shows that the kernel got it, and that it replaced the refusal.
+    auto result = read.await_resume();
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(absl::IsFailedPrecondition(result->status()))
+        << result->status();
+  }
+  EXPECT_EQ(block_.pin_count(), 0);
+  EXPECT_EQ(Pool().available_read_buffers(), 1);
 }
 
 TEST_F(RemoteGetTestPeer, ReadsRecordWithoutCrc) {

@@ -16,8 +16,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <latch>
 #include <limits>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -700,6 +703,27 @@ TEST(RecordLocationTest, TxUndoPrefixRetargetDoesNotRequireAddressCache) {
   EXPECT_EQ(undo.Track(third), handle);
   EXPECT_EQ(undo.Current(*other_handle), other);
   EXPECT_EQ(undo.Track(other), other_handle);
+}
+
+TEST(RecordLocationTest, TxUndoLogTracksManyKeysInLinearTime) {
+  constexpr std::size_t kKeys = 400'000;
+  // The log compares addresses only.
+  const auto storage = std::make_unique<std::byte[]>(2 * kKeys);
+  const auto entry = [&](std::size_t i) {
+    return reinterpret_cast<RecordIndex::Entry*>(storage.get() + i);
+  };
+  TxUndoLog undo;
+  const auto started = std::chrono::steady_clock::now();
+  for (std::size_t i = 0; i < kKeys; ++i) {
+    // A write that drops a TTL replaces the entry before the log knows it.
+    undo.Replace(entry(kKeys + i), entry(i));
+    ASSERT_TRUE(undo.CanTrack(entry(i)));
+    ASSERT_EQ(undo.Track(entry(i)), i);
+  }
+  // Takes well under a second, and a minute if each key searches all others.
+  EXPECT_LT(std::chrono::steady_clock::now() - started,
+            std::chrono::seconds(10));
+  EXPECT_EQ(undo.Track(entry(kKeys / 2)), kKeys / 2);
 }
 
 TEST(RecordLocationTest, IndexKeyMatchingPreservesTailAndCollisionSemantics) {

@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -54,9 +55,11 @@
 #include "lavik/cluster/meta_control.h"
 #include "lavik/cluster/node_control.h"
 #include "lavik/cluster/topology.h"
+#include "lavik/fault_injection.h"
 #include "lavik/metrics.h"
 #include "lavik/numeric_endpoint.h"
 #include "lavik/replication.h"
+#include "lavik/storage/device_writes.h"
 #include "spdlog/spdlog.h"
 
 namespace lavik::cluster {
@@ -1316,28 +1319,56 @@ std::vector<MetaControlEndpoint> MetaEndpointDirectory::Candidates() const {
   return result;
 }
 
+namespace {
+
+// An uncontrolled Begin revokes the grant but keeps the Owner in the topology
+// until a cutover, which may name the same node again.
+bool IsFencedHistoricalOwner(const control::WireDesiredGroup& group,
+                             std::string_view node_id) noexcept {
+  return group.owner_node_id.has_value() && *group.owner_node_id == node_id &&
+         !group.grant_active && group.owner_assignment_id.has_value() &&
+         std::ranges::any_of(group.members,
+                             [&](const auto& member) {
+                               return member.node_id == node_id &&
+                                      member.assignment_id ==
+                                          *group.owner_assignment_id;
+                             }) &&
+         group.failover_transition.has_value() &&
+         group.failover_transition->mode ==
+             control::WireFailoverMode::kUncontrolled &&
+         group.failover_transition->target_term == group.group_term;
+}
+
+}  // namespace
+
 bool MetaLeaseChallengeRotation::IsCommittedOwner(
     std::span<const control::WireDesiredGroup> groups,
     std::string_view local_node_id) noexcept {
   return std::ranges::any_of(groups, [&](const auto& group) {
-    if (!group.owner_node_id.has_value() ||
-        *group.owner_node_id != local_node_id) {
-      return false;
-    }
-    const bool fenced_historical_owner =
-        !group.grant_active && group.owner_assignment_id.has_value() &&
-        std::ranges::any_of(group.members,
-                            [&](const auto& member) {
-                              return member.node_id == local_node_id &&
-                                     member.assignment_id ==
-                                         *group.owner_assignment_id;
-                            }) &&
-        group.failover_transition.has_value() &&
-        group.failover_transition->mode ==
-            control::WireFailoverMode::kUncontrolled &&
-        group.failover_transition->target_term == group.group_term;
-    return !fenced_historical_owner;
+    return group.owner_node_id.has_value() &&
+           *group.owner_node_id == local_node_id &&
+           !IsFencedHistoricalOwner(group, local_node_id);
   });
+}
+
+bool detail::FencedOwnerCandidacy::MayOffer(
+    std::span<const control::WireDesiredGroup> groups,
+    std::string_view local_node_id,
+    std::chrono::steady_clock::time_point now) noexcept {
+  const auto group = std::ranges::find_if(groups, [&](const auto& candidate) {
+    return IsFencedHistoricalOwner(candidate, local_node_id);
+  });
+  if (group == groups.end()) {
+    waiting_since_.reset();
+    return false;
+  }
+  const auto& action = group->failover_transition->candidate_action;
+  if (action.has_value()) {
+    waiting_since_.reset();
+    return action->candidate.node_id == local_node_id;
+  }
+  if (!waiting_since_.has_value()) waiting_since_ = now;
+  return now - *waiting_since_ >= kDelay;
 }
 
 absl::StatusOr<std::optional<control::CandidateProgress>>
@@ -1378,11 +1409,7 @@ detail::ProjectReplicaCandidateProgress(
       group->owner_assignment_id.has_value() &&
       *group->owner_assignment_id == local_member->assignment_id;
   const bool fenced_historical_owner =
-      topology_owner && !group->grant_active &&
-      group->failover_transition.has_value() &&
-      group->failover_transition->mode ==
-          control::WireFailoverMode::kUncontrolled &&
-      group->failover_transition->target_term == group->group_term;
+      IsFencedHistoricalOwner(*group, local_node_id);
   if (topology_owner && !fenced_historical_owner) {
     return std::optional<control::CandidateProgress>{};
   }
@@ -1555,6 +1582,7 @@ struct MetaControlClientService::Impl {
 
     control::LeaseChallengeTracker challenge_tracker_;
     MetaLeaseChallengeRotation challenge_rotation_;
+    detail::FencedOwnerCandidacy fenced_owner_candidacy_;
     std::optional<PendingHeartbeat> pending_heartbeat_;
     // Set by the sole reader before it performs any awaited lease transition.
     // This closes the Ack-before-Arm race: the producer skips arming a new
@@ -2088,12 +2116,14 @@ struct MetaControlClientService::Impl {
     absl::Status result = absl::OkStatus();
     while (!state->closing_ && state->directive_dispatch_enabled_ &&
            !state->directive_queue_.empty()) {
-      DirectiveWork work = std::move(state->directive_queue_.front());
-      state->directive_queue_.pop_front();
+      // Leave the directive queued until it starts. A control transition that
+      // disables dispatch during the wait below then still finds it and knows
+      // that accepted work was discarded.
+      const NodeDirective::Kind kind =
+          state->directive_queue_.front().normalized_.kind_;
       const bool target_population_work =
-          work.normalized_.kind_ == NodeDirective::Kind::kReplication ||
-          work.normalized_.kind_ ==
-              NodeDirective::Kind::kInitializeEmptyPopulation;
+          kind == NodeDirective::Kind::kReplication ||
+          kind == NodeDirective::Kind::kInitializeEmptyPopulation;
       // Target-population completions may overlap only other target admissions,
       // which is the path ReplicationManager uses for exact replay and rebuild
       // supersession. Source authorization/revocation remains a serialized
@@ -2104,7 +2134,25 @@ struct MetaControlClientService::Impl {
                   : state->directive_completion_tasks_ != 0)) {
         co_await state->tasks_changed_.Wait();
       }
+#if LAVIK_FAULTS_ENABLED
+      // Hold the last queued authorization once, until the first lease grant
+      // stops dispatch, so that a test can let the grant overtake it.
+      if (static bool held = false;
+          !held && state->directive_queue_.size() == 1 &&
+          kind == NodeDirective::Kind::kAuthorizeSource &&
+          std::getenv("LAVIK_TEST_META_HOLD_LAST_AUTHORIZATION") != nullptr) {
+        held = true;
+        spdlog::warn("injected hold of the last source authorization");
+        for (int step = 0; step < 500 && !state->closing_ &&
+                           state->directive_dispatch_enabled_;
+             ++step) {
+          (void)co_await bycorf::SleepFor(*state->worker_, 10ms);
+        }
+      }
+#endif
       if (state->closing_ || !state->directive_dispatch_enabled_) break;
+      DirectiveWork work = std::move(state->directive_queue_.front());
+      state->directive_queue_.pop_front();
       NodeDirectiveCompletion started =
           co_await installer_.StartDirective(std::move(work.normalized_));
       result = co_await state->writer_->Write(
@@ -2477,11 +2525,24 @@ struct MetaControlClientService::Impl {
         if (state->heartbeat_projection_gate_.pause_requested()) continue;
       }
 
+      // Preparation needs the device. One that starts while a write hangs
+      // would end as a terminal failure of this population.
+      if (proof.has_value() && installer_.storage_ready() &&
+          !population.applied_next_lsns_.has_value() &&
+          state->fenced_owner_candidacy_.MayOffer(
+              state->desired_->local.groups, options_.node_id_,
+              std::chrono::steady_clock::now()) &&
+          storage::OldestDeviceWriteMs() < storage::kDeviceStallMs) {
+        population.applied_next_lsns_ =
+            co_await replication_.SampleFencedOwnerFrontier();
+      }
+
       ClusterSourcePauseStatus source_pause_status =
           std::move(observation.source_pause_);
       if (state->heartbeat_projection_gate_.pause_requested()) continue;
-      // Readiness transitions can suspend. Never combine their result with a
-      // snapshot retired by a concurrent population/identity/action change.
+      // Readiness transitions and sampling can suspend. Never combine their
+      // result with a snapshot retired by a concurrent
+      // population/identity/action change.
       if (!replication_.HeartbeatObservationIsCurrent(observation.version_))
         continue;
       ClusterFailoverActionStatus failover_status =
@@ -2546,6 +2607,28 @@ struct MetaControlClientService::Impl {
       heartbeat.health.population_ready =
           readiness->has_value() && !population.recovered_;
       heartbeat.health.summary = population.failure_reason_;
+      const std::uint64_t oldest_write_ms = storage::OldestDeviceWriteMs();
+      if (oldest_write_ms >= storage::kDeviceStallMs) {
+        heartbeat.health.summary =
+            absl::StrCat(control::kStorageStalledSummary, oldest_write_ms,
+                         heartbeat.health.summary.empty() ? "" : "; ",
+                         heartbeat.health.summary);
+      }
+      // Unlike a failed request, a slow one can still complete. The next
+      // heartbeat then reports ready again. A Group without another member
+      // keeps its Owner: nobody could take over, and a fence would only stop
+      // its reads too.
+      if (options_.storage_stall_unready_ms_ != 0 &&
+          oldest_write_ms >= options_.storage_stall_unready_ms_ &&
+          std::none_of(state->desired_->local.groups.begin(),
+                       state->desired_->local.groups.end(),
+                       [&](const control::WireDesiredGroup& group) {
+                         return group.members.size() == 1 &&
+                                group.members.front().node_id ==
+                                    options_.node_id_;
+                       })) {
+        heartbeat.health.storage_ready = false;
+      }
       const bool local_is_committed_owner =
           MetaLeaseChallengeRotation::IsCommittedOwner(
               state->desired_->local.groups, options_.node_id_);
@@ -2629,8 +2712,11 @@ struct MetaControlClientService::Impl {
                              .source_history_id = {},
                              .applied_next_lsns = {},
                              .operator_recovery = true}};
-            heartbeat.health.summary =
-                "rebuild-required: operator recovery available";
+            // Keep a stall visible; the flag itself is typed.
+            if (oldest_write_ms < storage::kDeviceStallMs) {
+              heartbeat.health.summary =
+                  "rebuild-required: operator recovery available";
+            }
           }
         }
       }
@@ -3476,6 +3562,12 @@ bycorf::Task<absl::Status> MetaControlClientService::Run(
       // An established session ends a discovery episode. Start its successor
       // with the directory's normal leader preference and no old retry state.
       if (valid_ack) schedule = detail::MetaConnectSchedule{};
+      if (absl::IsDeadlineExceeded(reported)) {
+        // The last leader hint may name the member that just went silent, so
+        // take that hint before moving the member back.
+        schedule.Refresh(impl_->directory_.Candidates());
+        schedule.PeerWentSilent(endpoint);
+      }
     }
     if (impl_->stopping_.load(std::memory_order_acquire) ||
         worker.stop_requested()) {

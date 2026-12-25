@@ -727,25 +727,41 @@ class CheckpointWriteSlot {
                        std::size_t write_bytes) {
       assert(!active_);
       worker_ = &worker;
+      file_ = file;
+      offset_ = offset;
+      retry_ = {};
       expected_bytes_ = write_bytes;
       active_ = true;
       complete_ = false;
       orphaned_ = false;
       waiter_ = {};
       result_.reset();
-      FixedBuffer buffer = pool_->write_buffer(buffer_id_);
-      buffer.size_ = write_bytes;
-      absl::Status submitted =
-          pool_->buffer_registered(buffer_id_)
-              ? worker.SubmitWriteFixed(file, buffer, offset, this)
-              : worker.SubmitWrite(file, {data_, write_bytes}, offset, this);
-      if (!submitted.ok()) active_ = false;
+      pending_.emplace(PendingDeviceWrites::Local());
+      absl::Status submitted = Submit();
+      if (!submitted.ok()) {
+        pending_.reset();
+        active_ = false;
+      }
       return submitted;
+    }
+
+    absl::Status Submit() {
+      FixedBuffer buffer = pool_->write_buffer(buffer_id_);
+      buffer.size_ = expected_bytes_;
+      return pool_->buffer_registered(buffer_id_)
+                 ? worker_->SubmitWriteFixed(file_, buffer, offset_, this)
+                 : worker_->SubmitWrite(file_, {data_, expected_bytes_},
+                                        offset_, this);
     }
 
     void Complete(Worker& worker, int result, unsigned flags) override {
       (void)flags;
       assert(&worker == worker_);
+      // The image stays unchanged until Wait() returns, and the checkpoint
+      // root that makes it reachable is written after that.
+      if (retry_.Handle(worker, result, StorageIoKind::kWrite, this,
+                        [this] { return Submit(); }))
+        return;
       if (result < 0) {
         Finish(absl::ErrnoToStatus(-result, "checkpoint write failed"));
         return;
@@ -758,6 +774,7 @@ class CheckpointWriteSlot {
     }
 
     void Finish(absl::Status result) {
+      pending_.reset();
       result_.emplace(std::move(result));
       complete_ = true;
       if (orphaned_) {
@@ -773,11 +790,17 @@ class CheckpointWriteSlot {
     std::size_t payload_bytes_ = 0;
     std::size_t expected_bytes_ = 0;
     Worker* worker_ = nullptr;
+    std::uint64_t offset_ = 0;
+    FixedFile file_{};
+    RefusedIoRetry retry_;
     bool active_ = false;
     bool complete_ = false;
     bool orphaned_ = false;
     std::coroutine_handle<> waiter_{};
     std::optional<absl::Status> result_;
+    // These writes bypass WriteFixed, so they report their own age. The slot is
+    // awaited only when it is needed again, but the age ends at completion.
+    std::optional<PendingDeviceWrites::Scope> pending_;
   };
 
   void Release() noexcept {
@@ -952,19 +975,23 @@ class CheckpointPrefetchSlot {
       worker_count_ = worker_count;
       prefix_only_ = prefix_only;
       phase_ = Phase::kHeader;
+      retry_ = {};
       active_ = true;
       complete_ = false;
       orphaned_ = false;
       waiter_ = {};
       result_.reset();
       in_flight_->fetch_add(1, std::memory_order_relaxed);
-      absl::Status submitted = Submit(kBlockHeaderBytes);
+      absl::Status submitted = Submit();
       if (!submitted.ok()) Finish(std::move(submitted));
     }
 
     void Complete(Worker& worker, int result, unsigned flags) override {
       (void)flags;
       assert(&worker == worker_);
+      if (retry_.Handle(worker, result, StorageIoKind::kRead, this,
+                        [this] { return Submit(); }))
+        return;
       if (result < 0) {
         Finish(absl::ErrnoToStatus(-result, "checkpoint read failed"));
         return;
@@ -1002,20 +1029,21 @@ class CheckpointPrefetchSlot {
               ? AlignDirect(kBlockHeaderBytes + sizeof(CheckpointChunkHeader))
               : AlignDirect(header.committed_bytes_);
       phase_ = Phase::kPayload;
-      absl::Status submitted = Submit(payload_read_bytes_);
+      retry_ = {};
+      absl::Status submitted = Submit();
       if (!submitted.ok()) {
         Finish(std::move(submitted));
         return;
       }
     }
 
-    absl::Status Submit(std::size_t bytes) {
-      if (registered_)
-        return worker_->SubmitReadFixed(
-            file_, {.data_ = data_, .size_ = bytes, .index_ = buffer_index_},
-            offset_, this);
-      return worker_->SubmitRead(file_, std::span<std::byte>(data_, bytes),
-                                 offset_, this);
+    absl::Status Submit() {
+      const std::size_t bytes =
+          phase_ == Phase::kHeader ? kBlockHeaderBytes : payload_read_bytes_;
+      return SubmitStorageRead(
+          *worker_, file_,
+          {.data_ = data_, .size_ = bytes, .index_ = buffer_index_},
+          registered_, offset_, this);
     }
 
     void Finish(Result result) {
@@ -1046,6 +1074,7 @@ class CheckpointPrefetchSlot {
     std::size_t payload_read_bytes_ = 0;
     BlockHeader header_{};
     Phase phase_ = Phase::kHeader;
+    RefusedIoRetry retry_;
     bool active_ = false;
     bool complete_ = false;
     bool orphaned_ = false;
@@ -1141,7 +1170,7 @@ Task<absl::Status> StorageEngine::Impl::PersistCheckpointRootOnDeviceLocal(
         ? absl::InternalError("short checkpoint-root metadata write")
         : written.status();
   }
-  absl::Status synced = co_await bycorf::Fdatasync(
+  absl::Status synced = co_await SyncStorageFile(
       *store.worker_, store.files_[device.file_index_]);
   if (!synced.ok()) {
     epoch_metadata_failed_.store(true, std::memory_order_release);
@@ -1855,7 +1884,7 @@ Task<absl::Status> StorageEngine::Impl::PersistCheckpointBitmapOnDeviceLocal(
   // block writes together with the bitmap pages above. It is still required
   // when the bitmap is unchanged: reused block ids may contain a new
   // generation whose data has not otherwise crossed a durability barrier.
-  absl::Status synced = co_await bycorf::Fdatasync(
+  absl::Status synced = co_await SyncStorageFile(
       *store.worker_, store.files_[device.file_index_]);
   if (!synced.ok()) {
     allocator.checkpoint_bitmap_valid_ = false;

@@ -2212,6 +2212,15 @@ def run_recovery_case(workdir, phase, snapshot=False, wire=None, crash=False):
                 == "+OK",
             )
             sentinel = True
+            # READY must not invite topology changes that creation rejects.
+            H.wait_until(
+                f"{name}: status reports a serving Owner",
+                10,
+                lambda: cluster_status(meta)["serving_ready"],
+            )
+            status = cluster_status(meta)
+            if status["cluster_state"] != "creating" or status["cluster_ready"]:
+                raise H.Failure(f"{name}: READY during creation: {status}")
         if snapshot:
             H.manual_snapshot(meta)
         started = time.monotonic()

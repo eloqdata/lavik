@@ -252,10 +252,19 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
               if (location.grouped()) {
                 source_id = co_await PinFullSyncCollection(
                     store, session_id, partition, db_id, *key, digest, location,
-                    extents, &value_bytes);
+                    extents);
               } else {
                 source_id = co_await PinFullSyncValue(
                     store, session_id, partition, location, extents);
+              }
+              if (source_id.ok()) {
+                auto measured = co_await MeasureFullSyncValue(
+                    session_id, partition.id_, *source_id);
+                if (measured.ok()) {
+                  value_bytes = *measured;
+                } else {
+                  source_id = measured.status();
+                }
               }
               if (!source_id.ok()) {
                 status = source_id.status();
@@ -384,7 +393,7 @@ StorageEngine::Impl::ReadFullSyncOverrideRecord(
     if (location.grouped()) {
       source_id = co_await PinFullSyncCollection(
           store, session_id, partition, requested.db_id_, requested.key_,
-          digest, location, extents, &value_bytes);
+          digest, location, extents);
     } else {
       source_id = co_await PinFullSyncValue(store, session_id, partition,
                                             location, extents);
@@ -401,7 +410,6 @@ StorageEngine::Impl::ReadFullSyncOverrideRecord(
         .value_type_ = location.value_type(),
         .logical_size_ = location.logical_size_,
         .source_id_ = *source_id,
-        .source_value_bytes_ = value_bytes,
         .key_ = requested.key_,
         .value_ = {},
     };
@@ -574,6 +582,16 @@ std::uint64_t StorageEngine::Impl::FullSyncCoverageEntryBytes(
   return kFullSyncReplacementMetadataBytes + retained_key_bytes * 2;
 }
 
+std::size_t StorageEngine::Impl::AverageKeyBytes(
+    const WorkerStore::PartitionStore& partition,
+    std::uint8_t db_id) const noexcept {
+  const std::uint64_t entry_bytes = partition.fullsync_coverage_bytes_[db_id] /
+                                    partition.indexes_.Get(db_id)->size();
+  return (entry_bytes - std::min<std::uint64_t>(
+                            entry_bytes, kFullSyncReplacementMetadataBytes)) /
+         2;
+}
+
 void StorageEngine::Impl::AddFullSyncCoverageEntry(
     WorkerStore::PartitionStore& partition, std::uint8_t db_id,
     std::size_t logical_key_bytes) noexcept {
@@ -686,6 +704,53 @@ void StorageEngine::Impl::EndFullSyncSession(std::uint64_t session_id) {
     store.fullsync_sessions_.erase(session);
   }
   store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
+}
+
+void StorageEngine::Impl::SealFullSyncSession(std::uint64_t session_id) {
+  WorkerStore& store = CurrentStore();
+  auto session = store.fullsync_sessions_.find(session_id);
+  if (session == store.fullsync_sessions_.end()) return;
+  session->second.sealed_ = true;
+  // A publisher that waited for room in this queue does not need it any more.
+  store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
+}
+
+Task<absl::Status> StorageEngine::Impl::ReadSealedFullSyncRecords(
+    std::uint64_t session_id) {
+  WorkerStore& store = CurrentStore();
+  auto session = store.fullsync_sessions_.find(session_id);
+  if (session == store.fullsync_sessions_.end() || !session->second.sealed_ ||
+      !session->second.sealed_records_.empty()) {
+    co_return absl::FailedPreconditionError(
+        "full-sync session is not newly sealed");
+  }
+  std::vector<SnapshotRecord> requested;
+  const auto& queue = session->second.publish_queue_;
+  for (std::size_t index = 0; index < queue.size(); ++index) {
+    if (queue[index].record_.has_value()) {
+      requested.push_back(*queue[index].record_);
+    }
+  }
+  for (const SnapshotRecord& record : requested) {
+    auto read = co_await ReadQueuedFullSyncRecord(session_id, record);
+    if (!read.ok()) co_return read.status();
+    session = store.fullsync_sessions_.find(session_id);
+    if (session == store.fullsync_sessions_.end()) {
+      co_return absl::CancelledError(
+          "full-sync session ended while reading its queue");
+    }
+    // Unlike the value of an item that is sent at once, these accumulate.
+    const std::size_t value_bytes = read->value_.capacity();
+    auto reservation = TryReserveMemory(value_bytes);
+    if (!reservation.has_value()) {
+      RecordMemoryRejection();
+      co_return MemoryLimitError("OOM full-sync cut admission");
+    }
+    auto& sealed = session->second.sealed_records_.emplace_back();
+    sealed.record_ = std::move(*read);
+    sealed.charge_.Adopt(&*reservation, value_bytes);
+  }
+  co_return absl::OkStatus();
 }
 
 absl::StatusOr<PartitionReplicationStart>
@@ -994,6 +1059,12 @@ StorageEngine::Impl::ReadPartitionFullSyncOverrides(std::uint64_t session_id,
     auto loaded = co_await ReadFullSyncOverrideRecord(store, partition,
                                                       session_id, record);
     if (!loaded.ok()) co_return loaded.status();
+    if (loaded->source_id_ != 0) {
+      auto measured = co_await MeasureFullSyncValue(session_id, partition_id,
+                                                    loaded->source_id_);
+      if (!measured.ok()) co_return measured.status();
+      loaded->source_value_bytes_ = *measured;
+    }
     constexpr std::size_t kRecordMetadataBytes = 128;
     const bool streamed = loaded->source_id_ != 0;
     const std::uint64_t effective_value_bytes =
@@ -1030,8 +1101,33 @@ Task<absl::StatusOr<SnapshotRecord>>
 StorageEngine::Impl::MaterializeFullSyncPublishRecord(
     std::uint64_t session_id, std::uint16_t partition_id,
     const SnapshotRecord& requested) {
+  if (partition_id != RedisSlot(requested.key_)) {
+    co_return absl::InvalidArgumentError(
+        "full-sync record does not belong to its partition");
+  }
+  auto& sessions = CurrentStore().fullsync_sessions_;
+  if (const auto session = sessions.find(session_id);
+      session != sessions.end() && session->second.sealed_) {
+    // The key may have changed again since the cut. That change is in the
+    // backlog, which starts at the cut, so it must not be sent here too.
+    auto& records = session->second.sealed_records_;
+    if (records.empty() || records.front().record_.key_ != requested.key_ ||
+        records.front().record_.db_id_ != requested.db_id_) {
+      co_return absl::InternalError(
+          "sealed full-sync record was not read at the cut");
+    }
+    SnapshotRecord record = std::move(records.front().record_);
+    records.pop_front();
+    co_return record;
+  }
+  co_return co_await ReadQueuedFullSyncRecord(session_id, requested);
+}
+
+Task<absl::StatusOr<SnapshotRecord>>
+StorageEngine::Impl::ReadQueuedFullSyncRecord(std::uint64_t session_id,
+                                              const SnapshotRecord& requested) {
   WorkerStore& store = CurrentStore();
-  auto& partition = PartitionFor(store, partition_id);
+  auto& partition = PartitionFor(store, RedisSlot(requested.key_));
   const auto session = store.fullsync_sessions_.find(session_id);
   const auto capture = partition.fullsync_subscribers_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
@@ -1040,8 +1136,47 @@ StorageEngine::Impl::MaterializeFullSyncPublishRecord(
     co_return absl::FailedPreconditionError(
         "full-sync publish session is not active");
   }
+  SnapshotRecord latest = requested;
+  auto& queued_records = session->second.queued_records_[requested.db_id_];
+  if (auto queued = queued_records.find(requested.key_);
+      queued != queued_records.end()) {
+    latest.mutation_sequence_ =
+        std::max(latest.mutation_sequence_, queued->second.mutation_sequence_);
+    // The read may miss an effect that commits from here on, so that effect
+    // has to queue an item of its own.
+    EraseQueuedFullSyncRecord(session->second, requested.db_id_, queued);
+  }
   co_return co_await ReadFullSyncOverrideRecord(store, partition, session_id,
-                                                requested);
+                                                latest);
+}
+
+Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::MeasureFullSyncValue(
+    std::uint64_t session_id, std::uint16_t partition_id,
+    std::uint64_t source_id) {
+  auto& partition = PartitionFor(CurrentStore(), partition_id);
+  auto find = [&]() -> WorkerStore::FullSyncCapture::PinnedValue* {
+    auto capture = partition.fullsync_subscribers_.find(session_id);
+    if (capture == partition.fullsync_subscribers_.end()) return nullptr;
+    auto pinned = capture->second.pinned_values_.find(source_id);
+    return pinned == capture->second.pinned_values_.end() ? nullptr
+                                                          : &pinned->second;
+  };
+  auto* pinned = find();
+  if (pinned == nullptr) {
+    co_return absl::FailedPreconditionError("full-sync value is not pinned");
+  }
+  if (pinned->value_bytes_ != 0 || pinned->collection_ == nullptr) {
+    co_return pinned->value_bytes_;
+  }
+  auto measured = co_await MeasureFullSyncCollection(pinned->collection_);
+  if (!measured.ok()) co_return measured.status();
+  pinned = find();
+  if (pinned == nullptr) {
+    co_return absl::CancelledError(
+        "full-sync capture ended while measuring a value");
+  }
+  pinned->value_bytes_ = *measured;
+  co_return *measured;
 }
 
 Task<absl::StatusOr<std::string>> StorageEngine::Impl::ReadFullSyncValueChunk(
@@ -1154,19 +1289,26 @@ void StorageEngine::Impl::AcknowledgePartitionFullSyncOverrides(
     ReleaseFullSyncValue(session_id, partition_id, acknowledged.source_id_);
     auto& latest_by_key = capture->second.latest_by_key_[acknowledged.db_id_];
     auto latest = latest_by_key.find(acknowledged.key_);
-    if (latest == latest_by_key.end() ||
-        latest->second > acknowledged.mutation_sequence_) {
-      continue;
-    }
+    if (latest == latest_by_key.end()) continue;
     auto current = capture->second.overrides_.find(latest->second);
     if (current == capture->second.overrides_.end()) continue;
+    const bool superseded = latest->second > acknowledged.mutation_sequence_;
     const bool returns_to_coverage =
         capture->second.phase_ ==
             WorkerStore::FullSyncCapture::Phase::kCapturing &&
         capture->second.db_phases_[acknowledged.db_id_] ==
             WorkerStore::FullSyncCapture::DbPhase::kScanning;
+    if (superseded && !returns_to_coverage) continue;
     if (returns_to_coverage &&
         !TryConsumeFullSyncArenaCredit(store, session_id, capture->second)) {
+      return;
+    }
+    // The target now holds a baseline of this key, so the newer effect can
+    // take the ordered FIFO. Keeping it as a replacement would hold the scan
+    // of this partition for as long as the key is written faster than it is
+    // sent.
+    if (superseded &&
+        !TryEnqueueFullSyncRecord(store, session_id, current->second)) {
       return;
     }
     std::size_t credit = kFullSyncReplacementMetadataBytes;
@@ -1349,7 +1491,13 @@ StorageEngine::Impl::GetFullSyncPublishQueueInfo(
     return absl::FailedPreconditionError(
         "full-sync publish session is not active");
   }
+  std::size_t queued_records = 0;
+  for (const auto& records : session->second.queued_records_) {
+    queued_records += records.size();
+  }
   return FullSyncPublishQueueInfo{
+      .queued_items_ = session->second.publish_queue_.size(),
+      .queued_records_ = queued_records,
       .queued_bytes_ = session->second.publish_queue_bytes_,
       .admitted_bytes_ = session->second.publisher_admitted_bytes_,
       .capacity_bytes_ =
@@ -1366,8 +1514,17 @@ void StorageEngine::Impl::AcknowledgeFullSyncPublishItem(
       session->second.publish_queue_.front().id_ != item_id) {
     return;
   }
-  const std::size_t bytes =
-      session->second.publish_queue_.front().staging_bytes_;
+  const auto& completed = session->second.publish_queue_.front();
+  const std::size_t bytes = completed.staging_bytes_;
+  if (completed.record_.has_value()) {
+    // Normally the read has already removed the entry, or a later item owns
+    // it. An entry must never outlive its item, or it would swallow effects.
+    const std::uint8_t db_id = completed.record_->db_id_;
+    auto& queued_records = session->second.queued_records_[db_id];
+    auto queued = queued_records.find(completed.record_->key_);
+    if (queued != queued_records.end() && queued->second.id_ == item_id)
+      EraseQueuedFullSyncRecord(session->second, db_id, queued);
+  }
   session->second.publish_queue_.pop_front();
   session->second.publish_queue_bytes_ -=
       std::min(session->second.publish_queue_bytes_, bytes);

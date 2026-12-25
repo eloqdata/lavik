@@ -41,6 +41,7 @@
 #include "lavik/meta/failover.h"
 #include "lavik/meta/failover_reconciler.h"
 #include "lavik/meta/hash.h"
+#include "lavik/meta/replica_absence.h"
 #include "lavik/meta/state_apply.h"
 #include "lavik/meta/state_machine.h"
 #include "support/failover_planning.h"
@@ -1178,6 +1179,43 @@ TEST(MetaFailoverReconcilerPlannerTest,
 }
 
 TEST(MetaFailoverReconcilerPlannerTest,
+     AuthorizedActionSurvivesLateHeartbeatsUntilDisconnect) {
+  Fixture fixture;
+  BeginControlled(fixture, 0x80, /*deadline=*/1'000'000);
+  fixture.ReportSourcePaused(1'010);
+  std::uint8_t next_id = 0xb9;
+  // Leadership warmup is over in every call.
+  const auto plan = [&](std::int64_t now_unix_ms) {
+    IdSequence ids{next_id++};
+    return lavik::test::PlanFailoverFixture(
+        fixture.stores, fixture.next_index - 1, fixture.observations,
+        {.now_unix_ms_ = now_unix_ms,
+         .leadership_started_unix_ms_ = 900,
+         .observation_grace_ms_ = 100,
+         .next_id_ = [&] { return ids.Next(); }});
+  };
+  auto planned = plan(1'011);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  ASSERT_TRUE(planned->has_value());
+  ASSERT_NE(std::get_if<meta::AuthorizeFailoverPrepare>(&**planned), nullptr);
+  fixture.Accept(**planned);
+
+  // Every observation of the candidate has expired, but its session has not.
+  constexpr std::int64_t kLate = 60'000;
+  fixture.ReportSourcePaused(kLate);
+  planned = plan(kLate);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  EXPECT_FALSE(planned->has_value());
+
+  fixture.observations.InvalidateCandidateOnDisconnect(
+      {fixture.candidate, fixture.candidate_boot, 1}, kLate + 1);
+  planned = plan(kLate + 2);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  ASSERT_TRUE(planned->has_value());
+  EXPECT_NE(std::get_if<meta::AbortControlledFailover>(&**planned), nullptr);
+}
+
+TEST(MetaFailoverReconcilerPlannerTest,
      ControlledDeadlineWinsOverSimultaneousPreparedCommit) {
   Fixture fixture;
   BeginControlled(fixture, 0xb4, 1'014);
@@ -1773,6 +1811,178 @@ TEST(MetaFailoverReconcilerPlannerTest,
   EXPECT_EQ(authorize->action_id_,
             fixture.Transition().candidate_action_->action_id_);
   EXPECT_EQ(authorize->loss_if_cutover_, meta::MetaFailoverLoss::kUnknown);
+}
+
+// The replica was committed as away while the Owner served, came back with a
+// clean proof, and the Group has lost its Owner.
+struct StaleReplicaFixture : Fixture {
+  explicit StaleReplicaFixture(bool with_alternate = false) {
+    if (with_alternate) AddAlternate();
+    meta::SubmitOperation submit;
+    submit.request_id_ = Bytes<16>(0xd0);
+    submit.operation_id_ = meta::ReplicaAbsenceOperationId("g1");
+    submit.kind_ = std::string(meta::kReplicaAbsenceOperationKind);
+    submit.intent_ = "g1";
+    submit.intent_hash_ = meta::MetaSha256("g1");
+    Accept(submit);
+    meta::TransitionOperationPhase phase;
+    phase.request_id_ = Bytes<16>(0xd1);
+    phase.operation_id_ = submit.operation_id_;
+    phase.kind_phase_blob_ = meta::EncodeReplicaAbsence({candidate_assignment});
+    Accept(phase);
+    BeginUncontrolled(*this);
+    Recover(candidate, candidate_assignment, candidate_boot);
+  }
+
+  // Without a proof there is only a readable population and no progress.
+  void Recover(
+      const std::string& node_id, const meta::MetaAssignmentId& assignment,
+      const meta::MetaBootIncarnation& boot, bool proof = true,
+      std::optional<meta::MetaFailoverObservationObs> failover = std::nullopt) {
+    auto progress = CandidateProgress(node_id, assignment, boot);
+    progress.population_ready_ = false;
+    progress.recovered_ = proof;
+    progress.operator_recovery_ = !proof;
+    if (!proof) {
+      progress.applied_next_lsns_.clear();
+      progress.source_group_term_ = 0;
+      progress.source_node_id_.clear();
+      progress.source_assignment_id_ = {};
+      progress.source_boot_incarnation_ = {};
+      progress.source_replication_history_id_ = {};
+    }
+    const meta::MetaObservationIdentity identity{node_id, boot, 1};
+    if (!observations.CurrentGeneration(node_id)) {
+      ASSERT_TRUE(
+          observations.AdoptSession(identity, 1'000, Bytes<20>(0x43)).ok());
+    }
+    const bool failed = failover.has_value();
+    const auto result = observations.ReplaceHeartbeat(
+        identity, {.storage_ready_ = true, .active_groups_ = 1}, progress,
+        std::move(failover),
+        failed ? std::optional(CurrentFailoverProjection()) : std::nullopt,
+        meta::StoredFactsTestAdapter(stores), 1'001);
+    ASSERT_TRUE(result.candidate_status_.ok()) << result.candidate_status_;
+    ASSERT_TRUE(result.failover_status_.ok()) << result.failover_status_;
+  }
+
+  // The committed action's Candidate after one planning step, or nothing.
+  std::optional<meta::MetaFailoverCandidateAction> Step(bool wait) {
+    asked = 0;
+    const meta::MetaFailoverTransitionId transition =
+        Transition().transition_id_;
+    const auto planned = lavik::test::PlanFailoverFixture(
+        stores, next_index - 1, observations,
+        {.now_unix_ms_ = 1'002,
+         .leadership_started_unix_ms_ = 900,
+         .observation_grace_ms_ = 100,
+         .next_id_ = [this]() -> absl::StatusOr<meta::MetaRequestId> {
+           return Bytes<16>(next_id++);
+         },
+         .await_former_owner_ =
+             [&, wait](std::string_view group,
+                       const meta::MetaFailoverTransitionId& id) {
+               EXPECT_EQ(group, "g1");
+               EXPECT_EQ(id, transition);
+               ++asked;
+               return wait;
+             }});
+    EXPECT_TRUE(planned.ok()) << planned.status();
+    if (!planned.ok() || !planned->has_value()) return std::nullopt;
+    const auto* set = std::get_if<meta::SetUncontrolledCandidate>(&**planned);
+    if (set == nullptr) {
+      ADD_FAILURE() << "unexpected command";
+      return std::nullopt;
+    }
+    const auto valid = meta::ValidateFailoverProposal(
+        **planned,
+        meta::MetaProposalView::FromStores(**planned, stores,
+                                           {next_index - 1, next_index - 1}),
+        observations, 1'002);
+    EXPECT_TRUE(valid.ok()) << valid;
+    Accept(**planned);
+    return Transition().candidate_action_;
+  }
+
+  std::uint8_t next_id = 0xa0;
+  int asked = 0;
+};
+
+TEST(MetaFailoverStaleReplicaTest, WaitsForTheFormerOwnerThenGivesUp) {
+  StaleReplicaFixture fixture;
+  EXPECT_FALSE(fixture.Step(/*wait=*/true).has_value());
+  EXPECT_EQ(fixture.asked, 1);
+  const auto action = fixture.Step(/*wait=*/false);
+  ASSERT_TRUE(action.has_value());
+  EXPECT_EQ(action->candidate_.node_id_, fixture.candidate);
+  EXPECT_FALSE(action->operator_recovery_);
+}
+
+TEST(MetaFailoverStaleReplicaTest, FormerOwnerWithoutProofGoesFirst) {
+  StaleReplicaFixture fixture;
+  fixture.Recover(fixture.owner, fixture.owner_assignment, fixture.owner_boot,
+                  /*proof=*/false);
+  const auto action = fixture.Step(/*wait=*/true);
+  ASSERT_TRUE(action.has_value());
+  EXPECT_EQ(action->candidate_.node_id_, fixture.owner);
+  EXPECT_TRUE(action->operator_recovery_);
+  EXPECT_EQ(action->domain_, meta::MetaFailoverCompatibilityDomain{});
+}
+
+TEST(MetaFailoverStaleReplicaTest,
+     FormerOwnerThatCannotBePreparedIsPassedOver) {
+  StaleReplicaFixture fixture;
+  fixture.Recover(fixture.owner, fixture.owner_assignment, fixture.owner_boot,
+                  /*proof=*/false);
+  ASSERT_TRUE(fixture.Step(/*wait=*/true).has_value());
+  const auto transition = fixture.Transition();
+  fixture.Recover(fixture.owner, fixture.owner_assignment, fixture.owner_boot,
+                  /*proof=*/false,
+                  meta::MetaFailoverObservationObs{meta::MetaActionFailedObs{
+                      .group_id_ = "g1",
+                      .transition_id_ = transition.transition_id_,
+                      .action_id_ = transition.candidate_action_->action_id_,
+                      .candidate_node_id_ = fixture.owner,
+                      .candidate_assignment_id_ = fixture.owner_assignment,
+                      .candidate_boot_id_ = fixture.owner_boot,
+                      .population_manifest_revision_ = 0,
+                      .population_manifest_digest_ = {},
+                      .partition_replication_epoch_ = 0,
+                      .failure_class_ = "prepare-failed",
+                      .failure_detail_ = "candidate action failed"}});
+  const auto action = fixture.Step(/*wait=*/true);
+  ASSERT_TRUE(action.has_value());
+  EXPECT_EQ(action->candidate_.node_id_, fixture.candidate);
+}
+
+TEST(MetaFailoverStaleReplicaTest, FormerOwnerWithProofIsAnOrdinaryCandidate) {
+  StaleReplicaFixture fixture;
+  fixture.Recover(fixture.owner, fixture.owner_assignment, fixture.owner_boot);
+  const auto action = fixture.Step(/*wait=*/true);
+  ASSERT_TRUE(action.has_value());
+  EXPECT_EQ(action->candidate_.node_id_, fixture.owner);
+  EXPECT_FALSE(action->operator_recovery_);
+  EXPECT_EQ(fixture.asked, 0);
+}
+
+TEST(MetaFailoverStaleReplicaTest, ReplicaThatMissedNothingNeedsNoWait) {
+  StaleReplicaFixture fixture(/*with_alternate=*/true);
+  fixture.Recover(fixture.alternate, fixture.alternate_assignment,
+                  fixture.alternate_boot);
+  const auto action = fixture.Step(/*wait=*/true);
+  ASSERT_TRUE(action.has_value());
+  EXPECT_EQ(action->candidate_.node_id_, fixture.alternate);
+  EXPECT_EQ(fixture.asked, 0);
+}
+
+TEST(MetaFailoverStaleReplicaTest, LiveReplicaIsNotStale) {
+  StaleReplicaFixture fixture;
+  // It followed the Owner again; only the record is not cleared yet.
+  fixture.ReportCandidate(1'001);
+  const auto action = fixture.Step(/*wait=*/true);
+  ASSERT_TRUE(action.has_value());
+  EXPECT_EQ(action->candidate_.node_id_, fixture.candidate);
+  EXPECT_EQ(fixture.asked, 0);
 }
 
 TEST(MetaFailoverReconcilerPlannerTest,

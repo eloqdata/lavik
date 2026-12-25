@@ -42,6 +42,12 @@ struct IndirectKey {
 };
 using IndirectKeyHandle = std::shared_ptr<IndirectKey>;
 
+// Says how deep an allocation reached into the protected reserve. Writers may
+// only fill a block that they could have allocated themselves. Without this,
+// growing writes would use up the reserve through the blocks that relocations
+// and deletions open.
+enum class ReserveTier : std::uint8_t { kForeground, kDelete, kDefrag };
+
 struct ActiveBlock {
   std::uint64_t block_id_ = 0;
   std::uint64_t allocation_epoch_ = 0;
@@ -51,6 +57,7 @@ struct ActiveBlock {
   // Zero pauses appends while the buffer drains or waits to be reacquired.
   std::uint16_t write_buffer_id_ = 0;
   BlockKind kind_ = BlockKind::kRecords;
+  ReserveTier tier_ = ReserveTier::kForeground;
 };
 
 }  // namespace lavik::storage

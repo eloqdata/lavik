@@ -231,7 +231,8 @@ class MetaRaft : public std::enable_shared_from_this<MetaRaft> {
   std::atomic<std::int32_t> leader_id_{-1};
   std::atomic<std::uint64_t> term_{0}, committed_{0}, snapshot_{0},
       uncompacted_{0}, first_index_{1}, durable_{0}, rpc_failures_{0},
-      gc_failures_{0}, pending_bytes_{0}, vote_rejections_{0}, vote_grants_{0};
+      gc_failures_{0}, pending_bytes_{0}, vote_rejections_{0}, vote_grants_{0},
+      beyond_log_{0};
   std::atomic<std::shared_ptr<MetaRaftConfig>> config_;
   std::atomic<std::shared_ptr<const std::vector<MetaRaftPeerProgress>>>
       progress_;

@@ -293,6 +293,24 @@ ProjectReplicaCandidateProgress(
     std::span<const std::uint64_t> applied_next_lsns,
     bool failover_candidate_eligible, bool recovered = false);
 
+// Decides when a former Owner that an uncontrolled transition has fenced may
+// report its live population as a candidate. It holds the newest data, but a
+// member that can take over goes first: whatever interrupted this Owner may
+// come back. A replica reports within one heartbeat of the fence, so the former
+// Owner offers itself only after the transition had no candidate for kDelay. It
+// keeps reporting while it is the candidate.
+class FencedOwnerCandidacy {
+ public:
+  static constexpr std::chrono::milliseconds kDelay{2000};
+
+  bool MayOffer(std::span<const control::WireDesiredGroup> groups,
+                std::string_view local_node_id,
+                std::chrono::steady_clock::time_point now) noexcept;
+
+ private:
+  std::optional<std::chrono::steady_clock::time_point> waiting_since_;
+};
+
 // Separates a retriable connection/session failure from failure of the local
 // authority and population cleanup that followed an accepted session. A stop
 // may race any operational return; only cleanup_status() is allowed to make a
@@ -344,6 +362,7 @@ struct MetaControlClientOptions {
   std::string node_id_;
   unsigned request_worker_count_ = 0;
   unsigned control_worker_id_ = 0;
+  std::uint32_t storage_stall_unready_ms_ = 0;
   // Null means plaintext. When present, the same CA/client identity used for
   // Data-to-Data replication is reused for Meta control mTLS.
   std::shared_ptr<bycorf::TlsContext> tls_context_;

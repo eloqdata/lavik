@@ -92,26 +92,10 @@ Task<absl::Status> StorageEngine::Impl::AbortReplicaValueStage(
     if (!state->skip_) {
       if (state->writes_.grouped_decision_)
         state->writes_.grouped_decision_->FailPending();
-      auto rolled_back = co_await RollbackTxLocal(
-          state->writes_.txid_, nullptr, /*discard_uncommitted_absent=*/true);
-      if (!rolled_back.ok()) {
+      const auto aborted = co_await AbortTxLocal(state->writes_);
+      if (!aborted.ok()) {
         store.write_failed_ = true;
-        co_return rolled_back;
-      }
-      for (const auto& receipt : state->writes_.retirements_) {
-        if (!receipt.aborted_auxiliary_) continue;
-        const auto dead = co_await MarkRecordDead(
-            RetiredRecord{.block_id_ = receipt.block_id_,
-                          .allocation_epoch_ = receipt.allocation_epoch_,
-                          .total_disk_bytes_ = receipt.total_disk_bytes_,
-                          .block_owner_ = receipt.block_owner_,
-                          .record_offset_ = receipt.record_offset_,
-                          .tx_tagged_ = receipt.tx_tagged_,
-                          .dependent_extents_ = receipt.dependent_extents_,
-                          .immediate_extents_ = receipt.immediate_extents_,
-                          .extra_dependent_extents_ = {},
-                          .retained_owner_ = receipt.retained_owner_});
-        if (!dead.ok()) co_return dead;
+        co_return aborted;
       }
     }
     state->settled_ = true;

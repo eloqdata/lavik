@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -121,11 +122,12 @@ std::span<const CommandSpec> CommandSpecs() noexcept;
 std::string_view CommandCanonicalName(CommandKind kind) noexcept;
 
 // Key argument positions resolved against a concrete argc. Keys sit at
-// indices first, first + step, ..., last (inclusive).
+// indices first, first + step, ..., last (inclusive). The parser accepts
+// INT_MAX arguments, so 32 bits hold every index.
 struct KeyIndexView {
-  std::uint16_t first_ = 0;
-  std::uint16_t last_ = 0;
-  std::uint8_t step_ = 1;
+  std::uint32_t first_ = 0;
+  std::uint32_t last_ = 0;
+  std::uint32_t step_ = 1;
 
   bool empty() const { return first_ == 0; }
   std::size_t count() const {
@@ -145,5 +147,12 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
 // the static Redis key spec above.
 absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
                                            CommandArgsView args);
+
+// Position of a destination key that the view above does not cover: the one of
+// ZDIFFSTORE, ZINTERSTORE and ZUNIONSTORE, and the STORE option of GEORADIUS
+// and GEORADIUSBYMEMBER. Their handlers need the view to be the sources only.
+// Use it with a view that DetermineKeys accepted.
+std::optional<std::uint32_t> SeparateDestinationArg(const CommandSpec& spec,
+                                                    CommandArgsView args);
 
 }  // namespace lavik

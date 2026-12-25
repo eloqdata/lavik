@@ -19,7 +19,8 @@
 // Leader-scoped adapter for automatic uncontrolled failover. It joins one
 // committed Group/Policy cut with current authenticated observations, feeds
 // the pure detector state machine, and submits the existing durable
-// BeginUncontrolledFailover command. Timers, pending proposals, and admission
+// BeginUncontrolledFailover command. From the same cuts it keeps each Group's
+// absence record (replica_absence.h). Timers, pending proposals, and admission
 // records are deliberately process-local and are discarded at demotion.
 
 #include <chrono>
@@ -48,6 +49,9 @@ struct MetaAutomaticFailoverReconcilerOptions {
   // debounce, and retry backoff. Other observation-store TTLs retain their
   // existing Unix receive clock outside this reconciler.
   std::function<std::uint64_t()> now_steady_ms_;
+  // Receive clock of the observation store's other TTLs, used to tell which
+  // replicas still follow their Owner.
+  std::function<std::int64_t()> now_unix_ms_;
   std::function<absl::StatusOr<MetaRequestId>()> next_id_;
 };
 

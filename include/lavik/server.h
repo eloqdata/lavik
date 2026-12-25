@@ -30,6 +30,7 @@
 #include "lavik/replication.h"
 #include "lavik/resp.h"
 #include "lavik/slowlog.h"
+#include "lavik/storage/expiration_options.h"
 #include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
 
@@ -112,6 +113,8 @@ struct ServerOptions {
   std::size_t client_query_buffer_limit_bytes_ = kDefaultClientQueryBufferLimit;
   // Bound partial-block age without waiting for size-triggered submission.
   std::uint32_t flush_max_ms_ = 100;
+  // Let client writes wait when the device falls behind by this much; 0 is off.
+  std::uint32_t unflushed_write_max_ms_ = 0;
   // Dirty-byte trigger and defrag record-read chunk size, independent of the
   // maximum physical write size.
   std::size_t flush_size_bytes_ = 128ULL * 1024;
@@ -134,6 +137,7 @@ struct ServerOptions {
   // Explicitly discard every configured storage device before load-rdb.
   // This is destructive and is valid only when load_rdb_file_ is set.
   bool load_rdb_replace_ = false;
+  storage::ActiveExpirationOptions active_expiration_;
   std::uint32_t tomb_raider_interval_ms_ = 86'400'000;
   std::uint32_t tomb_raider_sleep_ms_ = 10;
   unsigned defrag_max_active_per_device_ = 8;
@@ -149,6 +153,10 @@ struct ServerOptions {
   // Meta is the only supported control source. The directory learned from
   // Meta is process-local and is never persisted by the data node.
   std::vector<std::string> meta_seeds_;
+  // Report storage as not ready to Meta while a device write is older than
+  // this, so that automatic failover replaces an Owner whose device hangs.
+  // Zero only reports the stall.
+  std::uint32_t storage_stall_unready_ms_ = 0;
   // Stable 160-bit data-node identity. Boot/session incarnations remain
   // volatile and are generated separately.
   std::string node_id_;

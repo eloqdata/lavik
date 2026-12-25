@@ -64,6 +64,7 @@
 #include "absl/crc/crc32c.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "bycorf/net/connection.h"
 #include "bycorf/net/tls.h"
@@ -92,6 +93,7 @@
 #include "native_reparent.h"
 #include "native_replay.h"
 #include "observability.h"
+#include "peer_silence.h"
 #include "population_recovery.h"
 #include "replica_applied_frontier.h"
 #include "source_authorization.h"
@@ -199,6 +201,21 @@ constexpr std::string_view kFullAdmissionBusyStatus =
 constexpr std::string_view kFullAdmissionReplyPayload =
     "lavik.replication/full-admission-reply";
 
+// The status of an event that a closing session dropped before its apply began.
+// The event changed nothing, so the applied cursors still describe the dataset.
+constexpr std::string_view kDroppedBeforeApplyPayload =
+    "lavik.replication/dropped-before-apply";
+
+inline absl::Status DroppedBeforeApply(std::string_view reason) {
+  absl::Status status = absl::CancelledError(reason);
+  status.SetPayload(kDroppedBeforeApplyPayload, absl::Cord());
+  return status;
+}
+
+inline bool WasDroppedBeforeApply(const absl::Status& status) {
+  return status.GetPayload(kDroppedBeforeApplyPayload).has_value();
+}
+
 bool IsFullAdmissionBusy(const absl::Status& status);
 
 bool IsLeaseAdmissionSuspended(const absl::Status& status);
@@ -221,6 +238,12 @@ Task<absl::Status> WaitAtSourceAdmissionFaultBarrier(
 // for hours. Only a flow that stops making protocol progress is timed out;
 // there is deliberately no wall-clock limit on the whole synchronization.
 constexpr auto kFullSyncStallTimeout = std::chrono::minutes(10);
+// How long a peer host may acknowledge nothing at the TCP level before its
+// connection is given up. A vanished replica pins the backlog, and so blocks
+// writes, for this long. It matches the default repl-timeout of Redis and
+// leaves room for about eight retransmissions. Slow or paused peers still
+// acknowledge and are covered by kFullSyncStallTimeout instead.
+constexpr auto kPeerSilenceTimeout = std::chrono::seconds(60);
 constexpr auto kReconnectDelay = std::chrono::seconds(1);
 // A new Owner may still be opening admission when replicas first reconnect.
 // Keep that transient denial from adding a full second to convergence.
@@ -235,9 +258,16 @@ constexpr std::size_t kOverrideRecordsPerBatch = 256;
 // A continuously written tailing partition can keep the session FIFO
 // permanently nonempty.  Snapshot scanning therefore consumes only a bounded
 // number of commands at each interleave point.  Queue admission supplies
-// backpressure when the target cannot keep up; the final cut closes admission
-// and drains the remaining finite prefix completely.
+// backpressure when the target cannot keep up. The final cut makes the queue
+// finite, and what is left of it is sent after the cut.
 constexpr std::size_t kFullSyncInterleaveCommands = kFullSyncSchedulingItems;
+// How much longer than the snapshot scan the publisher queue may run while it
+// is above its high watermark.
+constexpr int kFullSyncQueueShare = 3;
+// How many after-images the final cut may read while every client waits, for
+// each second that a flow has waited for the cut. Large collections are only
+// pinned, which takes about 15 microseconds each.
+constexpr std::size_t kFullSyncCutRecords = 1024;
 // Candidate epochs are independent of the source-side scan fence. Persist a
 // group in one target fdatasync, then scan one source partition at a time
 // while handoffs complete independently. This keeps the scan memory bound
@@ -631,6 +661,13 @@ class ScopedSocketSetMembership {
 };
 
 absl::Status ConfigureConnectedFd(int fd);
+
+// kPeerSilenceTimeout, unless a fault-injection build overrides it.
+std::chrono::milliseconds PeerSilenceTimeout();
+
+// Samples the connection. Returns whether its peer host stayed silent for the
+// timeout of the monitor.
+bool PeerHostVanished(int fd, detail::PeerSilenceMonitor* silence);
 
 // libc name resolution is blocking and cannot be cancelled safely. Recovery
 // gives it detached ownership of only bounded resolver inputs/results, never
@@ -1134,6 +1171,9 @@ struct ReplicaSession {
   std::shared_ptr<detail::ReplicaAppliedFrontier> applied_frontier_;
   std::vector<std::shared_ptr<ReplicationHistory>> retained_histories_;
   std::string source_history_id_;
+  // Time for the source's commands, see ApplyReplicatedCommand(). Set before
+  // the flows start.
+  std::uint64_t replay_time_ms_ = 0;
   std::shared_ptr<detail::NativeReplay> replay_;
   bool allow_initial_cursor_ = false;
   const std::shared_ptr<std::atomic<std::size_t>> canonical_receive_bytes_ =
@@ -1410,7 +1450,8 @@ struct ReplicaSession {
     const absl::Status cancelled =
         absl::CancelledError("replication session cancelled");
     for (const auto& arrival : controls) {
-      arrival->completion_.Abort(cancelled);
+      arrival->completion_.Abort(
+          DroppedBeforeApply("replication session cancelled"));
     }
     if (flow_modes_selected_ != nullptr) flow_modes_selected_->Abort(cancelled);
     if (fullsync_begin_complete_ != nullptr)
@@ -1461,6 +1502,8 @@ struct ReplicaFlowProgress {
   std::atomic<std::uint64_t> partition_sequence_{0};
   std::atomic<std::uint64_t> activity_generation_{1};
   std::atomic<bool> waiting_for_peer_flows_{false};
+  // Used by the flow alone. The session counts the flows that set it.
+  bool snapshot_cut_ready_ = false;
   // Upper bound on what the peer could have consumed. The sender advances it
   // only after a complete socket write; unlike the ACK cursor, it remains a
   // safe reconnect bound when the final ACK was lost with the connection.
@@ -1588,8 +1631,9 @@ struct MasterSession {
     return all_flows_resume_possible_;
   }
 
-  // Only owner-local all-flow barriers inherit peer progress. Socket I/O and
-  // publisher drains stay active, retaining independent stall detection.
+  // Only waits for all flows inherit peer progress: the owner-local barriers,
+  // and the answer to a cut. Other socket I/O and publisher drains stay active,
+  // retaining independent stall detection.
   struct PeerFlowWait {
     explicit PeerFlowWait(ReplicaFlowProgress& progress) : progress_(progress) {
       progress_.waiting_for_peer_flows_.store(true, std::memory_order_release);
@@ -1603,6 +1647,11 @@ struct MasterSession {
     }
     ReplicaFlowProgress& progress_;
   };
+
+  // Marks a flow that can only go on when other flows have made progress.
+  PeerFlowWait WaitForPeerFlows(unsigned flow) {
+    return PeerFlowWait(flows_[flow]);
+  }
 
   bool WaitingForPeerFlows(unsigned flow) const {
     return flows_[flow].waiting_for_peer_flows_.load(std::memory_order_acquire);
@@ -1618,13 +1667,28 @@ struct MasterSession {
     return WaitSnapshotBarrier(flow, snapshot_ready_);
   }
 
-  void MarkSnapshotScanComplete() {
-    snapshot_scans_complete_.fetch_add(1, std::memory_order_acq_rel);
+  // Tells whether a flow has scanned everything and would hold up the cut only
+  // briefly. That can change until the cut begins. Returns true once all flows
+  // were ready at the same time.
+  bool SetSnapshotCutReady(unsigned flow, bool ready) {
+    if (std::exchange(flows_[flow].snapshot_cut_ready_, ready) != ready) {
+      if (!ready) {
+        snapshot_cut_ready_flows_.fetch_sub(1, std::memory_order_acq_rel);
+      } else if (snapshot_cut_ready_flows_.fetch_add(
+                     1, std::memory_order_acq_rel) +
+                     1 ==
+                 flows_.size()) {
+        snapshot_cut_ready_.store(true, std::memory_order_release);
+      }
+    }
+    return snapshot_cut_ready_.load(std::memory_order_acquire);
   }
 
-  bool AllSnapshotScansComplete() const {
-    return snapshot_scans_complete_.load(std::memory_order_acquire) ==
-           flows_.size();
+  // Pauses a ready flow until it looks again whether the others are ready too.
+  bycorf::Task<absl::Status> WaitSnapshotCutPoll(unsigned flow) {
+    PeerFlowWait waiting(flows_[flow]);
+    co_return co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
+                                        std::chrono::milliseconds(1));
   }
 
   bycorf::Task<absl::Status> WaitSnapshotGateClosed(unsigned flow) {
@@ -1937,7 +2001,8 @@ struct MasterSession {
   bycorf::CoroutineBarrier snapshot_gate_closed_;
   bycorf::CoroutineBarrier snapshot_fenced_;
   bycorf::CoroutineBarrier snapshot_capture_stopped_;
-  std::atomic<unsigned> snapshot_scans_complete_{0};
+  std::atomic<unsigned> snapshot_cut_ready_flows_{0};
+  std::atomic<bool> snapshot_cut_ready_{false};
   std::atomic<unsigned> connected_flows_{0};
   // Set only by the owning LVPSYNC coroutine after it has removed the session
   // from the registry. Revocation can therefore join a specific non-preserved
@@ -1987,6 +2052,23 @@ struct PreparedRedisConnection {
   RedisPsyncReply reply_;
 };
 
+// Keeps a Redis source from dropping its replica while the replica loads an
+// RDB. The source answers nothing, but any byte it receives restarts its
+// repl-timeout; Redis replicas send the same newline while they load.
+class RedisLoadKeepalive {
+ public:
+  explicit RedisLoadKeepalive(TcpStream* stream) : stream_(stream) {}
+
+  bool Due() const { return std::chrono::steady_clock::now() >= next_; }
+  // Whether the source could be told. Callers go on either way: if it is gone
+  // the load is still worth finishing, as a reconnect can continue from there.
+  Task<bool> Send();
+
+ private:
+  TcpStream* const stream_;
+  std::chrono::steady_clock::time_point next_{};
+};
+
 struct RedisSource {
   std::shared_ptr<PreparedRedisConnection> prepared_;
   ReplicaOfConfig upstream_;
@@ -2007,6 +2089,8 @@ struct RedisSource {
   std::atomic<std::uint64_t> link_state_changed_nanos_{SteadyNanos()};
   std::atomic<bool> syncing_{false};
   bool coordinator_started_ = false;
+  // Coordinator-owned reason why the previous connection ended.
+  std::string last_error_;
 };
 
 // Immutable identity plus connection-worker-owned progress and tasks. Only
@@ -2362,6 +2446,7 @@ class ReplicationManager::ReplicationGroup {
   Task<ReplicationIdentity> identity() const;
   ReplicationHeartbeatObservation ObserveHeartbeat() const;
   bool HeartbeatObservationIsCurrent(std::uint64_t version) const;
+  Task<std::optional<std::vector<std::uint64_t>>> SampleFencedOwnerFrontier();
   ClusterPopulationStatus CapturePopulationStatus() const;
   ClusterSourcePauseStatus CaptureSourcePauseStatus() const;
   ClusterFailoverActionStatus CaptureFailoverActionStatus() const;
@@ -2439,6 +2524,12 @@ class ReplicationManager::ReplicationGroup {
  private:
   static void AssertStateOwner() noexcept;
 
+  // Time for replaying a command of this history outside a session.
+  std::uint64_t ReplayTimeMs(std::string_view source_history_id) const {
+    AssertStateOwner();
+    return explicit_expiry_history_id_ == source_history_id ? kReplayTimeMs : 0;
+  }
+
   void PublishUpstreamSnapshot();
 
   void SetDesiredUpstream(std::optional<ReplicaOfConfig> upstream);
@@ -2485,7 +2576,7 @@ class ReplicationManager::ReplicationGroup {
       const std::shared_ptr<RedisSource>& source);
 
   Task<absl::Status> WaitForRedisFullSyncActivation(
-      const std::shared_ptr<RedisSource>& source);
+      TcpStream& stream, const std::shared_ptr<RedisSource>& source);
 
   void RefreshRedisRole();
 
@@ -2506,6 +2597,7 @@ class ReplicationManager::ReplicationGroup {
   Task<absl::Status> Coordinator();
 
   Task<absl::Status> ImportRedisRdb(const std::string& path,
+                                    RedisLoadKeepalive& keepalive,
                                     const std::shared_ptr<RedisSource>& source);
 
   Task<absl::Status> ExpectRedisReply(TcpStream& stream,
@@ -3013,6 +3105,9 @@ class ReplicationManager::ReplicationGroup {
   std::shared_ptr<detail::ReplicaAppliedFrontier> applied_frontier_;
   std::optional<std::string> upstream_node_id_;
   std::optional<std::string> upstream_history_id_;
+  // The history whose source is known to send explicit deletes. Commands of
+  // another history replay with the local clock.
+  std::optional<std::string> explicit_expiry_history_id_;
   std::string failure_reason_;  // worker 0 only
 #if LAVIK_FAULTS_ENABLED
   // Fault-injection settings are process-startup inputs in fault-enabled

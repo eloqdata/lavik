@@ -178,7 +178,8 @@ void StorageEngine::Impl::UnpinRemoteBlock(BlockState& state, unsigned owner,
 }
 
 void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
-                                           std::uint64_t block_id) {
+                                           std::uint64_t block_id,
+                                           std::uint64_t max_live_permille) {
   BlockState* state = FindBlockState(store, block_id);
   if (state == nullptr || !state->allocated_ || state->defrag_queued_ ||
       state->defragging_ || state->freeing_ || state->release_pending_)
@@ -195,10 +196,20 @@ void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
     return;
   }
   const std::uint64_t used = state->committed_bytes_ - kBlockHeaderBytes;
-  // Preserve the integer-rounded threshold: floor(1000 * live / used) <= 500
-  // is exactly 1000 * live < 501 * used for positive used. Both products fit
-  // in uint64_t, so candidate checks need no division or rounding change.
-  if (static_cast<std::uint64_t>(state->live_bytes_) * 1000 >= used * 501) {
+  // Preserve the integer-rounded threshold: floor(1000 * live / used) <= limit
+  // is exactly 1000 * live < (limit + 1) * used for positive used. Both
+  // products fit in uint64_t, so candidate checks need no division or rounding
+  // change.
+  std::uint64_t limit = std::max<std::uint64_t>(
+      max_live_permille, defrag_live_limit_.load(std::memory_order_relaxed));
+  // Every moved long key waits for its own flush, so its new record starts on
+  // a new page. Such a record is larger than half a page. A move out of a
+  // fuller block could therefore need as much space as it frees, and the new
+  // block would qualify again without end.
+  if (state->kind_ == BlockKind::kIndirectKeys)
+    limit = std::min(limit, kDefragMaxLivePermille);
+  if (static_cast<std::uint64_t>(state->live_bytes_) * 1000 >=
+      used * (limit + 1)) {
     state->OpenRemotePins();
     return;
   }
@@ -209,6 +220,48 @@ void StorageEngine::Impl::MaybeQueueDefrag(WorkerStore& store,
   state->defrag_queued_ = true;
   store.defrag_queue_.push_back(block_id);
   RequestDefrag(store);
+}
+
+void StorageEngine::Impl::NoteRevivedBlocksLocal(
+    WorkerStore& store, const absl::flat_hash_set<std::uint64_t>& blocks) {
+  ++store.block_revivals_;
+  for (const std::uint64_t block_id : blocks) MaybeQueueDefrag(store, block_id);
+}
+
+Task<absl::Status> StorageEngine::Impl::QueueDefragUpTo(
+    std::uint64_t max_live_permille) {
+  for (unsigned worker = 0; worker < worker_count_; ++worker) {
+    (void)co_await bycorf::SubmitTo(worker, [this, worker, max_live_permille] {
+      WorkerStore& store = *stores_[worker];
+      ForEachOwnedBlock(store, [&](std::uint64_t block_id, BlockState&) {
+        MaybeQueueDefrag(store, block_id, max_live_permille);
+      });
+      return absl::OkStatus();
+    });
+  }
+  co_return absl::OkStatus();
+}
+
+Task<absl::StatusOr<bool>> StorageEngine::Impl::RaiseDefragLiveLimit(
+    std::uint32_t limit) {
+  const auto next = std::upper_bound(kDefragLiveLimits.begin(),
+                                     kDefragLiveLimits.end(), limit);
+  if (next == kDefragLiveLimits.end()) co_return false;
+  if (defrag_limit_raising_.exchange(true, std::memory_order_acq_rel)) {
+    // Another allocator is queueing candidates. Let the caller look again.
+    absl::Status waited = co_await bycorf::SleepFor(
+        *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
+    if (!waited.ok()) co_return waited;
+    co_return true;
+  }
+  if (defrag_live_limit_.compare_exchange_strong(limit, *next,
+                                                 std::memory_order_acq_rel)) {
+    spdlog::info("defrag: space is short, compacting blocks up to {}% live",
+                 *next / 10.0);
+    (void)co_await QueueDefragUpTo(*next);
+  }
+  defrag_limit_raising_.store(false, std::memory_order_release);
+  co_return true;
 }
 
 Task<absl::Status> StorageEngine::Impl::ConfigureDefrag(
@@ -369,14 +422,37 @@ void StorageEngine::Impl::RequestDefrag(WorkerStore& store) {
   store.worker_->SpawnBackground(WakeQueuedDefrags(device_index));
 }
 
-void StorageEngine::Impl::FinishDefragPass(WorkerStore& store) {
+// Only a returned block can help a pass that found none. Writers must not wait
+// for such passes, nor for those whose reads the device keeps refusing: without
+// a free block, the device would never refuse a write.
+bool StorageEngine::Impl::DefragStarved() const noexcept {
+  using std::chrono::steady_clock;
+  constexpr steady_clock::duration kPatience = std::chrono::milliseconds(100);
+  const steady_clock::duration since{
+      defrag_starved_since_.load(std::memory_order_acquire)};
+  if (since.count() != 0 &&
+      steady_clock::now().time_since_epoch() - since >= kPatience) {
+    return true;
+  }
+  // The pass after a refusal can read its block and take longer than this, so
+  // the time since the last refusal does not count.
+  const steady_clock::duration refused_since{
+      defrag_refused_since_.load(std::memory_order_acquire)};
+  const steady_clock::duration refused_until{
+      defrag_refused_until_.load(std::memory_order_acquire)};
+  return refused_since.count() != 0 &&
+         refused_until - refused_since >= kPatience;
+}
+
+void StorageEngine::Impl::FinishDefragPass(WorkerStore& store, bool starved) {
   const std::size_t completed_device = store.active_defrag_device_;
   store.defrag_running_ = false;
   SetDefragActive(false);
   // Queue this worker's next candidate before releasing the active permit,
   // so foreground allocation never observes a false no-reclaim gap.
   RequestDefrag(store);
-  space_reclaim_generation_.fetch_add(1, std::memory_order_release);
+  if (!starved)
+    space_reclaim_generation_.fetch_add(1, std::memory_order_release);
   ReleaseDefragPermit(completed_device);
   store.worker_->SpawnBackground(WakeQueuedDefrags(completed_device));
 }
@@ -407,11 +483,29 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
     spdlog::error("worker[{}] defrag block {} failed: {}", store->worker_->id(),
                   candidate, status.message());
   }
-  if (status.code() == absl::StatusCode::kResourceExhausted) {
-    MaybeQueueDefrag(*store, candidate);
-  }
-  const std::uint32_t block_sleep_ms =
+  // A busy device can refuse a read (EAGAIN). Neither this pass nor one without
+  // a free block has made room, and nothing else might queue the block again,
+  // because its remaining records may never change.
+  const bool refused = absl::IsUnavailable(status);
+  const bool starved =
+      refused || status.code() == absl::StatusCode::kResourceExhausted;
+  std::uint32_t block_sleep_ms =
       defrag_config_.block_sleep_ms_.load(std::memory_order_acquire);
+  if (status.ok()) defrag_refused_since_.store(0, std::memory_order_release);
+  if (starved) {
+    const std::chrono::steady_clock::rep now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    std::chrono::steady_clock::rep not_starved = 0;
+    (refused ? defrag_refused_since_ : defrag_starved_since_)
+        .compare_exchange_strong(not_starved, now, std::memory_order_acq_rel);
+    if (refused) defrag_refused_until_.store(now, std::memory_order_release);
+    // The block may have come from QueueDefragUpTo, which takes fuller blocks
+    // than the current limit. Only a rollback can have made it fuller since.
+    MaybeQueueDefrag(*store, candidate, kDefragLiveLimits.back());
+    // Each attempt reads the whole block again.
+    constexpr std::uint32_t kStarvedSleepMs = 10;
+    block_sleep_ms = std::max(block_sleep_ms, kStarvedSleepMs);
+  }
   if (block_sleep_ms != 0 &&
       !shutdown_flush_requested_.load(std::memory_order_acquire)) {
     // Hold the device permit during an asynchronous cooldown. This paces the
@@ -421,7 +515,7 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
     (void)co_await bycorf::SleepFor(*store->worker_,
                                     std::chrono::milliseconds(block_sleep_ms));
   }
-  FinishDefragPass(*store);
+  FinishDefragPass(*store, starved);
   co_return status;
 }
 
@@ -559,6 +653,7 @@ StorageEngine::Impl::RelocateIfCurrent(unsigned key_owner, std::string_view key,
         .unlock_writer_while_waiting_ = false,
         .external_ = record.external_,
         .key_indirect_ = record.key_indirect_,
+        .promotion_ = clear_txid,
     };
     absl::Status written =
         co_await WriteRecordLocked(key_store, record_write, extents);
@@ -697,6 +792,7 @@ StorageEngine::Impl::RelocateIfCurrent(unsigned key_owner, std::string_view key,
       .unlock_writer_while_waiting_ = false,
       .external_ = record.external_,
       .key_indirect_ = record.key_indirect_,
+      .promotion_ = clear_txid,
   };
   absl::Status written = co_await WriteRecordLocked(
       key_store, record_write, ExtentsFor(key_store, current));
@@ -818,7 +914,8 @@ void MergeRelocationFences(std::vector<RelocationDurabilityFence>* into,
 }  // namespace
 
 Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
-    WorkerStore& store, std::uint64_t block_id) {
+    WorkerStore& store, std::uint64_t block_id, MaintenanceReadKind reader,
+    TombRaiderRound* round) {
   BlockState* source_ptr = FindBlockState(store, block_id);
   if (source_ptr == nullptr) {
     co_return absl::OkStatus();
@@ -844,6 +941,7 @@ Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
     co_return absl::OkStatus();
   }
   source.defragging_ = true;
+  const std::uint64_t revivals = store.block_revivals_;
   const auto [source_file_id, source_block_offset] = FileOffset(block_id);
 
   // live_bytes counts exactly the index entries naming this block, so zero
@@ -856,12 +954,18 @@ Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
   // blocks at once, which is where this dominates.
   if (source.live_bytes_ != 0) {
     absl::Status salvaged;
-    if (source.kind_ == BlockKind::kIndirectKeys)
+#if LAVIK_FAULTS_ENABLED
+    if (defrag_scan_for_test_)
+      salvaged = co_await defrag_scan_for_test_();
+    else
+#endif
+        if (source.kind_ == BlockKind::kIndirectKeys)
       salvaged = co_await SalvageIndirectKeys(store, block_id);
     else
       salvaged = co_await SalvageBlockRecords(
           store, block_id, source, source_file_id, source_block_offset,
-          store.buffers_.maintenance_read_buffer(MaintenanceReadKind::kDefrag));
+          store.buffers_.maintenance_read_buffer(reader), nullptr,
+          /*stop_on_shutdown=*/false, round);
     if (!salvaged.ok()) {
       source.defragging_ = false;
       co_return salvaged;
@@ -896,6 +1000,9 @@ Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
     UnlockGuard write_unlock(&store.store_state_mutex_, store.worker_);
     if (source.live_bytes_ != 0) {
       source.defragging_ = false;
+      // Replaced records stay live until their successors are durable, which
+      // queues the block again. A rollback during this pass could not queue it.
+      if (store.block_revivals_ != revivals) MaybeQueueDefrag(store, block_id);
       co_return absl::OkStatus();
     }
     source.freeing_ = true;
@@ -908,7 +1015,17 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
     std::uint32_t source_file_id, std::uint64_t source_block_offset,
     FixedBuffer block_data,
     std::shared_ptr<const absl::flat_hash_set<std::uint64_t>> committed_txids,
-    bool stop_on_shutdown) {
+    bool stop_on_shutdown, TombRaiderRound* round) {
+  const std::size_t device_index = DeviceIndexForBlock(block_id);
+  absl::Status admitted = co_await AdmitRelocation(
+      store, device_index,
+      committed_txids != nullptr ? AllocationPurpose::kPromotion
+                                 : AllocationPurpose::kDefrag);
+  if (!admitted.ok()) co_return admitted;
+  struct RelocationGuard {
+    std::atomic<unsigned>& active_;
+    ~RelocationGuard() { active_.fetch_sub(1, std::memory_order_release); }
+  } relocation{device_allocators_[device_index]->active_relocations_};
   // Bound maintenance I/O in flight on the foreground device queue. An 8 MiB
   // request can fan out into many NVMe commands before a later client read is
   // submitted. Await each aligned chunk so foreground reads can interleave,
@@ -929,6 +1046,7 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
         *store.worker_, store.files_[source_file_id], chunk, registered,
         source_block_offset + offset);
     if (!read.ok() || *read != chunk.size_) {
+      if (!read.ok()) NoteReadError(block_id, read.status());
       source.defragging_ = false;
       co_return read.ok() ? absl::Status(absl::StatusCode::kInternal,
                                          "short block read during defrag")
@@ -965,6 +1083,10 @@ Task<absl::Status> StorageEngine::Impl::SalvageBlockRecords(
       co_return absl::CancelledError(
           "online transaction cleaner yielding to shutdown");
     }
+    // Shutdown and a full sync wait for the round, and with a record sleep one
+    // block can take minutes. Copies already made stay in FenceDebt as above.
+    if (round != nullptr && !TombRaiderRoundValid(*round, &store))
+      co_return absl::CancelledError("tomb raider round is no longer valid");
     // live_bytes is updated on this worker between salvage resumptions. Zero
     // proves that no index entry names any record in the source block.
     if (source.live_bytes_ == 0) {

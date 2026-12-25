@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -65,6 +66,33 @@ inline bool MatchesNth(const char* variable, std::string_view key,
 inline void CrashAt(const char* point) noexcept {
   static const char* const armed = std::getenv("LAVIK_CRASH_POINT");
   if (armed != nullptr && std::strcmp(armed, point) == 0) std::_Exit(86);
+}
+
+// How many of the next data-file reads or writes of this process complete with
+// -EAGAIN, as if the device queue had been full. LAVIK_REFUSE_STORAGE_READS and
+// LAVIK_REFUSE_STORAGE_WRITES set the numbers for a server that starts;
+// in-process tests assign them and read back what is left. One request alone
+// gives up after 21 refusals in a row, so a smaller number fails nothing.
+inline std::atomic<std::uint64_t>& StorageRefusals(bool writes) noexcept {
+  constexpr auto configured = [](const char* variable) noexcept {
+    std::uint64_t count = 0;
+    if (const char* text = std::getenv(variable))
+      (void)std::from_chars(text, text + std::strlen(text), count);
+    return count;
+  };
+  static std::atomic<std::uint64_t> left[] = {
+      configured("LAVIK_REFUSE_STORAGE_READS"),
+      configured("LAVIK_REFUSE_STORAGE_WRITES")};
+  return left[writes ? 1 : 0];
+}
+
+inline bool TakeStorageRefusal(bool write) noexcept {
+  auto& left = StorageRefusals(write);
+  std::uint64_t count = left.load(std::memory_order_relaxed);
+  while (count != 0 && !left.compare_exchange_weak(count, count - 1,
+                                                   std::memory_order_relaxed)) {
+  }
+  return count != 0;
 }
 #endif
 

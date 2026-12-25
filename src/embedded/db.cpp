@@ -20,7 +20,6 @@
 #include <linux/futex.h>
 #include <mimalloc.h>
 #include <poll.h>
-#include <sys/file.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -356,31 +355,14 @@ struct Host {
       tx::TxRuntime::Destroy();
       ReleaseWorkerMetrics();
     }
-    for (int fd : locked_files) close(fd);
-  }
-
-  absl::Status LockFiles(const std::vector<std::string>& paths) {
-    // Hold advisory locks through worker teardown. Other tools that access
-    // raw storage must still be taken offline by the application.
-    locked_files.reserve(paths.size());
-    for (const auto& path : paths) {
-      const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
-      if (fd < 0) return absl::ErrnoToStatus(errno, path);
-      locked_files.push_back(fd);
-      if (flock(fd, LOCK_EX | LOCK_NB) != 0)
-        return absl::ErrnoToStatus(errno, path);
-    }
-    return absl::OkStatus();
   }
 
   absl::Status Start(const DBOptions& options, bool spdk) {
     const unsigned workers = options.workers;
-    // An SPDK controller is dedicated to the process and has no file to lock.
-    if (!spdk) {
-      auto locked = LockFiles(options.data_files);
-      if (!locked.ok()) return locked;
-    }
-    auto status = bycorf::ConfigureIoBackends({.spdk_storage = spdk});
+    // Lock before freezing process-wide state, so a failure can be retried.
+    auto status = storage.LockDataFiles();
+    if (!status.ok()) return status;
+    status = bycorf::ConfigureIoBackends({.spdk_storage = spdk});
     if (!status.ok()) return status;
     status = InitMemoryLimit(options.max_memory_bytes, workers);
     if (!status.ok()) return status;
@@ -420,7 +402,6 @@ struct Host {
     storage.BeginShutdown();
     return storage.FlushForShutdown();
   }
-  std::vector<int> locked_files;
   RecoveryMemoryBudget memory;
   storage::StorageEngine storage;
   std::optional<EmbeddedService> service;
@@ -679,6 +660,9 @@ absl::StatusOr<std::unique_ptr<DB>> DB::Open(DBOptions options) {
   if (!status.ok()) return status;
   storage::StorageEngineOptions storage_options;
   storage_options.data_files_ = options.data_files;
+  // Cover the writes of a killed process, but leave a longer wait for another
+  // live owner to the application.
+  storage_options.data_file_lock_wait_ = std::chrono::seconds(1);
   storage_options.shutdown_checkpoint_ = options.shutdown_checkpoint;
   storage_options.max_flush_write_bytes_ = options.max_flush_write_bytes;
   auto host = std::make_unique<Host>(std::move(storage_options));

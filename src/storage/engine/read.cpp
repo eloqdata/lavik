@@ -43,6 +43,7 @@ struct BatchReadOperation final : ReadFlightWaiter {
   FixedBuffer buffer_{};
   std::uint64_t offset_ = 0;
   bool registered_ = false;
+  RefusedIoRetry retry_;
   bool joined_ = false;
   bool completed_ = false;
   bool pending_in_batch_ = false;
@@ -160,6 +161,11 @@ void BatchReadOperation::Finish(Worker& worker, int result) {
 }
 
 void BatchReadOperation::Complete(Worker& worker, int result, unsigned) {
+  if (retry_.Handle(worker, result, StorageIoKind::kRead, this, [this] {
+        return SubmitStorageRead(*worker_, file_, buffer_, registered_, offset_,
+                                 this);
+      }))
+    return;
   if (result >= 0) worker.RecordStorageReadCompletion(result);
   Finish(worker, result);
 }
@@ -578,6 +584,11 @@ void StorageEngine::RemoteReadAwaitable::TracedReadIo::FinishTrace() {
 }
 void StorageEngine::RemoteReadAwaitable::TracedReadIo::Complete(
     bycorf::Worker& worker, int result, unsigned flags) {
+  if (retry_.Handle(worker, result, StorageIoKind::kRead, this, [this] {
+        return SubmitStorageRead(worker_, file_, buffer_, fixed_, offset_,
+                                 this);
+      }))
+    return;
   if (result >= 0) worker.RecordStorageReadCompletion(result);
   FinishTrace();
   OneShotIoAwaitable::Complete(worker, result, flags);
@@ -633,6 +644,7 @@ StorageEngine::RemoteReadAwaitable::await_resume() {
   auto read = io_->await_resume();
   auto& engine = *pin_.engine_;
   if (!read.ok() || *read != read_bytes_) {
+    if (!read.ok()) engine.NoteReadError(pin_.block_id_, read.status());
     if (!Current(engine) || (!read.ok() && absl::IsAborted(read.status())))
       return std::nullopt;
     return read.ok() ? absl::InternalError("short compact record read")
@@ -793,16 +805,17 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
 
 Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    ReadLatencyTrace* trace, std::optional<std::uint16_t> routed_partition_id) {
+    ReadLatencyTrace* trace, std::optional<std::uint16_t> routed_partition_id,
+    std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
-  return GetWithLockState(db_id, key, digest, trace, routed_partition_id,
-                          false);
+  return GetWithLockState(db_id, key, digest, trace, routed_partition_id, false,
+                          false, now_ms);
 }
 
 Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
     std::uint8_t db_id, std::string_view key, Digest digest,
     ReadLatencyTrace* trace, std::optional<std::uint16_t> routed_partition_id,
-    bool acquire_key_lock, bool optimistic_read) {
+    bool acquire_key_lock, bool optimistic_read, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   assert(!routed_partition_id.has_value() ||
          *routed_partition_id == RedisSlot(key));
@@ -858,7 +871,7 @@ Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
     }
     const auto readable = ValidateGroupedRead(partition, db_id, key, found);
     if (!readable.ok()) co_return readable;
-    if (IsExpiredNow(*found)) {
+    if (IsExpiredAt(*found, now_ms)) {
       QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
       if (trace != nullptr && !trace->diagnostics_) [[unlikely]] {
         trace->lookup_done_ns_ = trace->NowNanos();
@@ -902,7 +915,7 @@ Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
 
 Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
     std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   auto detail = MakeReadTrace(diagnostics);
   TraceSpanScope lookup_scope(diagnostics, TraceStage::kLookup);
@@ -927,7 +940,7 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
   candidates.reserve(requests.size());
   fallbacks.reserve(requests.size());
 
-  const std::uint64_t now_ms = UnixTimeMillis();
+  if (now_ms == 0) now_ms = UnixTimeMillis();
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const BatchGetRequest& request = requests[i];
     auto& partition = PartitionForKey(store, request.key_);
@@ -1048,7 +1061,7 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
       const std::size_t read_bytes =
           (record_span + direct_io_alignment_ - 1) & ~direct_io_mask;
       auto* state = FindBlockState(store, location.block_id());
-      if (!state || !state->allocated_ || state->freeing_ ||
+      if (!state || !state->AcceptsLocalPin() ||
           state->allocation_epoch_ != location.allocation_epoch() ||
           !state->IsDurable(location)) {
         fallbacks.push_back(candidate.result_index_);
@@ -1138,7 +1151,9 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
         continue;
       }
       if (operation.result_ < 0) {
-        results[index] = BatchReadError(-operation.result_);
+        absl::Status failed = BatchReadError(-operation.result_);
+        NoteReadError(pending->candidate_.location_.block_id(), failed);
+        results[index] = std::move(failed);
         continue;
       }
       if (static_cast<std::size_t>(operation.result_) != pending->read_bytes_) {
@@ -1212,8 +1227,8 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
 
   for (const std::size_t index : fallbacks) {
     const BatchGetRequest& request = requests[index];
-    auto value =
-        co_await GetLocked(db_id, request.key_, request.digest_, detail.get());
+    auto value = co_await GetLocked(db_id, request.key_, request.digest_,
+                                    detail.get(), std::nullopt, now_ms);
     if (value.ok()) {
       const std::span<const std::byte> bytes = value->value_bytes();
       results[index] = std::optional<std::string>(
@@ -1244,7 +1259,7 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLength(
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLengthLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   TraceSpanScope lookup(diagnostics, TraceStage::kLookup);
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
@@ -1262,7 +1277,7 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLengthLocked(
   }
   const auto readable = ValidateGroupedRead(partition, db_id, key, found);
   if (!readable.ok()) co_return readable;
-  const bool expired = found != nullptr && IsExpiredNow(*found);
+  const bool expired = found != nullptr && IsExpiredAt(*found, now_ms);
   if (found == nullptr || found->value_.kind() != RecordKind::kValue ||
       expired) {
     if (expired) {
@@ -1283,8 +1298,8 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::ReadKeyMetadata(
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::ReadKeyMetadataLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
-  return impl_->ReadKeyMetadataLocked(db_id, key, digest, diagnostics);
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+  return impl_->ReadKeyMetadataLocked(db_id, key, digest, diagnostics, now_ms);
 }
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadata(
@@ -1302,7 +1317,7 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadata(
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadataLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   if (db_id >= options_.database_count_ || digest != ComputeDigest(key))
     co_return absl::InvalidArgumentError("invalid metadata key identity");
   auto& store = CurrentStore();
@@ -1330,7 +1345,7 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadataLocked(
                  .index_generation_ = partition.grouped_generations_[db_id]});
     if (!readable.ok()) co_return readable.status();
   }
-  if (IsExpiredNow(*found)) {
+  if (IsExpiredAt(*found, now_ms)) {
     QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
     co_return ExpirationInfo{};
   }
@@ -1350,7 +1365,8 @@ Task<ExpirationInfo> StorageEngine::Impl::GetExpiration(std::uint8_t db_id,
 }
 
 Task<ExpirationInfo> StorageEngine::Impl::GetExpirationLocked(
-    std::uint8_t db_id, std::string_view key, const Digest& digest) {
+    std::uint8_t db_id, std::string_view key, const Digest& digest,
+    std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionForKey(store, key);
@@ -1368,7 +1384,7 @@ Task<ExpirationInfo> StorageEngine::Impl::GetExpirationLocked(
   if (found == nullptr || found->value_.kind() != RecordKind::kValue) {
     co_return ExpirationInfo{};
   }
-  if (IsExpiredNow(*found)) {
+  if (IsExpiredAt(*found, now_ms)) {
     QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
     co_return ExpirationInfo{};
   }
@@ -1381,7 +1397,7 @@ Task<ExpirationInfo> StorageEngine::Impl::GetExpirationLocked(
 
 Task<absl::StatusOr<RawValue>> StorageEngine::Impl::ReadRawValueLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics) {
+    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   auto detail = MakeReadTrace(diagnostics);
   WorkerStore& store = CurrentStore();
@@ -1401,12 +1417,13 @@ Task<absl::StatusOr<RawValue>> StorageEngine::Impl::ReadRawValueLocked(
     if (!resolved.ok()) co_return resolved.status();
     found = *resolved;
   }
-  if (found != nullptr && found->value_.grouped() && IsExpiredNow(*found)) {
+  if (found != nullptr && found->value_.grouped() &&
+      IsExpiredAt(*found, now_ms)) {
     auto metadata = co_await ReadKeyMetadataLocked(db_id, key, digest);
     if (!metadata.ok()) co_return metadata.status();
   }
   if (found == nullptr || found->value_.kind() != RecordKind::kValue ||
-      IsExpiredNow(*found)) {
+      IsExpiredAt(*found, now_ms)) {
     if (found != nullptr && found->value_.kind() == RecordKind::kValue) {
       QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
     }
@@ -1452,7 +1469,8 @@ Task<absl::StatusOr<RawValue>> StorageEngine::Impl::ReadRawValue(
 
 Task<bool> StorageEngine::Impl::KeyLive(std::uint8_t db_id,
                                         std::string_view key,
-                                        const Digest& digest) {
+                                        const Digest& digest,
+                                        std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionForKey(store, key);
@@ -1468,7 +1486,7 @@ Task<bool> StorageEngine::Impl::KeyLive(std::uint8_t db_id,
     found = *resolved;
   }
   co_return found != nullptr && found->value_.kind() == RecordKind::kValue &&
-      !IsExpiredNow(*found);
+      !IsExpiredAt(*found, now_ms);
 }
 
 Task<bool> StorageEngine::Impl::Exists(std::uint8_t db_id,
@@ -1483,7 +1501,8 @@ Task<bool> StorageEngine::Impl::Exists(std::uint8_t db_id,
 
 Task<bool> StorageEngine::Impl::ExistsLocked(std::uint8_t db_id,
                                              std::string_view key,
-                                             const Digest& digest) {
+                                             const Digest& digest,
+                                             std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionForKey(store, key);
@@ -1501,7 +1520,7 @@ Task<bool> StorageEngine::Impl::ExistsLocked(std::uint8_t db_id,
   if (found == nullptr || found->value_.kind() != RecordKind::kValue) {
     co_return false;
   }
-  if (IsExpiredNow(*found)) {
+  if (IsExpiredAt(*found, now_ms)) {
     QueueExpiredCandidate(store, partition.id_, db_id, *found, key);
     co_return false;
   }
@@ -1807,23 +1826,26 @@ std::coroutine_handle<> StorageEngine::Impl::ReadExtentAwaitable::SuspendRead(
     return child;
   }
   if (ready_) return awaiting;
-  return SubmitRead(awaiting) ? std::noop_coroutine() : awaiting;
+  if (trace_) [[unlikely]]
+    io_start_ns_ = trace_->NowNanos();
+  return Suspend(awaiting, SubmitRead()) ? std::noop_coroutine() : awaiting;
 }
 
-bool StorageEngine::Impl::ReadExtentAwaitable::SubmitRead(
-    std::coroutine_handle<> awaiting) {
+absl::Status StorageEngine::Impl::ReadExtentAwaitable::SubmitRead() {
   auto buffer = lease_.io_buffer();
   buffer.size_ = read_bytes_;
   const auto [file_id, offset] = engine_.FileOffset(ref_.block_id_);
-  if (trace_) [[unlikely]]
-    io_start_ns_ = trace_->NowNanos();
-  return Suspend(
-      awaiting, lease_.registered()
-                    ? store_.worker_->SubmitReadFixed(store_.files_[file_id],
-                                                      buffer, offset, this)
-                    : store_.worker_->SubmitRead(
-                          store_.files_[file_id],
-                          std::span(buffer.data_, buffer.size_), offset, this));
+  return SubmitStorageRead(*store_.worker_, store_.files_[file_id], buffer,
+                           lease_.registered(), offset, this);
+}
+
+void StorageEngine::Impl::ReadExtentAwaitable::Complete(bycorf::Worker& worker,
+                                                        int result,
+                                                        unsigned flags) {
+  if (retry_.Handle(worker, result, StorageIoKind::kRead, this,
+                    [this] { return SubmitRead(); }))
+    return;
+  OneShotIoAwaitable::Complete(worker, result, flags);
 }
 
 absl::Status StorageEngine::Impl::ReadExtentAwaitable::await_resume() {
@@ -1834,7 +1856,10 @@ absl::Status StorageEngine::Impl::ReadExtentAwaitable::await_resume() {
     trace_->RecordIo(io_start_ns_, trace_->NowNanos());
   auto read =
       Resume(lease_.registered() ? "fixed-buffer read failed" : "read failed");
-  if (!read.ok()) return read.status();
+  if (!read.ok()) {
+    engine_.NoteReadError(ref_.block_id_, read.status());
+    return read.status();
+  }
   store_.worker_->RecordStorageReadCompletion(*read);
   if (static_cast<std::size_t>(*read) != read_bytes_)
     return absl::InternalError("short extent block read");
@@ -1896,7 +1921,10 @@ Task<absl::Status> StorageEngine::Impl::ReadExtentAwaitable::ReadInChunks() {
         });
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->NowNanos());
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(ref_.block_id_, read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short extent block read");
@@ -1937,7 +1965,10 @@ Task<absl::Status> StorageEngine::Impl::ReadExtentAwaitable::ReadInChunks() {
         });
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->NowNanos());
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(ref_.block_id_, read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short extent block read");
@@ -1972,7 +2003,7 @@ absl::StatusOr<LocalIndirectKeyHandle> StorageEngine::Impl::PinRecordKey(
     WorkerStore& store, const RecordLocation& location) {
   assert(location.block_owner() == store.worker_->id());
   auto* state = FindBlockState(store, location.block_id());
-  if (state == nullptr || !state->allocated_ || state->freeing_ ||
+  if (state == nullptr || !state->AcceptsLocalPin() ||
       state->allocation_epoch_ != location.allocation_epoch())
     return absl::AbortedError("indirect key record moved");
   auto block = store.indirect_key_references_.find(
@@ -2350,7 +2381,7 @@ void StorageEngine::Impl::LoadValueAwaitable::PrepareLocal() {
   // flush/defrag retire it. The staged copy itself never suspends, so only
   // disk I/O needs a physical pin.
   auto* state = engine_.FindBlockState(store_, location_.block_id());
-  if (!state || !state->allocated_ || state->freeing_ ||
+  if (!state || !state->AcceptsLocalPin() ||
       state->allocation_epoch_ != location_.allocation_epoch()) {
     ready_.emplace(absl::AbortedError("stale index block epoch"));
     return;
@@ -2424,7 +2455,10 @@ StorageEngine::Impl::LoadValueAwaitable::ReadInChunks() {
       trace_->io_complete_ns_ = trace_->NowNanos();
     if (trace_) [[unlikely]]
       trace_->RecordIo(io_start, trace_->io_complete_ns_);
-    if (!read.ok()) co_return read.status();
+    if (!read.ok()) {
+      engine_.NoteReadError(location_.block_id(), read.status());
+      co_return read.status();
+    }
     store_.worker_->RecordStorageReadCompletion(*read);
     if (*read != buffer.size_)
       co_return absl::InternalError("short compact record read");
@@ -2570,6 +2604,16 @@ std::coroutine_handle<> StorageEngine::Impl::LoadValueAwaitable::SuspendRead(
 void StorageEngine::Impl::LoadValueAwaitable::Complete(bycorf::Worker& worker,
                                                        int bytes,
                                                        unsigned flags) {
+  // Only a read without a flight completes here, so the lease and the pin are
+  // still this awaitable's. A flight repeats its read itself.
+  if (retry_.Handle(worker, bytes, StorageIoKind::kRead, this, [this] {
+        auto buffer = lease_.io_buffer();
+        buffer.size_ = read_bytes_;
+        return SubmitStorageRead(*store_.worker_, store_.files_[file_id_],
+                                 buffer, lease_.registered(), aligned_offset_,
+                                 this);
+      }))
+    return;
   if (bytes >= 0) worker.RecordStorageReadCompletion(bytes);
   FinishCompletion(worker, bytes, flags);
 }
@@ -2627,7 +2671,10 @@ StorageEngine::Impl::LoadValueAwaitable::await_resume() {
   if (ready_) return std::move(*ready_);
   auto read =
       Resume(lease_.registered() ? "fixed-buffer read failed" : "read failed");
-  if (!read.ok()) return read.status();
+  if (!read.ok()) {
+    engine_.NoteReadError(location_.block_id(), read.status());
+    return read.status();
+  }
   if (static_cast<std::size_t>(*read) != read_bytes_)
     return absl::InternalError("short compact record read");
   const auto* data = (completed_buffer_.valid() ? completed_buffer_.io_data()

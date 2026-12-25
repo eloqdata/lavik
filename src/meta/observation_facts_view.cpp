@@ -136,6 +136,14 @@ bool MetaObservationFactsView::IsOwnerAssignment(
          AssignmentMatches(*group, node_id, assignment_id);
 }
 
+bool MetaObservationFactsView::MissedOwnerWrites(
+    std::string_view group_id, std::string_view node_id,
+    const MetaAssignmentId& assignment_id) const {
+  const auto* group = FindGroup(group_id);
+  return group != nullptr && group->record_.owner_ != node_id &&
+         std::ranges::binary_search(group->away_replicas_, assignment_id);
+}
+
 bool MetaObservationFactsView::MayReportFencedOwnerCandidate(
     const MetaCandidateProgressObs& candidate) const {
   const auto* group = FindGroup(candidate.group_id_);

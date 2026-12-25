@@ -25,6 +25,7 @@ by the existing transition executor.
 """
 
 import argparse
+import contextlib
 import os
 import re
 import sys
@@ -139,15 +140,29 @@ def wait_successor(fixture, timeout=90):
     return group["owner_node_id"]
 
 
+def wait_first_write(fixture, successor, key, value):
+    # Meta reports a lease when it sends the grant. The successor may not have
+    # received it yet, and on a busy machine a lease of one second can run out
+    # between two renewals.
+    H.wait_until(
+        "successor accepts a write",
+        10,
+        lambda: F.redis_call(fixture.by_id[successor], ["SET", key, value]) == "OK",
+    )
+
+
 def require_successor_write(fixture, successor, scenario):
     key = f"{{automatic-{scenario}}}post-meta-failover"
-    if F.redis_call(fixture.by_id[successor], ["SET", key, "served"]) != "OK":
-        raise H.Failure(f"{scenario} successor reported ready but rejected a write")
+    wait_first_write(fixture, successor, key, "served")
 
 
 def require_automatic_begin(fixture, expected_reason=None):
     begin = F.require_unique_failover_event(fixture.metas, "begin", "uncontrolled")
-    if begin["reason"] not in ("session_missing", "heartbeat_expired"):
+    if begin["reason"] not in (
+        "session_missing",
+        "heartbeat_expired",
+        "storage_unready",
+    ):
         raise H.Failure(f"automatic Begin has wrong trigger audit: {begin}")
     if expected_reason is not None and begin["reason"] != expected_reason:
         raise H.Failure(
@@ -161,6 +176,11 @@ def require_automatic_begin(fixture, expected_reason=None):
 def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
     del require_fault_hook
     fixture = F.FailoverFixture(meta, data, ctl, os.path.join(workdir, mode), False)
+    hold = os.path.join(workdir, mode, "device-sync.hold")
+    if mode == "owner-stall":
+        owner = fixture.by_id[F.OWNER]
+        owner.environment = {**os.environ, "LAVIK_DEVICE_SYNC_HOLD_FILE": hold}
+        owner.extra_args = ("--storage-stall-unready-ms", "6000")
     try:
         fixture.start_created()
         configure_fast_policies(fixture)
@@ -172,6 +192,24 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
         if mode == "owner-kill":
             fixture.by_id[F.OWNER].force_kill()
             expected_reason = "session_missing"
+        elif mode == "owner-stall":
+            open(hold, "w").close()
+            F.redis_call(fixture.by_id[F.OWNER], ["SET", f"{key}-stalled", "x"])
+            # The stall is visible before it changes any role.
+            H.wait_until(
+                "cluster-status names the stalled device",
+                20,
+                lambda: any(
+                    blocker["code"] == "node_storage_stalled"
+                    and blocker["scope"] == f"node:{F.OWNER}"
+                    for blocker in fixture.cluster_status(time.monotonic() + 5)[
+                        "blockers"
+                    ]
+                ),
+            )
+            if group_status(fixture, time.monotonic() + 5)["term"] != "1":
+                raise H.Failure("a stall below its limit already moved the Owner")
+            expected_reason = "storage_unready"
         else:
             fixture.by_id[F.OWNER].pause()
             expected_reason = "heartbeat_expired"
@@ -180,10 +218,11 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
         if mode == "owner-pause":
             fixture.by_id[F.OWNER].resume()
             F.wait_owner(fixture, successor, fixture.data_nodes)
+        elif mode == "owner-stall":
+            os.unlink(hold)
 
         after = "after-automatic-cutover"
-        if F.redis_call(fixture.by_id[successor], ["SET", key, after]) != "OK":
-            raise H.Failure("automatic successor rejected a write")
+        wait_first_write(fixture, successor, key, after)
         if mode == "owner-pause":
             rejection = F.redis_error(
                 fixture.by_id[F.OWNER], ["SET", key, "stale-owner-write"]
@@ -214,8 +253,19 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
             30,
             lambda: F.readonly_get(fixture.by_id[remaining_replica], key) == after,
         )
+        if mode == "owner-stall":
+            H.wait_until(
+                "former Owner rejoins once its device answers",
+                60,
+                lambda: F.readonly_get(fixture.by_id[F.OWNER], key) == after,
+            )
         begin = require_automatic_begin(fixture)
-        if begin["reason"] != expected_reason:
+        reasons = {expected_reason}
+        if mode == "owner-stall":
+            # Meta grants no lease while the storage is not ready. Once the last
+            # lease is over, that becomes the reported reason.
+            reasons.add("heartbeat_expired")
+        if begin["reason"] not in reasons:
             raise H.Failure(
                 f"{mode} committed reason {begin['reason']!r}, want {expected_reason!r}"
             )
@@ -232,6 +282,127 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
         raise
     finally:
         fixture.force_kill()
+
+
+@contextlib.contextmanager
+def group_without_replicas(
+    meta_binary,
+    data_binary,
+    ctl,
+    workdir,
+    *,
+    suspect_after_ms=1000,
+    environment=None,
+    extra_args=(),
+):
+    meta_dir = os.path.join(workdir, "meta")
+    os.makedirs(meta_dir)
+    meta = H.Node(meta_binary, meta_dir, 1, args=C.creation_raft_args())
+    owner = C.DataProcess(
+        data_binary,
+        os.path.join(workdir, "data"),
+        C.DATA_NODE,
+        meta.data_control_endpoint,
+        environment={**os.environ, **(environment or {})},
+        extra_args=extra_args,
+    )
+    manifest = os.path.join(workdir, "cluster.toml")
+    C.write_manifest(manifest, owner.advertised_endpoint, meta)
+    try:
+        meta.start(initial_cluster_manifest=manifest)
+        meta.wait_leader()
+        owner.start()
+        create = [ctl, "cluster-create", "--manifest", manifest]
+        C.command(os.environ.copy(), [*create, "--socket", meta.ctl_path, "--yes"])
+        C.CTL = ctl
+        C.wait_cluster_ready(meta, "Group without replicas created", 40)
+        reply = meta.put_automatic_uncontrolled_failover_policy(
+            2, suspect_after_ms=suspect_after_ms
+        )
+        if re.fullmatch(r"OK [1-9][0-9]*", reply) is None:
+            raise H.Failure(f"automatic Policy update failed: {reply}")
+        yield meta, owner
+    except Exception:
+        H.dump_node_logs([meta])
+        print(owner.log_tail(lines=60), file=sys.stderr)
+        raise
+    finally:
+        owner.force_kill()
+        meta.force_kill()
+
+
+def run_stall_without_replicas(meta_binary, data_binary, ctl, workdir):
+    """Nobody can take over, so the Owner must keep its role past the limit."""
+    hold = os.path.join(workdir, "device-sync.hold")
+    with group_without_replicas(
+        meta_binary,
+        data_binary,
+        ctl,
+        workdir,
+        environment={"LAVIK_DEVICE_SYNC_HOLD_FILE": hold},
+        extra_args=("--storage-stall-unready-ms", "3000"),
+    ) as (meta, owner):
+        if C.redis_call(owner, ["SET", "key", "before"]) != "OK":
+            raise H.Failure("the Owner rejected a write")
+
+        open(hold, "w").close()
+        C.redis_call(owner, ["SET", "key", "stalled"])
+
+        def stalled_ms():
+            for blocker in C.cluster_status(meta)["blockers"]:
+                if blocker["code"] == "node_storage_stalled":
+                    return int(blocker["detail"].partition("=")[2])
+            return 0
+
+        # Limit, lease and suspicion time are all over by then.
+        H.wait_until("a stall far beyond the limit", 40, lambda: stalled_ms() > 15000)
+        os.unlink(hold)
+        H.wait_until("the stall is over", 20, lambda: stalled_ms() == 0)
+        if C.redis_call(owner, ["SET", "key", "after"]) != "OK":
+            raise H.Failure("the Owner did not keep its role")
+        [group] = C.cluster_status(meta)["groups"]
+        if group["term"] != "1":
+            raise H.Failure(f"a failover began without a successor: {group}")
+
+
+def run_pause_without_replicas(meta_binary, data_binary, ctl, workdir):
+    """A fenced Owner that keeps running is the only Candidate and returns."""
+    # Promotion rotates the history and reconnects the Meta session. A shorter
+    # suspicion time could count that as another failure.
+    with group_without_replicas(
+        meta_binary, data_binary, ctl, workdir, suspect_after_ms=5000
+    ) as (meta, owner):
+        process = owner.proc
+        written = 0
+        # The second round starts from the history that the first one promoted.
+        for term in (2, 3):
+            for _ in range(100):
+                if C.redis_call(owner, ["SET", f"key-{written}", "x"]) != "OK":
+                    raise H.Failure("the Owner rejected a write")
+                written += 1
+
+            def group():
+                [current] = C.cluster_status(meta)["groups"]
+                return current
+
+            owner.pause()
+            H.wait_until(
+                "the paused Owner is fenced", 40, lambda: group()["term"] == str(term)
+            )
+            owner.resume()
+            H.wait_until(
+                "the fenced Owner serves again",
+                40,
+                lambda: group()["serving_ready"]
+                and group()["owner_node_id"] == C.DATA_NODE,
+            )
+            if group()["term"] != str(term):
+                raise H.Failure(f"unexpected further failover: {group()}")
+            keys = C.redis_call(owner, ["DBSIZE"])
+            if keys != written:
+                raise H.Failure(f"the returned Owner has {keys} of {written} keys")
+        if owner.proc is not process or process.poll() is not None:
+            raise H.Failure("the Owner did not return as the same process")
 
 
 def run_multi_group(meta_binary, data_binary, ctl, workdir):
@@ -424,8 +595,7 @@ def run_partition(meta, data, ctl, workdir, direction, require_fault_hook):
         assert_non_overlapping_writes(old_probe, replica_probes, successor)
 
         post_cutover = "automatic-successor-only"
-        if F.redis_call(fixture.by_id[successor], ["SET", key, post_cutover]) != "OK":
-            raise H.Failure("automatic successor lacked authority")
+        wait_first_write(fixture, successor, key, post_cutover)
         rejection = F.redis_error(
             fixture.by_id[F.OWNER], ["SET", key, "stale-owner-write"]
         )
@@ -534,6 +704,63 @@ def run_leader_threshold(meta, data, ctl, workdir, require_fault_hook):
         fixture.force_kill()
 
 
+def run_leader_freeze(meta, data, ctl, workdir, require_fault_hook):
+    """A frozen Meta leader must not cost a healthy Owner its authority for long."""
+    del require_fault_hook
+    fixture = F.FailoverFixture(
+        meta, data, ctl, os.path.join(workdir, "leader-freeze"), False
+    )
+    try:
+        fixture.start_created()
+        configure_fast_policies(fixture, suspect_after_ms=5000)
+        owner = fixture.by_id[F.OWNER]
+        key = "{automatic-leader-freeze}key"
+        fixture.seed_and_wait_for_replicas(
+            key, "before-freeze", (F.CANDIDATE, F.FOLLOWER)
+        )
+
+        # The kernel of the paused process keeps its connections open and
+        # accepts new ones, unlike that of a killed process.
+        frozen = fixture.leader
+        started = time.monotonic()
+        frozen.pause()
+        fixture.leader = H.find_leader(
+            [node for node in fixture.metas if node.id != frozen.id], timeout=20
+        )
+        owner.wait_metric(
+            "lavik_cluster_control_connected",
+            lambda value: value == 0,
+            "Owner gives up the frozen Meta leader",
+            timeout=20,
+        )
+        lost = time.monotonic()
+        H.wait_until(
+            "Owner serves again through the new Meta leader",
+            30,
+            lambda: F.redis_call(owner, ["SET", key, "after-freeze"]) == "OK",
+        )
+        gap = time.monotonic() - lost
+        # One handshake deadline (10s) spent on the frozen member exceeds this.
+        if gap > 8:
+            raise H.Failure(f"Owner needed {gap:.1f}s to find the new Meta leader")
+        time.sleep(8)
+        group = group_status(fixture, time.monotonic() + 5)
+        if group.get("term") != "1" or group.get("owner_node_id") != F.OWNER:
+            raise H.Failure(f"healthy Owner was replaced: {group}")
+        frozen.resume()
+        fixture.require_expected_processes_alive()
+        H.log(
+            f"leader-freeze: Owner left the frozen leader after "
+            f"{lost - started:.1f}s and served again {gap:.1f}s later"
+        )
+        fixture.clean_shutdown()
+    except Exception:
+        fixture.dump_logs()
+        raise
+    finally:
+        fixture.force_kill()
+
+
 def run_leader_cut(meta, data, ctl, workdir, phase, require_fault_hook):
     variable = PAUSE_BEFORE_PROPOSE if phase == "proposal" else PAUSE_AFTER_COMMIT
     marker = (
@@ -603,9 +830,13 @@ def parse_args():
             "owner-kill",
             "multi-group",
             "owner-pause",
+            "owner-pause-alone",
+            "owner-stall",
+            "owner-stall-alone",
             "one-way-partition",
             "two-way-partition",
             "leader-threshold",
+            "leader-freeze",
             "leader-proposal",
             "leader-commit",
         ),
@@ -629,14 +860,20 @@ def main():
         common = (binaries["meta"], binaries["data"], binaries["ctl"], workdir)
         if args.case == "multi-group":
             run_multi_group(*common)
-        elif args.case in ("owner-kill", "owner-pause"):
+        elif args.case in ("owner-kill", "owner-pause", "owner-stall"):
             run_owner_loss(*common, args.case, args.require_fault_hook)
+        elif args.case == "owner-pause-alone":
+            run_pause_without_replicas(*common)
+        elif args.case == "owner-stall-alone":
+            run_stall_without_replicas(*common)
         elif args.case == "one-way-partition":
             run_partition(*common, "downstream", args.require_fault_hook)
         elif args.case == "two-way-partition":
             run_partition(*common, "both", args.require_fault_hook)
         elif args.case == "leader-threshold":
             run_leader_threshold(*common, args.require_fault_hook)
+        elif args.case == "leader-freeze":
+            run_leader_freeze(*common, args.require_fault_hook)
         elif args.case == "leader-proposal":
             run_leader_cut(*common, "proposal", args.require_fault_hook)
         elif args.case == "leader-commit":

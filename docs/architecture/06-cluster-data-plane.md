@@ -323,7 +323,10 @@ remain eligible for retry, with dial capacity reserved for them so blackholed
 addresses cannot occupy every slot while a responsive peer becomes leader.
 The directory is refreshed after each handshake. Only the selected transport
 may authenticate and install a session, after every losing dial has retired.
-Discovery state is discarded after an established session ends. Retries wait
+Discovery state is discarded after an established session ends. A peer that
+missed a protocol deadline goes behind the other members, even if it is the last
+known leader: the kernel of a frozen Meta process still accepts connections, so
+it would win the next race and cost a whole handshake deadline. Retries wait
 100 ms with bounded jitter from 80 to 120 ms; a just-tried peer is not eligible
 again for 120 ms. Failures do not accumulate backoff: control loss closes
 serving admission, so an available Meta leader must remain promptly discoverable.
@@ -433,6 +436,11 @@ information. The narrow exception is the historical owner retained by an
 active uncontrolled target-term fence: with no grant and a coherent live Ready
 frontier, it may report candidate progress using its authenticated current
 boot/history and its own assignment at the preceding term as source lineage.
+An Owner applies no replicated records, so it samples the tails of its own
+source logs for this report, and only after the transition had no selected
+candidate for two seconds, so that a member that can take over goes first. The
+sample ranks it; candidate recovery drains accepted writes and freezes the exact
+cut before promotion.
 Recovered candidates instead retain the exact historical source boot/history
 from a consumed clean shutdown proof, while their current boot remains fenced.
 Operator-recovery availability contains only the completed local population's
@@ -891,8 +899,8 @@ changes only the connection's database. The sole Group covers the entire
 dataset, so cross-slot is not a rejection reason in Single; Cluster retains
 CROSSSLOT and DB0. DBSIZE, SCAN, RANDOMKEY and KEYS are data reads under the
 same Group admission and complete-population fence as keyed reads, including
-the ordinary Single replica-read policy. KEYS retains its exclusive database
-gate throughout its streamed reply. MULTI/EXEC/WATCH, SCRIPT, Lua and Function
+the ordinary Single replica-read policy. KEYS holds its exclusive database
+gate while it copies the names, not while it sends them. MULTI/EXEC/WATCH, SCRIPT, Lua and Function
 invocation reuse standalone execution under Group authority. XREAD and
 XREADGROUP support blocking and immediate reads on their existing wait lanes;
 XREADGROUP includes consumer metadata writes even for empty replies and NOACK.

@@ -113,6 +113,7 @@ Task<CommandReply> ExecuteSetCommandImpl(
   }
   storage::HashOperation operation;
   operation.diagnostics_ = request.latency_trace_;
+  operation.now_ms_ = request.now_ms_;
   switch (request.kind_) {
     case CommandKind::kSAdd:
       operation.kind_ = storage::HashOperationKind::kSet;
@@ -342,7 +343,8 @@ storage::TxShardWrites* LocalWrites(SetMultiContext& context) {
              : &context.tx_writes_[bycorf::ThisWorker().id_];
 }
 
-Task<absl::Status> ComputeAggregate(SetMultiContext* context) {
+Task<absl::Status> ComputeAggregate(SetMultiContext* context,
+                                    std::uint64_t now_ms) {
   try {
     const auto& request = *context->request_;
     const bool store = request.kind_ == CommandKind::kSDiffStore ||
@@ -369,7 +371,7 @@ Task<absl::Status> ComputeAggregate(SetMultiContext* context) {
     auto aggregated = co_await AggregateSetPages(
         request.args_, first_source, context->last_source_arg_,
         context->aggregate_, cardinality, context->cardinality_limit_, read,
-        request.latency_trace_);
+        now_ms, request.latency_trace_);
     if (!aggregated.ok()) co_return aggregated.status();
     context->aggregate_charge_ = std::move(aggregated->charge_);
     context->output_ = std::move(aggregated->members_);
@@ -454,19 +456,21 @@ Task<absl::Status> PrepareSetEffects(SetMultiContext* context) {
   }
 }
 
-Task<absl::Status> ReplaceDestination(SetMultiContext* context) {
+Task<absl::Status> ReplaceDestination(SetMultiContext* context,
+                                      std::uint64_t now_ms) {
   try {
     const auto& request = *context->request_;
     const std::string_view destination = request.args_[1];
     const storage::Digest digest = storage::ComputeDigest(destination);
-    auto deleted = co_await g_storage->DeleteLocked(
-        request.db_id_, destination, digest, LocalWrites(*context), nullptr,
-        nullptr, request.latency_trace_);
-    if (!deleted.ok()) co_return deleted.status();
     if (context->output_.empty()) {
+      auto deleted = co_await g_storage->DeleteLocked(
+          request.db_id_, destination, digest, LocalWrites(*context), nullptr,
+          nullptr, request.latency_trace_, now_ms);
+      if (!deleted.ok()) co_return deleted.status();
       context->changed_ = *deleted;
       co_return absl::OkStatus();
     }
+    context->add_.replace_existing_ = true;
     auto added = co_await g_storage->ExecuteSetLocked(
         request.db_id_, destination, digest, context->add_,
         LocalWrites(*context));
@@ -494,6 +498,7 @@ Task<absl::Status> SetReadShardCallback(void* opaque,
           if (key.arg_index_ != 2) continue;
           storage::HashOperation length;
           length.diagnostics_ = request.latency_trace_;
+          length.now_ms_ = slice.now_ms_;
           length.kind_ = storage::HashOperationKind::kLength;
           auto result = co_await g_storage->ExecuteSetLocked(
               request.db_id_, request.args_[2], key.digest_, length);
@@ -503,6 +508,7 @@ Task<absl::Status> SetReadShardCallback(void* opaque,
         if (key.arg_index_ != 1) continue;
         storage::HashOperation contains;
         contains.diagnostics_ = request.latency_trace_;
+        contains.now_ms_ = slice.now_ms_;
         contains.kind_ = storage::HashOperationKind::kGet;
         contains.fields_.push_back(context->move_member_);
         auto result = co_await g_storage->ExecuteSetLocked(
@@ -515,13 +521,14 @@ Task<absl::Status> SetReadShardCallback(void* opaque,
       }
     }
     if (!move && context->single_shard_) {
-      auto aggregated = co_await ComputeAggregate(context);
+      auto aggregated = co_await ComputeAggregate(context, slice.now_ms_);
       if (!aggregated.ok()) co_return aggregated;
     }
     if (context->single_shard_ && store) {
       auto prepared = co_await PrepareSetEffects(context);
       if (!prepared.ok()) co_return prepared;
-      absl::Status replaced = co_await ReplaceDestination(context);
+      absl::Status replaced =
+          co_await ReplaceDestination(context, slice.now_ms_);
       if (!replaced.ok()) {
         ReleaseSetWorkingSet(context);
         if (!context->tx_writes_.empty()) {
@@ -549,14 +556,16 @@ Task<absl::Status> SetWriteShardCallback(void* opaque,
     const auto& request = *context->request_;
     if (request.kind_ != CommandKind::kSMove) {
       for (const tx::TxKey& key : slice.keys_) {
-        if (key.arg_index_ == 1) co_return co_await ReplaceDestination(context);
+        if (key.arg_index_ == 1)
+          co_return co_await ReplaceDestination(context, slice.now_ms_);
       }
       co_return absl::OkStatus();
     }
     for (const tx::TxKey& key : slice.keys_) {
       if (key.arg_index_ != 1 && key.arg_index_ != 2) continue;
-      const auto& operation =
-          key.arg_index_ == 1 ? context->remove_ : context->add_;
+      // Copies one inline operand, so it allocates nothing after the removal.
+      auto operation = key.arg_index_ == 1 ? context->remove_ : context->add_;
+      operation.now_ms_ = slice.now_ms_;
       auto result = co_await g_storage->ExecuteSetLocked(
           request.db_id_, request.args_[key.arg_index_], key.digest_, operation,
           LocalWrites(*context));
@@ -656,7 +665,7 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
     context.add_.values_.push_back({});
   }
 
-  tx::Transaction transaction(request.latency_trace_);
+  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
   for (std::size_t i = key_view->first_; i <= key_view->last_;
        i += key_view->step_) {
     const tx::LockMode lock_mode = move || (store && i == 1)
@@ -808,7 +817,7 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
     }
   } else if (store) {
     if (!context.single_shard_) {
-      status = co_await ComputeAggregate(&context);
+      status = co_await ComputeAggregate(&context, transaction.NowMs());
       if (status.ok()) status = co_await PrepareSetEffects(&context);
       if (!status.ok()) {
         (void)co_await transaction.Release();
@@ -824,7 +833,7 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
       if (!finished.ok()) status = finished;
     }
   } else if (!context.single_shard_) {
-    status = co_await ComputeAggregate(&context);
+    status = co_await ComputeAggregate(&context, transaction.NowMs());
     const auto released = co_await transaction.Release();
     if (status.ok()) status = released;
   }

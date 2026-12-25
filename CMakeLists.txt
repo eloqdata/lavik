@@ -242,7 +242,7 @@ endfunction()
 lavik_add_libxml2()
 
 add_library(lavik_object_store_protocol STATIC src/object_store/protocol_common.cpp)
-target_link_libraries(lavik_object_store_protocol PRIVATE absl::statusor absl::strings LibXml2::LibXml2)
+target_link_libraries(lavik_object_store_protocol PRIVATE lavik::http_client absl::statusor absl::strings LibXml2::LibXml2)
 
 add_library(lavik_s3_client STATIC src/object_store/s3_client.cpp)
 add_library(lavik::s3_client ALIAS lavik_s3_client)
@@ -442,6 +442,7 @@ add_library(lavik_module
   src/config.cpp
   src/logging.cpp
   src/storage/buffer_pool.cpp
+  src/storage/data_file_lock.cpp
   src/storage/engine.cpp
   src/storage/engine/alloc.cpp
   src/storage/engine/backup.cpp
@@ -486,6 +487,8 @@ add_library(lavik_module
   src/storage/engine/list_api.cpp
   src/storage/engine/list_tree.cpp
   src/storage/engine/metrics.cpp
+  src/storage/device_writes.cpp
+  src/storage/storage_io.cpp
   src/storage/engine/read.cpp
   src/storage/engine/read_flight.cpp
   src/storage/engine/recovery/accounting.cpp
@@ -532,6 +535,7 @@ add_library(lavik_module
   src/redis/lua_eval.cpp
   src/redis/monitor.cpp
   src/redis/pubsub.cpp
+  src/redis/script_stack.cpp
   src/redis/set_command.cpp
   src/redis/slowlog.cpp
   src/redis/sort_command.cpp
@@ -601,6 +605,10 @@ target_link_libraries(lavik_module PUBLIC
 # std::pair<double, double> return. It does not describe a Lavik ABI mismatch.
 set_source_files_properties(src/redis/zset_command.cpp PROPERTIES
   COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-psabi>"
+)
+# This source turns _FORTIFY_SOURCE off before its first system header.
+set_source_files_properties(src/redis/script_stack.cpp PROPERTIES
+  SKIP_PRECOMPILE_HEADERS ON
 )
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -706,6 +714,7 @@ set(LAVIK_META_CORE_SOURCES
   src/meta/membership_reconciler.cpp
   src/meta/observation_store.cpp
   src/meta/observation_facts_view.cpp
+  src/meta/replica_absence.cpp
   src/meta/owner_serviceability.cpp
   src/meta/operation_store.cpp
   src/meta/policy_store.cpp
@@ -885,7 +894,8 @@ if (BUILD_TESTING)
 
   add_executable(lavik_s3_protocol_test tests/object_store/s3_protocol_test.cpp)
   target_include_directories(lavik_s3_protocol_test PRIVATE src/object_store)
-  target_link_libraries(lavik_s3_protocol_test PRIVATE lavik::s3_client absl::time GTest::gtest_main)
+  target_link_libraries(lavik_s3_protocol_test PRIVATE lavik::s3_client lavik_object_store_protocol
+    LibXml2::LibXml2 absl::time GTest::gtest_main)
   add_test(NAME lavik_s3_protocol COMMAND lavik_s3_protocol_test)
 
   add_executable(lavik_record_block_objects_test tests/object_store/record_block_objects_test.cpp
@@ -1039,6 +1049,7 @@ if (BUILD_TESTING)
     tests/meta_observation_test.cpp
     tests/meta_observation_facts_test.cpp
     tests/meta_proposal_view_test.cpp
+    tests/meta_replica_absence_test.cpp
     tests/meta_owner_serviceability_test.cpp
     tests/meta_sentinel_discovery_test.cpp
     tests/meta_sentinel_server_test.cpp
@@ -1318,6 +1329,15 @@ if (BUILD_TESTING)
                 $<TARGET_FILE:lavik-ctl> ${LAVIK_CLUSTER_CREATE_REDIS_CLI}
       )
       set_tests_properties(meta_integration.gate_directive_results PROPERTIES
+        LABELS meta-integration TIMEOUT 180 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+      add_test(
+        NAME meta_integration.gate_directive_admission
+        COMMAND ${LAVIK_PYTHON3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/meta_integration/gate_directive_admission.py
+                $<TARGET_FILE:lavik-meta> $<TARGET_FILE:lavik>
+                $<TARGET_FILE:lavik-ctl> ${LAVIK_CLUSTER_CREATE_REDIS_CLI}
+      )
+      set_tests_properties(meta_integration.gate_directive_admission PROPERTIES
         LABELS meta-integration TIMEOUT 180 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
       add_test(
         NAME meta_integration.gate_native_replication
@@ -1621,9 +1641,13 @@ if (BUILD_TESTING)
         multi-group
         owner-kill
         owner-pause
+        owner-pause-alone
+        owner-stall
+        owner-stall-alone
         one-way-partition
         two-way-partition
         leader-threshold
+        leader-freeze
         leader-proposal
         leader-commit
       )
@@ -1665,7 +1689,8 @@ if (BUILD_TESTING)
                                      before-publish after-publish
                                      before-consume after-consume
                                      incomplete-full eligible-candidate
-                                     promoted-follower)
+                                     promoted-follower stale-replica
+                                     stale-replica-operator)
         string(REPLACE "-" "_" recovery_test_suffix "${recovery_case}")
         add_test(
           NAME meta_integration.gate_population_recovery_${recovery_test_suffix}
@@ -1955,10 +1980,13 @@ if (BUILD_TESTING)
     tests/cluster_command_test.cpp
     tests/cluster_topology_test.cpp
     tests/config_test.cpp
+    tests/device_writes_test.cpp
     tests/control_protocol_test.cpp
     tests/control_transport_test.cpp
+    tests/data_bootstrap_test.cpp
     tests/cross_core_active_sender_test.cpp
     tests/cross_worker_mutex_test.cpp
+    tests/data_file_lock_test.cpp
     tests/device_affinity_test.cpp
     tests/foreign_executor_test.cpp
     tests/grouped/hash_test.cpp
@@ -2005,6 +2033,7 @@ if (BUILD_TESTING)
     tests/replica_applied_frontier_test.cpp
     tests/full_sync_handoff_test.cpp
     tests/full_sync_stall_test.cpp
+    tests/peer_silence_test.cpp
     tests/ring_buffer_test.cpp
     tests/tx_block_leases_test.cpp
     tests/tx_lock_test.cpp
@@ -2025,7 +2054,7 @@ if (BUILD_TESTING)
       LABELS dpdk SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
   endif()
   target_link_libraries(lavik_unit_tests
-    PRIVATE lavik::module GTest::gtest_main
+    PRIVATE lavik::module lavik_test_support GTest::gtest_main
   )
   target_include_directories(lavik_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/redis
@@ -2061,10 +2090,27 @@ endforeach()
   )
 
   if (UNIX)
+    add_test(NAME lavik_fullsync_first_copy_e2e
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fullsync_first_copy_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_fullsync_first_copy_e2e PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+    add_test(NAME lavik_fullsync_cut_e2e
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fullsync_cut_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_fullsync_cut_e2e PROPERTIES
+      TIMEOUT 600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+    add_test(NAME lavik_fullsync_hot_key_e2e
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fullsync_hot_key_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_fullsync_hot_key_e2e PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
     add_test(NAME lavik_native_ack_e2e
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_ack_e2e.py
               $<TARGET_FILE:lavik>)
     set_tests_properties(lavik_native_ack_e2e PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    add_test(NAME lavik_native_transaction_cut_e2e
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_transaction_cut_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_native_transaction_cut_e2e PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     find_program(LAVIK_REDIS_SERVER_EXECUTABLE redis-server)
     find_program(LAVIK_REDIS_CLI_EXECUTABLE redis-cli)
     # Lavik's io_uring runtime is Linux-only, and this test provisions its
@@ -2077,11 +2123,21 @@ endforeach()
         PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
     endif()
     if (CMAKE_BUILD_TYPE STREQUAL "Debug" OR LAVIK_ENABLE_TEST_FAULTS)
+      add_test(NAME lavik_native_peer_silence_e2e
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_peer_silence_e2e.py
+                $<TARGET_FILE:lavik>)
+      set_tests_properties(lavik_native_peer_silence_e2e
+        PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
       add_test(NAME lavik_replication_observability_e2e
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_observability_e2e.py
                 $<TARGET_FILE:lavik>)
       set_tests_properties(lavik_replication_observability_e2e
         PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+      add_test(NAME lavik_replication_gate_order_e2e
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/replication_gate_order_e2e.py
+                $<TARGET_FILE:lavik>)
+      set_tests_properties(lavik_replication_gate_order_e2e
+        PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
     endif()
     if (LAVIK_REDIS_SERVER_EXECUTABLE AND LAVIK_REDIS_CLI_EXECUTABLE)
       set(LAVIK_FOLLOWER_META_ARGS
@@ -2090,6 +2146,11 @@ endforeach()
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/redis_follower_smoke.py
                 $<TARGET_FILE:lavik> ${LAVIK_REDIS_SERVER_EXECUTABLE} ${LAVIK_FOLLOWER_META_ARGS})
       set_tests_properties(lavik_redis_follower PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
+      add_test(NAME lavik_replica_expiry_e2e
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/replica_expiry_e2e.py
+                $<TARGET_FILE:lavik> ${LAVIK_REDIS_SERVER_EXECUTABLE})
+      set_tests_properties(lavik_replica_expiry_e2e
+        PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
       find_program(LAVIK_REDIS_SHAKE_EXECUTABLE redis-shake)
       if (LAVIK_REDIS_SHAKE_EXECUTABLE)
         foreach(export_mode standalone single cluster)
@@ -2294,11 +2355,25 @@ endforeach()
     )
     set_tests_properties(lavik_paused_defrag_full_e2e PROPERTIES TIMEOUT 120)
     add_test(
+      NAME lavik_full_device_restart_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_restart_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_full_device_restart_e2e PROPERTIES TIMEOUT 600)
+    add_test(
       NAME lavik_legacy_header_recovery_e2e
       COMMAND lavik_flushdb_reclaim_e2e_test $<TARGET_FILE:lavik>
               --legacy-header-only
     )
     set_tests_properties(lavik_legacy_header_recovery_e2e PROPERTIES TIMEOUT 60)
+    add_test(
+      NAME lavik_full_device_commit_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_commit_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_full_device_commit_e2e PROPERTIES TIMEOUT 600)
 
     add_executable(lavik_tomb_raider_e2e_test
       tests/tomb_raider_e2e_test.cpp
@@ -2325,6 +2400,14 @@ endforeach()
       )
       set_tests_properties(lavik_tomb_raider_multiworker PROPERTIES TIMEOUT 120)
     endif()
+
+    add_test(
+      NAME lavik_tomb_raider_memory_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/tomb_raider_memory_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_tomb_raider_memory_e2e PROPERTIES TIMEOUT 600)
 
     add_executable(lavik_multikey_e2e_test
       tests/multikey_e2e_test.cpp
@@ -2399,6 +2482,13 @@ endforeach()
     )
     set_tests_properties(lavik_extent_recovery_e2e PROPERTIES TIMEOUT 600)
 
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_test(NAME lavik_archive_retry_e2e
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/object_store/retry_e2e.py
+                $<TARGET_FILE:lavik>)
+      set_tests_properties(lavik_archive_retry_e2e PROPERTIES TIMEOUT 180)
+    endif()
     add_test(
       NAME lavik_remote_get_e2e
       COMMAND ${Python3_EXECUTABLE}
@@ -2406,6 +2496,15 @@ endforeach()
               $<TARGET_FILE:lavik>
     )
     set_tests_properties(lavik_remote_get_e2e PROPERTIES TIMEOUT 180)
+    add_test(NAME lavik_data_file_lock_e2e
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data_file_lock_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_data_file_lock_e2e PROPERTIES TIMEOUT 120)
+    add_test(NAME lavik_recovery_damage_e2e
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/recovery_damage_e2e.py
+        $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_recovery_damage_e2e PROPERTIES TIMEOUT 300)
     add_test(NAME lavik_string_pin_e2e
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/string_pin_e2e.py
@@ -2431,6 +2530,26 @@ endforeach()
         PROPERTIES TIMEOUT 180)
     endforeach()
 
+    add_test(NAME lavik_full_device_delete_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_delete_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_full_device_delete_e2e PROPERTIES TIMEOUT 600)
+
+    add_test(NAME lavik_full_device_long_keys_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_long_keys_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_full_device_long_keys_e2e
+      PROPERTIES TIMEOUT 300)
+
+    add_test(NAME lavik_full_device_small_values_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_small_values_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_full_device_small_values_e2e
+      PROPERTIES TIMEOUT 600)
+
     add_test(
       NAME lavik_defrag_payload_e2e
       COMMAND ${Python3_EXECUTABLE}
@@ -2448,6 +2567,14 @@ endforeach()
     set_tests_properties(lavik_reply_fragments_e2e PROPERTIES TIMEOUT 120)
 
     add_test(
+      NAME lavik_shutdown_deadline_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/shutdown_deadline_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_shutdown_deadline_e2e PROPERTIES TIMEOUT 180)
+
+    add_test(
       NAME lavik_large_bulk_e2e
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/large_bulk_e2e.py
@@ -2455,10 +2582,18 @@ endforeach()
     )
     set_tests_properties(lavik_large_bulk_e2e PROPERTIES TIMEOUT 180)
 
+    add_test(NAME lavik_delete_at_memory_limit_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/delete_at_memory_limit_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_delete_at_memory_limit_e2e
+      PROPERTIES TIMEOUT 300)
+
     # Each case owns independent servers and scratch files. Register them
     # separately so new scenarios do not consume the retry matrix's timeout
     # and the CI planner can distribute them across isolated runners.
-    foreach(retry_case natural shutdown injected superseded matrix dependent)
+    foreach(retry_case natural shutdown injected superseded matrix dependent
+                       overwritten joined)
       add_test(NAME lavik_tx_commit_retry_e2e.${retry_case}
         COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/tx_commit_retry_e2e.py

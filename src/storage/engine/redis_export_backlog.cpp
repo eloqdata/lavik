@@ -349,6 +349,7 @@ StorageEngine::Impl::ReadRedisExportDiskBacklog(std::uint64_t session_id,
     auto read = co_await ReadStorageBuffer(
         *store.worker_, store.files_[file_index], buffer, false, offset);
     if (!read.ok() || *read != read_bytes) {
+      if (!read.ok()) NoteReadError(block.id_, read.status());
       co_return read.ok()
           ? absl::InternalError("short Redis export disk backlog read")
           : read.status();

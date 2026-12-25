@@ -39,6 +39,7 @@
 #include "lavik/latency_diagnostics.h"
 #include "lavik/memory.h"
 #include "lavik/replication.h"
+#include "lavik/storage/device_writes.h"
 #include "lavik/storage/engine.h"
 
 namespace lavik {
@@ -715,7 +716,9 @@ std::array<CommandText, kCommandKindCount> g_command_text;
 std::array<WaitText, 2> g_wait_text;
 std::vector<std::string> g_worker_text;
 std::vector<std::string> g_worker_labels;
-std::array<std::string, 34> g_storage_diagnostic_text;
+// One entry for each family that AppendStorageDiagnostics lists. The startup
+// call adds them, so that a new family cannot be written past the end.
+std::vector<std::string> g_storage_diagnostic_text;
 void AppendStorageDiagnostics(
     const storage::StorageDiagnosticsSnapshot& diagnostics, MetricText* output);
 
@@ -775,6 +778,9 @@ void AppendStorageDiagnostics(
   const auto append = [output, &index](std::string_view suffix,
                                        std::string_view type,
                                        std::string_view help, auto value) {
+    if (output == nullptr && index == g_storage_diagnostic_text.size()) {
+      g_storage_diagnostic_text.emplace_back();
+    }
     assert(index < g_storage_diagnostic_text.size());
     auto& prefix = g_storage_diagnostic_text[index++];
     if (output == nullptr) {
@@ -897,6 +903,10 @@ void AppendStorageDiagnostics(
          "Committed staging bytes not yet durable, including queued and "
          "in-flight flushes.",
          durability.dirty_staging_bytes_);
+  append("oldest_unflushed_seconds", "gauge",
+         "Age of the oldest committed staging bytes not yet durable. A crash "
+         "of the server can lose acknowledged writes up to this age.",
+         static_cast<double>(durability.oldest_unflushed_ms_) / 1000.0);
   append("flushes_pending", "gauge",
          "Active per-worker flush runners sampled conservatively; not queued "
          "blocks or I/Os.",
@@ -905,6 +915,9 @@ void AppendStorageDiagnostics(
          "Unfinished transaction commit chains, including dequeued in-flight "
          "batches.",
          durability.tx_commits_pending_);
+  append("oldest_device_write_ms", "gauge",
+         "Age of the oldest device write or sync that has not completed.",
+         storage::OldestDeviceWriteMs());
   append("durability_failed", "gauge",
          "Terminal storage durability failure, latched until engine restart.",
          durability.failed_ ? 1 : 0);
@@ -1269,6 +1282,9 @@ bycorf::Task<absl::Status> RenderPrometheusMetrics(
       "# HELP lavik_storage_available_bytes Space available to foreground "
       "writes after preserving the defrag reserve.\n"
       "# TYPE lavik_storage_available_bytes gauge\n"
+      "# HELP lavik_storage_quarantined_blocks Free blocks that stay unused "
+      "until a restart because a read of them failed.\n"
+      "# TYPE lavik_storage_quarantined_blocks gauge\n"
       "# HELP lavik_filesystem_available_bytes Space available on the data "
       "file's filesystem.\n"
       "# TYPE lavik_filesystem_available_bytes gauge\n");
@@ -1497,7 +1513,9 @@ bycorf::Task<absl::Status> RenderPrometheusMetrics(
     AppendMetricText(&output, "lavik_storage_capacity_bytes{", labels, "} ",
                      device.capacity_bytes_, "\n",
                      "lavik_storage_available_bytes{", labels, "} ",
-                     device.available_bytes_, "\n");
+                     device.available_bytes_, "\n",
+                     "lavik_storage_quarantined_blocks{", labels, "} ",
+                     device.quarantined_blocks_, "\n");
     if (device.filesystem_available_bytes_.has_value()) {
       AppendMetricText(&output, "lavik_filesystem_available_bytes{", labels,
                        "} ", *device.filesystem_available_bytes_, "\n");

@@ -744,7 +744,7 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
                             std::string(spec.name_) + "' command");
   }
   view.first_ = spec.first_key_;
-  view.last_ = static_cast<std::uint16_t>(last);
+  view.last_ = static_cast<std::uint32_t>(last);
   view.step_ = spec.key_step_;
   return view;
 }
@@ -783,30 +783,33 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
           "Number of keys can't be greater than number of args");
     }
     if (key_count == 0) return KeyIndexView{};
-    if (key_count > std::numeric_limits<std::uint16_t>::max()) {
-      return absl::InvalidArgumentError("too many script keys");
-    }
     return KeyIndexView{
         .first_ = 3,
-        .last_ = static_cast<std::uint16_t>(2 + key_count),
+        .last_ = static_cast<std::uint32_t>(2 + key_count),
         .step_ = 1,
     };
   }
   if (spec.kind_ == CommandKind::kSort) {
+    // Skip the operands of each option as ParseSortOptions does. A pattern or a
+    // destination can have the name of an option.
     std::optional<std::size_t> destination;
     for (std::size_t i = 2; i + 1 < args.size(); ++i) {
-      if (EqualsIgnoreCase(args[i], "store")) destination = i + 1;
+      if (EqualsIgnoreCase(args[i], "store")) {
+        destination = ++i;
+      } else if (EqualsIgnoreCase(args[i], "by") ||
+                 EqualsIgnoreCase(args[i], "get")) {
+        ++i;
+      } else if (EqualsIgnoreCase(args[i], "limit")) {
+        i += 2;
+      }
     }
     if (!destination.has_value()) {
       return KeyIndexView{.first_ = 1, .last_ = 1, .step_ = 1};
     }
-    if (*destination - 1 > std::numeric_limits<std::uint8_t>::max()) {
-      return absl::InvalidArgumentError("too many arguments for SORT routing");
-    }
     return KeyIndexView{
         .first_ = 1,
-        .last_ = static_cast<std::uint16_t>(*destination),
-        .step_ = static_cast<std::uint8_t>(*destination - 1),
+        .last_ = static_cast<std::uint32_t>(*destination),
+        .step_ = static_cast<std::uint32_t>(*destination - 1),
     };
   }
   const std::size_t count_arg =
@@ -837,14 +840,9 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
                        special, "' must be specified."));
     }
     const std::size_t keys = remaining / 2;
-    const std::size_t max_key_index = std::numeric_limits<std::uint16_t>::max();
-    if (streams + 1 > max_key_index || keys > max_key_index - streams) {
-      return absl::InvalidArgumentError(
-          "too many arguments for stream key routing");
-    }
     return KeyIndexView{
-        .first_ = static_cast<std::uint16_t>(streams + 1),
-        .last_ = static_cast<std::uint16_t>(streams + keys),
+        .first_ = static_cast<std::uint32_t>(streams + 1),
+        .last_ = static_cast<std::uint32_t>(streams + keys),
         .step_ = 1,
     };
   }
@@ -881,13 +879,12 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
     }
     const std::uint64_t key_count =
         static_cast<std::uint64_t>(parsed_key_count);
-    if (key_count > args.size() - first ||
-        first + key_count - 1 > std::numeric_limits<std::uint16_t>::max()) {
+    if (key_count > args.size() - first) {
       return SyntaxError("syntax error");
     }
     return KeyIndexView{
-        .first_ = static_cast<std::uint16_t>(first),
-        .last_ = static_cast<std::uint16_t>(first + key_count - 1),
+        .first_ = static_cast<std::uint32_t>(first),
+        .last_ = static_cast<std::uint32_t>(first + key_count - 1),
         .step_ = 1,
     };
   }
@@ -911,11 +908,8 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
   }
   const bool enough_arguments =
       sintercard ? count <= args.size() - first : count < args.size() - first;
-  const std::size_t max_key_index = std::numeric_limits<std::uint16_t>::max();
-  const bool representable_key_range = count != 0 && first <= max_key_index &&
-                                       count - 1 <= max_key_index - first;
   if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
-      count == 0 || !representable_key_range || !enough_arguments) {
+      count == 0 || !enough_arguments) {
     if (sintercard) {
       return absl::InvalidArgumentError(
           "Number of keys can't be greater than number of args");
@@ -935,10 +929,36 @@ absl::StatusOr<KeyIndexView> DetermineKeys(const CommandSpec& spec,
     }
   }
   return KeyIndexView{
-      .first_ = static_cast<std::uint16_t>(first),
-      .last_ = static_cast<std::uint16_t>(first + count - 1),
+      .first_ = static_cast<std::uint32_t>(first),
+      .last_ = static_cast<std::uint32_t>(first + count - 1),
       .step_ = 1,
   };
+}
+
+std::optional<std::uint32_t> SeparateDestinationArg(const CommandSpec& spec,
+                                                    CommandArgsView args) {
+  std::size_t options = 0;
+  switch (spec.kind_) {
+    case CommandKind::kZDiffStore:
+    case CommandKind::kZInterStore:
+    case CommandKind::kZUnionStore:
+      return 1;
+    case CommandKind::kGeoRadius:
+      options = 6;
+      break;
+    case CommandKind::kGeoRadiusByMember:
+      options = 5;
+      break;
+    default:
+      return std::nullopt;
+  }
+  for (std::size_t i = options; i + 1 < args.size(); ++i) {
+    if (EqualsIgnoreCase(args[i], "store") ||
+        EqualsIgnoreCase(args[i], "storedist")) {
+      return static_cast<std::uint32_t>(i + 1);
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace lavik

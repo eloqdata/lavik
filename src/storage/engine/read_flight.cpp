@@ -10,12 +10,23 @@
 #include <memory>
 
 #include "bycorf/runtime/worker.h"
+#include "lavik/storage/storage_io.h"
 
 namespace lavik::storage {
 struct ReadFlight final : bycorf::IoCompletion {
-  void Complete(bycorf::Worker&, int result, unsigned flags) override {
+  void Complete(bycorf::Worker& worker, int result, unsigned flags) override {
+    if (retry.Handle(worker, result, StorageIoKind::kRead, this, [&] {
+          auto buffer = lease.io_buffer();
+          buffer.size_ = key.read_bytes;
+          return SubmitStorageRead(worker, {key.file}, buffer,
+                                   lease.registered(), key.aligned_offset,
+                                   this);
+        }))
+      return;
     registry->Complete(*this, result, flags);
   }
+  // First, where it fits into the tail padding of the base class.
+  RefusedIoRetry retry;
   // Completion touches the linkage, ownership and hash together. Keep them
   // before the comparison-only identity tail; pin_owner uses existing padding
   // so returning the pin does not fetch the last line of that identity.
@@ -201,6 +212,7 @@ ReadFlightRegistry::Admission ReadFlightRegistry::Start(
   ++active_;
   free_ = flight->next_free;
   flight->active = true;
+  flight->retry = {};
   flight->lease = std::move(lease);
   flight->owns_pin = std::exchange(owns_pin, false);
   Attach(*flight, waiter);

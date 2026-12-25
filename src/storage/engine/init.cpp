@@ -282,6 +282,15 @@ absl::Status InitializeAddedDeviceMetadata(
 
 }  // namespace
 
+absl::Status StorageEngine::Impl::LockDataFiles() {
+  if (options_.data_file_locks_ != nullptr) return absl::OkStatus();
+  auto locks = DataFileLocks::Acquire(options_.data_files_,
+                                      options_.data_file_lock_wait_);
+  if (!locks.ok()) return locks.status();
+  options_.data_file_locks_ = *std::move(locks);
+  return absl::OkStatus();
+}
+
 absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   // Cross-owner recovery tests must retain their tagged source until the
   // client explicitly enables cleaning. Pausing after the listener opens can
@@ -341,6 +350,10 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         "alignment (",
         direct_io_alignment, " bytes) and at most 8 MiB"));
   }
+
+  // Nothing above depends on file contents. Everything below does.
+  absl::Status locked = LockDataFiles();
+  if (!locked.ok()) return locked;
 
   // Bootstrap reads borrow worker zero's maintenance image before workers or
   // registered pools exist. That exact allocation remains with the worker for
@@ -635,7 +648,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
               return left.id_ < right.id_;
             });
 
-  ConfigureDefragReserves();
+  ConfigureDefragReserves(worker_count);
   active_defrags_by_device_ =
       std::make_unique<std::atomic<unsigned>[]>(devices_.size());
   defrag_ready_by_device_ =
@@ -831,6 +844,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     auto& allocator = device_allocators_[device_index];
     allocator->data_block_begin_ = device.data_block_begin_;
     allocator->next_pristine_ = device.data_block_begin_;
+    allocator->read_failed_ =
+        std::vector<std::atomic<bool>>(device.capacity_blocks_);
     allocator->scan_bitmap_.resize(bitmap_bytes, std::byte{0});
     allocator->bitmap_pages_.resize(bitmap_page_count);
     allocator->checkpoint_bitmap_.resize(bitmap_bytes, std::byte{0});
@@ -1299,17 +1314,22 @@ absl::Status StorageEngine::Impl::FlushForShutdown() {
         "storage durability failure forbids a clean-shutdown checkpoint");
   }
   // Shutdown must not certify a population while acknowledged transactions
-  // still lack durable decisions. A bounded wait fails closed on timeout.
-  const auto commit_deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (ActiveTxCommits() != 0 &&
-         std::chrono::steady_clock::now() < commit_deadline) {
+  // still lack durable decisions. A full queue can need many flushes on a slow
+  // disk, so the wait fails closed only when no commit finishes for a while.
+  constexpr auto kCommitStallLimit = std::chrono::seconds(5);
+  auto active = ActiveTxCommits();
+  auto stall_deadline = std::chrono::steady_clock::now() + kCommitStallLimit;
+  while (active != 0 && std::chrono::steady_clock::now() < stall_deadline) {
     if (DurabilityFailed())
       return absl::FailedPreconditionError(
           "transaction durability failed during shutdown");
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto remaining = ActiveTxCommits();
+    if (remaining < active)
+      stall_deadline = std::chrono::steady_clock::now() + kCommitStallLimit;
+    active = remaining;
   }
-  if (ActiveTxCommits() != 0) {
+  if (active != 0) {
     return absl::DeadlineExceededError(
         "transaction commits did not drain for shutdown");
   }

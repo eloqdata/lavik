@@ -28,10 +28,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
+#include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -48,6 +52,12 @@ using namespace std::chrono_literals;
   throw std::runtime_error(std::move(message));
 }
 
+void SetSocketTimeout(int fd, std::chrono::milliseconds timeout) {
+  const timeval value{.tv_sec = timeout / 1s, .tv_usec = (timeout % 1s) / 1us};
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value));
+}
+
 class RespClient {
  public:
   explicit RespClient(int fd) : fd_(fd) {}
@@ -62,6 +72,10 @@ class RespClient {
   RespClient& operator=(RespClient&&) = delete;
   ~RespClient() {
     if (fd_ >= 0) ::close(fd_);
+  }
+
+  void SetTimeout(std::chrono::milliseconds timeout) {
+    SetSocketTimeout(fd_, timeout);
   }
 
   void SendCommand(const std::vector<std::string_view>& args) {
@@ -242,14 +256,13 @@ void CreateDataFile(const std::string& path, std::uint64_t bytes) {
   if (allocated != 0 || close_error != 0) Fail("failed to size data file");
 }
 
-RespClient Connect(std::uint16_t port) {
+RespClient Connect(std::uint16_t port,
+                   std::chrono::milliseconds reply_timeout = 30s) {
   const auto deadline = std::chrono::steady_clock::now() + 20s;
   while (std::chrono::steady_clock::now() < deadline) {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) Fail("client socket failed");
-    timeval timeout{.tv_sec = 30, .tv_usec = 0};
-    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    SetSocketTimeout(fd, reply_timeout);
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -413,10 +426,437 @@ std::string BulkPayload(std::string_view reply) {
   return std::string(reply.substr(separator + 2));
 }
 
+// Read-only scripts run without write receipts, unlike EVAL and unlike any
+// script queued in MULTI. Every multi-key read family must answer the same
+// through each read-only entry point.
+void TestReadOnlyScriptReads(RespClient& client) {
+  constexpr std::string_view kScript = "return redis.call(unpack(ARGV))";
+  const std::string sha =
+      BulkPayload(client.Command({"SCRIPT", "LOAD", kScript}));
+  Expect(client.Command(
+             {"FUNCTION", "LOAD",
+              "#!lua name=ro_reads\n"
+              "redis.register_function{function_name='ro_reads', "
+              "callback=function(keys, args) return redis.call(unpack(args)) "
+              "end, flags={'no-writes'}}"}),
+         Bulk("ro_reads"), "FUNCTION LOAD ro_reads");
+  Expect(client.Command({"MSET", "ro:s1", "abc", "ro:s2", "abd"}), "+OK",
+         "read-only script strings");
+  Expect(client.Command({"SADD", "ro:t1", "m"}), ":1", "read-only script set");
+  Expect(client.Command({"SADD", "ro:t2", "m"}), ":1", "read-only script set");
+  Expect(client.Command({"ZADD", "ro:z1", "1", "m"}), ":1",
+         "read-only script sorted set");
+  Expect(client.Command({"ZADD", "ro:z2", "2", "m"}), ":1",
+         "read-only script sorted set");
+  Expect(client.Command({"RPUSH", "ro:l", "b", "a"}), ":2",
+         "read-only script list");
+  Expect(client.Command({"XADD", "ro:x1", "1-1", "f", "v"}), Bulk("1-1"),
+         "read-only script stream");
+  Expect(client.Command({"XADD", "ro:x2", "2-1", "f", "v"}), Bulk("2-1"),
+         "read-only script stream");
+
+  const std::vector<std::vector<std::string_view>> reads{
+      {"GET", "ro:s1"},
+      {"MGET", "ro:s1"},
+      {"MGET", "ro:s1", "ro:s2", "ro:none"},
+      {"EXISTS", "ro:s1"},
+      {"EXISTS", "ro:s1", "ro:s2", "ro:none"},
+      {"TOUCH", "ro:s1"},
+      {"TOUCH", "ro:s1", "ro:s2", "ro:none"},
+      {"LCS", "ro:s1", "ro:s2"},
+      {"SDIFF", "ro:t1", "ro:none"},
+      {"SINTER", "ro:t1", "ro:t2"},
+      {"SINTERCARD", "2", "ro:t1", "ro:t2"},
+      {"SUNION", "ro:t1", "ro:t2"},
+      {"ZDIFF", "2", "ro:z1", "ro:none"},
+      {"ZINTER", "2", "ro:z1", "ro:z2"},
+      {"ZINTERCARD", "2", "ro:z1", "ro:z2"},
+      {"ZUNION", "2", "ro:z1", "ro:z2"},
+      {"SORT_RO", "ro:l", "ALPHA"},
+      {"XREAD", "STREAMS", "ro:x1", "0"},
+      {"XREAD", "STREAMS", "ro:x1", "ro:x2", "0", "0"},
+  };
+  const auto invoke = [&](std::string_view command, std::string_view body,
+                          const std::vector<std::string_view>& read) {
+    std::vector<std::string_view> request{
+        command, body,    "10",    "ro:s1", "ro:s2", "ro:none", "ro:t1",
+        "ro:t2", "ro:z1", "ro:z2", "ro:l",  "ro:x1", "ro:x2"};
+    request.insert(request.end(), read.begin(), read.end());
+    return client.Command(request);
+  };
+  for (const auto& read : reads) {
+    const std::string operation = "read-only script " + std::string(read[0]);
+    const std::string expected = invoke("EVAL", kScript, read);
+    if (expected.starts_with('-')) Fail(operation + " reference " + expected);
+    Expect(invoke("EVAL_RO", kScript, read), expected, operation);
+    Expect(invoke("EVALSHA_RO", sha, read), expected, operation);
+    Expect(invoke("FCALL_RO", "ro_reads", read), expected, operation);
+  }
+  ExpectContains(invoke("EVAL_RO", kScript, {"MSET", "ro:s1", "x"}),
+                 "Write commands are not allowed from read-only scripts",
+                 "read-only script MSET");
+  Expect(client.Command({"DEL", "ro:s1", "ro:s2", "ro:t1", "ro:t2", "ro:z1",
+                         "ro:z2", "ro:l", "ro:x1", "ro:x2"}),
+         ":9", "read-only script cleanup");
+  Expect(client.Command({"FUNCTION", "DELETE", "ro_reads"}), "+OK",
+         "FUNCTION DELETE ro_reads");
+}
+
+// FCALL needs the worker's Lua VM and the process-wide Function guard, and so
+// do scripts that are compiled for the first time. If any path takes the two
+// in another order, a handful of concurrent calls stops every worker and the
+// client's receive timeout fails the test.
+void TestConcurrentFunctionsAndNewScripts(std::uint16_t port) {
+  constexpr std::size_t kClients = 16;
+  constexpr int kCalls = 100;
+  RespClient admin = Connect(port);
+  constexpr std::string_view kLibrary =
+      "#!lua name=lock_order\n"
+      "redis.register_function('lock_order_incr', function(keys, args) "
+      "return redis.call('INCRBY', keys[1], args[1]) end)";
+  Expect(admin.Command({"FUNCTION", "LOAD", kLibrary}), Bulk("lock_order"),
+         "FUNCTION LOAD lock_order");
+  const auto run = [&](std::size_t id) {
+    RespClient client = Connect(port);
+    const std::string key = "lock-order:" + std::to_string(id);
+    for (int call = 1; call <= kCalls; ++call) {
+      const std::string unique =
+          std::to_string(id) + "*1000000+" + std::to_string(call);
+      const std::string result =
+          ":" + std::to_string(id * 1000000 + static_cast<std::size_t>(call));
+      switch (id % 4) {
+        case 0:
+        case 1:
+          Expect(client.Command({"FCALL", "lock_order_incr", "1", key, "1"}),
+                 ":" + std::to_string(call), "concurrent FCALL");
+          break;
+        case 2:
+          Expect(client.Command({"EVAL", "return " + unique, "1", key}), result,
+                 "concurrent first-time EVAL");
+          break;
+        case 3:
+          ExpectContains(client.Command({"SCRIPT", "LOAD", "return " + unique}),
+                         "$40\r\n", "concurrent SCRIPT LOAD");
+          break;
+      }
+      if (id == 0 && call % 10 == 0) {
+        Expect(client.Command({"FUNCTION", "LOAD", "REPLACE", kLibrary}),
+               Bulk("lock_order"), "concurrent FUNCTION LOAD REPLACE");
+      }
+    }
+  };
+  std::vector<std::exception_ptr> failures(kClients);
+  std::vector<std::thread> threads;
+  for (std::size_t id = 0; id < kClients; ++id) {
+    threads.emplace_back([&, id] {
+      try {
+        run(id);
+      } catch (...) {
+        failures[id] = std::current_exception();
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  for (const std::exception_ptr& failure : failures) {
+    if (failure) std::rethrow_exception(failure);
+  }
+  Expect(admin.Command({"FUNCTION", "DELETE", "lock_order"}), "+OK",
+         "FUNCTION DELETE lock_order");
+}
+
+// Once one client has run a new version of a Function, no client may still run
+// the old one, whichever worker it is connected to.
+void TestFunctionVersionsNeverGoBack(std::uint16_t port) {
+  constexpr std::size_t kClients = 8;
+  constexpr int kVersions = 500;
+  const auto library = [](int version) {
+    return "#!lua name=version\n"
+           "redis.register_function('version', function() return " +
+           std::to_string(version) + " end)";
+  };
+  RespClient admin = Connect(port);
+  Expect(admin.Command({"FUNCTION", "LOAD", library(0)}), Bulk("version"),
+         "FUNCTION LOAD version");
+  std::exception_ptr failure;
+  std::jthread caller([&](std::stop_token stop) {
+    try {
+      // The kernel spreads the connections over the workers.
+      std::vector<RespClient> clients;
+      for (std::size_t i = 0; i < kClients; ++i) {
+        clients.push_back(Connect(port));
+      }
+      int newest = 0;
+      for (std::size_t call = 0; !stop.stop_requested(); ++call) {
+        const std::string reply =
+            clients[call % kClients].Command({"FCALL", "version", "0"});
+        if (!reply.starts_with(':')) Fail("FCALL version returned " + reply);
+        const int version = std::stoi(reply.substr(1));
+        if (version < newest) {
+          Fail("FCALL ran version " + std::to_string(version) + " after " +
+               std::to_string(newest));
+        }
+        newest = version;
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+  });
+  for (int version = 1; version <= kVersions; ++version) {
+    Expect(admin.Command({"FUNCTION", "LOAD", "REPLACE", library(version)}),
+           Bulk("version"), "FUNCTION LOAD REPLACE version");
+  }
+  caller.request_stop();
+  caller.join();
+  if (failure) std::rethrow_exception(failure);
+  Expect(admin.Command({"FUNCTION", "DELETE", "version"}), "+OK",
+         "FUNCTION DELETE version");
+}
+
+// Many keys must keep the meaning of repeated keys, of a second WATCH and of
+// UNWATCH, and must not make each new key more expensive.
+void TestWatchManyKeys(RespClient& client, std::uint16_t port) {
+  RespClient writer = Connect(port);
+  // Watches count keys twice each and returns the time for one key.
+  const auto watch = [&](const std::string& prefix, int count) {
+    std::vector<std::string> keys;
+    for (int i = 0; i < count; ++i) keys.push_back(prefix + std::to_string(i));
+    std::vector<std::string_view> command{"WATCH"};
+    command.insert(command.end(), keys.begin(), keys.end());
+    command.insert(command.end(), keys.begin(), keys.end());
+    const auto start = std::chrono::steady_clock::now();
+    Expect(client.Command(command), "+OK", "WATCH many keys");
+    return std::chrono::duration<double, std::micro>(
+               std::chrono::steady_clock::now() - start)
+               .count() /
+           count;
+  };
+  const auto exec = [&](std::string_view expected, std::string_view what) {
+    Expect(client.Command({"MULTI"}), "+OK", what);
+    Expect(client.Command({"PING"}), "+QUEUED", what);
+    Expect(client.Command({"EXEC"}), expected, what);
+  };
+
+  watch("watch-many:", 100);
+  exec("*1\r\n+PONG", "EXEC with many clean keys");
+
+  // The first observation of a key counts, so a later WATCH that sees the
+  // change must not replace it.
+  for (const std::string_view changed : {"watch-many:3", "watch-many:99"}) {
+    watch("watch-many:", 100);
+    Expect(writer.Command({"SET", changed, "v"}), "+OK", "change watched key");
+    Expect(client.Command({"WATCH", changed}), "+OK", "WATCH changed key");
+    exec("*-1", "EXEC after a change of one of many keys");
+    exec("*1\r\n+PONG", "EXEC dropped the watches");
+  }
+  watch("watch-many:", 100);
+  Expect(writer.Command({"DEL", "watch-many:3"}), ":1", "delete watched key");
+  Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH many keys");
+  Expect(client.Command({"WATCH", "watch-many:3"}), "+OK", "WATCH again");
+  exec("*1\r\n+PONG", "UNWATCH dropped many keys");
+
+  // A key of the same name in another database is another key.
+  watch("watch-many:", 100);
+  Expect(client.Command({"SELECT", "1"}), "+OK", "watch in database 1");
+  Expect(client.Command({"WATCH", "watch-many:5"}), "+OK", "WATCH in db 1");
+  Expect(client.Command({"SELECT", "0"}), "+OK", "back to database 0");
+  Expect(writer.Command({"SELECT", "1"}), "+OK", "writer in database 1");
+  Expect(writer.Command({"SET", "watch-many:5", "v"}), "+OK", "write in db 1");
+  Expect(writer.Command({"DEL", "watch-many:5"}), ":1", "cleanup in db 1");
+  exec("*-1", "EXEC sees the change in database 1");
+
+  // Comparing every key with all earlier ones makes a key of the large set
+  // more than ten times as expensive. Both sides watch 30000 keys in each run,
+  // so that a busy machine slows them down alike.
+  constexpr int kSmallSets = 30;
+  double few = std::numeric_limits<double>::max();
+  double many = few;
+  for (int run = 0; run < 5; ++run) {
+    double small_sets = 0;
+    for (int set = 0; set < kSmallSets; ++set) {
+      small_sets += watch("watch-few:", 1000);
+      Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH 1000 keys");
+    }
+    few = std::min(few, small_sets / kSmallSets);
+    many = std::min(many, watch("watch-many:", kSmallSets * 1000));
+    Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH 30000 keys");
+    if (many <= 5 * few) return;
+  }
+  Fail("WATCH took " + std::to_string(many) + " us per key for 30000 keys, " +
+       std::to_string(few) + " us per key for 1000 keys");
+}
+
+// The slow-script threshold and SCRIPT KILL must reach the script whose
+// top-level code is `body`.
+void TestScriptKill(std::uint16_t port, std::string_view body) {
+  RespClient script = Connect(port);
+  const std::string source =
+      "local function spin() while true do end end " + std::string(body);
+  script.SendCommand({"EVAL", source, "0"});
+  // The script keeps its own worker, so probe through several connections:
+  // the kernel spreads them over the workers. A probe that gets no answer in
+  // time may be read much later, so only a PING may be lost that way. The kill
+  // goes over a connection that has answered. Otherwise a late one could stop
+  // the next script.
+  std::optional<RespClient> killer;
+  std::string reply;
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (!killer && std::chrono::steady_clock::now() < deadline) {
+    try {
+      RespClient probe = Connect(port, 200ms);
+      reply = probe.Command({"PING"});
+      if (reply.find("BUSY") != std::string::npos) {
+        killer.emplace(std::move(probe));
+        break;
+      }
+    } catch (const std::exception& error) {
+      reply = error.what();
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  if (!killer) {
+    Fail("PING during " + std::string(body) + ": last reply '" + reply + "'");
+  }
+  killer->SetTimeout(30s);
+  Expect(killer->Command({"SCRIPT", "KILL"}), "+OK", body);
+  ExpectContains(script.ReadPush(), "Script killed by user", body);
+}
+
+void TestScriptLimits(RespClient& client, std::uint16_t port) {
+  Expect(client.Command({"CONFIG", "SET", "lua-time-limit", "10"}), "+OK",
+         "low script threshold");
+  // Lua keeps hooks per thread. The nested loops never end, and each one
+  // outlives any single coroutine.
+  TestScriptKill(port,
+                 "local function mid() while true do "
+                 "coroutine.resume(coroutine.create(spin)) end end "
+                 "while true do coroutine.resume(coroutine.create(mid)) end");
+  // Lua turns hooks off while a hook raises an error, and the message handler
+  // of xpcall would run in that state.
+  TestScriptKill(port, "while true do xpcall(spin, spin) end");
+  // Below C functions the script waits for commands and gives its worker turns
+  // like anywhere else, so it can be stopped there too.
+  TestScriptKill(port, "while true do pcall(redis.call, 'PING') end");
+  TestScriptKill(port,
+                 "while true do pcall(table.sort, {3, 2, 1}, function(a, b) "
+                 "redis.call('PING') spin() end) end");
+  // The threshold passes while the inner coroutine runs. Its only yields must
+  // be the ones the script wrote.
+  Expect(client.Command({"EVAL",
+                         "local work = coroutine.wrap(function() for i=1,3 do "
+                         "for j=1,3000000 do end coroutine.yield(i) end end) "
+                         "return {work(), work(), work()}",
+                         "0"}),
+         "*3\r\n:1\r\n:2\r\n:3", "slow coroutine keeps its own yields");
+  Expect(client.Command({"CONFIG", "SET", "lua-time-limit", "5000"}), "+OK",
+         "restore script threshold");
+}
+
 std::string ReadFile(const std::string& path) {
   std::ifstream input(path);
   return std::string(std::istreambuf_iterator<char>(input),
                      std::istreambuf_iterator<char>());
+}
+
+// Names the file that holds a catalog change, and with it the Function guard,
+// while it exists. Without test faults in the server nothing is held and this
+// test only checks the replies.
+constexpr char kCatalogHoldVariable[] =
+    "LAVIK_FUNCTION_CATALOG_BEFORE_STAGE_HOLD_FILE";
+
+// A catalog change holds up neither FCALLs nor cached scripts. Until it is
+// visible, an FCALL runs the old Function.
+void TestScriptsDuringCatalogChange(std::uint16_t port,
+                                    const std::string& hold_path,
+                                    const std::string& log_path) {
+  constexpr std::size_t kClients = 16;
+  constexpr std::string_view kScript = "return ARGV[1]";
+  constexpr std::string_view kLibrary =
+      "#!lua name=held\n"
+      "redis.register_function('held', function() return 1 end)";
+  constexpr std::string_view kChangedLibrary =
+      "#!lua name=held\n"
+      "redis.register_function('held', function() return 2 end)";
+  RespClient admin = Connect(port);
+  Expect(admin.Command({"FUNCTION", "LOAD", kLibrary}), Bulk("held"),
+         "FUNCTION LOAD held");
+  Expect(admin.Command({"EVAL", kScript, "0", "cached"}), Bulk("cached"),
+         "cache the script");
+  std::ofstream(hold_path).close();
+  admin.SendCommand({"FUNCTION", "LOAD", "REPLACE", kChangedLibrary});
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  bool held = false;
+  while (!held && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(10ms);
+    held = ReadFile(log_path).find(kCatalogHoldVariable) != std::string::npos;
+  }
+  // The kernel spreads the connections over the workers.
+  for (std::size_t i = 0; i < kClients; ++i) {
+    const std::string version =
+        Connect(port, 5s).Command({"FCALL", "held", "0"});
+    if (held || version != ":2") {
+      Expect(version, ":1", "FCALL during a catalog change");
+    }
+    Expect(Connect(port, 5s).Command({"EVAL", kScript, "0", "cached"}),
+           Bulk("cached"), "cached EVAL during a catalog change");
+  }
+  (void)::unlink(hold_path.c_str());
+  Expect(admin.ReadPush(), Bulk("held"), "held FUNCTION LOAD");
+  Expect(admin.Command({"FCALL", "held", "0"}), ":2",
+         "FCALL after the catalog change");
+  Expect(admin.Command({"FUNCTION", "DELETE", "held"}), "+OK",
+         "FUNCTION DELETE held");
+}
+
+// Commands run at once wherever the script calls them, and all their writes
+// belong to the one transaction of the script.
+void TestCommandsBelowCFunctions(RespClient& client) {
+  Expect(client.Command(
+             {"EVAL",
+              "local ok = pcall(function() redis.call('SET', KEYS[1], 'a') "
+              "redis.call('INCR', KEYS[1]) redis.call('SET', KEYS[1], 'b') "
+              "end) return {tostring(ok), redis.call('GET', KEYS[1])}",
+              "1", "nested:pcall"}),
+         "*2\r\n$5\r\nfalse\r\n$1\r\na", "commands inside pcall");
+  Expect(
+      client.Command({"EVAL",
+                      "local pop = coroutine.wrap(function() while true do "
+                      "coroutine.yield(redis.call('LPOP', KEYS[1])) end end) "
+                      "redis.call('RPUSH', KEYS[1], 'x', 'y') "
+                      "return {pop(), pop(), redis.call('LLEN', KEYS[1])}",
+                      "1", "nested:coroutine"}),
+      "*3\r\n$1\r\nx\r\n$1\r\ny\r\n:0", "commands inside a coroutine");
+  Expect(client.Command(
+             {"EVAL",
+              "redis.call('ZADD', KEYS[1], 3, 'a', 1, 'b', 2, 'c') "
+              "local t = {'a', 'b', 'c'} table.sort(t, function(x, y) return "
+              "tonumber(redis.call('ZSCORE', KEYS[1], x)) < "
+              "tonumber(redis.call('ZSCORE', KEYS[1], y)) end) return t",
+              "1", "nested:sort"}),
+         "*3\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\na",
+         "commands inside a table.sort callback");
+  Expect(
+      client.Command({"EVAL",
+                      "redis.call('HSET', KEYS[1], 'name', 'lavik') return "
+                      "(string.gsub('hello {name}', '{(%w+)}', function(field) "
+                      "return redis.call('HGET', KEYS[1], field) end))",
+                      "1", "nested:gsub"}),
+      Bulk("hello lavik"), "commands inside a string.gsub callback");
+}
+
+// Clients read the class of an error from its first word.
+void TestQueuedGetOfAnotherType(RespClient& client) {
+  const std::string error =
+      "-WRONGTYPE Operation against a key holding the wrong kind of value";
+  Expect(client.Command({"RPUSH", "wrong:list", "a"}), ":1", "RPUSH");
+  Expect(client.Command({"GET", "wrong:list"}), error, "GET of a list");
+  Expect(client.Command({"MULTI"}), "+OK", "MULTI");
+  Expect(client.Command({"GET", "wrong:list"}), "+QUEUED", "queued GET");
+  Expect(client.Command({"EXEC"}), "*1\r\n" + error, "queued GET of a list");
+  Expect(client.Command({"EVAL",
+                         "return redis.pcall('GET', KEYS[1]).err:match('^%u+')",
+                         "1", "wrong:list"}),
+         Bulk("WRONGTYPE"), "GET of a list in a script");
+  Expect(client.Command({"DEL", "wrong:list"}), ":1", "DEL");
 }
 
 }  // namespace
@@ -431,8 +871,10 @@ int main(int argc, char** argv) {
       lavik::test::TestDataPath("lavik-multiexec-" + suffix + ".data");
   const std::string log_path =
       lavik::test::TestDataPath("lavik-multiexec-" + suffix + ".log");
+  const std::string hold_path = data_path + ".hold";
   (void)::unlink(data_path.c_str());
   (void)::unlink(log_path.c_str());
+  (void)::setenv(kCatalogHoldVariable, hold_path.c_str(), 1);
 
   int exit_code = 0;
   try {
@@ -470,6 +912,39 @@ int main(int argc, char** argv) {
            "*2\r\n" + Bulk("one") + "\r\n" + Bulk("two"), "lazy EXEC values");
     Expect(client.Command({"FLUSHDB", "SYNC"}), "+OK", "flush activated DB");
     Expect(client.Command({"SELECT", "0"}), "+OK", "restore default DB");
+
+    // A script header declares flags for EVAL, EVALSHA and SCRIPT LOAD alike.
+    constexpr std::string_view kReadHeader =
+        "#!lua flags=no-writes\nreturn redis.call('GET', KEYS[1])";
+    constexpr std::string_view kDeclaredReadThatWrites =
+        "#!lua flags=no-writes\nreturn redis.call('SET', KEYS[1], '2')";
+    constexpr std::string_view kWriteHeader =
+        "#!lua\nreturn redis.call('SET', KEYS[1], '1')";
+    Expect(client.Command({"EVAL", kWriteHeader, "1", "header"}), "+OK",
+           "EVAL with a header");
+    for (std::string_view command : {"EVAL", "EVAL_RO"}) {
+      Expect(client.Command({command, kReadHeader, "1", "header"}), Bulk("1"),
+             "no-writes script reads");
+      ExpectContains(
+          client.Command({command, kDeclaredReadThatWrites, "1", "header"}),
+          "Write commands are not allowed from read-only scripts",
+          "no-writes script writes");
+    }
+    const std::string sha = BulkPayload(
+        client.Command({"SCRIPT", "LOAD",
+                        "#!lua flags=no-writes\nreturn redis.call('DEL', "
+                        "KEYS[1])"}));
+    ExpectContains(client.Command({"EVALSHA", sha, "1", "header"}),
+                   "Write commands are not allowed from read-only scripts",
+                   "EVALSHA keeps the flags of the loaded script");
+    Expect(client.Command({"EVAL_RO", kWriteHeader, "1", "header"}),
+           "-ERR Can not execute a script with write flag using *_ro command.",
+           "EVAL_RO needs no-writes from a script with a header");
+    Expect(client.Command({"EVAL", "#!lua flags=typo\nreturn 1", "0"}),
+           "-ERR Unexpected flag in script shebang: typo", "unknown flag");
+    ExpectContains(client.Command({"EVAL", "#!lua\nreturn x y", "0"}),
+                   "user_script:2:", "error lines count the header");
+    Expect(client.Command({"DEL", "header"}), ":1", "header cleanup");
 
     constexpr std::string_view invalid_function_library =
         "#!lua name=invalid_named_arg\n"
@@ -569,6 +1044,15 @@ int main(int argc, char** argv) {
     ExpectContains(client.Command({"FUNCTION", "RESTORE", "broken"}),
                    "DUMP payload version or checksum are wrong",
                    "FUNCTION RESTORE invalid payload");
+    // Each entry is an LZF string of one byte that claims to hold 512 MiB. The
+    // stated size alone must be enough to refuse it.
+    std::string oversized;
+    for (int i = 0; i < 3; ++i)
+      oversized += std::string("\xf5\xc3\x01\x80\x20\0\0\0\0", 9);
+    oversized += std::string("\x0b\0\0\0\0\0\0\0\0\0", 10);
+    ExpectContains(client.Command({"FUNCTION", "RESTORE", oversized}),
+                   "Function catalog dump exceeds the 1 GiB limit",
+                   "FUNCTION RESTORE expanded size");
 
     constexpr std::string_view transaction_library =
         "#!lua name=transaction_library\n"
@@ -684,13 +1168,20 @@ int main(int argc, char** argv) {
     Expect(client.Command({"CONFIG", "SET", "lua-time-limit", "5000"}), "+OK",
            "restore Lua time limit after pcall kill");
 
+    TestCommandsBelowCFunctions(client);
+    TestQueuedGetOfAnotherType(client);
+
+    // The key count of an unused database tells when the script has written.
     RespClient dirty_script = Connect(port);
+    Expect(dirty_script.Command({"SELECT", "7"}), "+OK", "dirty script db");
+    Expect(client.Command({"SELECT", "7"}), "+OK", "observer db");
+    Expect(client.Command({"DBSIZE"}), ":0", "no key before dirty script");
     dirty_script.SendCommand(
         {"EVAL",
          "redis.call('SET',KEYS[1],'written'); "
          "for i=1,20000 do redis.call('GET',KEYS[1]) end; return 'done'",
          "1", "lua:unkillable"});
-    std::this_thread::sleep_for(50ms);
+    WaitForCommandContains(client, {"DBSIZE"}, ":1", "dirty script write");
     ExpectContains(script_killer.Command({"SCRIPT", "KILL"}),
                    "-UNKILLABLE Sorry the script already executed write "
                    "commands against the dataset.",
@@ -698,6 +1189,7 @@ int main(int argc, char** argv) {
     Expect(dirty_script.ReadPush(), Bulk("done"), "dirty script completion");
     Expect(client.Command({"GET", "lua:unkillable"}), Bulk("written"),
            "SCRIPT KILL preserves dirty script write");
+    Expect(client.Command({"SELECT", "0"}), "+OK", "observer back to db 0");
 
     // Lua scripts use a node-local SHA cache and execute their declared key
     // set under one transaction. EVALSHA reuses the cache populated by EVAL.
@@ -887,6 +1379,12 @@ int main(int argc, char** argv) {
           Bulk(value), "EVALSHA reuses worker registry closure");
     }
 
+    TestReadOnlyScriptReads(client);
+    TestConcurrentFunctionsAndNewScripts(port);
+    TestFunctionVersionsNeverGoBack(port);
+    TestScriptsDuringCatalogChange(port, hold_path, log_path);
+    TestScriptLimits(client, port);
+
     // Persistent workers must not let one invocation alter shared libraries
     // or globals for later scripts.
     ExpectContains(
@@ -996,6 +1494,31 @@ int main(int argc, char** argv) {
                                    "0", "lua:error"}),
                    "Script attempted to access an undeclared key",
                    "EVAL undeclared key");
+
+    Expect(client.Command({"ZADD", "lua:zset:a", "1", "x", "2", "y"}), ":2",
+           "Lua zset store first source");
+    Expect(client.Command({"ZADD", "lua:zset:b", "5", "x"}), ":1",
+           "Lua zset store second source");
+    for (const auto& [command, stored] :
+         {std::pair{"ZUNIONSTORE",
+                    "*4\r\n$1\r\ny\r\n$1\r\n2\r\n$1\r\nx\r\n"
+                    "$1\r\n6"},
+          {"ZINTERSTORE", "*2\r\n$1\r\nx\r\n$1\r\n6"},
+          {"ZDIFFSTORE", "*2\r\n$1\r\ny\r\n$1\r\n2"}}) {
+      const std::string label = std::string("Lua ") + command;
+      Expect(client.Command(
+                 {"EVAL",
+                  "redis.call(ARGV[1],KEYS[1],2,KEYS[2],KEYS[3]); "
+                  "return redis.call('ZRANGE',KEYS[1],0,-1,'WITHSCORES')",
+                  "3", "lua:zset:out", "lua:zset:a", "lua:zset:b", command}),
+             stored, label);
+      ExpectContains(
+          client.Command({"EVAL",
+                          "return redis.call(ARGV[1],ARGV[2],1,KEYS[1])", "1",
+                          "lua:zset:a", command, "lua:zset:other"}),
+          "Script attempted to access an undeclared key",
+          label + " undeclared destination");
+    }
 
     // Scripts retain their declared-key transaction while redis.call runs.
     // Blocking here could never be woken without breaking script atomicity,
@@ -1509,6 +2032,8 @@ int main(int argc, char** argv) {
     Expect(client.Command({"MULTI"}), "+OK", "MULTI unwatched");
     Expect(client.Command({"SET", "w1", "won"}), "+QUEUED", "queue unwatched");
     Expect(client.Command({"EXEC"}), "*1\r\n+OK", "UNWATCH cleared");
+
+    TestWatchManyKeys(client, port);
 
     // WATCH inside MULTI is refused without dooming the transaction.
     Expect(client.Command({"MULTI"}), "+OK", "MULTI watch-inside");

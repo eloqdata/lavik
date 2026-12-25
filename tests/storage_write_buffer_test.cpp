@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -99,6 +101,13 @@ class WriteBufferTestPeer {
     kTombStagingRebind,
     kTombStagingYield,
     kTombStagingCancel,
+    kFullDeviceReadError,
+    kFullDeviceMixedKeys,
+    kFullDeviceSwitchedOff,
+    kFullDeviceShortRead,
+    kCompactionPause,
+    kCompactionCancel,
+    kFileLock,
   };
 
   static std::string StartupCatalog() {
@@ -1048,6 +1057,231 @@ class WriteBufferTestPeer {
     co_return absl::OkStatus();
   }
 
+  /// A write that a full device refused starts a round. By default, the device
+  /// cannot read a block, and the round must end without stopping the server.
+  static Task<absl::Status> RunFullDeviceRound(StorageEngine& storage,
+                                               Scenario scenario) {
+#if LAVIK_FAULTS_ENABLED
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    auto status = co_await storage.ConfigureDefrag(
+        {.action_ = DefragConfigAction::kPause});
+    if (!status.ok()) co_return status;
+    status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+    // Together the tombstones need more than a quarter of one block. The tag
+    // puts all keys into one partition.
+    const std::string tail(2000, 'k');
+    for (unsigned i = 0; i != 1500; ++i) {
+      const std::string key = "{t}" + std::to_string(i) + tail;
+      auto wrote = co_await storage.Set(0, key, "value");
+      if (!wrote.ok()) co_return wrote.status();
+      auto removed = co_await storage.Delete(0, key);
+      if (!removed.ok()) co_return removed.status();
+    }
+    const bool mixed_keys = scenario == Scenario::kFullDeviceMixedKeys;
+    for (unsigned i = 0; mixed_keys && i != 3000; ++i) {
+      auto wrote = co_await storage.Set(0, "{t}" + std::to_string(i), "value");
+      if (!wrote.ok()) co_return wrote.status();
+    }
+    impl.SealActiveBlocks(store);
+    while (store.flush_running_ || store.standby_prefetch_pending_)
+      co_await bycorf::Yield(*store.worker_);
+
+    // Hide the free blocks instead of filling the device.
+    auto& allocator = *impl.device_allocators_[0];
+    const auto pristine = std::exchange(allocator.next_pristine_,
+                                        impl.devices_[0].capacity_blocks_);
+    auto ready = std::exchange(allocator.ready_blocks_, {});
+    auto cold = std::exchange(allocator.cold_free_, {});
+    const auto reserve =
+        std::exchange(impl.defrag_reserve_blocks_[0], std::size_t{1});
+    using Point = StorageEngine::Impl::TombRaiderTestPoint;
+    bool unreadable = scenario == Scenario::kFullDeviceReadError;
+    unsigned refused_reads = 0;
+    impl.tomb_raider_test_hook_ = [&](Point point) -> Task<absl::Status> {
+      if (!unreadable || point != Point::kRecordBlockRead)
+        co_return absl::OkStatus();
+      ++refused_reads;
+      co_return absl::UnknownError("fixture read failure");
+    };
+    absl::Cleanup restore = [&] {
+      impl.tomb_raider_test_hook_ = {};
+      allocator.next_pristine_ = pristine;
+      allocator.ready_blocks_ = std::move(ready);
+      allocator.cold_free_ = std::move(cold);
+      impl.defrag_reserve_blocks_[0] = reserve;
+    };
+
+    const auto rounds = storage.TombRaiderStats().rounds_;
+    const auto tombstones = co_await impl.CountTombstonesLocal(store);
+    const auto started = std::chrono::steady_clock::now();
+    StorageEngine::Impl::FullDeviceSchedule schedule;
+    impl.refused_writes_.fetch_add(1);
+    if (mixed_keys) {
+      // The short keys that are still there hide how large the tombstones are.
+      if (tombstones.disk_bytes_ >= kStorageBlockBytes / 4)
+        co_return absl::InternalError("fixture estimate is not too small");
+      if (!co_await impl.MakeRoomOnFullDevice(store, schedule))
+        co_return absl::InternalError("long tombstones did not start a round");
+      co_return absl::OkStatus();
+    }
+    if (scenario == Scenario::kFullDeviceSwitchedOff) {
+      impl.tomb_raider_test_hook_ = [&](Point point) -> Task<absl::Status> {
+        if (point != Point::kAfterMark) co_return absl::OkStatus();
+        // Paused defrag would prevent the second round as well.
+        impl.defrag_config_.paused_.store(false);
+        auto changed = impl.ApplyTombRaiderConfig(
+            {.action_ = TombRaiderConfigAction::kInterval,
+             .value_ = 60 * 60 * 1000});
+        if (!changed.ok()) co_return changed;
+        co_return impl.ApplyTombRaiderConfig(
+            {.action_ = TombRaiderConfigAction::kOff});
+      };
+      const bool ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
+      impl.defrag_config_.paused_.store(true);
+      if (!ran || storage.TombRaiderStats().rounds_ != rounds + 1 ||
+          storage.TombRaiderStats().space_rounds_ != 1)
+        co_return absl::InternalError("OFF did not leave exactly one round");
+      const auto kept = co_await impl.CountTombstonesLocal(store);
+      // Otherwise no second round would follow anyway.
+      if (kept.count_ <= tombstones.count_ / 2)
+        co_return absl::InternalError("fixture round removed the tombstones");
+      co_return absl::OkStatus();
+    }
+    if (scenario == Scenario::kFullDeviceShortRead) {
+      // Let the data file end inside the first chunk of the first block.
+      const std::uint64_t file_bytes =
+          impl.devices_[0].capacity_blocks_ * kStorageBlockBytes;
+      std::uint64_t end = file_bytes;
+      impl.ForEachOwnedBlock(store, [&](std::uint64_t id, BlockState& state) {
+        if (state.kind_ == BlockKind::kRecords)
+          end = std::min(end, impl.FileOffset(id).second + kDirectIoAlignment);
+      });
+      const char* path = impl.options_.data_files_[0].c_str();
+      if (::truncate(path, end) != 0)
+        co_return absl::ErrnoToStatus(errno, "cannot shorten the data file");
+      const bool ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
+      if (::truncate(path, file_bytes) != 0)
+        co_return absl::ErrnoToStatus(errno, "cannot extend the data file");
+      if (!ran || storage.TombRaiderStats().rounds_ != rounds)
+        co_return absl::InternalError("fixture round read all blocks");
+      if (impl.RuntimeFailureLatched() || store.write_failed_)
+        co_return absl::InternalError("a short read stopped the server");
+      co_return absl::OkStatus();
+    }
+    bool ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
+    if (!ran || refused_reads != 1)
+      co_return absl::InternalError("fixture round did not read its block");
+    if (impl.RuntimeFailureLatched() || store.write_failed_)
+      co_return absl::InternalError("a round for a full device stopped it");
+    const auto kept = co_await impl.CountTombstonesLocal(store);
+    if (storage.TombRaiderStats().rounds_ != rounds ||
+        kept.count_ != tombstones.count_)
+      co_return absl::InternalError("a round removed unproven tombstones");
+    if (schedule.next_ - started < std::chrono::seconds(10))
+      co_return absl::InternalError("the next round does not wait");
+
+    // Later rounds still run.
+    unreadable = false;
+    schedule.next_ = {};
+    impl.refused_writes_.fetch_add(1);
+    ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
+    if (!ran || storage.TombRaiderStats().rounds_ != rounds + 1)
+      co_return absl::InternalError("no round followed the failed one");
+    co_return absl::OkStatus();
+#else
+    (void)storage;
+    (void)scenario;
+    co_return absl::UnimplementedError("requires tomb raider hooks");
+#endif
+  }
+
+  /// A round that compacts must pause after a block that it rewrote and freed.
+  /// If a full sync begins, it must not even finish the block.
+  static Task<absl::Status> RunCompaction(StorageEngine& storage,
+                                          Scenario scenario) {
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    auto status = co_await storage.CompleteStorageStartup();
+    if (!status.ok()) co_return status;
+    // One sealed block with too little garbage for defrag.
+    const std::string value(4096, 'v');
+    for (unsigned i = 0; i != 600; ++i) {
+      auto wrote =
+          co_await storage.Set(0, "key-" + std::to_string(i % 500), value);
+      if (!wrote.ok()) co_return wrote.status();
+    }
+    if (!store.active_block_)
+      co_return absl::InternalError("fixture lost its active record block");
+    const auto block_id = store.active_block_->block_id_;
+    auto* state = impl.FindBlockState(store, block_id);
+    const auto epoch = state->allocation_epoch_;
+    impl.SealActiveBlocks(store);
+    const auto has_garbage = [&] {
+      const std::uint64_t used = state->committed_bytes_ - kBlockHeaderBytes;
+      return (used - state->live_bytes_) * 10 >= used;
+    };
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (store.flush_running_ || state->in_memory_ || !has_garbage()) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        co_return absl::DeadlineExceededError("fixture block was not sealed");
+      co_await bycorf::Yield(*store.worker_);
+    }
+    if (state->defrag_queued_)
+      co_return absl::InternalError("defrag took the block of the fixture");
+    // The round pauses once for each block.
+    unsigned blocks = 0;
+    impl.ForEachOwnedBlock(store, [&](std::uint64_t, BlockState& owned) {
+      if ((owned.kind_ == BlockKind::kRecords ||
+           owned.kind_ == BlockKind::kTransaction) &&
+          owned.committed_bytes_ > kBlockHeaderBytes)
+        ++blocks;
+    });
+
+    if (scenario == Scenario::kCompactionCancel) {
+      // Suspends the pass after each record.
+      impl.defrag_config_.record_sleep_us_.store(1000);
+      bool round_ended = false;
+      std::optional<absl::Status> full_sync;
+      const auto begin_full_sync = [&]() -> Task<absl::Status> {
+        while (!state->defragging_ && !round_ended)
+          co_await bycorf::Yield(*store.worker_);
+        const auto token = co_await impl.BeginPopulationChange(1);
+        absl::Status cancelled = token.status();
+        if (token.ok())
+          cancelled = co_await impl.CancelPopulationChange(*token);
+        full_sync = cancelled;
+        co_return cancelled;
+      };
+      store.worker_->SpawnBackground(begin_full_sync());
+      status = co_await impl.RunTombRaider(/*compact=*/true);
+      round_ended = true;
+      while (!full_sync) co_await bycorf::Yield(*store.worker_);
+      if (!status.ok()) co_return status;
+      if (!full_sync->ok()) co_return *full_sync;
+      state = impl.FindBlockState(store, block_id);
+      if (state == nullptr || state->allocation_epoch_ != epoch ||
+          state->defragging_)
+        co_return absl::InternalError("the full sync waited for the block");
+      co_return absl::OkStatus();
+    }
+
+    constexpr auto kPause = std::chrono::milliseconds(1000);
+    impl.tomb_raider_config_.block_sleep_ms_.store(kPause.count());
+    const auto started = std::chrono::steady_clock::now();
+    status = co_await impl.RunTombRaider(/*compact=*/true);
+    if (!status.ok()) co_return status;
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    state = impl.FindBlockState(store, block_id);
+    if (state != nullptr && state->allocation_epoch_ == epoch)
+      co_return absl::InternalError("the round did not free the block");
+    if (elapsed < blocks * kPause)
+      co_return absl::InternalError("the round did not pause after the block");
+    co_return absl::OkStatus();
+  }
+
   static Task<absl::Status> RunGroupedPublication(StorageEngine& storage) {
     auto& impl = *storage.impl_;
     auto& store = impl.CurrentStore();
@@ -1467,7 +1701,22 @@ class WriteBufferTestPeer {
   /// Runs on the prepared storage owner's worker; failures reach the service
   /// result. Specialized scenarios manage their own holds, while the relocation
   /// cases below deliberately exhaust buffers and hold the allocation gate.
+  // A ring outlives its killed process until the last request ended. Until then
+  // it has to keep others out, although the lock is gone.
+  static absl::Status CheckRingKeepsOthersOut(StorageEngine& storage) {
+    auto& options = storage.impl_->options_;
+    options.data_file_locks_.reset();
+    const auto other =
+        DataFileLocks::Acquire(options.data_files_, std::chrono::seconds(0));
+    return absl::IsFailedPrecondition(other.status())
+               ? absl::OkStatus()
+               : absl::InternalError(
+                     "the data file is free while a ring uses it");
+  }
+
   static Task<absl::Status> Run(StorageEngine& storage, Scenario scenario) {
+    if (scenario == Scenario::kFileLock)
+      co_return CheckRingKeepsOthersOut(storage);
     if (scenario == Scenario::kGroupedPublication)
       co_return co_await RunGroupedPublication(storage);
     if (scenario == Scenario::kGroupedReadUnmetered ||
@@ -1488,6 +1737,14 @@ class WriteBufferTestPeer {
         scenario == Scenario::kTombStagingYield ||
         scenario == Scenario::kTombStagingCancel)
       co_return co_await RunTombStagingSweep(storage, scenario);
+    if (scenario == Scenario::kFullDeviceReadError ||
+        scenario == Scenario::kFullDeviceMixedKeys ||
+        scenario == Scenario::kFullDeviceSwitchedOff ||
+        scenario == Scenario::kFullDeviceShortRead)
+      co_return co_await RunFullDeviceRound(storage, scenario);
+    if (scenario == Scenario::kCompactionPause ||
+        scenario == Scenario::kCompactionCancel)
+      co_return co_await RunCompaction(storage, scenario);
     if (scenario == Scenario::kStoppedFrame)
       co_return co_await RunStoppedFrame(storage);
     if (scenario == Scenario::kStartupCatalog) {
@@ -1541,7 +1798,8 @@ class WriteBufferTestPeer {
     // that gate: its owner can itself be waiting for defrag to reclaim space.
     if (!store.standby_block_) {
       co_await store.store_state_mutex_.Lock();
-      auto reserved = co_await impl.AcquireWriteBlock(store, true, true);
+      auto reserved = co_await impl.AcquireWriteBlock(
+          store, AllocationPurpose::kDefrag, true);
       store.store_state_mutex_.Unlock(worker);
       if (!reserved.ok()) co_return reserved.status();
       store.standby_block_ = *reserved;
@@ -1761,8 +2019,11 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
   else
     ASSERT_TRUE(InitMemoryLimit(1024 * kMiB, 1).ok());
   if (tx::TxRuntime::Get() == nullptr) tx::TxRuntime::Create(1);
+  auto locks = DataFileLocks::Acquire(paths, std::chrono::milliseconds(0));
+  ASSERT_TRUE(locks.ok()) << locks.status();
   StorageEngineOptions options;
   options.data_files_ = paths;
+  options.data_file_locks_ = *locks;
   options.database_count_ = 1;
   options.expiration_authority_ = false;
   options.tomb_raider_interval_ms_ = 0;
@@ -1787,6 +2048,7 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
     options.flush_max_ms_ = 60 * 60 * 1000;
     options.flush_size_bytes_ = kStorageBlockBytes;
   }
+  if (scenario == WriteBufferTestPeer::Scenario::kFileLock) locks->reset();
   StorageEngine storage(std::move(options));
   ASSERT_TRUE(storage.Prepare(1).ok());
   WriteBufferService service(storage, scenario);
@@ -1803,6 +2065,7 @@ void RunWriteBufferScenario(WriteBufferTestPeer::Scenario scenario,
       service.result_.ok()) {
     StorageEngineOptions reopened;
     reopened.data_files_ = paths;
+    reopened.data_file_locks_ = *locks;
     reopened.database_count_ = 1;
     StorageEngine recovered(std::move(reopened));
     ASSERT_TRUE(recovered.Prepare(1).ok());
@@ -1906,6 +2169,42 @@ TEST(StorageWriteBufferResumeTest, TombSweepCancellationReleasesStagingPin) {
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kTombStagingCancel);
 }
 
+TEST(StorageFullDeviceTest, ReadErrorEndsTheRoundButNotTheServer) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires tomb raider hooks";
+#endif
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceReadError);
+}
+
+TEST(StorageFullDeviceTest, ShortLiveKeysDoNotHideLongTombstones) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires tomb raider hooks";
+#endif
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceMixedKeys);
+}
+
+TEST(StorageFullDeviceTest, OffDuringARoundKeepsTheNextOneFromStarting) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires tomb raider hooks";
+#endif
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceSwitchedOff);
+}
+
+TEST(StorageFullDeviceTest, ShortReadEndsTheRoundButNotTheServer) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires tomb raider hooks";
+#endif
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceShortRead);
+}
+
+TEST(StorageFullDeviceTest, RoundPausesAfterACompactedBlock) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kCompactionPause);
+}
+
+TEST(StorageFullDeviceTest, FullSyncDoesNotWaitForACompactedBlock) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kCompactionCancel);
+}
+
 TEST(StorageWriteBufferShutdownTest, StoppedFrameDoesNotSealActiveStream) {
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kStoppedFrame);
 }
@@ -1941,6 +2240,10 @@ TEST(DeviceMetadataBufferTest, ReusesBuffersWithOrdinaryPoolsExhausted) {
   GTEST_SKIP() << "requires allocation failure injection";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kDeviceMetadata, 2);
+}
+
+TEST(StorageFileLockTest, RingKeepsOthersOutWithoutTheLock) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFileLock);
 }
 
 TEST(StartupScratchTest, CatalogExtentsReusePreparedMaintenanceReadBuffer) {

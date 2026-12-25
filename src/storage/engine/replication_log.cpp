@@ -452,7 +452,7 @@ StorageEngine::Impl::TryGrantReplicationPublisherAdmission(
     return std::nullopt;
   }
   for (const auto& [session_id, session] : store.fullsync_sessions_) {
-    if (session.db_epoch_invalidated_ || !session_needs_credit(session_id)) {
+    if (!session.Capturing() || !session_needs_credit(session_id)) {
       continue;
     }
     if (!PublisherHasCapacity(logical_bytes, capacity,
@@ -469,7 +469,7 @@ StorageEngine::Impl::TryGrantReplicationPublisherAdmission(
   admission.fullsync_unstarted_guards_.reserve(
       target.has_value() ? store.fullsync_sessions_.size() : 0);
   for (const auto& [session_id, session] : store.fullsync_sessions_) {
-    if (session.db_epoch_invalidated_) continue;
+    if (!session.Capturing()) continue;
     if (session_needs_credit(session_id)) {
       admission.fullsync_session_ids_.push_back(session_id);
     } else if (target.has_value()) {
@@ -593,7 +593,7 @@ Task<absl::Status> StorageEngine::Impl::WaitReplicationPublisherAdmission(
     }
     bool fullsync_available = true;
     for (const auto& [session_id, session] : store.fullsync_sessions_) {
-      if (session.db_epoch_invalidated_) continue;
+      if (!session.Capturing()) continue;
       if (target.has_value()) {
         const auto& partition = PartitionFor(store, target->partition_id_);
         const auto capture = partition.fullsync_subscribers_.find(session_id);

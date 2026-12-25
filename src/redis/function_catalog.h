@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
@@ -40,10 +41,22 @@ class FunctionCatalogOperationGuard {
   FunctionCatalogOperationGuard() = default;
 };
 
-// Serializes catalog observers/mutators with FCALL and promotion capture.
-// Holding the returned lease is the existing process-wide Function guard.
+// Serializes catalog observers and mutators with each other and with promotion
+// capture. Holding the returned lease is the process-wide Function guard. FCALL
+// does not take it, see FunctionCatalogSwapActive().
+//
+// It is the innermost admission step. Take database gates, publisher admission
+// and key locks first, and never wait for them or for a worker's Lua VM while
+// holding the guard: a script that owns its VM may be waiting for the guard.
 bycorf::Task<std::unique_ptr<FunctionCatalogOperationGuard>>
 AcquireFunctionCatalogOperation();
+
+// True while a committed catalog replaces the worker runtimes one by one. An
+// FCALL resolves its Function in its own worker's runtime and does not suspend
+// meanwhile, so this is the only part of a catalog change that it must not
+// overlap: it could still see the old catalog after another worker has shown
+// the new one. Staging and the durable write do not matter to it.
+bool FunctionCatalogSwapActive() noexcept;
 
 // Owns the process-global Redis Function catalog lifecycle. A mutation builds
 // a complete hidden registry on every worker, persists its canonical
@@ -65,9 +78,12 @@ class FunctionCatalog {
   // Requires the Function operation guard. Dump and replication-event limits
   // are checked before cross-worker compilation. The returned complete catalog
   // is invisible until commit; any worker compile or metadata mismatch aborts
-  // every hidden runtime before returning an error.
+  // every hidden runtime before returning an error. load_limit applies to
+  // libraries new to this process; pass nullopt for a catalog that the
+  // replication source or this node's own durable state already accepted.
   bycorf::Task<absl::StatusOr<StagedCatalog>> StageCompleteCatalog(
-      std::vector<LuaFunctionLibrary> target);
+      std::vector<LuaFunctionLibrary> target,
+      std::optional<std::chrono::milliseconds> load_limit);
   // Publishes only the durable dump/root. Runtime visibility is unchanged on
   // failure, so the staged catalog remains abortable. Client mutations pass
   // their Group precondition for the first root write; startup and trusted

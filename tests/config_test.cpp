@@ -511,6 +511,13 @@ TEST(RedisConfigTest, AutomaticShardsAndExclusiveMetaCpu) {
 
   ASSERT_TRUE(
       ApplyRedisConfigDirective({"meta-exclusive-cpu", "yes"}, &options).ok());
+  EXPECT_TRUE(
+      ApplyRedisConfigDirective({"storage-stall-unready-ms", "0"}, &options)
+          .ok());
+  EXPECT_TRUE(
+      ApplyRedisConfigDirective({"storage-stall-unready-ms", "9000"}, &options)
+          .ok());
+  EXPECT_EQ(options.storage_stall_unready_ms_, 9000);
   options.shard_count_ = 0;
   if (cpus.size() == 1) {
     EXPECT_FALSE(lavik::ResolveAutomaticShardCount(&options).ok());
@@ -708,12 +715,51 @@ TEST(RedisConfigTest, AcceptsPositiveFlushDepths) {
   EXPECT_FALSE(ValidateServerOptions(options).ok());
 }
 
+TEST(RedisConfigTest, LoadsActiveExpirationPacing) {
+  ServerOptions options;
+  EXPECT_EQ(options.active_expiration_.interval_ms_, 10u);
+  EXPECT_EQ(options.active_expiration_.map_steps_per_cycle_, 256u);
+  EXPECT_EQ(options.active_expiration_.deletes_per_cycle_, 64u);
+  EXPECT_EQ(options.active_expiration_.index_maintenance_steps_per_cycle_,
+            256u);
+  EXPECT_EQ(options.active_expiration_.max_backlog_factor_, 16u);
+
+  TempConfigFile config(
+      "active-expiration-interval-ms 50\n"
+      "active-expiration-map-steps-per-cycle 512\n"
+      "active-expiration-deletes-per-cycle 128\n"
+      "active-expiration-index-maintenance-steps-per-cycle 32\n"
+      "active-expiration-max-backlog-factor 4294967295\n");
+  const absl::Status loaded =
+      LoadRedisConfigFile(config.path().string(), &options);
+  ASSERT_TRUE(loaded.ok()) << loaded;
+  EXPECT_EQ(options.active_expiration_.interval_ms_, 50u);
+  EXPECT_EQ(options.active_expiration_.map_steps_per_cycle_, 512u);
+  EXPECT_EQ(options.active_expiration_.deletes_per_cycle_, 128u);
+  EXPECT_EQ(options.active_expiration_.index_maintenance_steps_per_cycle_, 32u);
+  EXPECT_EQ(options.active_expiration_.max_backlog_factor_, 4294967295u);
+
+  // The same range as CONFIG SET.
+  for (const std::string name :
+       {"active-expiration-interval-ms",
+        "active-expiration-map-steps-per-cycle",
+        "active-expiration-deletes-per-cycle",
+        "active-expiration-index-maintenance-steps-per-cycle",
+        "active-expiration-max-backlog-factor"}) {
+    for (const std::string value : {"0", "-1", "1.5", "4294967296"}) {
+      EXPECT_FALSE(ApplyRedisConfigDirective({name, value}, &options).ok())
+          << name << " " << value;
+    }
+  }
+}
+
 TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
   TempConfigFile valid(
       "# lavik test\nport 6381\nio-threads 2\n"
       "registered-buffer-mb-per-worker 128\n"
       "storage-write-buffers-per-worker 3\n"
       "flush-depth 257\n"
+      "unflushed-write-max-ms 2000\n"
       "replication-publish-queue-mb-per-worker 12\n"
       "recv-buffers-per-worker 0\nreplicaof redis.local 6379\n");
   ServerOptions options;
@@ -725,6 +771,7 @@ TEST(RedisConfigTest, LoadsFileAndReportsLineNumber) {
   EXPECT_EQ(options.registered_buffer_bytes_, 128ULL * 1024 * 1024);
   EXPECT_EQ(options.storage_write_buffer_count_, 3u);
   EXPECT_EQ(options.flush_depth_, 257u);
+  EXPECT_EQ(options.unflushed_write_max_ms_, 2000u);
   EXPECT_EQ(options.replication_publish_queue_bytes_, 12ULL * 1024 * 1024);
   EXPECT_EQ(options.recv_buffer_count_, 0u);
   ASSERT_TRUE(options.replicaof_.has_value());
