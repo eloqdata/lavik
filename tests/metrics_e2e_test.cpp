@@ -32,7 +32,6 @@
 #include <future>
 #include <iterator>
 #include <memory>
-#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -196,7 +195,6 @@ class RespClient {
     EXPECT_EQ(::close(std::exchange(fd_, -1)), 0);
   }
 
- private:
   void SendCommand(const std::vector<std::string_view>& args) {
     std::string request = "*" + std::to_string(args.size()) + "\r\n";
     for (const std::string_view arg : args) {
@@ -207,6 +205,10 @@ class RespClient {
     SendAll(fd_, request);
   }
 
+  // Reads the reply to SendCommand, or one line of MONITOR.
+  std::string ReadReply() { return ReadRawReply(); }
+
+ private:
   std::string ReadLine() {
     std::string line;
     for (;;) {
@@ -1088,27 +1090,31 @@ TEST_F(CommandResultsE2eTest, ScriptsEnterTheLuaVmInArrivalOrder) {
       g_lavik_binary, port_, metrics_port_, data_path_, log_path_, 1);
   ::unsetenv("LAVIK_LIST_READ_PAUSE_MS");
   client_ = std::make_unique<RespClient>(port_);
-  constexpr int kScripts = 6;
+  // The Function counts its calls, so a reply tells when the call entered the
+  // VM, no matter when the test gets to read it.
+  ASSERT_FALSE(
+      client_
+          ->Command({"FUNCTION", "LOAD",
+                     "#!lua name=order\nlocal calls = 0\n"
+                     "redis.register_function{function_name='position', "
+                     "callback=function(keys) calls = calls + 1; "
+                     "local position = calls; "
+                     "redis.call('LINDEX', keys[1], 0); return position end, "
+                     "flags={'no-writes'}}"})
+          .starts_with('-'));
+  RespClient monitor(port_);
+  ASSERT_EQ(monitor.Command({"MONITOR"}), "+OK");
   std::vector<std::unique_ptr<RespClient>> clients;
-  for (int i = 0; i < kScripts; ++i) {
+  for (int i = 0; i < 6; ++i) {
     clients.push_back(std::make_unique<RespClient>(port_));
+    clients.back()->SendCommand({"FCALL_RO", "position", "1", "lua:held"});
+    // MONITOR shows a command when the server starts to run it. Send the next
+    // one only then.
+    ASSERT_NE(monitor.ReadReply().find("\"FCALL_RO\""), std::string::npos);
   }
-  std::mutex mutex;
-  std::vector<int> finished;
-  std::vector<std::future<void>> scripts;
-  for (int i = 0; i < kScripts; ++i) {
-    scripts.push_back(std::async(std::launch::async, [&, i] {
-      EXPECT_EQ(clients[i]->Command({"EVAL_RO",
-                                     "return redis.call('LINDEX',KEYS[1],0)",
-                                     "1", "lua:held"}),
-                "$5\r\nvalue");
-      std::lock_guard lock(mutex);
-      finished.push_back(i);
-    }));
-    std::this_thread::sleep_for(20ms);
+  for (std::size_t i = 0; i < clients.size(); ++i) {
+    EXPECT_EQ(clients[i]->ReadReply(), ":" + std::to_string(i + 1) + "\r\n");
   }
-  for (auto& script : scripts) script.get();
-  EXPECT_EQ(finished, (std::vector<int>{0, 1, 2, 3, 4, 5}));
 }
 
 TEST_F(CommandResultsE2eTest, FunctionsObserveCaughtScriptChildren) {
