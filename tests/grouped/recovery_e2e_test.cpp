@@ -2293,6 +2293,38 @@ TEST(GroupedRecoveryE2e, FailedCheckpointPrefetchDrainsBeforeRecoveryReuse) {
   }
 }
 
+// The record scan would hand a checkpoint block with a bad sector to new
+// values, because it reads only the header of the block.
+TEST(GroupedRecoveryE2e, UnreadableCheckpointBlockIsNotReused) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires checkpoint read failure injection";
+#endif
+  // The quarantine of a device this small holds one block.
+  RecordImage image(128);
+  image.Finish();
+  {
+    ChildServer server(image, true);
+    ASSERT_EQ(server.Command({"SET", "key", "value"}), "+OK");
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  {
+    grouped_e2e::ScopedEnvironment fail("LAVIK_FAIL_CHECKPOINT_BODY_READ", "1");
+    ChildServer recovered(image, true);
+    EXPECT_EQ(recovered.Command({"GET", "key"}), "value");
+    EXPECT_NE(recovered.Log().find("falling back to record scan"),
+              std::string::npos)
+        << recovered.Log();
+    EXPECT_NE(recovered.Command({"INFO", "stats"})
+                  .find("storage_quarantined_blocks:1\r\n"),
+              std::string::npos)
+        << recovered.Log();
+    EXPECT_EQ(recovered.Command({"SET", "key", "changed"}), "+OK");
+    ASSERT_EQ(recovered.Wait(true), 0) << recovered.Log();
+  }
+  ChildServer restarted(image, true);
+  EXPECT_EQ(restarted.Command({"GET", "key"}), "changed");
+}
+
 TEST(GroupedRecoveryE2e, FailedUuidReplayLeavesOrdinaryRecordsRecoverable) {
 #if !LAVIK_FAULTS_ENABLED
   GTEST_SKIP() << "requires prefetch submission failure injection";
