@@ -1843,6 +1843,69 @@ TEST(GroupedHashWriteE2e, OversizedFieldSplitsIntoExtentBackedLeaf) {
   EXPECT_EQ(actual, expected);
 }
 
+// An update that keeps the page layout appends all its pages and the root
+// together. This batch can need the room that smaller appends leave for commit
+// records in a transaction block.
+TEST(GroupedHashWriteE2e, LargeUpdateBatchesUseTheWholeBlock) {
+  PrivateDisk disk;
+  // With this value, the root and the only page of the Hash fill a block. One
+  // more byte, and they are written one after the other.
+  constexpr std::size_t kLargestBatchValue =
+      kStorageBlockBytes - kBlockHeaderBytes -
+      AlignRecord(RecordHeaderBytes(1, false, true) + kGroupedHashRootBytes) -
+      RecordHeaderBytes(1, false, true, false, true) - kHashGroupHeaderBytes -
+      kHashValueHeaderBytes - 2 * sizeof(std::uint32_t) - 1;
+  const std::map<std::string, std::size_t> hashes{
+      {"a", 8'000'000},
+      {"b", kLargestBatchValue},
+      {"c", kLargestBatchValue + 1}};
+  // Eight pages, and one page in each index of a Sorted Set.
+  const auto fields = [](char value) {
+    std::vector<std::string> args{"HSET", "fields"};
+    for (unsigned i = 0; i < 8; ++i) {
+      args.push_back("field" + std::to_string(i));
+      args.emplace_back(1'000'000, value);
+    }
+    return args;
+  };
+  const std::string member(4'000'000, 'm');
+  const auto verify = [&](Client& client) {
+    for (const auto& [key, bytes] : hashes)
+      EXPECT_TRUE(client.Command({"HGET", key, "f"}).text_ ==
+                  std::string(bytes, 'n'))
+          << bytes;
+    const auto expected = fields('n');
+    for (std::size_t i = 2; i < expected.size(); i += 2)
+      EXPECT_TRUE(client.Command({"HGET", "fields", expected[i]}).text_ ==
+                  expected[i + 1])
+          << expected[i];
+    EXPECT_EQ(client.Command({"ZSCORE", "zset", member}).text_, "2");
+  };
+  {
+    Server server(disk);
+    Client client(server.port());
+    for (const auto& [key, bytes] : hashes) {
+      ASSERT_EQ(
+          client.Command({"HSET", key, "f", std::string(bytes, 'o')}).text_,
+          "1");
+      ASSERT_EQ(
+          client.Command({"HSET", key, "f", std::string(bytes, 'n')}).text_,
+          "0")
+          << bytes;
+    }
+    ASSERT_EQ(client.Command(fields('o')).text_, "8");
+    ASSERT_EQ(client.Command(fields('n')).text_, "0");
+    ASSERT_EQ(client.Command({"ZADD", "zset", "1", member}).text_, "1");
+    ASSERT_EQ(client.Command({"ZADD", "zset", "2", member}).text_, "0");
+    verify(client);
+    client.Durable();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  Server recovered(disk, 3);
+  Client client(recovered.port());
+  verify(client);
+}
+
 TEST(GroupedHashWriteE2e, SetUsesSameGroupedLifecycleWithSetType) {
   PrivateDisk disk;
   const std::string prefix(128, 'm');

@@ -1179,6 +1179,8 @@ Successful quiescent completion requires both no pending work and no failure;
 a concurrent diagnostic snapshot is not a per-command durability fence.
 Other records leave the last 512 KiB of a transaction block to commit records,
 so that the commits of acknowledged transactions find space on a full device.
+Records and prepared group batches that are too large for that may use a whole
+empty block.
 Foreground capacity exhaustion before a queued commit append retains its
 receipts for retry; later commits on that worker wait behind it. Other queued
 commit failures and storage I/O failures fail-stop storage. Direct, awaited

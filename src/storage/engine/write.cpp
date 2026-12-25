@@ -3641,7 +3641,8 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
   // records are durable the cleaner cannot free the blocks of the transactions,
   // so neither writes nor a clean shutdown could finish. The room also covers a
   // grouped String that commits a nested batch before its outer transaction.
-  // Larger records still use the full block rather than becoming unappendable.
+  // Larger records and prepared group batches still use the full block rather
+  // than becoming unappendable.
   // A rollback may use the room too: it follows a write into this block, so it
   // hardly ever needs another one. Deletions may use a part of it: if one
   // worker refused them, a device full of values could not be emptied. An
@@ -3659,7 +3660,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
     else if (commits || deletes)
       room = kTxCommitQueueRoomBytes;
     return std::max<std::uint64_t>(kStorageBlockBytes - room,
-                                   kBlockHeaderBytes + total_disk_bytes);
+                                   kBlockHeaderBytes + append_bytes);
   };
   AsyncMutex* allocation_mutex = request.indirect_key_record_
                                      ? &store.indirect_key_allocation_mutex_
