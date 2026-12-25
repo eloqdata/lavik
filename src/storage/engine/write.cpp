@@ -2392,7 +2392,7 @@ Task<absl::StatusOr<std::shared_ptr<const std::vector<ExtentRef>>>>
 StorageEngine::Impl::WriteExtentValueLocked(
     WorkerStore& store, std::string_view first, std::string_view second,
     RecordPayloadCursor* cursor, [[maybe_unused]] std::string_view fault_key,
-    bool shutdown_metadata, bool force_crc) {
+    AllocationPurpose purpose, bool force_crc) {
   // System-state/catalog extents remain checksummed regardless of the data
   // write policy; ordinary extents carry their own policy through relocation.
   const bool no_crc = !force_crc && !options_.record_crc_;
@@ -2422,18 +2422,16 @@ StorageEngine::Impl::WriteExtentValueLocked(
   while (payload_offset < logical_bytes) {
     absl::StatusOr<ReservedBlock> reserved =
         absl::UnknownError("allocation not dispatched");
-    if (shutdown_metadata) {
+    if (purpose == AllocationPurpose::kShutdownMetadata) {
       // Only the final system-state certificate uses this bounded allocation
       // after foreground admission closes. It cannot reopen a record stream,
       // wait for defrag, or start allocator prefetch behind the shutdown drain.
       store.store_state_mutex_.Unlock(*store.worker_);
-      reserved =
-          co_await AllocateBlock(store, AllocationPurpose::kShutdownMetadata);
+      reserved = co_await AllocateBlock(store, purpose);
       co_await store.store_state_mutex_.Lock();
     } else {
-      reserved =
-          co_await AcquireWriteBlock(store, AllocationPurpose::kForeground,
-                                     /*unlock_writer=*/true);
+      reserved = co_await AcquireWriteBlock(store, purpose,
+                                            /*unlock_writer=*/true);
     }
     if (!reserved.ok()) {
       reclaim_allocated();
@@ -2823,8 +2821,11 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
                   static_cast<std::size_t>(logical_payload_bytes));
   bool persistent_predecessor = false;
   if (inline_bytes > kStorageBlockBytes - kBlockHeaderBytes) [[unlikely]] {
-    auto extents =
-        co_await WriteExtentValueLocked(store, std::string_view{}, value);
+    // The payload of a rollback needs the reserve as much as its record.
+    auto extents = co_await WriteExtentValueLocked(
+        store, std::string_view{}, value, nullptr, {},
+        replacement_undo != nullptr ? AllocationPurpose::kRollback
+                                    : AllocationPurpose::kForeground);
     if (!extents.ok()) {
       co_return extents.status();
     }

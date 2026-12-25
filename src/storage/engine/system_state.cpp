@@ -642,7 +642,7 @@ Task<absl::Status> StorageEngine::Impl::CommitSystemState(
   UnlockGuard write_unlock(&store.store_state_mutex_, store.worker_);
   if (replace_catalog) {
     auto written = co_await WriteExtentValueLocked(
-        store, catalog_dump, {}, nullptr, {}, /*shutdown_metadata=*/false,
+        store, catalog_dump, {}, nullptr, {}, AllocationPurpose::kForeground,
         /*force_crc=*/true);
     if (!written.ok()) co_return written.status();
     new_catalog = std::move(*written);
@@ -655,9 +655,11 @@ Task<absl::Status> StorageEngine::Impl::CommitSystemState(
     if (new_catalog != nullptr) SpawnExtentReclaim(store, new_catalog);
     co_return manifest_body.status();
   }
-  auto manifest_written =
-      co_await WriteExtentValueLocked(store, *manifest_body, {}, nullptr, {},
-                                      shutdown_metadata, /*force_crc=*/true);
+  auto manifest_written = co_await WriteExtentValueLocked(
+      store, *manifest_body, {}, nullptr, {},
+      shutdown_metadata ? AllocationPurpose::kShutdownMetadata
+                        : AllocationPurpose::kForeground,
+      /*force_crc=*/true);
   if (!manifest_written.ok()) {
     if (new_catalog != nullptr) SpawnExtentReclaim(store, new_catalog);
     co_return manifest_written.status();

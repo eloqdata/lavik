@@ -1227,13 +1227,13 @@ device, but at most a quarter of the data blocks: on a full device, each worker
 may have to open one block for transactions and one for relocated records.
 The reserve counts every free block of the device, also those that are not
 activated yet, because it can be larger than one activation batch.
-Defrag and the records of a rollback may use all of the reserve; a failed
-rollback stops the server. Transaction commit records leave one block for each
-relocation in progress and one more: they are small, and the cleaner cannot free
-the blocks of a transaction before its commit is durable. Deletions leave one
-block more than that, because they free more space than their records
-need; a full device therefore still accepts them. Every other write is limited
-to the blocks above the reserve. It can fill a block that was opened from the
+Defrag and a rollback, both its records and the extents of a large value, may use
+all of the reserve; a failed rollback stops the server. Transaction commit
+records leave one block for each relocation in progress and one more: they are
+small, and the cleaner cannot free the blocks of a transaction before its commit
+is durable. Deletions leave one block more than that, because they free more
+space than their records need; a full device therefore still accepts them. Every
+other write is limited to the blocks above the reserve. It can fill a block that was opened from the
 reserve only when the reserve is whole again, if necessary after it has put a
 normal block in its place. Growing writes therefore cannot use up the reserve
 through the append streams that they share with relocation and deletion. Active

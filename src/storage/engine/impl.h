@@ -4681,12 +4681,11 @@ class StorageEngine::Impl {
   // force_crc is reserved for system-state/catalog metadata, whose integrity
   // policy is independent of the startup data-record setting.
   Task<absl::StatusOr<std::shared_ptr<const std::vector<ExtentRef>>>>
-  WriteExtentValueLocked(WorkerStore& store, std::string_view first,
-                         std::string_view second = {},
-                         RecordPayloadCursor* cursor = nullptr,
-                         std::string_view fault_key = {},
-                         bool shutdown_metadata = false,
-                         bool force_crc = false);
+  WriteExtentValueLocked(
+      WorkerStore& store, std::string_view first, std::string_view second = {},
+      RecordPayloadCursor* cursor = nullptr, std::string_view fault_key = {},
+      AllocationPurpose purpose = AllocationPurpose::kForeground,
+      bool force_crc = false);
 
   struct GroupMutationWrite;
   // Keep tracing last and omit its argument entirely in non-tracing builds.
