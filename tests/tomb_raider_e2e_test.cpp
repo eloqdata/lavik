@@ -467,6 +467,10 @@ class TombRaiderTestPeer {
     if (status.ok() && claims != 1)
       status = absl::FailedPreconditionError(
           "grouped value sent " + std::to_string(claims) + " claims");
+    // The tombstone can be in a transaction block as well. The last check below
+    // also needs a block with ordinary records.
+    if (status.ok())
+      status = (co_await storage.Set(0, "ordinary-value", "v")).status();
     if (status.ok()) status = co_await SealForSweep(storage);
     if (status.ok()) status = co_await Run(storage);
     if (status.ok())
@@ -512,6 +516,36 @@ class TombRaiderTestPeer {
     if (status.ok())
       status = co_await require_kept("unreadable transaction value");
     if (!status.ok()) co_return status;
+
+    // The same holds if a read returns damaged bytes. The disk stays intact.
+    for (const auto kind : {BlockKind::kTransaction, BlockKind::kRecords}) {
+      bool damaged = false;
+      SetHook(storage, [&](Point point) -> bycorf::Task<absl::Status> {
+        if (point != Point::kAfterSweepRead) co_return absl::OkStatus();
+        const auto image = store.buffers_.maintenance_read_buffer(
+            MaintenanceReadKind::kTombRaider);
+        BlockHeader header;
+        if (DecodeBlockHeaderPages(
+                std::span<const std::byte, kBlockHeaderBytes>(
+                    image.data_, kBlockHeaderBytes),
+                &header) &&
+            header.kind_ == kind) {
+          image.data_[kBlockHeaderBytes] ^= std::byte{0xff};
+          damaged = true;
+        }
+        co_return absl::OkStatus();
+      });
+      const auto intact = storage.TombRaiderStats();
+      status = co_await Run(storage);
+      SetHook(storage, {});
+      if (status.ok() &&
+          (!damaged || storage.TombRaiderStats().rounds_ != intact.rounds_ ||
+           storage.TombRaiderStats().reaped_ != intact.reaped_))
+        status = absl::FailedPreconditionError(
+            "round completed with a damaged block image");
+      if (status.ok()) status = co_await require_kept("damaged block image");
+      if (!status.ok()) co_return status;
+    }
 
     // Park the retirement between dropping the runtime block and clearing its
     // allocation bit.
