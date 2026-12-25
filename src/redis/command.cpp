@@ -3556,7 +3556,6 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
           CommandErrorReasonForStatus(paused),
           absl::StrCat("ERR ", paused.message())));
   });
-  const std::uint64_t now_ms = RedisUnixTimeMillis();
   // Drain in-flight commands, then freeze expiration writes: from here until
   // the names are copied the keyspace cannot change.
   while (DbGateHasActiveOperations(db)) {
@@ -3583,6 +3582,9 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
         absl::StrCat("ERR ", quiesced.message())));
   }
   cut->expiration_quiesced_ = true;
+  // The drained commands belong to this cut, so a key that expired while they
+  // ran must not appear next to what they wrote later.
+  const std::uint64_t now_ms = RedisUnixTimeMillis();
   reply_builder.MarkExecutionStart(bycorf::ReadCycleCounter());
 
   // Copy the names first and send them after the gate has reopened. Sending
