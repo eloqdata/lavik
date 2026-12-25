@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -102,6 +104,7 @@ class WriteBufferTestPeer {
     kFullDeviceReadError,
     kFullDeviceMixedKeys,
     kFullDeviceSwitchedOff,
+    kFullDeviceShortRead,
     kCompactionPause,
     kCompactionCancel,
     kFileLock,
@@ -1146,6 +1149,27 @@ class WriteBufferTestPeer {
         co_return absl::InternalError("fixture round removed the tombstones");
       co_return absl::OkStatus();
     }
+    if (scenario == Scenario::kFullDeviceShortRead) {
+      // Let the data file end inside the first chunk of the first block.
+      const std::uint64_t file_bytes =
+          impl.devices_[0].capacity_blocks_ * kStorageBlockBytes;
+      std::uint64_t end = file_bytes;
+      impl.ForEachOwnedBlock(store, [&](std::uint64_t id, BlockState& state) {
+        if (state.kind_ == BlockKind::kRecords)
+          end = std::min(end, impl.FileOffset(id).second + kDirectIoAlignment);
+      });
+      const char* path = impl.options_.data_files_[0].c_str();
+      if (::truncate(path, end) != 0)
+        co_return absl::ErrnoToStatus(errno, "cannot shorten the data file");
+      const bool ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
+      if (::truncate(path, file_bytes) != 0)
+        co_return absl::ErrnoToStatus(errno, "cannot extend the data file");
+      if (!ran || storage.TombRaiderStats().rounds_ != rounds)
+        co_return absl::InternalError("fixture round read all blocks");
+      if (impl.RuntimeFailureLatched() || store.write_failed_)
+        co_return absl::InternalError("a short read stopped the server");
+      co_return absl::OkStatus();
+    }
     bool ran = co_await impl.MakeRoomOnFullDevice(store, schedule);
     if (!ran || refused_reads != 1)
       co_return absl::InternalError("fixture round did not read its block");
@@ -1715,7 +1739,8 @@ class WriteBufferTestPeer {
       co_return co_await RunTombStagingSweep(storage, scenario);
     if (scenario == Scenario::kFullDeviceReadError ||
         scenario == Scenario::kFullDeviceMixedKeys ||
-        scenario == Scenario::kFullDeviceSwitchedOff)
+        scenario == Scenario::kFullDeviceSwitchedOff ||
+        scenario == Scenario::kFullDeviceShortRead)
       co_return co_await RunFullDeviceRound(storage, scenario);
     if (scenario == Scenario::kCompactionPause ||
         scenario == Scenario::kCompactionCancel)
@@ -2163,6 +2188,13 @@ TEST(StorageFullDeviceTest, OffDuringARoundKeepsTheNextOneFromStarting) {
   GTEST_SKIP() << "requires tomb raider hooks";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceSwitchedOff);
+}
+
+TEST(StorageFullDeviceTest, ShortReadEndsTheRoundButNotTheServer) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires tomb raider hooks";
+#endif
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceShortRead);
 }
 
 TEST(StorageFullDeviceTest, RoundPausesAfterACompactedBlock) {

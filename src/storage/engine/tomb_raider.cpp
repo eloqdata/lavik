@@ -1190,11 +1190,12 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
           if (!TombRaiderRoundValid(round, &store)) co_return absl::OkStatus();
         }
         if (!read.ok() || *read != part.size_) {
+          // The device has caused both, so both have the code of its errors.
           const absl::Status failed =
-              read.ok() ? absl::InternalError(
+              read.ok() ? absl::UnknownError(
                               "short block read during tomb raider sweep")
                         : read.status();
-          NoteReadError(snapshot.block_id_, failed);
+          if (!read.ok()) NoteReadError(snapshot.block_id_, failed);
           if (!snapshot.transaction_ || absl::IsCancelled(failed))
             co_return failed;
           // The transaction cleaner leaves an unreadable block in place and the
