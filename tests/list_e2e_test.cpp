@@ -2066,7 +2066,15 @@ TEST(ListE2eTest, CommandsLargeKeyTransactionsAndCrashRecovery) {
       command.push_back("5");
       return waiting.Command({command.begin(), command.end()});
     });
-    std::this_thread::sleep_for(500ms);
+    // The push must find the registered waiter, not come before it.
+    bool many_registered = false;
+    for (int attempt = 0; attempt < 4000 && !many_registered; ++attempt) {
+      std::this_thread::sleep_for(1ms);
+      many_registered =
+          client.Command({"INFO", "CLIENTS"}).find("blocked_clients:1\r\n") !=
+          std::string::npos;
+    }
+    EXPECT_TRUE(many_registered);
     EXPECT_EQ(client.Command({"RPUSH", "blocking-many-1499", "last"}), ":1");
     EXPECT_EQ(many_waiter.get(),
               "*2\r\n" + Bulk("blocking-many-1499") + "\r\n" + Bulk("last"));
