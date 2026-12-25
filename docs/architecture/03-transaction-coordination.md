@@ -296,7 +296,9 @@ predecessors and errors after commit append are terminal rather than retried.
 Queued and in-flight receipts share a pending count. Terminal failure is
 latched separately for the engine lifetime, so zero pending does not certify
 successful durability. Closing request admission also stops commit retries
-and releases reply-side capacity waits. Shutdown may discard failed work,
+and releases reply-side capacity waits. A write that is released this way
+succeeds: its receipt is already in the queue, and shutdown waits for its commit
+like for the others. Shutdown may discard failed work,
 reports failure and prohibits a clean certificate; it does not add a retry
 drain window. Before the final storage flush, shutdown waits for unfinished
 normal commits while they keep finishing and fails when none does for five

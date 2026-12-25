@@ -592,6 +592,77 @@ def slow_shutdown(binary, path):
         assert command(client, "DBSIZE") == b"%d" % count
 
 
+def waiting_shutdown(binary, path):
+    """Grouped writes that wait for room in a full queue do not fail a stop."""
+    path.mkdir()
+    with (path / "data").open("wb") as disk:
+        disk.truncate(512 * 1024 * 1024)
+    gate = path / "commit"
+    slow = Path(str(gate) + ".slow")
+    pause = Path(str(gate) + ".pause")
+    log = path / "server.log"
+    environment = {"LAVIK_TX_COMMIT_TEST_GATE": str(gate)}
+    members = [f"{i:04d}-".encode() + b"m" * 251 for i in range(128)]
+    fields = [part for member in members for part in (member, "old")]
+    scored = [part for i, member in enumerate(members) for part in (i, member)]
+    writes = (
+        (("HSET", "hash", *fields), b"HSET hash new 1", ("HGET", "hash", "new"), b"1"),
+        (("SADD", "set", *members), b"SADD set new", ("SCARD", "set"), b"129"),
+        (("RPUSH", "list", *members), b"RPUSH list new", ("LLEN", "list"), b"129"),
+        (("ZADD", "zset", *scored), b"ZADD zset 1 new", ("ZCARD", "zset"), b"129"),
+        (
+            ("HSET", "ttl", *fields),
+            b"EXPIREAT ttl 4102444800",
+            ("EXPIRETIME", "ttl"),
+            b"4102444800",
+        ),
+    )
+    with server(binary, path, checkpoint=False, environment=environment) as (
+        client,
+        process,
+    ):
+        for seed, _, _, _ in writes:
+            command(client, *seed)
+        drain(client)
+        # The stop releases the queue. The slow disk keeps it full until the
+        # stop has reached the waiting writes.
+        slow.touch()
+        pause.touch()
+        count = int(stats(client)[b"tx_commit_queue_high_watermark"]) - 1
+        assert (
+            client.batch(
+                [[b"MSET", b"a%d" % i, b"1", b"b%d" % i, b"1"] for i in range(count)]
+            )
+            == [b"OK"] * count
+        )
+        assert stats(client)[b"tx_commit_backpressure_waits"] == b"0"
+        port = client.socket.getpeername()[1]
+        writers = [Client(port) for _ in writes]
+        try:
+            for writer, (_, write, _, _) in zip(writers, writes):
+                writer.socket.sendall(write + b"\r\n")
+            wait_for(
+                lambda: int(stats(client)[b"tx_commit_backpressure_waits"])
+                == len(writes),
+                "the writes do not wait for the queue",
+            )
+            process.send_signal(signal.SIGTERM)
+            wait_for(
+                lambda: "all active requests drained" in log.read_text(),
+                "the stop does not release the waiting writes",
+            )
+            slow.unlink()
+            assert process.wait(timeout=60) == 0, log.read_text()
+        finally:
+            for writer in writers:
+                writer.close()
+    pause.unlink()
+    with server(binary, path, checkpoint=False) as (client, _):
+        assert command(client, "DBSIZE") == b"%d" % (2 * count + len(writes))
+        for _, _, query, expected in writes:
+            assert command(client, *query) == expected, query
+
+
 def dependent_batch(
     binary, path, *, rollover=False, crash=False, failure=None, shutdown=False
 ):
@@ -1062,6 +1133,8 @@ def main():
         print("PASS backpressure shutdown", flush=True)
         slow_shutdown(args.binary, root / "slow-shutdown")
         print("PASS slow shutdown", flush=True)
+        waiting_shutdown(args.binary, root / "waiting-shutdown")
+        print("PASS waiting shutdown", flush=True)
     # Keep logs for CI diagnostics without retaining successful test devices.
     for disk in root.glob("*/data"):
         disk.unlink()
