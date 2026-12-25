@@ -59,13 +59,23 @@ Writers FindWriter(int fd) {
 }
 
 // The same for a block device, which has no leases. Only its exclusive owner
-// may ask: every write in flight is then left from the previous owner.
+// may ask: every write in flight is then left from the previous owner. The
+// counters leave out a request that still waits in the I/O scheduler.
 Writers FindWritesInFlight(dev_t device) {
-  std::ifstream counters(absl::StrCat("/sys/dev/block/", major(device), ":",
-                                      minor(device), "/inflight"));
+  const std::string sysfs =
+      absl::StrCat("/sys/dev/block/", major(device), ":", minor(device));
+  std::ifstream counters(sysfs + "/inflight");
   unsigned reads = 0, writes = 0;
   if (!(counters >> reads >> writes)) return Writers::kUnknown;
-  return writes != 0 ? Writers::kSome : Writers::kNone;
+  if (writes != 0) return Writers::kSome;
+  // Without I/O accounting the counters can stay at zero. A partition has the
+  // queue of its disk, which is the parent directory.
+  for (const char* queue : {"/queue/iostats", "/../queue/iostats"}) {
+    unsigned enabled = 0;
+    if (std::ifstream(sysfs + queue) >> enabled)
+      return enabled != 0 ? Writers::kNone : Writers::kUnknown;
+  }
+  return Writers::kNone;
 }
 
 // One attempt to open and lock a path. Returns -1 with errno EWOULDBLOCK or

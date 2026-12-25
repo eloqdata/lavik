@@ -441,9 +441,10 @@ writing, and the kernel grants a read lease only without a writer. A block devic
 has to report no write in flight after it has been claimed. Startup waits up to
 10 seconds in total and then fails without touching the files. Offline restore
 does the same. Files that belong to another user or are on a filesystem without
-leases have the lock only. A filesystem without lock support logs a warning and
-leaves exclusive use to the operator. SPDK controllers are bound to one process
-instead.
+leases have the lock only, and so do block devices whose I/O accounting
+(`queue/iostats`) is off; startup logs a warning for them. A filesystem without
+lock support logs a warning and leaves exclusive use to the operator. SPDK
+controllers are bound to one process instead.
 
 Startup then reads the label and the fixed metadata pages with ordinary file
 reads and drops each range from the page cache first. A direct write to a block
