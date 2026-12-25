@@ -1194,6 +1194,12 @@ struct ReplicaSession {
   // false value therefore proves that retrying a lease-gate response cannot
   // conceal an uncertain in-place root mutation.
   std::atomic<bool> destructive_root_started_{false};
+  // Set when an online write fails after its apply began. EXEC may then have
+  // committed a part that the cursors do not cover. A role change detaches the
+  // session before it joins it, and InvalidateReplicaContinuation ignores a
+  // detached session. The owner of such a join must therefore read this flag
+  // before it uses the population or the cursors again.
+  std::atomic<bool> apply_failed_{false};
   SocketSet sockets_;
   std::atomic<bool> cancelled_{false};
   std::vector<std::unique_ptr<ReplicaTransactionOwner>> transaction_owners_;

@@ -1850,6 +1850,11 @@ auto ReplicationManager::ReplicationGroup::RunClusterPromotionPrepare(
         uncertain.has_value()) {
       co_return fail_stop(absl::InternalError(*uncertain), "upstream join");
     }
+    if (session->apply_failed_.load(std::memory_order_acquire)) {
+      co_return fail_stop(
+          absl::InternalError("a write failed while the session was closing"),
+          "upstream join");
+    }
   }
   // Only now: storage rejects an ordinary replicated write while it is loading,
   // so an earlier call would make the applies fail that were just joined.
@@ -4573,6 +4578,28 @@ auto ReplicationManager::ReplicationGroup::StopClusterFollowIngress(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!waited.ok()) co_return waited;
   }
+  if (session != nullptr &&
+      session->apply_failed_.load(std::memory_order_acquire) &&
+      session->cluster_rebuild_ != nullptr &&
+      cluster_rebuild_ == session->cluster_rebuild_) {
+    // The population may hold a part of an EXEC. Leave the same state as
+    // InvalidateReplicaContinuation does for an attached session: the next
+    // session requests FULL, whose admission retires the group proof. The
+    // coordinator has exited, so it cannot retire the population concurrently.
+    applied_frontier_.reset();
+    upstream_history_id_.reset();
+    cluster_rebuild_->ready_token_.reset();
+    cluster_rebuild_->state_.store(ReplicationGroupState::kNotReady,
+                                   std::memory_order_release);
+    native_dataset_valid_.store(false, std::memory_order_release);
+    storage_->SetReplicaLoading(true);
+    StoreRole(ReplicationRole::kConnecting, std::memory_order_release);
+    PublishHeartbeatObservation();
+    spdlog::warn(
+        "a replicated write failed while its session was closing; replacement "
+        "session requires FULL");
+    co_return co_await RevokeClusterRebuildSourceAuthorizations();
+  }
   co_return absl::OkStatus();
 }
 
@@ -5204,7 +5231,10 @@ auto ReplicationManager::ReplicationGroup::RetireClusterPopulation(
         shutdown_identity->source_history_id_ = (*watermark)->history_id_;
         frozen = (*watermark)->next_lsns_;
       }
-    } else if (shutdown_frontier != nullptr) {
+    } else if (shutdown_frontier != nullptr &&
+               (session == nullptr ||
+                !session->apply_failed_.load(std::memory_order_acquire))) {
+      // Without a proof the next start needs FULL, as after a crash.
       auto snapshot = shutdown_frontier->TrySnapshot();
       if (!snapshot.ok()) co_return snapshot.status();
       frozen = std::move(*snapshot);
@@ -8390,6 +8420,7 @@ auto ReplicationManager::ReplicationGroup::ApplyReadyReplicaTransaction(
     // The flows of a closing session no longer read this result. Record the
     // failure here, because the command may have committed a prefix that the
     // cursors do not cover.
+    session->apply_failed_.store(true, std::memory_order_release);
     (void)co_await InvalidateReplicaContinuation(session);
   }
   arrival->status_ = std::move(status);
@@ -8616,6 +8647,9 @@ auto ReplicationManager::ReplicationGroup::ApplyReplicaControl(
           bycorf::ThisWorker().id_, frontier_updates,
           std::move(arrival->canonical_records_));
     }
+    if (!status.ok()) {
+      session->apply_failed_.store(true, std::memory_order_release);
+    }
     std::lock_guard lock(session->control_mutex_);
     arrival->status_ = std::move(status);
   }
@@ -8735,6 +8769,9 @@ auto ReplicationManager::ReplicationGroup::StageReplicaOnlineCommands(
           InjectPeerFlowCancelAfterCommandApply(session, flow_id,
                                                 pending.command_);
         });
+        if (!applied.ok()) {
+          session->apply_failed_.store(true, std::memory_order_release);
+        }
       }
     }
     if (!applied.ok()) {
@@ -8750,6 +8787,7 @@ auto ReplicationManager::ReplicationGroup::StageReplicaOnlineCommands(
           bycorf::ThisWorker().id_,
           {flow_id, pending.lsn_, std::move(pending.canonical_)});
       if (!applied.ok()) {
+        session->apply_failed_.store(true, std::memory_order_release);
         (void)co_await InvalidateReplicaContinuation(session);
         co_return applied;
       }
