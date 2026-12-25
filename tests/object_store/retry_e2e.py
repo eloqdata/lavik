@@ -212,7 +212,7 @@ def check(binary, store, directory, name, faults, error=None):
             assert len(store.failed) == len(kinds), store.failed
             assert error in log.read_text(), log.read_text()[-4000:]
             print(f"{name}: writer stopped with {reply!r}")
-            return
+            return log.read_text()
         # The data still reaches the archive and the local disk.
         text = log.read_text()
         assert "trying again" in text and "failed attempts" in text, text[-4000:]
@@ -246,7 +246,7 @@ def late_pages(binary, store, directory):
         _,
         log,
     ):
-        assert "does not support If-Match" not in log.read_text()
+        assert "cannot use If-Match" not in log.read_text()
         for index, faults in enumerate(([LATE], [DROP], [LATE, LATE, 503], [DROP])):
             store.late.clear()
             store.fail("PUT", PAGE, *faults)
@@ -303,7 +303,7 @@ def main():
         # ignores If-Match.
         for method, pattern in (("DELETE", MARKER), ("PUT", PAGE)):
             store.conditions = method == "DELETE"
-            check(
+            log = check(
                 binary,
                 store,
                 directory,
@@ -311,6 +311,7 @@ def main():
                 [(method, pattern, DROP)],
                 f"object storage: {method}",
             )
+            assert ("cannot use If-Match" in log) != store.conditions, log
     store.shutdown()
 
 

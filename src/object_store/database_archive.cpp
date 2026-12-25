@@ -178,9 +178,12 @@ bycorf::Task<absl::Status> DatabaseArchive::ProbeConditionalPut(
   // Only an attempt that may still be running is a reason not to start.
   for (const auto& put : {match.status(), mismatch.status()})
     if (net::GetHttpRetry(put) != net::HttpRetry::kNo) co_return put;
+  // The answers show if the service lacks If-Match or, say, a permission.
   spdlog::warn(
-      "object storage: the service does not support If-Match for PUT; the "
-      "server stops writing if the PUT of a metadata page gets no answer");
+      "object storage: cannot use If-Match for PUT (answer to the current "
+      "version: {}, to a wrong one: {}); the server stops writing if the PUT "
+      "of a metadata page gets no answer",
+      match.status().ToString(), mismatch.status().ToString());
   co_return absl::OkStatus();
 }
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {

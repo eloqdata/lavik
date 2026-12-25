@@ -84,12 +84,13 @@ A running server repeats requests that the service refuses for the moment
 minutes. Writes wait during that time, and so do reads of a key whose write
 waits. After any other error, such as HTTP 403 for expired credentials, the
 server refuses commands until it is restarted. The same happens at once if a
-deletion gets no clear answer, because it could still take effect later. The
-overwrite of a metadata page is safe to repeat if the service supports
-`If-Match` for PUT, as S3 and Azure Blob do. The server checks this at startup.
-Without it, an overwrite without a clear answer stops the server like a
-deletion does, and the log says so at startup. The log line
-`object storage: … failed` names the request and the cause.
+deletion gets no clear answer (a broken connection, a timeout, or HTTP 500, 502
+or 504), because it could still take effect later. The overwrite of a metadata
+page is safe to repeat if the service supports `If-Match` for PUT, as S3 and
+Azure Blob do. The server checks this at startup. Without it, an overwrite
+without a clear answer stops the server like a deletion does, and the log says
+so at startup. The log line `object storage: … failed` names the request and
+the cause.
 
 ## Restart on the same disks
 
