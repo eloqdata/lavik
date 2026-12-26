@@ -917,6 +917,11 @@ inline absl::Status ReadExactlyAt(const std::string& path,
                         "open storage path for read failed: " + path + ": " +
                             std::strerror(errno));
   }
+  // The engine writes with O_DIRECT. On a block device that does not remove a
+  // page that another program, such as udev, read while the write was still in
+  // flight. Drop the cache, so that this reads the device. The kernel keeps
+  // pages that a range covers only in part, and they can be larger than 4 KiB.
+  ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
   absl::Status status = ReadExactlyAt(fd, output, offset);
   const int close_error = ::close(fd);
   if (status.ok() && close_error != 0) {
@@ -2114,6 +2119,7 @@ class StorageEngine::Impl {
     std::deque<ExpireCandidate> expired_candidates_;
   };
 
+  absl::Status LockDataFiles();
   absl::Status Prepare(unsigned worker_count);
 
   Task<absl::Status> InitializeWorker(Worker& worker);

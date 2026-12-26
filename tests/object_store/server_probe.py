@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise archive publication using the real server and disposable storage paths."""
 
+import fcntl
 import os
 import struct
 import subprocess
@@ -240,6 +241,45 @@ def exercise(
                 b"replacing a local storage set requires a fresh object namespace"
                 in rejected.stderr
             ), rejected.stderr[-4000:]
+            disk.seek(0)
+            assert disk.read(4096) == label
+            # The same if the previous owner of the disk publishes CURRENT while
+            # the replacement waits for the disk.
+            waiting = Path(directory) / "waiting.log"
+            owner = os.open(devices[0], os.O_RDONLY | os.O_EXCL)
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            remove("CURRENT")
+            with waiting.open("wb") as log:
+                late = subprocess.Popen(
+                    [
+                        binary,
+                        *replace,
+                        f"--data-file={devices[0]}",
+                        "--threads=2",
+                        "--no-pin-workers",
+                        "--max-memory=2G",
+                        "--logtostderr",
+                    ],
+                    cwd=directory,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+            try:
+                wait_for(
+                    lambda: "is in use; waiting" in waiting.read_text(),
+                    "the replacement does not wait for the disk",
+                )
+                put("CURRENT", current.encode())
+                os.close(owner)
+                assert late.wait(timeout=40) == 1
+            finally:
+                late.kill()
+                late.wait()
+            assert (
+                "replacing a local storage set requires a fresh object namespace"
+                in waiting.read_text()
+            ), waiting.read_text()[-4000:]
             disk.seek(0)
             assert disk.read(4096) == label
         assert get("CURRENT").decode() == current
