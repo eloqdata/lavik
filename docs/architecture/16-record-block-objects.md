@@ -83,7 +83,9 @@ its sequence. A cold start discovers the restored block through the ordinary
 [recovery scan](04-storage-and-recovery.md#startup-and-recovery).
 
 When object storage is enabled, the storage engine writes synced epoch pages
-and committed system-root slots to the server's database archive. The archive
+and committed system-root slots to the server's database archive. During live
+operation the device owner serializes updates to each physical slot through
+retries and exclusively owns that slot's cached ETag. The archive
 maps the original device and offset to an object in the current generation
 and submits the PUT through its configured provider. The scan bitmap is local
 to each disk. Before a local record stream first writes a staging buffer, the
