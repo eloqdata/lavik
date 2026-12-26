@@ -234,6 +234,18 @@ int main(int argc, char** argv) {
          "Maximum rolling worker CPU share guaranteed to background tasks")
       ->capture_default_str()
       ->check(CLI::Range(1U, 100U));
+  app.add_option("--replication-fullsync-stall-timeout-seconds",
+                 options.replication_options_.fullsync_stall_timeout_seconds_,
+                 "Disconnect a native FULL flow after this many seconds "
+                 "without progress")
+      ->capture_default_str()
+      ->check(CLI::PositiveNumber);
+  app.add_option("--replication-ack-stall-timeout-seconds",
+                 options.replication_options_.ack_stall_timeout_seconds_,
+                 "Disconnect an online native replica after this many seconds "
+                 "without progress on pending ACKs")
+      ->capture_default_str()
+      ->check(CLI::PositiveNumber);
   app.add_option("--replication-snapshot-batch-size",
                  options.replication_options_.snapshot_batch_size_,
                  "Maximum keys processed by each full-sync scheduling round")

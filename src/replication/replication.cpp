@@ -1028,6 +1028,10 @@ ReplicationManager::ReplicationGroup::ReplicationGroup(
                               std::memory_order_relaxed);
   publish_queue_bytes_per_worker_.store(options.publish_queue_bytes_per_worker_,
                                         std::memory_order_relaxed);
+  fullsync_stall_timeout_seconds_.store(options.fullsync_stall_timeout_seconds_,
+                                        std::memory_order_relaxed);
+  ack_stall_timeout_seconds_.store(options.ack_stall_timeout_seconds_,
+                                   std::memory_order_relaxed);
   snapshot_batch_size_.store(options.snapshot_batch_size_,
                              std::memory_order_relaxed);
   if (!upstream_.has_value()) {
@@ -6212,6 +6216,20 @@ auto ReplicationManager::ReplicationGroup::snapshot_read_concurrency()
   return snapshot_read_concurrency_.load(std::memory_order_acquire);
 }
 
+absl::Status ReplicationManager::ReplicationGroup::SetStallTimeout(
+    ReplicationDirective::Kind kind, std::uint64_t seconds) {
+  if (seconds == 0 || seconds > std::numeric_limits<unsigned>::max()) {
+    return absl::InvalidArgumentError(
+        "stall timeout must be a positive unsigned integer");
+  }
+  auto& target =
+      kind == ReplicationDirective::Kind::kFullSyncStallTimeoutSeconds
+          ? fullsync_stall_timeout_seconds_
+          : ack_stall_timeout_seconds_;
+  target.store(static_cast<unsigned>(seconds), std::memory_order_relaxed);
+  return absl::OkStatus();
+}
+
 auto ReplicationManager::ReplicationGroup::SetSnapshotBatchSize(
     std::size_t count) noexcept -> absl::Status {
   if (count == 0 || count > kMaxReplicationSnapshotBatchSize) {
@@ -11370,8 +11388,7 @@ auto ReplicationManager::ReplicationGroup::EnterMasterFlowBacklog(
   observation.Phase(FullSyncPhase::kOnline, SteadyNanos());
   session->SetHighestSentNextLsn(flow_id, cursor.lsn_);
   bycorf::ThisWorker().self_->Spawn(
-      MonitorBacklogStall(session, flow_id, stream.NativeFd(),
-                          session->ProgressGeneration(flow_id)));
+      MonitorBacklogStall(session, flow_id, stream.NativeFd()));
   co_return co_await RunMasterFlowBacklog(stream, session, flow_id, cursor);
 }
 
@@ -11456,30 +11473,28 @@ auto ReplicationManager::ReplicationGroup::TrackMasterFlowBacklogAcks(
 }
 
 auto ReplicationManager::ReplicationGroup::MonitorBacklogStall(
-    std::shared_ptr<MasterSession> session, unsigned flow_id, int fd,
-    std::uint64_t observed_generation) -> Task<absl::Status> {
-  auto deadline = std::chrono::steady_clock::now() + kFullSyncStallTimeout;
+    std::shared_ptr<MasterSession> session, unsigned flow_id, int fd)
+    -> Task<absl::Status> {
+  detail::BacklogAckWatchdog watchdog;
   while (!session->cancelled()) {
     absl::Status slept = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
                                                    std::chrono::seconds(1));
     if (!slept.ok() || session->cancelled()) co_return slept;
     const auto retained = session->RetainedLsn(flow_id);
     if (!retained.has_value()) co_return absl::OkStatus();
-    const std::uint64_t generation = session->ProgressGeneration(flow_id);
-    const auto log = storage_->LocalReplicationLogInfo();
-    if (generation != observed_generation || log.tail_lsn_ < *retained) {
-      observed_generation = generation;
-      deadline = std::chrono::steady_clock::now() + kFullSyncStallTimeout;
+    const auto timeout = std::chrono::seconds(ack_stall_timeout_seconds());
+    if (!watchdog.Stalled(*retained,
+                          storage_->LocalReplicationLogInfo().tail_lsn_,
+                          std::chrono::steady_clock::now(), timeout))
       continue;
-    }
-    if (std::chrono::steady_clock::now() < deadline) continue;
     spdlog::warn(
         "replication session {} flow {} made no backlog ACK progress for "
-        "10 minutes; disconnecting it to release retained backlog pressure",
-        session->id_, flow_id);
+        "{} seconds; disconnecting it to release retained backlog pressure",
+        session->id_, flow_id, timeout.count());
     (void)::shutdown(fd, SHUT_RDWR);
     co_return absl::DeadlineExceededError(
-        "replica made no backlog ACK progress for 10 minutes");
+        absl::StrCat("replica made no backlog ACK progress for ",
+                     timeout.count(), " seconds"));
   }
   co_return absl::OkStatus();
 }
@@ -12118,14 +12133,14 @@ auto ReplicationManager::ReplicationGroup::ServeMasterControl(
   }
 
   const auto started = std::chrono::steady_clock::now();
-  detail::FullSyncStallWatchdog watchdog(session->worker_count(), started,
-                                         kFullSyncStallTimeout);
+  detail::FullSyncStallWatchdog watchdog(session->worker_count(), started);
   session->control_reader_started_ = true;
   bycorf::ThisWorker().self_->Spawn(WatchMasterControl(stream, session));
   auto next_progress_log = started + std::chrono::seconds(30);
-  bool stalled = false;
-  while (!session->cancelled() && !session->all_flows_ready() && !stalled) {
+  unsigned stalled_seconds = 0;
+  while (!session->cancelled() && !session->all_flows_ready()) {
     const auto now = std::chrono::steady_clock::now();
+    const unsigned timeout = fullsync_stall_timeout_seconds();
     // Observe all flows before judging a barrier waiter: the progressing
     // peer may have a larger flow id. Actual transfer waits retain their own
     // deadlines, so a healthy peer cannot hide a dead transport.
@@ -12139,12 +12154,13 @@ auto ReplicationManager::ReplicationGroup::ServeMasterControl(
       const auto progress = session->Progress(flow);
       if (progress.has_value() &&
           progress->phase_ != ReplicationPhase::kReady &&
-          watchdog.Stalled(flow, waiting_for_peers, now)) {
-        stalled = true;
+          watchdog.Stalled(flow, waiting_for_peers, now,
+                           std::chrono::seconds(timeout))) {
+        stalled_seconds = timeout;
         break;
       }
     }
-    if (stalled) break;
+    if (stalled_seconds != 0) break;
     absl::Status slept = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!slept.ok()) {
@@ -12169,8 +12185,10 @@ auto ReplicationManager::ReplicationGroup::ServeMasterControl(
   }
   if (session->cancelled() || !session->all_flows_ready()) {
     const auto failure = absl::DeadlineExceededError(
-        stalled ? "replica flow made no full-sync progress for 10 minutes"
-                : "replica flows did not complete full synchronization");
+        stalled_seconds != 0
+            ? absl::StrCat("replica flow made no full-sync progress for ",
+                           stalled_seconds, " seconds")
+            : "replica flows did not complete full synchronization");
     // Cleanup closes the control reader too. Preserve the initiating status
     // before it can be replaced by that secondary disconnect.
     if (session->observation_.control_failure_.ok())
@@ -12841,6 +12859,9 @@ Task<absl::Status> ReplicationManager::ApplyDirective(
     case ReplicationDirective::Kind::kSnapshotReadConcurrency:
       co_return group_->SetSnapshotReadConcurrency(
           static_cast<unsigned>(directive.value_));
+    case ReplicationDirective::Kind::kFullSyncStallTimeoutSeconds:
+    case ReplicationDirective::Kind::kAckStallTimeoutSeconds:
+      co_return group_->SetStallTimeout(directive.kind_, directive.value_);
     case ReplicationDirective::Kind::kSnapshotBatchSize:
       co_return group_->SetSnapshotBatchSize(directive.value_);
     case ReplicationDirective::Kind::kReplicaPriority:
@@ -13082,6 +13103,14 @@ ReplicationManager::RefreshClusterRebuildSourceAuthorizationsForFdsReplacement(
 
 unsigned ReplicationManager::snapshot_read_concurrency() const noexcept {
   return group_->snapshot_read_concurrency();
+}
+
+unsigned ReplicationManager::fullsync_stall_timeout_seconds() const noexcept {
+  return group_->fullsync_stall_timeout_seconds();
+}
+
+unsigned ReplicationManager::ack_stall_timeout_seconds() const noexcept {
+  return group_->ack_stall_timeout_seconds();
 }
 
 std::size_t ReplicationManager::snapshot_batch_size() const noexcept {

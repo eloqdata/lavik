@@ -134,6 +134,10 @@ struct ReplicationOptions {
   // Number of keys one source flow admits into a snapshot scheduling round.
   // Sampled for every round so CONFIG SET takes effect during full sync.
   std::size_t snapshot_batch_size_ = 64;
+  // Native source timeouts measure consecutive inactivity, not session age.
+  // Online flows are timed only while the replica owes an ACK.
+  unsigned fullsync_stall_timeout_seconds_ = 30;
+  unsigned ack_stall_timeout_seconds_ = 10;
 };
 
 inline constexpr unsigned kDefaultReplicationSnapshotReadConcurrency = 16;
@@ -555,7 +559,7 @@ struct ReplicationDirective {
   // kSetUpstream consumes upstream_; an empty endpoint requests promotion.
   // kAddUpstream requires upstream_ and adds another Redis Cluster source to
   // this node's sole group. The remaining kinds consume value_ in bytes,
-  // commands, or unitless counts as named by the kind.
+  // commands, seconds, or unitless counts as named by the kind.
   enum class Kind : std::uint8_t {
     kSetUpstream,
     // Explicit standalone native Lavik upstream; Redis REPLICAOF never
@@ -569,6 +573,8 @@ struct ReplicationDirective {
     kSnapshotReadConcurrency,
     kSnapshotBatchSize,
     kReplicaPriority,
+    kFullSyncStallTimeoutSeconds,
+    kAckStallTimeoutSeconds,
   };
 
   Kind kind_ = Kind::kSetUpstream;
@@ -840,6 +846,9 @@ class ReplicationManager {
   // Current runtime settings; all mutations enter through ApplyDirective.
   unsigned snapshot_read_concurrency() const noexcept;
   std::size_t snapshot_batch_size() const noexcept;
+  // Current native source limits, sampled by active watchdogs on each poll.
+  unsigned fullsync_stall_timeout_seconds() const noexcept;
+  unsigned ack_stall_timeout_seconds() const noexcept;
 
   std::size_t backlog_size_bytes() const noexcept;
   // Configured disk budget for the next Redis export, independent of memory.
