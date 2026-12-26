@@ -3,12 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
-#include "absl/base/thread_annotations.h"
-#include "absl/container/flat_hash_map.h"
-#include "absl/synchronization/mutex.h"
+
+#include <array>
+#include <string>
+#include <vector>
+
 #include "lavik/object_store/archive_client.h"
 #include "lavik/object_store/generation.h"
 #include "lavik/storage/engine.h"
+#include "lavik/storage/format.h"
 
 namespace lavik::object_store {
 // Restores CURRENT onto exclusively owned data files or block devices with one
@@ -26,7 +29,8 @@ class DatabaseArchive {
   explicit DatabaseArchive(ArchiveClient client) : client_(std::move(client)) {}
   void Attach(storage::StorageEngineOptions& options);
   // Publishes a durable epoch or system-root page at its original A/B offset.
-  // The caller keeps the encoded page alive until the PUT completes.
+  // Only the device owner may call this. It serializes writes to the same
+  // slot and keeps the encoded page alive until publication completes.
   bycorf::Task<absl::Status> WriteDevicePage(
       std::uint64_t device_id, std::uint64_t offset,
       std::span<const std::byte> page) const;
@@ -50,16 +54,16 @@ class DatabaseArchive {
   // Finds out whether the service honors If-Match on PUT, with a temporary
   // object at key.
   bycorf::Task<absl::Status> ProbeConditionalPut(std::string key);
-  std::string PageVersion(const std::string& key) const;
-  void SetPageVersion(const std::string& key, std::string etag) const;
 
   ArchiveClient client_;
   bool conditional_put_ = false;
-  // ETags of the device pages that this process has written. The device owners
-  // share the map, for requests that take milliseconds.
-  mutable absl::Mutex page_versions_mutex_;
-  mutable absl::flat_hash_map<std::string, std::string> page_versions_
-      ABSL_GUARDED_BY(page_versions_mutex_);
+  // Epoch and system-root A/B slots occupy consecutive pages before the scan
+  // bitmap. Prepare fixes the vector size before workers start. Each device
+  // owner accesses only its own array, indexed by physical page slot.
+  static constexpr std::size_t kPageSlots =
+      (storage::kScanBitmapMetadataOffset - storage::kEpochMetadataOffset) /
+      storage::kDirectIoAlignment;
+  mutable std::vector<std::array<std::string, kPageSlots>> device_page_etags_;
   std::string MarkerKey(std::uint64_t block_id) const;
   bycorf::Task<absl::Status> DeleteObject(std::string key) const;
   // A DELETE left in flight by an old process cannot erase a new writer's mark.

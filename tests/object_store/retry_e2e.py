@@ -74,6 +74,10 @@ class Handler(BaseHTTPRequestHandler):
         with store.lock:
             objects = store.objects
             found = objects.get(key)
+            if store.page_requests is not None and PAGE in key:
+                store.page_requests.append(
+                    (self.command, key, self.headers.get("If-Match"))
+                )
             if self.command == "PUT":
                 if store.put(key, body, self.headers):
                     self.answer(200, headers=[("ETag", etag(body))])
@@ -122,6 +126,7 @@ class Store(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.lock = threading.Lock()
         self.objects = {}
+        self.page_requests = None
         self.faults = []
         self.failed = []
         self.held = []
@@ -234,6 +239,47 @@ def check(binary, store, directory, name, faults, error=None):
         for key, value in written.items():
             assert client.call("GET", key) == value, key
     print(f"{name}: kept {len(written)} keys")
+
+
+def cached_pages(binary, store, directory):
+    """Each device owner reuses the ETag of the exact A/B slot it updates."""
+    second = directory / "second.data"
+    with second.open("wb") as file:
+        os.posix_fallocate(file.fileno(), 0, 256 * 1024 * 1024)
+    arguments = [
+        "--data-file",
+        str(second),
+        "--object-store=s3",
+        f"--object-endpoint=http://127.0.0.1:{store.server_port}",
+        "--object-region=us-east-1",
+        "--object-container=cached",
+    ]
+    store.objects.clear()
+    store.faults = []
+    with process(binary, directory / "cached", "first", extra=arguments) as (
+        client,
+        _,
+        _,
+    ):
+
+        def update_slots(first):
+            for version, command in enumerate(("FLUSHDB", "FLUSHALL"), first):
+                assert client.call(command) == "OK"
+                client.call("FUNCTION", "LOAD", "REPLACE", LIBRARY.format(version))
+
+        # Warm both slots of the first epoch page and the system root on both
+        # devices. The next pass must need neither a GET nor a stale-ETag retry.
+        update_slots(0)
+        with store.lock:
+            before = {k: etag(v) for k, v in store.objects.items() if PAGE in k}
+            store.page_requests = []
+        update_slots(2)
+        with store.lock:
+            requests, store.page_requests = store.page_requests, None
+        assert len(requests) == 8, requests
+        assert len({key for _, key, _ in requests}) == 8, requests
+        for method, key, match in requests:
+            assert method == "PUT" and match == before[key], (method, key, match)
 
 
 def late_pages(binary, store, directory):
@@ -365,6 +411,7 @@ def main():
         check(
             binary, store, directory, "forbidden", [("PUT", FRAGMENT, 403)], "HTTP 403"
         )
+        cached_pages(binary, store, directory)
         late_pages(binary, store, directory)
         interrupted_check(binary, store, directory)
         refused_check(binary, store, directory)

@@ -142,17 +142,20 @@ bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
           co_return (co_await client_.Put(key, bytes)).status();
         });
   }
+  if (device_id >= device_page_etags_.size() || offset < kEpochMetadataOffset ||
+      offset >= kScanBitmapMetadataOffset || offset % kDirectIoAlignment != 0)
+    co_return absl::InvalidArgumentError("invalid archive metadata page");
+  const auto slot = (offset - kEpochMetadataOffset) / kDirectIoAlignment;
   // Each PUT names the version it replaces. An attempt without an answer can
   // then only take effect while that version is still the current one.
-  auto version = PageVersion(key);
+  auto& version = device_page_etags_[device_id][slot];
   co_return co_await Retry(
       absl::StrCat("PUT ", key), net::HttpRetry::kIfRepeatable,
       [&]() -> bycorf::Task<absl::Status> {
         if (version.empty()) {
           auto current = co_await client_.Get(key, &version);
           if (current.ok() && *current == bytes) {
-            // An earlier attempt did arrive.
-            SetPageVersion(key, version);
+            // An earlier attempt arrived. GET also refreshed the cached ETag.
             co_return absl::OkStatus();
           }
           if (!current.ok() && !absl::IsNotFound(current.status()))
@@ -161,7 +164,7 @@ bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
         auto put = version.empty() ? co_await client_.PutIfAbsent(key, bytes)
                                    : co_await client_.Put(key, bytes, version);
         if (put.ok()) {
-          SetPageVersion(key, *std::move(put));
+          version = *std::move(put);
           co_return absl::OkStatus();
         }
         version.clear();
@@ -171,16 +174,6 @@ bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
           co_return net::MarkHttpRetry(put.status(), net::HttpRetry::kAlways);
         co_return put.status();
       });
-}
-std::string DatabaseArchive::PageVersion(const std::string& key) const {
-  absl::MutexLock lock(&page_versions_mutex_);
-  const auto found = page_versions_.find(key);
-  return found == page_versions_.end() ? std::string() : found->second;
-}
-void DatabaseArchive::SetPageVersion(const std::string& key,
-                                     std::string etag) const {
-  absl::MutexLock lock(&page_versions_mutex_);
-  page_versions_.insert_or_assign(key, std::move(etag));
 }
 bycorf::Task<absl::Status> DatabaseArchive::ProbeConditionalPut(
     std::string key) {
@@ -314,6 +307,7 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     status = Reconcile(net, client_, *current, *local, *disks);
     if (!status.ok()) return status;
   }
+  if (conditional_put_) device_page_etags_.resize(disks->size());
   generation_.emplace(*std::move(current));
   return absl::OkStatus();
 }
