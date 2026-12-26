@@ -209,10 +209,11 @@ bycorf::Task<absl::StatusOr<HttpResponse>> S3Client::Send(
   auto status = internal::SignRequest(request, query, authority_, region_,
                                       bucket_, credentials_, absl::Now());
   if (!status.ok()) co_return status;
-  const unsigned expected = request.method_ == HttpMethod::kDelete ? 204 : 200;
+  const auto method = request.method_;
+  const unsigned expected = method == HttpMethod::kDelete ? 204 : 200;
   auto response = co_await http_.Send(std::move(request), options_);
   if (!response.ok()) co_return response.status();
-  status = internal::CheckResponse("S3", response->status_, expected);
+  status = internal::CheckResponse("S3", method, response->status_, expected);
   if (!status.ok()) co_return status;
   co_return std::move(response);
 }

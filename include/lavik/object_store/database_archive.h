@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/synchronization/mutex.h"
 #include "lavik/object_store/archive_client.h"
 #include "lavik/object_store/generation.h"
 #include "lavik/storage/engine.h"
@@ -44,8 +47,21 @@ class DatabaseArchive {
 
  private:
   bycorf::Task<absl::Status> Flush(storage::RecordBlockFlush flush) const;
+  // Finds out whether the service honors If-Match on PUT, with a temporary
+  // object at key.
+  bycorf::Task<absl::Status> ProbeConditionalPut(std::string key);
+  std::string PageVersion(const std::string& key) const;
+  void SetPageVersion(const std::string& key, std::string etag) const;
+
   ArchiveClient client_;
+  bool conditional_put_ = false;
+  // ETags of the device pages that this process has written. The device owners
+  // share the map, for requests that take milliseconds.
+  mutable absl::Mutex page_versions_mutex_;
+  mutable absl::flat_hash_map<std::string, std::string> page_versions_
+      ABSL_GUARDED_BY(page_versions_mutex_);
   std::string MarkerKey(std::uint64_t block_id) const;
+  bycorf::Task<absl::Status> DeleteObject(std::string key) const;
   // A DELETE left in flight by an old process cannot erase a new writer's mark.
   std::string run_id_;
   std::optional<GenerationId> generation_;

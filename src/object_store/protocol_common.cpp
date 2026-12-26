@@ -60,8 +60,8 @@ absl::StatusOr<std::string> DecodeKey(std::string_view encoded) {
   return key;
 }
 
-absl::Status CheckResponse(std::string_view provider, unsigned status,
-                           unsigned expected) {
+absl::Status CheckResponse(std::string_view provider, net::HttpMethod method,
+                           unsigned status, unsigned expected) {
   if (status == expected) return absl::OkStatus();
   const auto message = absl::StrCat(provider, " returned HTTP ", status);
   switch (status) {
@@ -77,7 +77,20 @@ absl::Status CheckResponse(std::string_view provider, unsigned status,
     case 412:
       return absl::FailedPreconditionError(message);
     case 429:
-      return absl::ResourceExhaustedError(message);
+      return net::MarkHttpRetry(absl::ResourceExhaustedError(message),
+                                net::HttpRetry::kAlways);
+    case 503:
+      return net::MarkHttpRetry(absl::UnavailableError(message),
+                                net::HttpRetry::kAlways);
+    case 500:
+    case 502:
+    case 504:
+      // The service, or the one behind a gateway, may still finish the request.
+      // Azure reports its own timeouts as 500. That does not matter for a read.
+      return net::MarkHttpRetry(absl::UnavailableError(message),
+                                method == net::HttpMethod::kGet
+                                    ? net::HttpRetry::kAlways
+                                    : net::HttpRetry::kIfRepeatable);
     default:
       return status >= 500 ? absl::UnavailableError(message)
                            : absl::UnknownError(message);
