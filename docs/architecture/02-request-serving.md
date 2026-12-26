@@ -333,14 +333,15 @@ cross-worker registrations and liveness reads, so reset either waits and then
 dirties those registrations or wins first and makes WATCH reject its stale
 generation before registering. Each registration also retains that generation;
 EXEC treats a later generation mismatch as a watched-key modification even if
-the replacement has identical key liveness. Once KEYS has validated and
-committed its streamed reply, a later replacement waits for its exclusive
-database gate rather than disconnecting it mid-reply. A slowly draining KEYS
-client can therefore delay population replacement; the stream watchdog bounds
-lack of network progress, not total response duration. Opening a completed
-population publishes the role before the open bit. Trusted replication-origin
-commands bypass this client fence because they are the work that constructs
-the closed population.
+the replacement has identical key liveness. KEYS copies the matching names
+into a charged buffer under its exclusive database gate and reopens the gate
+before the first reply byte, so a replacement waits for that walk but never
+for the client. The new population does not end a reply that is already being
+sent, but the retirement of client connections in Meta-managed mode, described
+above, does.
+Opening a completed population publishes the role before the open bit. Trusted
+replication-origin commands bypass this client fence because they are the work
+that constructs the closed population.
 
 Worker zero owns RDB backup scheduling. `SAVE`, `BGSAVE`, and `LASTSAVE`
 requests arriving on other workers submit their control step there, while an
@@ -394,7 +395,9 @@ before storage flush.
   socket write. Direct disk replies keep their read lease; composite replies
   own their fragments until all writes finish, and unbounded replies use a
   chunk source. A 30-second no-progress watchdog closes a connection that
-  stalls while a streamed reply holds a database gate.
+  stalls while a streamed reply retains its snapshot. `KEYS` fails with an OOM
+  error when its names do not fit in the memory left below `maxmemory`; `SCAN`
+  has no such limit.
   Negative-count random replies retain a charged, immutable command-time
   snapshot (including inside `EXEC`), without retaining DB/key locks during
   socket backpressure. Their encoder limits each output chunk to 1 MiB and
@@ -473,6 +476,7 @@ A kill connection accepted by that same worker cannot be read until the
 invocation yields; callers must retry through another connection while this
 worker-affinity limitation remains. An invocation that has written or came
 from replication cannot be killed in a way that would expose partial effects.
+Process shutdown follows the same rule and waits for such an invocation.
 
 ## Pub/Sub mode
 
@@ -599,7 +603,17 @@ Replication publisher admission occurs before database gates and key locks so
 a slow replica cannot suspend a write while holding state required by
 `FLUSHDB` or a full-sync cut. Memory-growing commands use the sampled memory
 guard before execution. Graceful shutdown closes admission, drains active
-requests, and only then asks storage for its final durable flush. After Bycorf
+requests, and only then asks storage for its final durable flush. A client that
+does not read its reply or waits in a blocking command, or a script that only
+reads, cannot hold it back: after 5 seconds the client sockets are shut down and
+such scripts end with the `SCRIPT KILL` error. A script that has written still
+delays shutdown until it ends. So does an `EVAL`, `EVALSHA`, or `FCALL` that
+declares keys and shares its `EXEC` with another command that may write, even if
+it has not written yet: `EXEC` continues after a failed command and would commit
+without the writes of the script. Another script counts as a command that may
+write, unless it is a read-only variant. `SCRIPT KILL` and `FUNCTION KILL` do end
+such a script as long as it has not written, and the `EXEC` then continues.
+After Bycorf
 has torn down a worker's I/O and coroutine frames, its native-thread service
 finalizer releases that worker's remaining `StorageEngine` state; worker-owned
 indexes are never destroyed from the shutdown thread.

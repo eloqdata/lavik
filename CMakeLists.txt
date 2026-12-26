@@ -2459,6 +2459,14 @@ endforeach()
     set_tests_properties(lavik_reply_fragments_e2e PROPERTIES TIMEOUT 120)
 
     add_test(
+      NAME lavik_shutdown_deadline_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/shutdown_deadline_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_shutdown_deadline_e2e PROPERTIES TIMEOUT 300)
+
+    add_test(
       NAME lavik_large_bulk_e2e
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/large_bulk_e2e.py

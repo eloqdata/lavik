@@ -779,7 +779,12 @@ larger commands, preserving old-reader compatibility for representable events.
 There is no command-codec capability negotiation; all nodes that may consume
 V2 events or events larger than 1 GiB must support them before those commands
 are issued. Older readers reject complete events above 1 GiB even when their
-individual arguments are valid. Each argument remains bounded by 1 GiB;
+individual arguments are valid. Decoding is not enough for a command with more
+than 65,535 arguments. Lavik versions up to 0.8.2 keep key positions in 16 bits,
+even where they accept V2, so they can execute such a command on only a part of
+its keys and still reply or acknowledge as if it had succeeded. A primary and
+all its replicas must hold key positions in 32 bits before it is issued;
+otherwise their data can differ. Each argument remains bounded by 1 GiB;
 argument counts, addressable sizes, and fragment indices retain their encoding
 bounds. The complete event has no additional fixed byte limit. Large arguments
 stream into the backlog without another complete flattened allocation. Receivers
@@ -1585,7 +1590,7 @@ connection metrics.
   draining all command database gates before import, then keeping the entire
   population unreadable until the unified cut completes. It does not acquire
   those gates for each record. ONLINE command replay uses command database
-  gates, preserving KEYS's two-pass response and FLUSHDB's exclusivity.
+  gates, preserving KEYS's consistent cut and FLUSHDB's exclusivity.
 - Malformed, gapped, or divergent online command ingress, including frame
   identity/order, fragment reassembly, LRC1 decode, rendezvous, and
   command-apply failures, invalidates the whole continuation domain. Serving
@@ -1625,7 +1630,7 @@ cluster-create and failover gates cover TLS, restart, authority withdrawal,
 and recovery. Internal manager integration verifies DB15 export independently
 of Meta management; the storage suite covers reset and disabled-DB recovery.
 Managed Single gates verify all-DB isolation, cross-database COPY, stale reads,
-FULL replacement of old database epochs, and the existing KEYS drain lifecycle.
+FULL replacement of old database epochs, and promotion with a slow KEYS reader.
 The shared failover, Candidate Recovery and population-recovery gates carry
 nonzero-DB values, copied collections and Stream consumer-group state through
 restart, promotion and reparent.
