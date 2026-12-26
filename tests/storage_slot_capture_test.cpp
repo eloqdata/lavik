@@ -169,6 +169,7 @@ enum class Action {
   kTransactionDuringScan,
   kInterleave,
   kRolling,
+  kFullFirst,
   kLargeBaseline,
   kOversized,
   kOwners,
@@ -1043,6 +1044,50 @@ class CaptureService final : public bycorf::Service {
   }
 #endif
 
+  Task<absl::Status> FullFirst() {
+    auto& s = storage_;
+    constexpr std::uint64_t id = 91;
+    const auto key = Key(8000);
+    auto status = co_await Put(s, key, std::string(3 * kMiB, 'v'));
+    if (!status.ok()) co_return status;
+    auto full = s.BeginFullSyncSession(id);
+    if (!full.ok()) co_return full.status();
+    auto start = s.BeginPartitionReplication(id, 8000, 1);
+    if (!start.ok()) co_return start.status();
+    status = s.BeginPartitionDbReplication(id, 8000, 0);
+    if (!status.ok()) co_return status;
+    auto page = co_await s.SnapshotPartition(id, 8000, 0, 0, 16);
+    if (!page.ok()) co_return page.status();
+    const auto source = page->records_.at(0).source_id_;
+    EXPECT_NE(source, 0u);
+
+    auto plan = Plan();
+    plan.rolling_snapshot_ = true;
+    plan.staging_bytes_ = 16 * kMiB;
+    auto cut = co_await Source::Begin(s, plan, View());
+    if (!cut.ok()) co_return cut.status();
+    auto first = co_await Take(s, cut->token_, Kind::kSnapshot);
+    if (!first.ok()) co_return first.status();
+    EXPECT_EQ((*first)->records_.at(0).kind_,
+              SnapshotRecord::Kind::kValueBegin);
+    // Both scans have a pinned version. Cancelling the slot stream must
+    // leave the native pin readable, even after a foreground overwrite.
+    status = co_await Put(s, key, "new");
+    if (!status.ok()) co_return status;
+    status = co_await Source::Cancel(s, cut->token_);
+    if (!status.ok()) co_return status;
+    auto chunk = co_await s.ReadFullSyncValueChunk(id, 8000, source, 0, 32);
+    if (!chunk.ok()) co_return chunk.status();
+    EXPECT_EQ(*chunk, std::string(32, 'v'));
+    s.AcknowledgePartitionSnapshotRecords(id, 8000, page->records_);
+    EXPECT_TRUE(s.FullSyncSessionValid(id));
+    auto items = s.PeekFullSyncPublishItems(id, 2);
+    if (!items.ok()) co_return items.status();
+    EXPECT_EQ(items->size(), 1u);
+    s.EndFullSyncSession(id);
+    co_return absl::OkStatus();
+  }
+
   Task<absl::Status> Rolling() {
     auto& s = storage_;
     auto plan = Plan();
@@ -1060,7 +1105,6 @@ class CaptureService final : public bycorf::Service {
     auto cut = co_await Source::Begin(s, plan, View());
     if (!cut.ok()) co_return cut.status();
     const auto& token = cut->token_;
-    EXPECT_FALSE(s.BeginFullSyncSession(91).ok());
     EXPECT_FALSE(s.BeginRdbSnapshot(92, 1).ok());
     for (unsigned i = 1; i <= 12; ++i) {
       auto st = co_await Put(s, cold, std::string(1024, 'a' + i));
@@ -1069,10 +1113,24 @@ class CaptureService final : public bycorf::Service {
     auto first = co_await Take(s, token, Kind::kSnapshot);
     if (!first.ok()) co_return first.status();
     auto hot = (*first)->records_.front().key_;
+    // Deliberately collide with the migration generation on the same worker
+    // and partition. Each scan must retain its own replacement until ACK.
+    const auto id = token.generation_;
+    auto full = s.BeginFullSyncSession(id);
+    if (!full.ok()) co_return full.status();
+    auto start = s.BeginPartitionReplication(id, 8000, 1);
+    if (!start.ok()) co_return start.status();
+    auto native = s.BeginPartitionDbReplication(id, 8000, 0);
+    if (!native.ok()) co_return native;
     for (unsigned i = 1; i <= 12; ++i) {
       auto st = co_await Put(s, fresh, std::string(1024, 'a' + i));
       if (!st.ok()) co_return st;
     }
+    auto overrides = co_await s.ReadPartitionFullSyncOverrides(id, 8000, 1);
+    if (!overrides.ok()) co_return overrides.status();
+    EXPECT_EQ(overrides->records_.at(0).key_, fresh);
+    EXPECT_EQ(overrides->records_.at(0).value_, std::string(1024, 'm'));
+    s.AcknowledgePartitionFullSyncOverrides(id, 8000, overrides->records_);
     auto progress = Source::Progress(s, token, 0);
     if (!progress.ok()) co_return progress.status();
     EXPECT_EQ(progress->retained_bytes_, 0u);
@@ -1097,6 +1155,16 @@ class CaptureService final : public bycorf::Service {
     std::vector<TxShardWrites*> shards{&tx};
     st = co_await s.CommitTxWrites(txid, std::move(shards));
     if (!st.ok()) co_return st;
+    // Native FULL has not scanned either key. The same transaction that
+    // produces one ordered slot delta replaces both native after-images.
+    auto tx_images = co_await s.ReadPartitionFullSyncOverrides(id, 8000, 3);
+    if (!tx_images.ok()) co_return tx_images.status();
+    EXPECT_EQ(tx_images->records_.size(), 2u);
+    EXPECT_EQ(tx_images->records_.at(0).key_, hot);
+    EXPECT_EQ(tx_images->records_.at(1).key_, unseen);
+    for (const auto& image : tx_images->records_)
+      EXPECT_EQ(image.value_, "together");
+    s.EndFullSyncSession(id);
     unsigned snapshots = 1, replacements = 0, deltas = 0, later = 0;
     for (;;) {
       auto next = co_await Source::Peek(s, token, 0);
@@ -1155,6 +1223,7 @@ class CaptureService final : public bycorf::Service {
 
   Task<absl::Status> Exercise() {
     if (action_ == Action::kRolling) co_return co_await Rolling();
+    if (action_ == Action::kFullFirst) co_return co_await FullFirst();
     auto& s = storage_;
     auto plan = Plan();
     auto view = View();
@@ -1321,7 +1390,8 @@ class CaptureService final : public bycorf::Service {
       status = co_await ConcurrentWrites(*started);
       if (!status.ok()) co_return status;
     } else if (action_ == Action::kConflict) {
-      EXPECT_FALSE(s.BeginFullSyncSession(50).ok());
+      EXPECT_TRUE(s.BeginFullSyncSession(50).ok());
+      s.EndFullSyncSession(50);
       EXPECT_FALSE(s.BeginRdbSnapshot(51, 1).ok());
       auto db = co_await s.FlushDbDetach(0);
       EXPECT_FALSE(db.ok());
@@ -1638,6 +1708,9 @@ TEST_F(SlotCaptureTest, OverwriteDeleteRecreateAndUnrelatedGap) {
 }
 TEST_F(SlotCaptureTest, CommitIsOneFrameRollbackIsInvisible) {
   Boot(Action::kTransaction);
+}
+TEST_F(SlotCaptureTest, CancellingSlotScanPreservesNativeFullPinAndTail) {
+  Boot(Action::kFullFirst);
 }
 TEST_F(SlotCaptureTest, RollingSnapshotCoalescesAndTailsInsideOneSlot) {
   Boot(Action::kRolling);

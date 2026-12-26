@@ -1542,6 +1542,17 @@ class StorageEngine::Impl {
     }
   };
 
+  // Native session IDs and slot generations may coincide. Carry the source
+  // through every suspension and look up the state again on the owning worker.
+  struct ScanSession {
+    std::uint64_t id_;
+    bool selected_;
+    static ScanSession Native(std::uint64_t id) { return {id, false}; }
+    static ScanSession Slot(std::uint64_t generation) {
+      return {generation, true};
+    }
+  };
+
   struct FullSyncCollection;
   struct WorkerStore {
     Impl* engine_ = nullptr;
@@ -1690,9 +1701,6 @@ class StorageEngine::Impl {
       enum class KeyPhase : std::uint8_t {
         kBaselineInflight,
         kTailing,
-        // The key returned from an override to coverage without returning its
-        // full-key map credit. A later replacement can reuse that credit.
-        kTailingWithOverrideCredit,
       };
 
       enum class DbPhase : std::uint8_t {
@@ -1972,28 +1980,39 @@ class StorageEngine::Impl {
     // whose current partition has not yet installed a capture map.
     absl::flat_hash_map<std::uint64_t, FullSyncSessionState> fullsync_sessions_;
 
-    // A scoped scanner borrows the FULL algorithms, never the native
-    // subscriber registry. Native admission, online history and WAIT must
-    // not observe it. FULL export and scoped capture exclude one another.
-    // Only the current partition needs a coverage map on each worker.
-    // The arena and container control allowance are shared by native
-    // and selected coverage accounting for one active partition DB.
+    // Native and slot scans reserve coverage independently. Only the current
+    // selected partition needs a session and capture on this worker.
     static constexpr std::size_t kScanFixedBytes =
         ScanHashMapEntryArena::kSmallSpanAdmissionBytes + 64 * 1024;
     struct SelectedScan {
-      std::uint16_t slot_ = kLogicalStorageShards;
-      decltype(fullsync_sessions_) sessions_;
-      decltype(PartitionStore::fullsync_subscribers_) captures_;
+      std::uint64_t generation_;
+      std::uint16_t slot_;
+      FullSyncSessionState session_;
+      FullSyncCapture capture_;
     };
     std::unique_ptr<SelectedScan> selected_scan_;
-    auto& ScanSessions() {
-      return selected_scan_ ? selected_scan_->sessions_ : fullsync_sessions_;
+
+    FullSyncSessionState* FindScanSession(ScanSession scan) {
+      if (scan.selected_)
+        return selected_scan_ && selected_scan_->generation_ == scan.id_
+                   ? &selected_scan_->session_
+                   : nullptr;
+      auto it = fullsync_sessions_.find(scan.id_);
+      return it == fullsync_sessions_.end() ? nullptr : &it->second;
     }
-    auto& ScanCaptures(PartitionStore& partition) {
-      return selected_scan_ && selected_scan_->slot_ == partition.id_
-                 ? selected_scan_->captures_
-                 : partition.fullsync_subscribers_;
+
+    FullSyncCapture* FindScanCapture(ScanSession scan,
+                                     PartitionStore& partition) {
+      if (scan.selected_)
+        return selected_scan_ && selected_scan_->generation_ == scan.id_ &&
+                       selected_scan_->slot_ == partition.id_
+                   ? &selected_scan_->capture_
+                   : nullptr;
+      auto& subscribers = partition.fullsync_subscribers_;
+      auto it = subscribers.find(scan.id_);
+      return it == subscribers.end() ? nullptr : &it->second;
     }
+
     // Stable worker-lifetime notification used by admission waiters. Session
     // objects themselves may be erased on disconnect, so waiters must never
     // suspend on a notification owned by one session.
@@ -3336,36 +3355,33 @@ class StorageEngine::Impl {
   void EndFullSyncSession(std::uint64_t session_id);
 
   absl::StatusOr<PartitionReplicationStart> BeginPartitionReplication(
-      std::uint64_t session_id, std::uint16_t partition_id,
-      std::uint8_t db_count);
+      ScanSession scan, std::uint16_t partition_id, std::uint8_t db_count);
 
   absl::StatusOr<bool> TrySkipEmptyPartitionDbReplication(
-      std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id);
+      ScanSession scan, std::uint16_t partition_id, std::uint8_t db_id);
 
-  absl::Status BeginPartitionDbReplication(std::uint64_t session_id,
+  absl::Status BeginPartitionDbReplication(ScanSession scan,
                                            std::uint16_t partition_id,
                                            std::uint8_t db_id);
 
-  void EndPartitionReplication(std::uint64_t session_id,
-                               std::uint16_t partition_id);
+  void EndPartitionReplication(ScanSession scan, std::uint16_t partition_id);
 
   Task<absl::StatusOr<PartitionSnapshotBatch>> SnapshotPartition(
-      std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id,
+      ScanSession scan, std::uint16_t partition_id, std::uint8_t db_id,
       std::uint64_t cursor, std::size_t count, std::size_t read_concurrency,
       std::size_t max_bytes);
 
   Task<absl::StatusOr<PartitionFullSyncBatch>> ReadPartitionFullSyncOverrides(
-      std::uint64_t session_id, std::uint16_t partition_id, std::size_t count,
+      ScanSession scan, std::uint16_t partition_id, std::size_t count,
       std::size_t max_bytes);
 
   Task<absl::StatusOr<SnapshotRecord>> MaterializeFullSyncPublishRecord(
-      std::uint64_t session_id, std::uint16_t partition_id,
+      ScanSession scan, std::uint16_t partition_id,
       const SnapshotRecord& requested);
   Task<absl::StatusOr<std::string>> ReadFullSyncValueChunk(
-      std::uint64_t session_id, std::uint16_t partition_id,
-      std::uint64_t source_id, std::uint64_t offset, std::size_t max_bytes);
-  void ReleaseFullSyncValue(std::uint64_t session_id,
-                            std::uint16_t partition_id,
+      ScanSession scan, std::uint16_t partition_id, std::uint64_t source_id,
+      std::uint64_t offset, std::size_t max_bytes);
+  void ReleaseFullSyncValue(ScanSession scan, std::uint16_t partition_id,
                             std::uint64_t source_id);
 
   Task<absl::Status> EnableReplicationLog(std::uint64_t log_epoch,
@@ -3450,17 +3466,17 @@ class StorageEngine::Impl {
       std::shared_ptr<ReplicationTransaction> transaction);
 
   void AcknowledgePartitionFullSyncOverrides(
-      std::uint64_t session_id, std::uint16_t partition_id,
+      ScanSession scan, std::uint16_t partition_id,
       std::span<const SnapshotRecord> records);
 
   void AcknowledgePartitionSnapshotRecords(
-      std::uint64_t session_id, std::uint16_t partition_id,
+      ScanSession scan, std::uint16_t partition_id,
       std::span<const SnapshotRecord> records);
 
-  absl::Status CompletePartitionReplication(std::uint64_t session_id,
+  absl::Status CompletePartitionReplication(ScanSession scan,
                                             std::uint16_t partition_id);
 
-  absl::Status CompletePartitionDbReplication(std::uint64_t session_id,
+  absl::Status CompletePartitionDbReplication(ScanSession scan,
                                               std::uint16_t partition_id,
                                               std::uint8_t db_id);
 
@@ -3680,11 +3696,11 @@ class StorageEngine::Impl {
   Task<absl::Status> ReadSnapshotRecord(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       RecordIndex& index, std::uint8_t db_id, const std::string* key,
-      std::uint64_t session_id, std::uint64_t baseline_version,
+      ScanSession scan, std::uint64_t baseline_version,
       std::optional<SnapshotRecord>* output, SnapshotReadJoin* join);
   Task<absl::StatusOr<SnapshotRecord>> ReadFullSyncOverrideRecord(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
-      std::uint64_t session_id, const SnapshotRecord& requested);
+      ScanSession scan, const SnapshotRecord& requested);
 
   Task<absl::Status> EnsureReplicationLogActiveBlock(
       WorkerStore& store, std::uint64_t protected_lsn);
@@ -4586,7 +4602,7 @@ class StorageEngine::Impl {
       const SnapshotRecord& record, const Digest& digest,
       std::shared_ptr<const ReplicationCommandAppend> command = nullptr);
   void FullSyncCaptureOnCommit(
-      WorkerStore& store, std::uint64_t session_id,
+      WorkerStore& store, ScanSession scan,
       WorkerStore::FullSyncCapture& capture, const SnapshotRecord& record,
       const Digest& digest,
       std::shared_ptr<const ReplicationCommandAppend> command = nullptr);
@@ -4595,29 +4611,26 @@ class StorageEngine::Impl {
       std::shared_ptr<const ReplicationCommandAppend> command);
   bool TryEnqueueFullSyncRecord(WorkerStore& store, std::uint64_t session_id,
                                 const SnapshotRecord& record);
-  bool TryConsumeFullSyncCoverageCredit(WorkerStore& store,
-                                        std::uint64_t session_id,
+  bool TryConsumeFullSyncCoverageCredit(WorkerStore& store, ScanSession scan,
                                         WorkerStore::FullSyncCapture& capture,
                                         std::size_t key_bytes,
                                         bool allocates_arena_entry);
-  bool TryConsumeFullSyncCredit(WorkerStore& store, std::uint64_t session_id,
+  bool TryConsumeFullSyncCredit(WorkerStore& store, ScanSession scan,
                                 WorkerStore::FullSyncCapture& capture,
                                 std::size_t bytes);
-  bool TryConsumeFullSyncArenaCredit(WorkerStore& store,
-                                     std::uint64_t session_id,
+  bool TryConsumeFullSyncArenaCredit(WorkerStore& store, ScanSession scan,
                                      WorkerStore::FullSyncCapture& capture);
-  void InvalidateFullSyncSession(WorkerStore& store, std::uint64_t session_id);
-  void RestoreFullSyncCoverageCredit(WorkerStore& store,
-                                     std::uint64_t session_id,
+  void InvalidateFullSyncSession(WorkerStore& store, ScanSession scan);
+  void RestoreFullSyncCoverageCredit(WorkerStore& store, ScanSession scan,
                                      WorkerStore::FullSyncCapture& capture);
-  void ClearFullSyncCapture(WorkerStore& store, std::uint64_t session_id,
+  void ClearFullSyncCapture(WorkerStore& store, ScanSession scan,
                             WorkerStore::FullSyncCapture& capture);
   Task<absl::Status> PinFullSyncExtents(ExtentManifest extents);
   Task<absl::Status> ReleaseFullSyncExtents(ExtentManifest extents);
   absl::Status PrepareFullSyncPinnedValueInsert(
       WorkerStore::FullSyncCapture& capture);
   Task<absl::StatusOr<std::uint64_t>> PinFullSyncCollection(
-      WorkerStore& store, std::uint64_t session_id,
+      WorkerStore& store, ScanSession scan,
       WorkerStore::PartitionStore& partition, std::uint8_t db_id,
       std::string_view key, const Digest& digest, RecordLocation location,
       ExtentManifest root_extents, std::uint64_t* encoded_bytes);
@@ -4631,7 +4644,7 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<CollectionPage>> NextFullSyncCollectionPage(
       std::shared_ptr<FullSyncCollection> collection);
   Task<absl::StatusOr<std::uint64_t>> PinFullSyncValue(
-      WorkerStore& store, std::uint64_t session_id,
+      WorkerStore& store, ScanSession scan,
       WorkerStore::PartitionStore& partition, RecordLocation location,
       ExtentManifest extents);
 

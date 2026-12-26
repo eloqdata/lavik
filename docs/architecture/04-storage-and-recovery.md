@@ -1427,9 +1427,11 @@ Physical relocation and transaction compensation generate no tail events.
 Collection RESTORE contributes only its final logical image. Collapsing its
 intermediate roots preserves earlier effects within the same transaction.
 Expiration, including disk-full retirement, follows the same coverage rules
-as a foreground delete. Capture excludes target imports, public RDB snapshots,
-native FULL, DB and partition resets and catalog replacement. Neither capture
-nor the final stop updates the source system root.
+as a foreground delete. A native FULL export can scan the same partition
+with independent coverage, pins and memory reservations. Capture excludes
+target imports, public RDB snapshots, incoming FULL rebuilds, DB and partition
+resets and catalog replacement. Neither capture nor the final stop updates the
+source system root.
 
 Cancellation revokes the token under the system state lock, releases the
 lock and then drains readers and pins on each owner. An EXEC that owns a
@@ -1442,9 +1444,12 @@ A target with an established common system root can reserve one batch in
 the existing DB0 indexes. Its controller
 supplies the committed identity, old source ownership and target manifest.
 The partition owners check that the slots are locally empty, including
-tombstones and grouped dependencies. Claim conflicts with catalog changes,
-DB resets, native FULL, RDB capture and other partition resets. Normal writes
-continue outside the batch. No serving authority follows from local storage.
+tombstones and grouped dependencies. A native FULL export can serve the
+existing manifest during import. A subscriber on a claimed partition blocks
+its reservation, and a hidden partition rejects new subscribers. Claim also
+excludes catalog changes, DB resets, incoming FULL rebuilds, RDB capture and
+other partition resets. Normal writes continue outside the batch. No serving
+authority follows from local storage.
 
 Worker zero commits the storage set, assignment, plan, claim index, DB epoch
 and the absolute reserved epoch for each slot to the common system root.

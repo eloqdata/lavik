@@ -316,8 +316,9 @@ bool SlotCaptureFlow::Fold(std::uint16_t slot,
   if (!scanning_ || slot != snapshot_limit_) return true;
   auto& e = *engine_->impl_;
   auto& store = e.CurrentStore();
-  auto id = state_->cut_.token_.generation_;
-  auto& capture = store.selected_scan_->captures_.at(id);
+  auto scan =
+      StorageEngine::Impl::ScanSession::Slot(state_->cut_.token_.generation_);
+  auto& capture = store.selected_scan_->capture_;
   using Capture = StorageEngine::Impl::WorkerStore::FullSyncCapture;
   for (const auto& record : records) {
     const auto digest = ComputeDigest(record.key_);
@@ -334,7 +335,7 @@ bool SlotCaptureFlow::Fold(std::uint16_t slot,
           .logical_size_ = record.logical_size_,
           .key_ = record.key_,
           .value_ = {}};
-      e.FullSyncCaptureOnCommit(store, id, capture, replacement, digest);
+      e.FullSyncCaptureOnCommit(store, scan, capture, replacement, digest);
       return true;
     }
     // A transaction spanning covered and unseen keys supplies the first
@@ -342,13 +343,14 @@ bool SlotCaptureFlow::Fold(std::uint16_t slot,
     // to the same ordered event, never enqueue separate replacements. A
     // superseded override can have a reader in flight (see ReadBaseline).
     if (capture.latest_by_key_[0].contains(record.key_)) {
-      e.AcknowledgePartitionFullSyncOverrides(id, slot, std::span(&record, 1));
+      e.AcknowledgePartitionFullSyncOverrides(scan, slot,
+                                              std::span(&record, 1));
       if (!capture.key_phases_.Find(digest, record.key_)) {
         state_->Fail(Failure::kGap);
         return true;
       }
     } else if (!e.TryConsumeFullSyncCoverageCredit(
-                   store, id, capture,
+                   store, scan, capture,
                    Capture::KeyPhaseMap::Entry::KeyPayloadBytesFor(
                        record.key_.size()),
                    true) ||
@@ -367,9 +369,10 @@ void SlotCaptureFlow::EndScan() {
   auto& e = *engine_->impl_;
   auto& store = e.CurrentStore();
   if (!store.selected_scan_) return;
-  const auto id = state_->cut_.token_.generation_;
-  e.EndPartitionReplication(id, store.selected_scan_->slot_);
-  const auto& session = store.selected_scan_->sessions_.at(id);
+  const auto scan =
+      StorageEngine::Impl::ScanSession::Slot(state_->cut_.token_.generation_);
+  e.EndPartitionReplication(scan, store.selected_scan_->slot_);
+  const auto& session = store.selected_scan_->session_;
   assert(session.available_memory_bytes_ == session.reserved_memory_bytes_);
   ReleaseFullSyncMemory(session.available_memory_bytes_);
   state_->staging_bytes_.fetch_sub(session.reserved_memory_bytes_,
@@ -384,7 +387,8 @@ SlotCaptureFlow::ReadBaseline() {
   auto& e = *engine_->impl_;
   auto& store = e.CurrentStore();
   const auto& slots = state_->plan_.claim_.slots_;
-  const auto id = state_->cut_.token_.generation_;
+  const auto scan =
+      StorageEngine::Impl::ScanSession::Slot(state_->cut_.token_.generation_);
   const auto budget = state_->plan_.staging_bytes_;
   std::unique_ptr<Buffered> none;
   if (!scanning_) {
@@ -411,14 +415,15 @@ SlotCaptureFlow::ReadBaseline() {
     store.selected_scan_ =
         std::make_unique<StorageEngine::Impl::WorkerStore::SelectedScan>();
     store.selected_scan_->slot_ = slot;
-    auto& session = store.selected_scan_->sessions_[id];
+    store.selected_scan_->generation_ = scan.id_;
+    auto& session = store.selected_scan_->session_;
     session.db_epochs_[0] = state_->cut_.db_epoch_;
-    auto start = e.BeginPartitionReplication(id, slot, 1);
+    auto start = e.BeginPartitionReplication(scan, slot, 1);
     if (!start.ok()) co_return start.status();
-    auto empty = e.TrySkipEmptyPartitionDbReplication(id, slot, 0);
+    auto empty = e.TrySkipEmptyPartitionDbReplication(scan, slot, 0);
     if (!empty.ok()) co_return empty.status();
     if (*empty) {
-      auto done = e.CompletePartitionReplication(id, slot);
+      auto done = e.CompletePartitionReplication(scan, slot);
       if (!done.ok()) co_return done;
       EndScan();
       snapshot_limit_ =
@@ -441,14 +446,14 @@ SlotCaptureFlow::ReadBaseline() {
     }
     session.reserved_memory_bytes_ = session.available_memory_bytes_ =
         fixed + bytes;
-    auto status = e.BeginPartitionDbReplication(id, slot, 0);
+    auto status = e.BeginPartitionDbReplication(scan, slot, 0);
     if (!status.ok()) co_return status;
     scan_cursor_ = 0;
     scan_done_ = read_replacement_ = false;
     scanning_ = true;
   }
 
-  auto& capture = store.selected_scan_->captures_.at(id);
+  auto& capture = store.selected_scan_->capture_;
   const auto slot = snapshot_limit_;
   if (!value_stream_ && baseline_page_.empty()) {
     auto stage = [&](SnapshotRecord&& record, Kind kind) -> absl::Status {
@@ -473,14 +478,14 @@ SlotCaptureFlow::ReadBaseline() {
     if ((read_replacement_ || scan_done_) && !capture.overrides_.empty()) {
       read_replacement_ = false;
       auto batch =
-          co_await e.ReadPartitionFullSyncOverrides(id, slot, 1, window);
+          co_await e.ReadPartitionFullSyncOverrides(scan, slot, 1, window);
       if (!batch.ok()) co_return batch.status();
       if (batch->records_.empty()) co_return none;
       auto& record = batch->records_.front();
       // A transaction may have taken this key into its FIFO while the
       // replacement reader waited for the lock. Its after-image wins.
       if (capture.key_phases_.Find(ComputeDigest(record.key_), record.key_)) {
-        e.ReleaseFullSyncValue(id, slot, record.source_id_);
+        e.ReleaseFullSyncValue(scan, slot, record.source_id_);
         co_return none;
       }
       auto staged = stage(std::move(record), Kind::kReplacement);
@@ -488,7 +493,7 @@ SlotCaptureFlow::ReadBaseline() {
     } else if (!scan_done_) {
       // Release the whole sampled page before draining writes. Reads can
       // mark a key covered before its own baseline reaches the wire.
-      auto batch = co_await e.SnapshotPartition(id, slot, 0, scan_cursor_, 64,
+      auto batch = co_await e.SnapshotPartition(scan, slot, 0, scan_cursor_, 64,
                                                 4, window);
       if (!batch.ok()) co_return batch.status();
       scan_cursor_ = batch->cursor_;
@@ -500,9 +505,9 @@ SlotCaptureFlow::ReadBaseline() {
       }
       if (baseline_page_.empty()) co_return none;
     } else {
-      auto done = e.CompletePartitionDbReplication(id, slot, 0);
+      auto done = e.CompletePartitionDbReplication(scan, slot, 0);
       if (!done.ok()) co_return done;
-      done = e.CompletePartitionReplication(id, slot);
+      done = e.CompletePartitionReplication(scan, slot);
       if (!done.ok()) co_return done;
       EndScan();
       // The wire boundary must stay aligned with the source worker.
@@ -549,7 +554,7 @@ SlotCaptureFlow::ReadBaseline() {
   std::string chunk;
   if (kind == Part::kValueChunk) {
     auto data = co_await e.ReadFullSyncValueChunk(
-        id, slot, record.source_id_, offset, kReplicationTransferBytes);
+        scan, slot, record.source_id_, offset, kReplicationTransferBytes);
     if (!data.ok()) co_return data.status();
     if (data->size() != payload)
       co_return absl::DataLossError("short slot value chunk");
@@ -938,8 +943,7 @@ Task<absl::StatusOr<SlotCaptureCut>> SlotCaptureSource::Begin(
         co_return absl::UnavailableError("retry slot cut after storage update");
       UnlockGuard writer(&store.store_state_mutex_, store.worker_);
       if (store.rdb_snapshot_ || store.slot_capture_ ||
-          !store.fullsync_sessions_.empty() || !store.tx_undo_.empty() ||
-          e.RuntimeFailureLatched())
+          !store.tx_undo_.empty() || e.RuntimeFailureLatched())
         co_return Stale();
       const auto& slots = state->plan_.claim_.slots_;
       for (std::size_t i = 0; i < slots.size(); ++i) {
@@ -1063,8 +1067,7 @@ absl::StatusOr<SlotCaptureProgress> SlotCaptureSource::Progress(
   const bool invalid =
       local->state_->plan_.rolling_snapshot_
           ? store.selected_scan_ &&
-                store.selected_scan_->sessions_.at(token.generation_)
-                    .db_epoch_invalidated_
+                store.selected_scan_->session_.db_epoch_invalidated_
           : !store.rdb_snapshot_ || store.rdb_snapshot_->invalidated_ ||
                 store.rdb_snapshot_->id_ != token.generation_;
   if (e.RuntimeFailureLatched() || invalid) {
@@ -1243,12 +1246,14 @@ absl::Status SlotCaptureFlow::Acknowledge(StorageEngine& engine,
       auto& e = *engine.impl_;
       const auto& records =
           local.value_stream_ ? local.value_stream_->records_ : item->records_;
+      const auto scan =
+          StorageEngine::Impl::ScanSession::Slot(token.generation_);
       if (item->kind_ == Kind::kSnapshot) {
-        e.AcknowledgePartitionSnapshotRecords(token.generation_,
-                                              item->snapshot_limit_, records);
+        e.AcknowledgePartitionSnapshotRecords(scan, item->snapshot_limit_,
+                                              records);
       } else {
-        e.AcknowledgePartitionFullSyncOverrides(token.generation_,
-                                                item->snapshot_limit_, records);
+        e.AcknowledgePartitionFullSyncOverrides(scan, item->snapshot_limit_,
+                                                records);
       }
       if (local.value_stream_) {
         local.state_->staging_bytes_.fetch_sub(

@@ -961,7 +961,7 @@ absl::Status StorageEngine::Impl::PublishLateAdmittedReplicationCommand(
     }
     for (const std::uint64_t session_id : admission.fullsync_session_ids_) {
       if (store.fullsync_sessions_.contains(session_id)) {
-        InvalidateFullSyncSession(store, session_id);
+        InvalidateFullSyncSession(store, ScanSession::Native(session_id));
       }
     }
     return publication.status();

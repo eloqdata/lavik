@@ -400,8 +400,17 @@ class ImportService final : public bycorf::Service {
       if (!status.ok()) co_return status;
     } else {
       SlotImportTestPeer::Candidate queued;
-      if (action_ == Action::kImport)
+      if (action_ == Action::kImport) {
         queued = SlotImportTestPeer::QueuedExpiration(s);
+        auto full = s.BeginFullSyncSession(41);
+        if (!full.ok()) co_return full.status();
+        // A subscribed partition blocks its own reservation, but an
+        // unrelated native subscriber on this worker can stay active.
+        EXPECT_TRUE(s.BeginPartitionReplication(41, 8000, 1).ok());
+        EXPECT_FALSE((co_await s.ClaimImportPartitions(claim, view)).ok());
+        s.EndPartitionReplication(41, 8000);
+        EXPECT_TRUE(s.BeginPartitionReplication(41, 9000, 1).ok());
+      }
       for (unsigned i = 0; i < 100; ++i) {
         status = co_await s.ClaimImportPartitions(claim, view);
         if (!status.ok()) co_return status;
@@ -482,7 +491,20 @@ class ImportService final : public bycorf::Service {
       EXPECT_FALSE(status.ok());
       status = co_await s.BeginReplicaFullSync(1);
       EXPECT_FALSE(status.ok());
-      EXPECT_FALSE(s.BeginFullSyncSession(42).ok());
+      if (action_ == Action::kImport) {
+        EXPECT_TRUE(s.FullSyncSessionValid(41));
+        s.EndFullSyncSession(41);
+      }
+      EXPECT_TRUE(s.BeginFullSyncSession(42).ok());
+      EXPECT_FALSE(s.BeginPartitionReplication(42, 8000, 1).ok());
+      EXPECT_TRUE(s.BeginPartitionReplication(42, 9000, 1).ok());
+      EXPECT_TRUE(s.BeginPartitionDbReplication(42, 9000, 0).ok());
+      auto page = co_await s.SnapshotPartition(42, 9000, 0, 0, 16);
+      if (!page.ok()) co_return page.status();
+      EXPECT_EQ(page->records_.size(), 1u);
+      EXPECT_EQ(page->records_.at(0).key_, active);
+      EXPECT_EQ(page->records_.at(0).value_, "200");
+      s.EndFullSyncSession(42);
       EXPECT_FALSE(s.BeginRdbSnapshot(42, 1).ok());
       auto remote =
           co_await bycorf::SubmitTaskTo(1, [&s, &hidden]() -> Task<bool> {

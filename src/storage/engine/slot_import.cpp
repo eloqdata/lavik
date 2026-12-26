@@ -145,8 +145,8 @@ Task<absl::Status> StorageEngine::Impl::VisitImportLocal(
   co_await store.store_state_mutex_.Lock();
   UnlockGuard writer(&store.store_state_mutex_, store.worker_);
   if (step == ImportStep::kReserve &&
-      (store.rdb_snapshot_ || !store.fullsync_sessions_.empty() ||
-       replica_loading_.load() || replica_recovery_fenced_.load()))
+      (store.rdb_snapshot_ || replica_loading_.load() ||
+       replica_recovery_fenced_.load()))
     co_return Conflict();
   std::shared_ptr<const SlotImportId> id;
   if (step == ImportStep::kInstall)

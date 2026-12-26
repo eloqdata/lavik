@@ -2585,24 +2585,24 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
 }
 
 void StorageEngine::Impl::InvalidateFullSyncSession(WorkerStore& store,
-                                                    std::uint64_t session_id) {
-  auto session = store.ScanSessions().find(session_id);
-  if (session != store.ScanSessions().end()) {
-    session->second.db_epoch_invalidated_ = true;
+                                                    ScanSession scan) {
+  auto session = store.FindScanSession(scan);
+  if (session != nullptr) {
+    session->db_epoch_invalidated_ = true;
   }
-  store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
+  if (!scan.selected_)
+    store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
 }
 
 bool StorageEngine::Impl::TryConsumeFullSyncCoverageCredit(
-    WorkerStore& store, std::uint64_t session_id,
-    WorkerStore::FullSyncCapture& capture, std::size_t key_bytes,
-    bool allocates_arena_entry) {
+    WorkerStore& store, ScanSession scan, WorkerStore::FullSyncCapture& capture,
+    std::size_t key_bytes, bool allocates_arena_entry) {
   constexpr std::size_t kArenaFixedBytes =
       ScanHashMapEntryArena::kSmallSpanAdmissionBytes;
   std::size_t bytes = kFullSyncReplacementMetadataBytes;
   if (key_bytes > (std::numeric_limits<std::size_t>::max() - bytes) / 2) {
     RecordMemoryRejection();
-    InvalidateFullSyncSession(store, session_id);
+    InvalidateFullSyncSession(store, scan);
     return false;
   }
   bytes += key_bytes * 2;
@@ -2615,7 +2615,7 @@ bool StorageEngine::Impl::TryConsumeFullSyncCoverageCredit(
   if (consume_arena_credit) {
     if (bytes > std::numeric_limits<std::size_t>::max() - kArenaFixedBytes) {
       RecordMemoryRejection();
-      InvalidateFullSyncSession(store, session_id);
+      InvalidateFullSyncSession(store, scan);
       return false;
     }
     bytes += kArenaFixedBytes;
@@ -2624,17 +2624,16 @@ bool StorageEngine::Impl::TryConsumeFullSyncCoverageCredit(
     // the physical-span slice that a later scanner/ACK needs to allocate the
     // arena. The separate control allowance remains available for a bounded
     // number of post-fence identities in an otherwise empty DB.
-    auto session = store.ScanSessions().find(session_id);
-    if (session == store.ScanSessions().end() ||
-        session->second.db_epoch_invalidated_ ||
-        session->second.available_memory_bytes_ < kArenaFixedBytes ||
-        bytes > session->second.available_memory_bytes_ - kArenaFixedBytes) {
+    auto session = store.FindScanSession(scan);
+    if (session == nullptr || session->db_epoch_invalidated_ ||
+        session->available_memory_bytes_ < kArenaFixedBytes ||
+        bytes > session->available_memory_bytes_ - kArenaFixedBytes) {
       RecordMemoryRejection();
-      InvalidateFullSyncSession(store, session_id);
+      InvalidateFullSyncSession(store, scan);
       return false;
     }
   }
-  if (!TryConsumeFullSyncCredit(store, session_id, capture, bytes)) {
+  if (!TryConsumeFullSyncCredit(store, scan, capture, bytes)) {
     return false;
   }
   if (consume_arena_credit) {
@@ -2648,31 +2647,30 @@ bool StorageEngine::Impl::TryConsumeFullSyncCoverageCredit(
 }
 
 bool StorageEngine::Impl::TryConsumeFullSyncCredit(
-    WorkerStore& store, std::uint64_t session_id,
-    WorkerStore::FullSyncCapture& capture, std::size_t bytes) {
-  auto session = store.ScanSessions().find(session_id);
-  if (session == store.ScanSessions().end() ||
-      session->second.db_epoch_invalidated_ ||
-      bytes > session->second.available_memory_bytes_ ||
+    WorkerStore& store, ScanSession scan, WorkerStore::FullSyncCapture& capture,
+    std::size_t bytes) {
+  auto session = store.FindScanSession(scan);
+  if (session == nullptr || session->db_epoch_invalidated_ ||
+      bytes > session->available_memory_bytes_ ||
       bytes > std::numeric_limits<std::size_t>::max() -
                   capture.memory_credit_bytes_) {
     RecordMemoryRejection();
-    InvalidateFullSyncSession(store, session_id);
+    InvalidateFullSyncSession(store, scan);
     return false;
   }
   ConsumeFullSyncMemory(bytes);
-  session->second.available_memory_bytes_ -= bytes;
+  session->available_memory_bytes_ -= bytes;
   capture.memory_credit_bytes_ += bytes;
   return true;
 }
 
 bool StorageEngine::Impl::TryConsumeFullSyncArenaCredit(
-    WorkerStore& store, std::uint64_t session_id,
+    WorkerStore& store, ScanSession scan,
     WorkerStore::FullSyncCapture& capture) {
   if (capture.arena_credit_consumed_) return true;
   constexpr std::size_t kArenaFixedBytes =
       ScanHashMapEntryArena::kSmallSpanAdmissionBytes;
-  if (!TryConsumeFullSyncCredit(store, session_id, capture, kArenaFixedBytes)) {
+  if (!TryConsumeFullSyncCredit(store, scan, capture, kArenaFixedBytes)) {
     return false;
   }
   capture.key_phases_.SetEntryArena(std::make_shared<ScanHashMapEntryArena>(
@@ -2684,24 +2682,22 @@ bool StorageEngine::Impl::TryConsumeFullSyncArenaCredit(
 }
 
 void StorageEngine::Impl::RestoreFullSyncCoverageCredit(
-    WorkerStore& store, std::uint64_t session_id,
+    WorkerStore& store, ScanSession scan,
     WorkerStore::FullSyncCapture& capture) {
   if (capture.memory_credit_bytes_ == 0) return;
-  auto session = store.ScanSessions().find(session_id);
-  assert(session != store.ScanSessions().end());
-  assert(session->second.available_memory_bytes_ <=
-         session->second.reserved_memory_bytes_);
+  auto session = store.FindScanSession(scan);
+  assert(session != nullptr);
+  assert(session->available_memory_bytes_ <= session->reserved_memory_bytes_);
   assert(capture.memory_credit_bytes_ <=
-         session->second.reserved_memory_bytes_ -
-             session->second.available_memory_bytes_);
+         session->reserved_memory_bytes_ - session->available_memory_bytes_);
   RestoreFullSyncMemory(capture.memory_credit_bytes_);
-  session->second.available_memory_bytes_ += capture.memory_credit_bytes_;
+  session->available_memory_bytes_ += capture.memory_credit_bytes_;
   capture.memory_credit_bytes_ = 0;
   capture.arena_credit_consumed_ = false;
 }
 
 void StorageEngine::Impl::ClearFullSyncCapture(
-    WorkerStore& store, std::uint64_t session_id,
+    WorkerStore& store, ScanSession scan,
     WorkerStore::FullSyncCapture& capture) {
   for (auto& [_, pinned] : capture.pinned_values_) {
     if (pinned.collection_ != nullptr) {
@@ -2734,7 +2730,7 @@ void StorageEngine::Impl::ClearFullSyncCapture(
   // Container destruction publishes allocator frees synchronously. Restore
   // the logical reservation afterwards, so the next partition can consume the
   // same credit without ever hiding live coverage bytes from admission.
-  RestoreFullSyncCoverageCredit(store, session_id, capture);
+  RestoreFullSyncCoverageCredit(store, scan, capture);
 }
 
 void StorageEngine::Impl::FullSyncOnCommit(
@@ -2742,19 +2738,17 @@ void StorageEngine::Impl::FullSyncOnCommit(
     const SnapshotRecord& record, const Digest& digest,
     std::shared_ptr<const ReplicationCommandAppend> command) {
   for (auto& [session_id, capture] : partition.fullsync_subscribers_) {
-    FullSyncCaptureOnCommit(store, session_id, capture, record, digest,
-                            command);
+    FullSyncCaptureOnCommit(store, ScanSession::Native(session_id), capture,
+                            record, digest, command);
   }
 }
 
 void StorageEngine::Impl::FullSyncCaptureOnCommit(
-    WorkerStore& store, std::uint64_t session_id,
-    WorkerStore::FullSyncCapture& capture, const SnapshotRecord& record,
-    const Digest& digest,
+    WorkerStore& store, ScanSession scan, WorkerStore::FullSyncCapture& capture,
+    const SnapshotRecord& record, const Digest& digest,
     std::shared_ptr<const ReplicationCommandAppend> command) {
-  const auto active_session = store.ScanSessions().find(session_id);
-  if (active_session == store.ScanSessions().end() ||
-      active_session->second.db_epoch_invalidated_) {
+  const auto session = store.FindScanSession(scan);
+  if (session == nullptr || session->db_epoch_invalidated_) {
     return;
   }
   const auto db_phase = capture.db_phases_[record.db_id_];
@@ -2766,15 +2760,17 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
       db_phase == WorkerStore::FullSyncCapture::DbPhase::kTailing ||
       phase != nullptr;
   if (has_ordered_base) {
+    // Covered migration writes belong to the slot log, never the native FIFO.
+    if (scan.selected_) return;
     if (command != nullptr) {
-      (void)TryEnqueueFullSyncCommand(store, session_id, std::move(command));
+      (void)TryEnqueueFullSyncCommand(store, scan.id_, std::move(command));
     } else {
       // Once this key has a baseline, every later effect shares its FIFO,
       // including expiration while other keys in this DB are still scanning.
       // Returning a covered key to override capture could send its newer type
       // before an older queued command. A tailing DB also no longer owns scan
       // credit, so its after-images must use the existing publisher admission.
-      (void)TryEnqueueFullSyncRecord(store, session_id, record);
+      (void)TryEnqueueFullSyncRecord(store, scan.id_, record);
     }
     return;
   }
@@ -2784,7 +2780,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
   auto found = latest_by_key.find(record.key_);
   const bool replacing = found != latest_by_key.end();
   if (!replacing && !TryConsumeFullSyncCoverageCredit(
-                        store, session_id, capture, record.key_.size(),
+                        store, scan, capture, record.key_.size(),
                         /*allocates_arena_entry=*/false)) {
     // The durable foreground mutation remains valid. Full sync is the
     // lower-priority consumer, so invalidate only that session before any
@@ -2798,29 +2794,27 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
     latest_by_key.erase(found);
   }
   if (!replacing) {
-    auto session = store.ScanSessions().find(session_id);
     std::size_t credit = kFullSyncReplacementMetadataBytes;
     if (record.key_.size() >
         (std::numeric_limits<std::size_t>::max() - credit) / 2) {
-      InvalidateFullSyncSession(store, session_id);
+      InvalidateFullSyncSession(store, scan);
       return;
     }
     credit += record.key_.size() * 2;
-    if (session == store.ScanSessions().end() ||
-        credit > std::numeric_limits<std::size_t>::max() -
-                     session->second.publish_queue_bytes_ ||
+    if (credit > std::numeric_limits<std::size_t>::max() -
+                     session->publish_queue_bytes_ ||
         credit > std::numeric_limits<std::size_t>::max() -
                      capture.replacement_credit_bytes_) {
-      InvalidateFullSyncSession(store, session_id);
+      InvalidateFullSyncSession(store, scan);
       return;
     }
-    session->second.publish_queue_bytes_ += credit;
+    session->publish_queue_bytes_ += credit;
     capture.replacement_credit_bytes_ += credit;
   }
   auto [override, inserted] =
       capture.overrides_.emplace(record.mutation_sequence_, record);
   if (!inserted) {
-    InvalidateFullSyncSession(store, session_id);
+    InvalidateFullSyncSession(store, scan);
     return;
   }
   auto [latest, latest_inserted] = latest_by_key.emplace(
@@ -2828,7 +2822,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
   (void)latest;
   if (!latest_inserted) {
     capture.overrides_.erase(override);
-    InvalidateFullSyncSession(store, session_id);
+    InvalidateFullSyncSession(store, scan);
   }
 }
 
@@ -2939,8 +2933,8 @@ void StorageEngine::Impl::PublishCommittedFullSyncEffects(
     for (std::uint64_t session_id : effect.session_ids_) {
       auto capture = partition.fullsync_subscribers_.find(session_id);
       if (capture == partition.fullsync_subscribers_.end()) continue;
-      FullSyncCaptureOnCommit(store, session_id, capture->second,
-                              effect.record_,
+      FullSyncCaptureOnCommit(store, ScanSession::Native(session_id),
+                              capture->second, effect.record_,
                               ComputeDigest(effect.record_.key_), nullptr);
     }
   }

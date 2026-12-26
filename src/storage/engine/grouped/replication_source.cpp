@@ -31,7 +31,7 @@ struct StorageEngine::Impl::FullSyncCollection {
   WorkerStore::PartitionStore::RdbSnapshotValue saved_;
   std::string key_;
   Digest digest_{};
-  std::uint64_t session_id_ = 0;
+  ScanSession scan_{};
   std::uint8_t db_id_ = 0;
   HashGroupMap<std::uint64_t>::const_iterator hash_cursor_;
   std::uint64_t cursor_ = 0;
@@ -48,12 +48,11 @@ struct StorageEngine::Impl::FullSyncCollection {
   bool released_ = false;
 
   bool Valid(const Impl& engine) const {
-    const auto session = store_->ScanSessions().find(session_id_);
+    const auto session = store_->FindScanSession(scan_);
     const auto& version = saved_.grouped_->version();
     return !cancelled_ && !engine.shutdown_flush_requested_ &&
-           session != store_->ScanSessions().end() &&
-           !session->second.db_epoch_invalidated_ &&
-           store_->ScanCaptures(*partition_).contains(session_id_) &&
+           session != nullptr && !session->db_epoch_invalidated_ &&
+           store_->FindScanCapture(scan_, *partition_) != nullptr &&
            engine.EffectiveRecordDbEpoch(*partition_, db_id_) ==
                version.db_epoch_ &&
            partition_->replication_epoch_ == version.replication_epoch_ &&
@@ -241,7 +240,7 @@ StorageEngine::Impl::NextFullSyncCollectionPage(
 }
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
-    WorkerStore& store, std::uint64_t session_id,
+    WorkerStore& store, ScanSession scan,
     WorkerStore::PartitionStore& partition, std::uint8_t db_id,
     std::string_view key, const Digest& digest, RecordLocation location,
     ExtentManifest root_extents, std::uint64_t* encoded_bytes) {
@@ -256,8 +255,8 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
   if (!object.ok()) co_return object.status();
   if (*object == nullptr)
     co_return absl::DataLossError("missing full-sync collection view");
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (capture == store.ScanCaptures(partition).end())
+  auto capture = store.FindScanCapture(scan, partition);
+  if (capture == nullptr)
     co_return absl::CancelledError("full-sync collection capture ended");
   if (key.size() > std::numeric_limits<std::size_t>::max() -
                        sizeof(FullSyncCollection) - 128)
@@ -274,7 +273,7 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
     stream = std::make_shared<FullSyncCollection>();
     stream->store_ = &store;
     stream->partition_ = &partition;
-    stream->session_id_ = session_id;
+    stream->scan_ = scan;
     stream->db_id_ = db_id;
     stream->key_ = key;
     stream->digest_ = digest;
@@ -344,25 +343,25 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncCollection(
   stream->encoder_.emplace(std::move(*encoder));
   stream->encoded_bytes_ = bytes;
   stream->ResetCursor();
-  capture = store.ScanCaptures(partition).find(session_id);
-  if (!stream->Valid(*this) || capture == store.ScanCaptures(partition).end() ||
-      capture->second.next_pinned_value_id_ == 0)
+  capture = store.FindScanCapture(scan, partition);
+  if (!stream->Valid(*this) || capture == nullptr ||
+      capture->next_pinned_value_id_ == 0)
     co_return absl::CancelledError(
         "full-sync capture ended during collection scan");
-  const auto id = capture->second.next_pinned_value_id_;
+  const auto id = capture->next_pinned_value_id_;
   // Revalidate/admit the table only after the last suspension: other snapshot
   // readers can publish sources while this stream measures its pages. Capacity
   // belongs to the capture, not an individual value released by ACK.
-  auto map_prepared = PrepareFullSyncPinnedValueInsert(capture->second);
+  auto map_prepared = PrepareFullSyncPinnedValueInsert(*capture);
   if (!map_prepared.ok()) co_return map_prepared;
   {
-    auto [_, inserted] = capture->second.pinned_values_.emplace(
+    auto [_, inserted] = capture->pinned_values_.emplace(
         id, WorkerStore::FullSyncCapture::PinnedValue{
                 .extents_ = {}, .collection_ = stream, .value_bytes_ = bytes});
     if (!inserted)
       co_return absl::InternalError("duplicate full-sync collection source id");
   }
-  ++capture->second.next_pinned_value_id_;
+  ++capture->next_pinned_value_id_;
   *encoded_bytes = bytes;
   published = true;
   co_return id;
