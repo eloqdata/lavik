@@ -122,7 +122,7 @@ Task<absl::Status> StorageEngine::Impl::ReleaseFullSyncExtents(
 }
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncValue(
-    WorkerStore& store, std::uint64_t session_id,
+    WorkerStore& store, ScanSession scan,
     WorkerStore::PartitionStore& partition, RecordLocation location,
     ExtentManifest extents) {
   if (!location.external() || extents == nullptr) {
@@ -138,41 +138,39 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncValue(
   }
   absl::Status pinned = co_await PinFullSyncExtents(extents);
   if (!pinned.ok()) co_return pinned;
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  const auto session = store.ScanSessions().find(session_id);
-  if (session == store.ScanSessions().end() ||
-      session->second.db_epoch_invalidated_ ||
-      capture == store.ScanCaptures(partition).end() ||
-      capture->second.next_pinned_value_id_ == 0) {
+  auto capture = store.FindScanCapture(scan, partition);
+  const auto session = store.FindScanSession(scan);
+  if (session == nullptr || session->db_epoch_invalidated_ ||
+      capture == nullptr || capture->next_pinned_value_id_ == 0) {
     store.worker_->Spawn(ReleaseFullSyncExtents(std::move(extents)));
     co_return absl::FailedPreconditionError(
         "full-sync capture ended while pinning value");
   }
-  const std::uint64_t id = capture->second.next_pinned_value_id_;
-  auto prepared = PrepareFullSyncPinnedValueInsert(capture->second);
+  const std::uint64_t id = capture->next_pinned_value_id_;
+  auto prepared = PrepareFullSyncPinnedValueInsert(*capture);
   if (!prepared.ok()) {
     store.worker_->Spawn(ReleaseFullSyncExtents(std::move(extents)));
     co_return prepared;
   }
-  auto [_, inserted] = capture->second.pinned_values_.emplace(
+  auto [_, inserted] = capture->pinned_values_.emplace(
       id, WorkerStore::FullSyncCapture::PinnedValue{
               .extents_ = extents,
               .collection_ = nullptr,
               .value_bytes_ = extent_bytes,
           });
   if (!inserted) {
-    InvalidateFullSyncSession(store, session_id);
+    InvalidateFullSyncSession(store, scan);
     store.worker_->Spawn(ReleaseFullSyncExtents(std::move(extents)));
     co_return absl::InternalError("duplicate full-sync pinned value id");
   }
-  ++capture->second.next_pinned_value_id_;
+  ++capture->next_pinned_value_id_;
   co_return id;
 }
 
 Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
     WorkerStore& store, WorkerStore::PartitionStore& partition,
     RecordIndex& index, std::uint8_t db_id, const std::string* key,
-    std::uint64_t session_id, std::uint64_t baseline_version,
+    ScanSession scan, std::uint64_t baseline_version,
     std::optional<SnapshotRecord>* output, SnapshotReadJoin* join) {
   absl::Status status;
   {
@@ -181,17 +179,15 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
         db_id, tx::FingerprintOf(digest), tx::LockMode::kShared,
         lavik::storage::RedisSlot(*key));
     const std::string& coverage_key = *key;
-    auto capture = store.ScanCaptures(partition).find(session_id);
-    const auto active_session = store.ScanSessions().find(session_id);
-    if (active_session == store.ScanSessions().end() ||
-        active_session->second.db_epoch_invalidated_ ||
-        capture == store.ScanCaptures(partition).end() ||
-        capture->second.phase_ !=
-            WorkerStore::FullSyncCapture::Phase::kCapturing ||
-        capture->second.db_phases_[db_id] !=
+    auto capture = store.FindScanCapture(scan, partition);
+    const auto active_session = store.FindScanSession(scan);
+    if (active_session == nullptr || active_session->db_epoch_invalidated_ ||
+        capture == nullptr ||
+        capture->phase_ != WorkerStore::FullSyncCapture::Phase::kCapturing ||
+        capture->db_phases_[db_id] !=
             WorkerStore::FullSyncCapture::DbPhase::kScanning ||
-        capture->second.latest_by_key_[db_id].contains(coverage_key) ||
-        capture->second.key_phases_.Find(digest, coverage_key) != nullptr) {
+        capture->latest_by_key_[db_id].contains(coverage_key) ||
+        capture->key_phases_.Find(digest, coverage_key) != nullptr) {
       key_lock.Reset();
       join->Complete(absl::OkStatus());
       co_return absl::OkStatus();
@@ -201,14 +197,12 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
     if (!resolved.ok()) {
       status = resolved.status();
     } else {
-      capture = store.ScanCaptures(partition).find(session_id);
-      const auto resumed_session = store.ScanSessions().find(session_id);
-      if (capture == store.ScanCaptures(partition).end() ||
-          resumed_session == store.ScanSessions().end() ||
-          resumed_session->second.db_epoch_invalidated_ ||
-          capture->second.phase_ !=
-              WorkerStore::FullSyncCapture::Phase::kCapturing ||
-          capture->second.db_phases_[db_id] !=
+      capture = store.FindScanCapture(scan, partition);
+      const auto resumed_session = store.FindScanSession(scan);
+      if (capture == nullptr || resumed_session == nullptr ||
+          resumed_session->db_epoch_invalidated_ ||
+          capture->phase_ != WorkerStore::FullSyncCapture::Phase::kCapturing ||
+          capture->db_phases_[db_id] !=
               WorkerStore::FullSyncCapture::DbPhase::kScanning) {
         status = absl::FailedPreconditionError(
             "full-sync capture ended during snapshot lookup");
@@ -220,18 +214,18 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
         if (IsExpiredNow(location)) {
           QueueExpiredCandidate(store, partition.id_, db_id, *current, *key);
         } else if (!TryConsumeFullSyncCoverageCredit(
-                       store, session_id, capture->second,
+                       store, scan, *capture,
                        WorkerStore::FullSyncCapture::KeyPhaseMap::Entry::
                            KeyPayloadBytesFor(coverage_key.size()),
                        /*allocates_arena_entry=*/true)) {
           status = absl::ResourceExhaustedError(
               "full-sync coverage memory credit exhausted");
         } else {
-          const auto phase = capture->second.key_phases_.InsertOrAssign(
+          const auto phase = capture->key_phases_.InsertOrAssign(
               digest, coverage_key,
               WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight);
           if (phase.rejected_) {
-            InvalidateFullSyncSession(store, session_id);
+            InvalidateFullSyncSession(store, scan);
             status = absl::ResourceExhaustedError(
                 "full-sync coverage entry capacity exhausted");
           } else {
@@ -252,11 +246,11 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
               absl::StatusOr<std::uint64_t> source_id;
               if (location.grouped()) {
                 source_id = co_await PinFullSyncCollection(
-                    store, session_id, partition, db_id, *key, digest, location,
+                    store, scan, partition, db_id, *key, digest, location,
                     extents, &value_bytes);
               } else {
-                source_id = co_await PinFullSyncValue(
-                    store, session_id, partition, location, extents);
+                source_id = co_await PinFullSyncValue(store, scan, partition,
+                                                      location, extents);
               }
               if (!source_id.ok()) {
                 status = source_id.status();
@@ -306,28 +300,24 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
       }
     }
     if (phase_inserted && (!status.ok() || !output->has_value())) {
-      capture = store.ScanCaptures(partition).find(session_id);
-      if (capture != store.ScanCaptures(partition).end()) {
-        auto* phase = capture->second.key_phases_.Find(digest, coverage_key);
+      capture = store.FindScanCapture(scan, partition);
+      if (capture != nullptr) {
+        auto* phase = capture->key_phases_.Find(digest, coverage_key);
         if (phase != nullptr &&
             phase->value_ ==
                 WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight) {
-          capture->second.key_phases_.Erase(phase);
+          capture->key_phases_.Erase(phase);
         }
       }
     }
     if (status.ok() && output->has_value()) {
-      capture = store.ScanCaptures(partition).find(session_id);
-      const auto active_session = store.ScanSessions().find(session_id);
-      if (capture == store.ScanCaptures(partition).end() ||
-          active_session == store.ScanSessions().end() ||
-          active_session->second.db_epoch_invalidated_ ||
-          capture->second.phase_ !=
-              WorkerStore::FullSyncCapture::Phase::kCapturing) {
-        if ((*output)->source_id_ != 0 &&
-            capture != store.ScanCaptures(partition).end()) {
-          ReleaseFullSyncValue(session_id, partition.id_,
-                               (*output)->source_id_);
+      capture = store.FindScanCapture(scan, partition);
+      const auto active_session = store.FindScanSession(scan);
+      if (capture == nullptr || active_session == nullptr ||
+          active_session->db_epoch_invalidated_ ||
+          capture->phase_ != WorkerStore::FullSyncCapture::Phase::kCapturing) {
+        if ((*output)->source_id_ != 0 && capture != nullptr) {
+          ReleaseFullSyncValue(scan, partition.id_, (*output)->source_id_);
         }
         output->reset();
       }
@@ -343,7 +333,7 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
 Task<absl::StatusOr<SnapshotRecord>>
 StorageEngine::Impl::ReadFullSyncOverrideRecord(
     WorkerStore& store, WorkerStore::PartitionStore& partition,
-    std::uint64_t session_id, const SnapshotRecord& requested) {
+    ScanSession scan, const SnapshotRecord& requested) {
   const Digest digest = ComputeDigest(requested.key_);
   auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
       requested.db_id_, tx::FingerprintOf(digest), tx::LockMode::kShared,
@@ -384,11 +374,11 @@ StorageEngine::Impl::ReadFullSyncOverrideRecord(
     absl::StatusOr<std::uint64_t> source_id;
     if (location.grouped()) {
       source_id = co_await PinFullSyncCollection(
-          store, session_id, partition, requested.db_id_, requested.key_,
-          digest, location, extents, &value_bytes);
+          store, scan, partition, requested.db_id_, requested.key_, digest,
+          location, extents, &value_bytes);
     } else {
-      source_id = co_await PinFullSyncValue(store, session_id, partition,
-                                            location, extents);
+      source_id =
+          co_await PinFullSyncValue(store, scan, partition, location, extents);
     }
     if (!source_id.ok()) co_return source_id.status();
     key_lock.Reset();
@@ -597,9 +587,6 @@ void StorageEngine::Impl::RemoveFullSyncCoverageEntry(
 absl::StatusOr<FullSyncSessionStart> StorageEngine::Impl::BeginFullSyncSession(
     std::uint64_t session_id) {
   WorkerStore& store = CurrentStore();
-  if (import_active_.load() || slot_capture_active_.load() ||
-      slot_paused_.load())
-    return absl::FailedPreconditionError("FULL export during slot migration");
   auto [session, inserted] = store.fullsync_sessions_.try_emplace(session_id);
   if (!inserted) {
     if (session->second.db_epoch_invalidated_) {
@@ -635,6 +622,8 @@ absl::StatusOr<FullSyncSessionStart> StorageEngine::Impl::BeginFullSyncSession(
   constexpr auto kCoverageFixedBytes = WorkerStore::kScanFixedBytes;
   std::size_t largest_partition_db_bytes = 0;
   for (const auto& partition : store.partitions_) {
+    // Hidden imports are outside the export manifest and cannot be scanned.
+    if (partition.indexes_.hidden_) continue;
     for (const std::uint64_t coverage_bytes :
          partition.fullsync_coverage_bytes_) {
       if (coverage_bytes >
@@ -673,7 +662,8 @@ void StorageEngine::Impl::EndFullSyncSession(std::uint64_t session_id) {
   for (auto& partition : store.partitions_) {
     auto capture = partition.fullsync_subscribers_.find(session_id);
     if (capture == partition.fullsync_subscribers_.end()) continue;
-    ClearFullSyncCapture(store, session_id, capture->second);
+    ClearFullSyncCapture(store, ScanSession::Native(session_id),
+                         capture->second);
     partition.fullsync_subscribers_.erase(capture);
   }
   auto session = store.fullsync_sessions_.find(session_id);
@@ -691,137 +681,140 @@ void StorageEngine::Impl::EndFullSyncSession(std::uint64_t session_id) {
 }
 
 absl::StatusOr<PartitionReplicationStart>
-StorageEngine::Impl::BeginPartitionReplication(std::uint64_t session_id,
+StorageEngine::Impl::BeginPartitionReplication(ScanSession scan,
                                                std::uint16_t partition_id,
                                                std::uint8_t db_count) {
   if (db_count == 0 || db_count > options_.database_count_) {
     return absl::InvalidArgumentError("invalid full-sync database count");
   }
   WorkerStore& store = CurrentStore();
-  const auto session = store.ScanSessions().find(session_id);
-  if (session == store.ScanSessions().end()) {
+  const auto session = store.FindScanSession(scan);
+  if (session == nullptr) {
     return absl::FailedPreconditionError(
         "full-sync session has not been started on this worker");
   }
-  if (session->second.db_epoch_invalidated_) {
+  if (session->db_epoch_invalidated_) {
     return absl::FailedPreconditionError(
         "full-sync session was invalidated by a database epoch advance");
   }
   auto& partition = PartitionFor(store, partition_id);
-  auto [capture, inserted] =
-      store.ScanCaptures(partition).try_emplace(session_id);
-  if (!inserted) {
-    ClearFullSyncCapture(store, session_id, capture->second);
+  // Claim hides an empty partition only if it has no native subscribers.
+  // Check the reverse order here, before registering any new subscriber.
+  if (partition.indexes_.hidden_)
+    return absl::FailedPreconditionError("cannot export an importing slot");
+  WorkerStore::FullSyncCapture* capture;
+  if (scan.selected_) {
+    capture = store.FindScanCapture(scan, partition);
+    if (!capture)
+      return absl::FailedPreconditionError("slot scan partition changed");
+  } else {
+    auto [it, inserted] = partition.fullsync_subscribers_.try_emplace(scan.id_);
+    capture = &it->second;
+    if (!inserted) ClearFullSyncCapture(store, scan, *capture);
   }
-  capture->second.baseline_version_ = partition.mutation_sequence_;
+  capture->baseline_version_ = partition.mutation_sequence_;
   // Cluster export excludes DBs 1..15. They require neither a scan nor a
   // per-DB completion, but must not hold the partition completion barrier.
-  capture->second.db_phases_.fill(
-      WorkerStore::FullSyncCapture::DbPhase::kTailing);
-  std::fill_n(capture->second.db_phases_.begin(), db_count,
+  capture->db_phases_.fill(WorkerStore::FullSyncCapture::DbPhase::kTailing);
+  std::fill_n(capture->db_phases_.begin(), db_count,
               WorkerStore::FullSyncCapture::DbPhase::kUnstarted);
-  capture->second.phase_ = WorkerStore::FullSyncCapture::Phase::kCapturing;
+  capture->phase_ = WorkerStore::FullSyncCapture::Phase::kCapturing;
   PartitionReplicationStart result;
-  result.baseline_version_ = capture->second.baseline_version_;
-  result.db_epochs_ = session->second.db_epochs_;
+  result.baseline_version_ = capture->baseline_version_;
+  result.db_epochs_ = session->db_epochs_;
   return result;
 }
 
 absl::StatusOr<bool> StorageEngine::Impl::TrySkipEmptyPartitionDbReplication(
-    std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id) {
+    ScanSession scan, std::uint16_t partition_id, std::uint8_t db_id) {
   if (db_id >= options_.database_count_) {
     return absl::InvalidArgumentError("invalid full-sync database");
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.ScanSessions().find(session_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (session == store.ScanSessions().end() ||
-      session->second.db_epoch_invalidated_ ||
-      capture == store.ScanCaptures(partition).end() ||
-      capture->second.phase_ !=
-          WorkerStore::FullSyncCapture::Phase::kCapturing ||
-      capture->second.db_phases_[db_id] !=
+  const auto session = store.FindScanSession(scan);
+  auto capture = store.FindScanCapture(scan, partition);
+  if (session == nullptr || session->db_epoch_invalidated_ ||
+      capture == nullptr ||
+      capture->phase_ != WorkerStore::FullSyncCapture::Phase::kCapturing ||
+      capture->db_phases_[db_id] !=
           WorkerStore::FullSyncCapture::DbPhase::kUnstarted) {
     return absl::FailedPreconditionError("full-sync database is not unstarted");
   }
   const std::uint32_t target_id =
       (static_cast<std::uint32_t>(partition_id) << 8) | db_id;
   if (partition.live_key_count_[db_id] != 0 ||
-      session->second.unstarted_admissions_.contains(target_id)) {
+      session->unstarted_admissions_.contains(target_id)) {
     return false;
   }
   // No suspension separates the empty/admission check from TAILING. A write
   // admitted afterwards must reserve publish credit instead of relying on a
   // future baseline scan. No scanning state was created, so nothing to clear.
-  capture->second.db_phases_[db_id] =
-      WorkerStore::FullSyncCapture::DbPhase::kTailing;
+  capture->db_phases_[db_id] = WorkerStore::FullSyncCapture::DbPhase::kTailing;
   return true;
 }
 
 absl::Status StorageEngine::Impl::BeginPartitionDbReplication(
-    std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id) {
+    ScanSession scan, std::uint16_t partition_id, std::uint8_t db_id) {
   if (db_id >= options_.database_count_) {
     return absl::InvalidArgumentError("invalid full-sync database");
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.ScanSessions().find(session_id);
-  if (session == store.ScanSessions().end() ||
-      session->second.db_epoch_invalidated_) {
+  const auto session = store.FindScanSession(scan);
+  if (session == nullptr || session->db_epoch_invalidated_) {
     return absl::FailedPreconditionError("full-sync session is not active");
   }
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (capture == store.ScanCaptures(partition).end() ||
-      capture->second.phase_ !=
-          WorkerStore::FullSyncCapture::Phase::kCapturing) {
+  auto capture = store.FindScanCapture(scan, partition);
+  if (capture == nullptr ||
+      capture->phase_ != WorkerStore::FullSyncCapture::Phase::kCapturing) {
     return absl::FailedPreconditionError(
         "full-sync partition capture is not active");
   }
   for (std::uint8_t other = 0; other < kLogicalDatabaseCount; ++other) {
     if (other != db_id &&
-        capture->second.db_phases_[other] ==
+        capture->db_phases_[other] ==
             WorkerStore::FullSyncCapture::DbPhase::kScanning) {
       return absl::FailedPreconditionError(
           "another database is already scanning in this partition");
     }
   }
-  if (capture->second.db_phases_[db_id] !=
+  if (capture->db_phases_[db_id] !=
       WorkerStore::FullSyncCapture::DbPhase::kUnstarted) {
     return absl::FailedPreconditionError(
         "full-sync database has already started");
   }
   const std::uint32_t target_id =
       (static_cast<std::uint32_t>(partition_id) << 8) | db_id;
-  if (session->second.unstarted_admissions_.contains(target_id)) {
+  if (session->unstarted_admissions_.contains(target_id)) {
     return absl::UnavailableError(
         "full-sync database has an admitted UNSTARTED write");
   }
-  capture->second.key_phases_.Clear();
-  capture->second.db_phases_[db_id] =
-      WorkerStore::FullSyncCapture::DbPhase::kScanning;
+  capture->key_phases_.Clear();
+  capture->db_phases_[db_id] = WorkerStore::FullSyncCapture::DbPhase::kScanning;
   return absl::OkStatus();
 }
 
-void StorageEngine::Impl::EndPartitionReplication(std::uint64_t session_id,
+void StorageEngine::Impl::EndPartitionReplication(ScanSession scan,
                                                   std::uint16_t partition_id) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (capture == store.ScanCaptures(partition).end()) return;
-  auto session = store.ScanSessions().find(session_id);
-  if (session != store.ScanSessions().end()) {
-    session->second.publish_queue_bytes_ -=
-        std::min(session->second.publish_queue_bytes_,
-                 capture->second.replacement_credit_bytes_);
+  auto capture = store.FindScanCapture(scan, partition);
+  if (capture == nullptr) return;
+  auto session = store.FindScanSession(scan);
+  if (session != nullptr) {
+    session->publish_queue_bytes_ -= std::min(
+        session->publish_queue_bytes_, capture->replacement_credit_bytes_);
   }
-  ClearFullSyncCapture(store, session_id, capture->second);
-  store.ScanCaptures(partition).erase(capture);
-  store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
+  ClearFullSyncCapture(store, scan, *capture);
+  if (!scan.selected_) {
+    partition.fullsync_subscribers_.erase(scan.id_);
+    store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
+  }
 }
 
 Task<absl::StatusOr<PartitionSnapshotBatch>>
-StorageEngine::Impl::SnapshotPartition(std::uint64_t session_id,
+StorageEngine::Impl::SnapshotPartition(ScanSession scan,
                                        std::uint16_t partition_id,
                                        std::uint8_t db_id, std::uint64_t cursor,
                                        std::size_t count,
@@ -834,52 +827,49 @@ StorageEngine::Impl::SnapshotPartition(std::uint64_t session_id,
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.ScanSessions().find(session_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (session == store.ScanSessions().end() ||
-      session->second.db_epoch_invalidated_ ||
-      capture == store.ScanCaptures(partition).end() ||
-      capture->second.phase_ !=
-          WorkerStore::FullSyncCapture::Phase::kCapturing ||
-      capture->second.db_phases_[db_id] !=
+  const auto session = store.FindScanSession(scan);
+  auto capture = store.FindScanCapture(scan, partition);
+  if (session == nullptr || session->db_epoch_invalidated_ ||
+      capture == nullptr ||
+      capture->phase_ != WorkerStore::FullSyncCapture::Phase::kCapturing ||
+      capture->db_phases_[db_id] !=
           WorkerStore::FullSyncCapture::DbPhase::kScanning) {
     co_return absl::Status(absl::StatusCode::kFailedPrecondition,
                            "full-sync partition capture is not active");
   }
-  const std::uint64_t baseline_version = capture->second.baseline_version_;
+  const std::uint64_t baseline_version = capture->baseline_version_;
   if (!partition.indexes_.Get(db_id)) co_return PartitionSnapshotBatch{};
   auto& index = partition.indexes_[db_id];
   const std::uint64_t now_ms = UnixTimeMillis();
-  if (capture->second.pending_snapshot_keys_.empty()) {
+  if (capture->pending_snapshot_keys_.empty()) {
     auto scanned = co_await ScanPartition(partition_id, db_id, cursor, count,
                                           now_ms, max_bytes);
     if (!scanned.ok()) {
       co_return scanned.status();
     }
-    capture = store.ScanCaptures(partition).find(session_id);
-    if (capture == store.ScanCaptures(partition).end()) {
+    capture = store.FindScanCapture(scan, partition);
+    if (capture == nullptr) {
       co_return absl::FailedPreconditionError(
           "full-sync partition capture ended during scan");
     }
     assert(scanned->keys_.size() == scanned->value_types_.size());
     assert(scanned->keys_.size() == scanned->value_bytes_.size());
     for (std::size_t i = 0; i < scanned->keys_.size(); ++i) {
-      capture->second.pending_snapshot_keys_.push_back(
+      capture->pending_snapshot_keys_.push_back(
           WorkerStore::FullSyncCapture::PendingSnapshotKey{
               .key_ = std::move(scanned->keys_[i]),
               .value_type_ = scanned->value_types_[i],
               .value_bytes_ = scanned->value_bytes_[i],
           });
     }
-    capture->second.pending_snapshot_cursor_ = scanned->cursor_;
+    capture->pending_snapshot_cursor_ = scanned->cursor_;
   }
 
   std::vector<std::string> keys;
-  keys.reserve(std::min(count, capture->second.pending_snapshot_keys_.size()));
+  keys.reserve(std::min(count, capture->pending_snapshot_keys_.size()));
   std::size_t selected_bytes = 0;
-  while (!capture->second.pending_snapshot_keys_.empty() &&
-         keys.size() < count) {
-    const auto& pending = capture->second.pending_snapshot_keys_.front();
+  while (!capture->pending_snapshot_keys_.empty() && keys.size() < count) {
+    const auto& pending = capture->pending_snapshot_keys_.front();
     constexpr std::size_t kRecordMetadataBytes = 128;
     std::size_t record_bytes = pending.value_bytes_;
     record_bytes = record_bytes > std::numeric_limits<std::size_t>::max() -
@@ -898,16 +888,15 @@ StorageEngine::Impl::SnapshotPartition(std::uint64_t session_id,
         record_bytes > std::numeric_limits<std::size_t>::max() - selected_bytes
             ? std::numeric_limits<std::size_t>::max()
             : selected_bytes + record_bytes;
-    keys.push_back(
-        std::move(capture->second.pending_snapshot_keys_.front().key_));
-    capture->second.pending_snapshot_keys_.pop_front();
+    keys.push_back(std::move(capture->pending_snapshot_keys_.front().key_));
+    capture->pending_snapshot_keys_.pop_front();
   }
-  const bool has_pending = !capture->second.pending_snapshot_keys_.empty();
+  const bool has_pending = !capture->pending_snapshot_keys_.empty();
   const std::uint64_t next =
-      has_pending && capture->second.pending_snapshot_cursor_ == 0
+      has_pending && capture->pending_snapshot_cursor_ == 0
           ? std::numeric_limits<std::uint64_t>::max()
-          : capture->second.pending_snapshot_cursor_;
-  if (!has_pending) capture->second.pending_snapshot_cursor_ = 0;
+          : capture->pending_snapshot_cursor_;
+  if (!has_pending) capture->pending_snapshot_cursor_ = 0;
 
   PartitionSnapshotBatch batch;
   batch.cursor_ = next;
@@ -921,9 +910,9 @@ StorageEngine::Impl::SnapshotPartition(std::uint64_t session_id,
     for (std::size_t i = first; i < last; ++i) {
       // Snapshot work is an online replication task, so it remains on the
       // foreground queue. The bounded wave yields naturally between groups.
-      store.worker_->Spawn(
-          ReadSnapshotRecord(store, partition, index, db_id, &keys[i],
-                             session_id, baseline_version, &records[i], &join));
+      store.worker_->Spawn(ReadSnapshotRecord(store, partition, index, db_id,
+                                              &keys[i], scan, baseline_version,
+                                              &records[i], &join));
     }
     co_await join.Join();
     if (!join.error_.ok()) {
@@ -940,26 +929,25 @@ StorageEngine::Impl::SnapshotPartition(std::uint64_t session_id,
 }
 
 Task<absl::StatusOr<PartitionFullSyncBatch>>
-StorageEngine::Impl::ReadPartitionFullSyncOverrides(std::uint64_t session_id,
+StorageEngine::Impl::ReadPartitionFullSyncOverrides(ScanSession scan,
                                                     std::uint16_t partition_id,
                                                     std::size_t count,
                                                     std::size_t max_bytes) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.ScanSessions().find(session_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (session == store.ScanSessions().end() ||
-      session->second.db_epoch_invalidated_ ||
-      capture == store.ScanCaptures(partition).end()) {
+  const auto session = store.FindScanSession(scan);
+  auto capture = store.FindScanCapture(scan, partition);
+  if (session == nullptr || session->db_epoch_invalidated_ ||
+      capture == nullptr) {
     co_return absl::FailedPreconditionError(
         "full-sync partition capture is not active");
   }
   PartitionFullSyncBatch batch;
   if (count == 0 || max_bytes == 0) co_return batch;
   std::vector<SnapshotRecord> requested;
-  requested.reserve(std::min(count, capture->second.overrides_.size()));
+  requested.reserve(std::min(count, capture->overrides_.size()));
   std::size_t requested_bytes = 0;
-  for (const auto& [sequence, record] : capture->second.overrides_) {
+  for (const auto& [sequence, record] : capture->overrides_) {
     (void)sequence;
     constexpr std::size_t kRecordMetadataBytes = 128;
     const bool predictable = record.kind_ == SnapshotRecord::Kind::kDelete ||
@@ -993,8 +981,8 @@ StorageEngine::Impl::ReadPartitionFullSyncOverrides(std::uint64_t session_id,
   batch.records_.reserve(requested.size());
   std::size_t batch_bytes = 0;
   for (const SnapshotRecord& record : requested) {
-    auto loaded = co_await ReadFullSyncOverrideRecord(store, partition,
-                                                      session_id, record);
+    auto loaded =
+        co_await ReadFullSyncOverrideRecord(store, partition, scan, record);
     if (!loaded.ok()) co_return loaded.status();
     constexpr std::size_t kRecordMetadataBytes = 128;
     const bool streamed = loaded->source_id_ != 0;
@@ -1012,7 +1000,7 @@ StorageEngine::Impl::ReadPartitionFullSyncOverrides(std::uint64_t session_id,
                        : record_bytes + kRecordMetadataBytes;
     if (!batch.records_.empty() && (streamed || batch_bytes >= max_bytes ||
                                     record_bytes > max_bytes - batch_bytes)) {
-      ReleaseFullSyncValue(session_id, partition_id, loaded->source_id_);
+      ReleaseFullSyncValue(scan, partition_id, loaded->source_id_);
       break;
     }
     batch_bytes =
@@ -1030,37 +1018,36 @@ StorageEngine::Impl::ReadPartitionFullSyncOverrides(std::uint64_t session_id,
 
 Task<absl::StatusOr<SnapshotRecord>>
 StorageEngine::Impl::MaterializeFullSyncPublishRecord(
-    std::uint64_t session_id, std::uint16_t partition_id,
+    ScanSession scan, std::uint16_t partition_id,
     const SnapshotRecord& requested) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.ScanSessions().find(session_id);
-  const auto capture = store.ScanCaptures(partition).find(session_id);
-  if (session == store.ScanSessions().end() ||
-      session->second.db_epoch_invalidated_ ||
-      capture == store.ScanCaptures(partition).end()) {
+  const auto session = store.FindScanSession(scan);
+  const auto capture = store.FindScanCapture(scan, partition);
+  if (session == nullptr || session->db_epoch_invalidated_ ||
+      capture == nullptr) {
     co_return absl::FailedPreconditionError(
         "full-sync publish session is not active");
   }
-  co_return co_await ReadFullSyncOverrideRecord(store, partition, session_id,
+  co_return co_await ReadFullSyncOverrideRecord(store, partition, scan,
                                                 requested);
 }
 
 Task<absl::StatusOr<std::string>> StorageEngine::Impl::ReadFullSyncValueChunk(
-    std::uint64_t session_id, std::uint16_t partition_id,
-    std::uint64_t source_id, std::uint64_t offset, std::size_t max_bytes) {
+    ScanSession scan, std::uint16_t partition_id, std::uint64_t source_id,
+    std::uint64_t offset, std::size_t max_bytes) {
   if (source_id == 0 || max_bytes == 0) {
     co_return absl::InvalidArgumentError("invalid full-sync value chunk");
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (capture == store.ScanCaptures(partition).end()) {
+  auto capture = store.FindScanCapture(scan, partition);
+  if (capture == nullptr) {
     co_return absl::FailedPreconditionError(
         "full-sync value capture is not active");
   }
-  auto pinned = capture->second.pinned_values_.find(source_id);
-  if (pinned == capture->second.pinned_values_.end() ||
+  auto pinned = capture->pinned_values_.find(source_id);
+  if (pinned == capture->pinned_values_.end() ||
       offset >= pinned->second.value_bytes_) {
     co_return absl::OutOfRangeError("full-sync value chunk is out of range");
   }
@@ -1119,19 +1106,19 @@ Task<absl::StatusOr<std::string>> StorageEngine::Impl::ReadFullSyncValueChunk(
   co_return result;
 }
 
-void StorageEngine::Impl::ReleaseFullSyncValue(std::uint64_t session_id,
+void StorageEngine::Impl::ReleaseFullSyncValue(ScanSession scan,
                                                std::uint16_t partition_id,
                                                std::uint64_t source_id) {
   if (source_id == 0) return;
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (capture == store.ScanCaptures(partition).end()) return;
-  auto pinned = capture->second.pinned_values_.find(source_id);
-  if (pinned == capture->second.pinned_values_.end()) return;
+  auto capture = store.FindScanCapture(scan, partition);
+  if (capture == nullptr) return;
+  auto pinned = capture->pinned_values_.find(source_id);
+  if (pinned == capture->pinned_values_.end()) return;
   auto collection = std::move(pinned->second.collection_);
   ExtentManifest extents = std::move(pinned->second.extents_);
-  capture->second.pinned_values_.erase(pinned);
+  capture->pinned_values_.erase(pinned);
   if (collection != nullptr) {
     active_settlements_.fetch_add(1, std::memory_order_acq_rel);
     store.worker_->Spawn(ReleaseFullSyncCollection(std::move(collection)));
@@ -1141,34 +1128,32 @@ void StorageEngine::Impl::ReleaseFullSyncValue(std::uint64_t session_id,
 }
 
 void StorageEngine::Impl::AcknowledgePartitionFullSyncOverrides(
-    std::uint64_t session_id, std::uint16_t partition_id,
+    ScanSession scan, std::uint16_t partition_id,
     std::span<const SnapshotRecord> records) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  const auto session = store.ScanSessions().find(session_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (session == store.ScanSessions().end() ||
-      session->second.db_epoch_invalidated_ ||
-      capture == store.ScanCaptures(partition).end()) {
+  const auto session = store.FindScanSession(scan);
+  auto capture = store.FindScanCapture(scan, partition);
+  if (session == nullptr || session->db_epoch_invalidated_ ||
+      capture == nullptr) {
     return;
   }
   for (const SnapshotRecord& acknowledged : records) {
-    ReleaseFullSyncValue(session_id, partition_id, acknowledged.source_id_);
-    auto& latest_by_key = capture->second.latest_by_key_[acknowledged.db_id_];
+    ReleaseFullSyncValue(scan, partition_id, acknowledged.source_id_);
+    auto& latest_by_key = capture->latest_by_key_[acknowledged.db_id_];
     auto latest = latest_by_key.find(acknowledged.key_);
     if (latest == latest_by_key.end() ||
         latest->second > acknowledged.mutation_sequence_) {
       continue;
     }
-    auto current = capture->second.overrides_.find(latest->second);
-    if (current == capture->second.overrides_.end()) continue;
+    auto current = capture->overrides_.find(latest->second);
+    if (current == capture->overrides_.end()) continue;
     const bool returns_to_coverage =
-        capture->second.phase_ ==
-            WorkerStore::FullSyncCapture::Phase::kCapturing &&
-        capture->second.db_phases_[acknowledged.db_id_] ==
+        capture->phase_ == WorkerStore::FullSyncCapture::Phase::kCapturing &&
+        capture->db_phases_[acknowledged.db_id_] ==
             WorkerStore::FullSyncCapture::DbPhase::kScanning;
     if (returns_to_coverage &&
-        !TryConsumeFullSyncArenaCredit(store, session_id, capture->second)) {
+        !TryConsumeFullSyncArenaCredit(store, scan, *capture)) {
       return;
     }
     std::size_t credit = kFullSyncReplacementMetadataBytes;
@@ -1176,54 +1161,54 @@ void StorageEngine::Impl::AcknowledgePartitionFullSyncOverrides(
         (std::numeric_limits<std::size_t>::max() - credit) / 2) {
       credit += acknowledged.key_.size() * 2;
     } else {
-      credit = capture->second.replacement_credit_bytes_;
+      credit = capture->replacement_credit_bytes_;
     }
     latest_by_key.erase(latest);
-    capture->second.overrides_.erase(current);
-    capture->second.replacement_credit_bytes_ -=
-        std::min(capture->second.replacement_credit_bytes_, credit);
-    session->second.publish_queue_bytes_ -=
-        std::min(session->second.publish_queue_bytes_, credit);
+    capture->overrides_.erase(current);
+    capture->replacement_credit_bytes_ -=
+        std::min(capture->replacement_credit_bytes_, credit);
+    session->publish_queue_bytes_ -=
+        std::min(session->publish_queue_bytes_, credit);
     if (returns_to_coverage) {
       // This identity already owns coverage credit transferred from the
       // acknowledged override; no new session headroom is consumed here.
-      const auto restored = capture->second.key_phases_.InsertOrAssign(
+      const auto restored = capture->key_phases_.InsertOrAssign(
           ComputeDigest(acknowledged.key_), acknowledged.key_,
-          WorkerStore::FullSyncCapture::KeyPhase::kTailingWithOverrideCredit);
+          WorkerStore::FullSyncCapture::KeyPhase::kTailing);
       if (restored.rejected_) {
-        InvalidateFullSyncSession(store, session_id);
+        InvalidateFullSyncSession(store, scan);
         return;
       }
     }
   }
-  if (capture->second.overrides_.empty()) {
+  if (capture->overrides_.empty()) {
     // Release the key-to-sequence lookup as soon as every materialized
     // replacement is acknowledged. The identity credit remains consumed
     // while key_phases_ still represents the completed scan window and is
     // restored when the entire partition capture is cleared.
-    for (auto& latest : capture->second.latest_by_key_) {
+    for (auto& latest : capture->latest_by_key_) {
       latest.clear();
       latest.rehash(0);
     }
   }
-  store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
+  if (!scan.selected_)
+    store.fullsync_publisher_capacity_ready_.NotifyAll(*store.worker_);
 }
 
 void StorageEngine::Impl::AcknowledgePartitionSnapshotRecords(
-    std::uint64_t session_id, std::uint16_t partition_id,
+    ScanSession scan, std::uint16_t partition_id,
     std::span<const SnapshotRecord> records) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (capture == store.ScanCaptures(partition).end() ||
-      capture->second.phase_ !=
-          WorkerStore::FullSyncCapture::Phase::kCapturing) {
+  auto capture = store.FindScanCapture(scan, partition);
+  if (capture == nullptr ||
+      capture->phase_ != WorkerStore::FullSyncCapture::Phase::kCapturing) {
     return;
   }
   for (const SnapshotRecord& record : records) {
-    ReleaseFullSyncValue(session_id, partition_id, record.source_id_);
+    ReleaseFullSyncValue(scan, partition_id, record.source_id_);
     const std::string& key = record.key_;
-    auto* phase = capture->second.key_phases_.Find(record.key_digest_, key);
+    auto* phase = capture->key_phases_.Find(record.key_digest_, key);
     if (phase == nullptr ||
         phase->value_ !=
             WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight) {
@@ -1232,8 +1217,8 @@ void StorageEngine::Impl::AcknowledgePartitionSnapshotRecords(
     // A transaction participant may have fallen back to a newer replacement
     // while this baseline was in flight. In that case the baseline ACK must
     // not make the key command-eligible yet.
-    if (capture->second.latest_by_key_[record.db_id_].contains(record.key_)) {
-      capture->second.key_phases_.Erase(phase);
+    if (capture->latest_by_key_[record.db_id_].contains(record.key_)) {
+      capture->key_phases_.Erase(phase);
     } else {
       phase->value_ = WorkerStore::FullSyncCapture::KeyPhase::kTailing;
     }
@@ -1241,76 +1226,75 @@ void StorageEngine::Impl::AcknowledgePartitionSnapshotRecords(
 }
 
 absl::Status StorageEngine::Impl::CompletePartitionReplication(
-    std::uint64_t session_id, std::uint16_t partition_id) {
+    ScanSession scan, std::uint16_t partition_id) {
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (capture == store.ScanCaptures(partition).end()) {
+  auto capture = store.FindScanCapture(scan, partition);
+  if (capture == nullptr) {
     return absl::FailedPreconditionError(
         "full-sync partition capture is not active");
   }
-  if (!capture->second.overrides_.empty()) {
+  if (!capture->overrides_.empty()) {
     return absl::UnavailableError(
         "full-sync partition still has pending replacements");
   }
-  if (std::any_of(capture->second.db_phases_.begin(),
-                  capture->second.db_phases_.end(), [](auto phase) {
+  if (std::any_of(capture->db_phases_.begin(), capture->db_phases_.end(),
+                  [](auto phase) {
                     return phase !=
                            WorkerStore::FullSyncCapture::DbPhase::kTailing;
                   })) {
     return absl::FailedPreconditionError(
         "full-sync partition still has an incomplete database");
   }
-  capture->second.phase_ = WorkerStore::FullSyncCapture::Phase::kTailing;
-  for (auto& latest : capture->second.latest_by_key_) {
+  capture->phase_ = WorkerStore::FullSyncCapture::Phase::kTailing;
+  for (auto& latest : capture->latest_by_key_) {
     latest.clear();
     latest.rehash(0);
   }
-  capture->second.key_phases_.Clear();
+  capture->key_phases_.Clear();
   return absl::OkStatus();
 }
 
 absl::Status StorageEngine::Impl::CompletePartitionDbReplication(
-    std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id) {
+    ScanSession scan, std::uint16_t partition_id, std::uint8_t db_id) {
   if (db_id >= options_.database_count_) {
     return absl::InvalidArgumentError("invalid full-sync database");
   }
   WorkerStore& store = CurrentStore();
   auto& partition = PartitionFor(store, partition_id);
-  auto capture = store.ScanCaptures(partition).find(session_id);
-  if (capture == store.ScanCaptures(partition).end() ||
-      capture->second.db_phases_[db_id] !=
+  auto capture = store.FindScanCapture(scan, partition);
+  if (capture == nullptr ||
+      capture->db_phases_[db_id] !=
           WorkerStore::FullSyncCapture::DbPhase::kScanning) {
     return absl::FailedPreconditionError(
         "full-sync database scan is not active");
   }
   const bool pending = std::any_of(
-      capture->second.overrides_.begin(), capture->second.overrides_.end(),
+      capture->overrides_.begin(), capture->overrides_.end(),
       [db_id](const auto& entry) { return entry.second.db_id_ == db_id; });
   if (pending) {
     return absl::UnavailableError(
         "full-sync database still has pending replacements");
   }
-  if (!capture->second.pinned_values_.empty()) {
+  if (!capture->pinned_values_.empty()) {
     return absl::UnavailableError(
         "full-sync database still has unacknowledged value streams");
   }
-  capture->second.db_phases_[db_id] =
-      WorkerStore::FullSyncCapture::DbPhase::kTailing;
+  capture->db_phases_[db_id] = WorkerStore::FullSyncCapture::DbPhase::kTailing;
   // Only one DB scans at a time. With no replacement left for this DB, all
   // coverage structures belong to the completed scan and can be destroyed
   // before its logical credit is made available to the next DB.
-  capture->second.key_phases_ = WorkerStore::FullSyncCapture::KeyPhaseMap{};
-  decltype(capture->second.pending_snapshot_keys_){}.swap(
-      capture->second.pending_snapshot_keys_);
-  capture->second.pending_snapshot_cursor_ = 0;
-  for (auto& latest : capture->second.latest_by_key_) {
+  capture->key_phases_ = WorkerStore::FullSyncCapture::KeyPhaseMap{};
+  decltype(capture->pending_snapshot_keys_){}.swap(
+      capture->pending_snapshot_keys_);
+  capture->pending_snapshot_cursor_ = 0;
+  for (auto& latest : capture->latest_by_key_) {
     latest.clear();
     latest.rehash(0);
   }
-  capture->second.pinned_values_.clear();
-  capture->second.pinned_values_.rehash(0);
-  RestoreFullSyncCoverageCredit(store, session_id, capture->second);
+  capture->pinned_values_.clear();
+  capture->pinned_values_.rehash(0);
+  RestoreFullSyncCoverageCredit(store, scan, *capture);
   return absl::OkStatus();
 }
 

@@ -363,31 +363,35 @@ absl::StatusOr<PartitionReplicationStart>
 StorageEngine::BeginPartitionReplication(std::uint64_t session_id,
                                          std::uint16_t partition_id,
                                          std::uint8_t db_count) {
-  return impl_->BeginPartitionReplication(session_id, partition_id, db_count);
+  return impl_->BeginPartitionReplication(Impl::ScanSession::Native(session_id),
+                                          partition_id, db_count);
 }
 
 absl::StatusOr<bool> StorageEngine::TrySkipEmptyPartitionDbReplication(
     std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id) {
-  return impl_->TrySkipEmptyPartitionDbReplication(session_id, partition_id,
-                                                   db_id);
+  return impl_->TrySkipEmptyPartitionDbReplication(
+      Impl::ScanSession::Native(session_id), partition_id, db_id);
 }
 
 absl::Status StorageEngine::BeginPartitionDbReplication(
     std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id) {
-  return impl_->BeginPartitionDbReplication(session_id, partition_id, db_id);
+  return impl_->BeginPartitionDbReplication(
+      Impl::ScanSession::Native(session_id), partition_id, db_id);
 }
 
 void StorageEngine::EndPartitionReplication(std::uint64_t session_id,
                                             std::uint16_t partition_id) {
-  impl_->EndPartitionReplication(session_id, partition_id);
+  impl_->EndPartitionReplication(Impl::ScanSession::Native(session_id),
+                                 partition_id);
 }
 
 Task<absl::StatusOr<PartitionSnapshotBatch>> StorageEngine::SnapshotPartition(
     std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id,
     std::uint64_t cursor, std::size_t count, std::size_t read_concurrency,
     std::size_t max_bytes) {
-  return impl_->SnapshotPartition(session_id, partition_id, db_id, cursor,
-                                  count, read_concurrency, max_bytes);
+  return impl_->SnapshotPartition(Impl::ScanSession::Native(session_id),
+                                  partition_id, db_id, cursor, count,
+                                  read_concurrency, max_bytes);
 }
 
 Task<absl::StatusOr<PartitionFullSyncBatch>>
@@ -395,29 +399,31 @@ StorageEngine::ReadPartitionFullSyncOverrides(std::uint64_t session_id,
                                               std::uint16_t partition_id,
                                               std::size_t count,
                                               std::size_t max_bytes) {
-  return impl_->ReadPartitionFullSyncOverrides(session_id, partition_id, count,
-                                               max_bytes);
+  return impl_->ReadPartitionFullSyncOverrides(
+      Impl::ScanSession::Native(session_id), partition_id, count, max_bytes);
 }
 
 Task<absl::StatusOr<SnapshotRecord>>
 StorageEngine::MaterializeFullSyncPublishRecord(
     std::uint64_t session_id, std::uint16_t partition_id,
     const SnapshotRecord& requested) {
-  return impl_->MaterializeFullSyncPublishRecord(session_id, partition_id,
-                                                 requested);
+  return impl_->MaterializeFullSyncPublishRecord(
+      Impl::ScanSession::Native(session_id), partition_id, requested);
 }
 
 Task<absl::StatusOr<std::string>> StorageEngine::ReadFullSyncValueChunk(
     std::uint64_t session_id, std::uint16_t partition_id,
     std::uint64_t source_id, std::uint64_t offset, std::size_t max_bytes) {
-  return impl_->ReadFullSyncValueChunk(session_id, partition_id, source_id,
-                                       offset, max_bytes);
+  return impl_->ReadFullSyncValueChunk(Impl::ScanSession::Native(session_id),
+                                       partition_id, source_id, offset,
+                                       max_bytes);
 }
 
 void StorageEngine::ReleaseFullSyncValue(std::uint64_t session_id,
                                          std::uint16_t partition_id,
                                          std::uint64_t source_id) {
-  impl_->ReleaseFullSyncValue(session_id, partition_id, source_id);
+  impl_->ReleaseFullSyncValue(Impl::ScanSession::Native(session_id),
+                              partition_id, source_id);
 }
 
 void StorageEngine::SetReplicationHistory(
@@ -566,24 +572,27 @@ bool StorageEngine::TryEnqueueReplicationTransaction(
 void StorageEngine::AcknowledgePartitionFullSyncOverrides(
     std::uint64_t session_id, std::uint16_t partition_id,
     std::span<const SnapshotRecord> records) {
-  impl_->AcknowledgePartitionFullSyncOverrides(session_id, partition_id,
-                                               records);
+  impl_->AcknowledgePartitionFullSyncOverrides(
+      Impl::ScanSession::Native(session_id), partition_id, records);
 }
 
 void StorageEngine::AcknowledgePartitionSnapshotRecords(
     std::uint64_t session_id, std::uint16_t partition_id,
     std::span<const SnapshotRecord> records) {
-  impl_->AcknowledgePartitionSnapshotRecords(session_id, partition_id, records);
+  impl_->AcknowledgePartitionSnapshotRecords(
+      Impl::ScanSession::Native(session_id), partition_id, records);
 }
 
 absl::Status StorageEngine::CompletePartitionReplication(
     std::uint64_t session_id, std::uint16_t partition_id) {
-  return impl_->CompletePartitionReplication(session_id, partition_id);
+  return impl_->CompletePartitionReplication(
+      Impl::ScanSession::Native(session_id), partition_id);
 }
 
 absl::Status StorageEngine::CompletePartitionDbReplication(
     std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id) {
-  return impl_->CompletePartitionDbReplication(session_id, partition_id, db_id);
+  return impl_->CompletePartitionDbReplication(
+      Impl::ScanSession::Native(session_id), partition_id, db_id);
 }
 
 absl::StatusOr<std::vector<FullSyncPublishItem>>

@@ -972,10 +972,13 @@ life of this attempt.
 
 The default rolling scan shares native FULL's partition reader, key coverage,
 replacement lookup and large-value pins. Each worker scans only its selected
-DB0 partitions in slot order and owns a private registry for the current
-partition. The native subscriber registry and replication history remain
-independent. A partition enters scanning after preceding writes settle. This
-also applies when an empty partition can be skipped.
+DB0 partitions in slot order and holds state for one partition at a time.
+Native FULL exports and slot migration can scan the same partition concurrently.
+Each reader identifies its own session across asynchronous reads, so even
+equal numeric IDs have independent coverage, replacement ACKs and value pins.
+Only native subscribers receive the native publish queue. A partition enters
+scanning after preceding writes settle. This also applies when an empty
+partition can be skipped.
 
 - A commit in an unstarted partition is included in the later scan.
 - During a scan, an uncovered key has at most one pending replacement. The

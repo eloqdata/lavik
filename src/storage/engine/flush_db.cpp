@@ -353,7 +353,7 @@ Task<absl::Status> StorageEngine::Impl::DetachDbLocal(WorkerStore& store,
     ++partition.mutation_sequence_;
     if (!partition.fullsync_subscribers_.empty()) [[unlikely]] {
       for (auto& [session_id, capture] : partition.fullsync_subscribers_) {
-        ClearFullSyncCapture(store, session_id, capture);
+        ClearFullSyncCapture(store, ScanSession::Native(session_id), capture);
       }
     }
   }
