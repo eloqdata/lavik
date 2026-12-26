@@ -217,10 +217,6 @@ absl::Status SignalFaultBarrier(const char* variable,
 Task<absl::Status> WaitAtSourceAdmissionFaultBarrier(
     const std::atomic<bool>& shutdown_requested);
 #endif
-// A disk-backed full sync of a multi-terabyte dataset can legitimately run
-// for hours. Only a flow that stops making protocol progress is timed out;
-// there is deliberately no wall-clock limit on the whole synchronization.
-constexpr auto kFullSyncStallTimeout = std::chrono::minutes(10);
 constexpr auto kReconnectDelay = std::chrono::seconds(1);
 // A new Owner may still be opening admission when replicas first reconnect.
 // Keep that transient denial from adding a full second to convergence.
@@ -2401,6 +2397,14 @@ class ReplicationManager::ReplicationGroup {
   absl::Status SetSnapshotBatchSize(std::size_t count) noexcept;
 
   std::size_t snapshot_batch_size() const noexcept;
+  absl::Status SetStallTimeout(ReplicationDirective::Kind kind,
+                               std::uint64_t seconds);
+  unsigned fullsync_stall_timeout_seconds() const noexcept {
+    return fullsync_stall_timeout_seconds_.load(std::memory_order_relaxed);
+  }
+  unsigned ack_stall_timeout_seconds() const noexcept {
+    return ack_stall_timeout_seconds_.load(std::memory_order_relaxed);
+  }
 
   absl::Status SetReplicaPriority(unsigned priority) noexcept;
 
@@ -2807,8 +2811,7 @@ class ReplicationManager::ReplicationGroup {
       const std::shared_ptr<MasterBacklogDuplexState>& duplex);
 
   Task<absl::Status> MonitorBacklogStall(std::shared_ptr<MasterSession> session,
-                                         unsigned flow_id, int fd,
-                                         std::uint64_t observed_generation);
+                                         unsigned flow_id, int fd);
 
   Task<absl::Status> RunMasterFlowBacklog(
       TcpStream& stream, const std::shared_ptr<MasterSession>& session,
@@ -3057,6 +3060,8 @@ class ReplicationManager::ReplicationGroup {
   std::atomic<unsigned> snapshot_read_concurrency_{
       kDefaultReplicationSnapshotReadConcurrency};
   std::atomic<std::size_t> snapshot_batch_size_{kSnapshotKeysPerBatch};
+  std::atomic<unsigned> fullsync_stall_timeout_seconds_;
+  std::atomic<unsigned> ack_stall_timeout_seconds_;
   std::vector<std::shared_ptr<ReplicationHistory>> retained_histories_;
   // Controller revision is worker-0-owned; each element is touched only on
   // its corresponding worker. Fan-outs may overlap across a suspension.
