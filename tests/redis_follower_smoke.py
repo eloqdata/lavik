@@ -12,7 +12,9 @@
 
 """Exercise the external follower contract against real Redis and Lavik peers."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
+import mmap
 import os
 from pathlib import Path
 import signal
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent / "meta_integration"))
 import gate_failover as F
@@ -309,6 +312,243 @@ def replication_keepalives(lavik, redis, root):
                     assert proxy.accepted == 1, "keepalive interrupted full sync"
             finally:
                 proxy.close()
+
+
+SLOW_IMPORT = "LAVIK_SLOW_REDIS_IMPORT"
+
+
+def has_fault(binary, name):
+    with open(binary, "rb") as file:
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as content:
+            return content.find(name.encode()) >= 0
+
+
+def slow_import(lavik, redis, root):
+    """The source keeps the link while the import outlasts its repl-timeout."""
+    with (
+        process(
+            redis,
+            root / "slow-redis",
+            "source",
+            redis=True,
+            extra=("--repl-timeout", "2"),
+        ) as (source, port, _),
+        slow_redis_import(),
+        process(lavik, root / "slow-target", "target") as (target, _, log),
+    ):
+        for index in range(60):
+            source.call("SET", f"key:{index}", index)
+        # The faulted import takes 100 ms per key, six seconds in all.
+        started = time.monotonic()
+        target.call("REPLICAOF", "127.0.0.1", port)
+        H.wait_until(
+            "import longer than repl-timeout",
+            30,
+            lambda: "Redis PSYNC follower online" in log.read_text(),
+        )
+        assert time.monotonic() - started > 4, "the import was not slowed down"
+        source.call("SET", "tail", "after-import")
+        H.wait_until(
+            "stream after a slow import",
+            10,
+            lambda: target.call("GET", "tail") == "after-import",
+        )
+        stats = source.call("INFO", "stats")
+        assert "sync_full:1\r" in stats, stats
+        assert "sync_partial_ok:0\r" in stats, stats
+
+
+def slow_imports_of_a_cluster(lavik, redis, root):
+    """A source keeps its link while it waits for the import of another one."""
+    # Hash tags for a slot of each master: 3300, 7365 and 15495.
+    tags = ("{b}", "{c}", "{a}")
+    slots = ((0, 5460), (5461, 10922), (10923, 16383))
+    with ExitStack() as stack:
+        nodes = []
+        for index in range(3):
+            # The default port of the bus is port + 10000, which can be too high.
+            bus = H.free_port()
+            options = ("--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf")
+            options += ("--cluster-port", str(bus), "--repl-timeout", "2")
+            node, port, _ = stack.enter_context(
+                process(
+                    redis,
+                    root / f"slow-master-{index}",
+                    "source",
+                    redis=True,
+                    extra=options,
+                )
+            )
+            assert node.call("CLUSTER", "ADDSLOTSRANGE", *slots[index]) == "OK"
+            assert node.call("CLUSTER", "SET-CONFIG-EPOCH", index + 1) == "OK"
+            if nodes:
+                meet = nodes[0][0].call("CLUSTER", "MEET", "127.0.0.1", port, bus)
+                assert meet == "OK"
+            nodes.append((node, port))
+        for (node, _), tag in zip(nodes, tags):
+            H.wait_until(
+                "cluster of three masters",
+                20,
+                lambda node=node: "cluster_state:ok" in node.call("CLUSTER", "INFO"),
+            )
+            # The faulted import takes 100 ms per key, four seconds in all.
+            for index in range(40):
+                node.call("SET", f"{tag}{index}", index)
+        stack.enter_context(slow_redis_import())
+        target, _, log = stack.enter_context(
+            process(lavik, root / "slow-cluster", "target")
+        )
+        # The second source waits with its snapshot. The third one joins when an
+        # import runs, and waits before it receives a snapshot.
+        assert target.call("REPLICAOF", "127.0.0.1", nodes[0][1]) == "OK"
+        assert target.call("ADDREPLICAOF", "127.0.0.1", nodes[1][1]) == "OK"
+        H.wait_until(
+            "first snapshots",
+            20,
+            lambda: all(
+                "state=online" in node.call("INFO", "replication")
+                for node, _ in nodes[:2]
+            ),
+        )
+        assert target.call("ADDREPLICAOF", "127.0.0.1", nodes[2][1]) == "OK"
+        H.wait_until(
+            "imports of three sources",
+            60,
+            lambda: log.read_text().count("Redis PSYNC follower online") >= 3,
+        )
+        for (node, _), tag in zip(nodes, tags):
+            node.call("SET", f"{tag}tail", "after-import")
+            H.wait_until(
+                "stream after slow imports",
+                10,
+                lambda tag=tag: target.call("GET", f"{tag}tail") == "after-import",
+            )
+            stats = node.call("INFO", "stats")
+            assert "sync_full:1\r" in stats, stats
+            assert "sync_partial_ok:0\r" in stats, stats
+
+
+def slow_role_change(lavik, redis, root):
+    """The source hears from the follower while REPLICAOF waits for a command."""
+    hold = root / "hold-get"
+    settings = {
+        "LAVIK_DB_OPERATION_HOLD_KEY": "held",
+        "LAVIK_DB_OPERATION_HOLD_FILE": str(hold),
+    }
+    with (
+        process(redis, root / "role-redis", "source", redis=True) as (source, port, _),
+        mock.patch.dict(os.environ, settings),
+        process(lavik, root / "role-target", "target") as (target, target_port, log),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        source.call("SET", "snapshot-key", "snapshot-value")
+        reader = Client(target_port)
+        hold.touch()
+        try:
+            # The role change can end this read with an error.
+            pool.submit(reader.call, "GET", "held")
+            H.wait_until(
+                "a command holds the database",
+                10,
+                lambda: "LAVIK_DB_OPERATION_HOLD_FILE" in log.read_text(),
+            )
+            changed = pool.submit(target.call, "REPLICAOF", "127.0.0.1", port)
+            lags = []
+
+            def heard():
+                # The lag of an online replica only falls when it sends something.
+                for line in source.call("INFO", "replication").splitlines():
+                    if line.startswith("slave0:") and "state=online" in line:
+                        lags.append(int(line.split("lag=")[1].split(",")[0]))
+                return any(after < before for before, after in zip(lags, lags[1:]))
+
+            H.wait_until("newline during the role change", 10, heard)
+            assert not changed.done(), "REPLICAOF did not wait for the command"
+        finally:
+            hold.unlink(missing_ok=True)
+        assert changed.result() == "OK"
+        H.wait_until(
+            "full sync after a slow role change",
+            20,
+            lambda: target.call("GET", "snapshot-key") == "snapshot-value",
+        )
+        stats = source.call("INFO", "stats")
+        assert "sync_full:1\r" in stats, stats
+        assert "sync_partial_ok:0\r" in stats, stats
+        reader.close()
+
+
+def acknowledge_while_busy(lavik, redis, root):
+    """The follower reports its offset without a PING from the source."""
+    with (
+        process(
+            redis,
+            root / "busy-redis",
+            "source",
+            redis=True,
+            extra=("--repl-ping-replica-period", "3600"),
+        ) as (source, port, _),
+        process(lavik, root / "busy-target", "target") as (target, _, _),
+    ):
+        target.call("REPLICAOF", "127.0.0.1", port)
+
+        def acknowledged():
+            source.call("INCR", "counter")
+            lines = source.call("INFO", "replication").splitlines()
+            slave = next((x for x in lines if x.startswith("slave0:")), "offset=0")
+            return int(slave.split("offset=")[1].split(",")[0])
+
+        H.wait_until("follower is online", 20, lambda: acknowledged() > 0)
+        first = acknowledged()
+        H.wait_until("follower acknowledges", 20, lambda: acknowledged() > first)
+
+
+@contextmanager
+def slow_redis_import():
+    os.environ[SLOW_IMPORT] = "1"
+    try:
+        yield
+    finally:
+        del os.environ[SLOW_IMPORT]
+
+
+def unsupported_commands(lavik, redis, root):
+    with (
+        process(redis, root / "unsupported-redis", "source", redis=True) as (
+            source,
+            port,
+            _,
+        ),
+        process(lavik, root / "unsupported-target", "target") as (target, _, log),
+    ):
+        source.call("SET", "before", "1")
+        target.call("REPLICAOF", "127.0.0.1", port)
+        H.wait_until("source online", 20, lambda: target.call("GET", "before") == "1")
+
+        # A sharded message has no effect on the data, alone or in MULTI.
+        source.call("SPUBLISH", "channel", "message")
+        source.call("MULTI")
+        source.call("SET", "in-multi", "1")
+        source.call("SPUBLISH", "channel", "message")
+        source.call("EXEC")
+        source.call("SET", "after", "1")
+        H.wait_until(
+            "writes after SPUBLISH", 10, lambda: target.call("GET", "after") == "1"
+        )
+        assert target.call("GET", "in-multi") == "1"
+        text = log.read_text()
+        assert " ended: " not in text, text
+
+        source.call("PFADD", "sketch", "element")
+        expected = (
+            "lavik_redis_source0_last_error:"
+            "the Redis source sent 'PFADD', which Lavik cannot replicate"
+        )
+        H.wait_until(
+            "status names the unsupported command",
+            10,
+            lambda: expected in target.call("INFO", "replication"),
+        )
 
 
 def changing_endpoint(lavik, redis, root, managed_port=None):
@@ -685,6 +925,12 @@ if __name__ == "__main__":
         exercise(sys.argv[1], sys.argv[2], Path(directory))
         authenticated_startup(sys.argv[1], sys.argv[2], Path(directory))
         replication_keepalives(sys.argv[1], sys.argv[2], Path(directory))
+        if has_fault(sys.argv[1], SLOW_IMPORT):
+            slow_import(sys.argv[1], sys.argv[2], Path(directory))
+            slow_imports_of_a_cluster(sys.argv[1], sys.argv[2], Path(directory))
+            slow_role_change(sys.argv[1], sys.argv[2], Path(directory))
+        acknowledge_while_busy(sys.argv[1], sys.argv[2], Path(directory))
+        unsupported_commands(sys.argv[1], sys.argv[2], Path(directory))
         changing_endpoint(sys.argv[1], sys.argv[2], Path(directory))
         if len(sys.argv) >= 5:
             managed_native_rejection(

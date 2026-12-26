@@ -2350,7 +2350,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     replication->partition_id_ = partition.id_;
     replication->partition_sequence_ = mutation_sequence;
     AccountReplicationCommand(replication);
-    if (!partition.fullsync_subscribers_.empty()) [[unlikely]] {
+    if (CapturesFullSync(store, partition)) [[unlikely]] {
       // Build the subscriber-owned copy before writing. Active sessions hold
       // fixed staging budgets; a physical allocation failure is fatal rather
       // than converted into a recoverable command error.
@@ -2474,7 +2474,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
         .db_id_ = db_id,
         .exists_ = kind == RecordKind::kValue,
         .persistent_predecessor_ = persistent_predecessor,
-        .fullsync_capture_ = !partition.fullsync_subscribers_.empty(),
+        .fullsync_capture_ = CapturesFullSync(store, partition),
     });
     // Account capacity growth and this key incrementally: a large MSET must
     // not rescan every earlier expiration entry after each individual write.
@@ -2504,8 +2504,7 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
     (void)TryEnqueueReplicationCommand(std::move(*replication));
   }
   if (status.ok() && capture_fullsync &&
-      (tx != nullptr || !partition.fullsync_subscribers_.empty()))
-      [[unlikely]] {
+      (tx != nullptr || CapturesFullSync(store, partition))) [[unlikely]] {
     auto make_effect = [&] {
       return SnapshotRecord{
           .kind_ = kind == RecordKind::kValue ? SnapshotRecord::Kind::kValue
@@ -2529,7 +2528,11 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
         // participant-local after-images remain captured through the final
         // transaction fence, including for partitions already tailing.
         (void)capture;
-        session_ids.push_back(session_id);
+        const auto session = store.fullsync_sessions_.find(session_id);
+        if (session != store.fullsync_sessions_.end() &&
+            session->second.Capturing()) {
+          session_ids.push_back(session_id);
+        }
       }
       if (!session_ids.empty()) {
         tx->fullsync_effects_.push_back(TxShardWrites::FullSyncEffect{
@@ -2700,6 +2703,20 @@ void StorageEngine::Impl::ClearFullSyncCapture(
   RestoreFullSyncCoverageCredit(store, session_id, capture);
 }
 
+bool StorageEngine::Impl::CapturesFullSync(
+    const WorkerStore& store,
+    const WorkerStore::PartitionStore& partition) noexcept {
+  for (const auto& [session_id, capture] : partition.fullsync_subscribers_) {
+    (void)capture;
+    const auto session = store.fullsync_sessions_.find(session_id);
+    if (session != store.fullsync_sessions_.end() &&
+        session->second.Capturing()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void StorageEngine::Impl::FullSyncOnCommit(
     WorkerStore& store, WorkerStore::PartitionStore& partition,
     const SnapshotRecord& record, const Digest& digest,
@@ -2717,7 +2734,7 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
     std::shared_ptr<const ReplicationCommandAppend> command) {
   const auto active_session = store.fullsync_sessions_.find(session_id);
   if (active_session == store.fullsync_sessions_.end() ||
-      active_session->second.db_epoch_invalidated_) {
+      !active_session->second.Capturing()) {
     return;
   }
   const auto db_phase = capture.db_phases_[record.db_id_];
@@ -2729,7 +2746,15 @@ void StorageEngine::Impl::FullSyncCaptureOnCommit(
       db_phase == WorkerStore::FullSyncCapture::DbPhase::kTailing ||
       phase != nullptr;
   if (has_ordered_base) {
-    if (command != nullptr) {
+    // The first copy of this key was read, but it may still wait behind this
+    // FIFO. The target would run a command without it, keep the result under
+    // the newer sequence, and then skip the first copy as older. An after-image
+    // does not need the first copy.
+    const bool first_copy_pending =
+        phase != nullptr &&
+        phase->value_ ==
+            WorkerStore::FullSyncCapture::KeyPhase::kBaselineInflight;
+    if (command != nullptr && !first_copy_pending) {
       (void)TryEnqueueFullSyncCommand(store, session_id, std::move(command));
     } else {
       // Once this key has a baseline, every later effect shares its FIFO,
@@ -2802,7 +2827,7 @@ bool StorageEngine::Impl::TryEnqueueFullSyncCommand(
                 kReplicationPublisherItemMetadataBytes);
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_ || command == nullptr ||
+      !session->second.Capturing() || command == nullptr ||
       command->args_.empty()) {
     return false;
   }
@@ -2850,10 +2875,25 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
     const SnapshotRecord& record) {
   auto session = store.fullsync_sessions_.find(session_id);
   if (session == store.fullsync_sessions_.end() ||
-      session->second.db_epoch_invalidated_) {
+      !session->second.Capturing()) {
     return false;
   }
   auto& state = session->second;
+  auto& queued_records = state.queued_records_[record.db_id_];
+  if (auto queued = queued_records.find(record.key_);
+      queued != queued_records.end()) {
+    // Commands for this key between the two effects stay correct: the target
+    // skips a command whose sequence the record already covers.
+    queued->second.mutation_sequence_ = record.mutation_sequence_;
+    return true;
+  }
+  // The charge below covers the item, its lookup entry at the lowest load
+  // factor after growth, and both copies of the key.
+  static_assert(sizeof(WorkerStore::FullSyncSessionState::PendingCommand) +
+                    2 * (sizeof(WorkerStore::FullSyncSessionState::
+                                    QueuedRecordMap::value_type) +
+                         1) <=
+                kFullSyncReplacementMetadataBytes);
   std::size_t logical_bytes = kFullSyncReplacementMetadataBytes;
   if (record.key_.size() >
           (std::numeric_limits<std::size_t>::max() - logical_bytes) / 2 ||
@@ -2886,7 +2926,25 @@ bool StorageEngine::Impl::TryEnqueueFullSyncRecord(
       .record_ = record,
   };
   state.publish_queue_.push_back_prepared(std::move(pending));
+  queued_records.emplace(
+      record.key_,
+      WorkerStore::FullSyncSessionState::QueuedRecord{
+          .id_ = id, .mutation_sequence_ = record.mutation_sequence_});
   return true;
+}
+
+void StorageEngine::Impl::EraseQueuedFullSyncRecord(
+    WorkerStore::FullSyncSessionState& session, std::uint8_t db_id,
+    WorkerStore::FullSyncSessionState::QueuedRecordMap::iterator queued) {
+  auto& queued_records = session.queued_records_[db_id];
+  queued_records.erase(queued);
+  // The items that paid for a grown table are gone. A write load that never
+  // stops keeps some entries, so do not wait until the table is empty. The
+  // charge of an item covers two slots of the table, and up to four can be in
+  // use here. A higher limit would resize the table for single keys that come
+  // and go.
+  if (queued_records.size() <= queued_records.capacity() / 4)
+    queued_records.rehash(0);
 }
 
 void StorageEngine::Impl::PublishCommittedFullSyncEffects(

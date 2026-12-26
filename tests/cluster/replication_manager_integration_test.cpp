@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -57,6 +58,8 @@
 #include "lavik/resp.h"
 #include "lavik/storage/engine.h"
 #include "lavik/tx/tx_shard.h"
+#include "spdlog/sinks/callback_sink.h"
+#include "spdlog/spdlog.h"
 #include "src/replication/native_recovery.h"
 #include "src/replication/replication_internal.h"
 #include "tests/support/process.h"
@@ -540,6 +543,24 @@ class FollowOwnerSource {
   }
   int error() const noexcept { return error_.load(std::memory_order_acquire); }
 
+  // Sends one encoded command as the first event of the CONTINUE flow. Call it
+  // at most once, after the flow acknowledged its cursor.
+  void SendCommand(std::string_view encoded) {
+    using namespace lavik::replication_internal;
+    using lavik::storage::ReplicationFrameFlag;
+    std::string payload;
+    PutU64(payload, 1);
+    PutU32(payload, 0);
+    PutU8(payload, ReplicationFrameFlag::kFirst | ReplicationFrameFlag::kLast);
+    payload.append(encoded);
+    if (!AppendDataFrame(&command_frame_, DataFrameKind::kCommand, payload)
+             .ok()) {
+      error_.store(EIO, std::memory_order_release);
+      return;
+    }
+    command_ready_.store(true, std::memory_order_release);
+  }
+
  private:
   void AcceptConnections(std::stop_token stop) noexcept {
     while (!stop.stop_requested()) {
@@ -590,6 +611,7 @@ class FollowOwnerSource {
     bool replied = false;
     bool control = false;
     bool online_sent = false;
+    bool command_sent = false;
     // The seeded candidate in this fixture has exactly one flow at LSN 1.
     // Use the production frame encoder and wait for its cursor ACK before
     // declaring ONLINE, so readiness does not depend on thread scheduling.
@@ -694,6 +716,16 @@ class FollowOwnerSource {
         }
         online_sent = true;
       }
+      if (!control && replied && !command_sent &&
+          command_ready_.load(std::memory_order_acquire)) {
+        if (::send(connection, command_frame_.data(), command_frame_.size(),
+                   MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(command_frame_.size())) {
+          error_.store(errno == 0 ? EIO : errno, std::memory_order_release);
+          return;
+        }
+        command_sent = true;
+      }
       if (!control || replied || !export_ready_) continue;
       if (request.find("LVPARENT") != std::string::npos) {
         saw_follow_scope_.store(true, std::memory_order_release);
@@ -751,6 +783,8 @@ class FollowOwnerSource {
   std::atomic<bool> full_busy_{false};
   std::atomic<unsigned> busy_replies_{0};
   std::string flow_mode_;
+  std::string command_frame_;
+  std::atomic<bool> command_ready_{false};
   std::jthread thread_;
   std::vector<std::jthread> handlers_;
   std::mutex connections_mutex_;
@@ -2403,6 +2437,7 @@ enum class PreparedActionDisposition {
   kReplace,
   kRemoveWhilePreparing,
   kRemoveWhilePreparingThenResumeFollow,
+  kRemoveWhilePreparingThenFailFollowApply,
   kReplaceWhilePreparing,
   kRemoveAfterDurabilityBoundary,
   kRemoveAfterDurabilityBoundaryWithPublicationFailure,
@@ -2422,13 +2457,15 @@ class FailoverActionReconcileService final : public bycorf::Service {
       PreparedActionDisposition disposition =
           PreparedActionDisposition::kRetainForActivation,
       PromotionFaultBarrierPaths fault_barriers = {},
-      FollowOwnerSource* continuation_source = nullptr)
+      FollowOwnerSource* continuation_source = nullptr,
+      const std::atomic<bool>* apply_paused = nullptr)
       : storage_(storage),
         replication_(replication),
         expect_watchdog_(expect_watchdog),
         disposition_(disposition),
         fault_barriers_(std::move(fault_barriers)),
-        continuation_source_(continuation_source) {}
+        continuation_source_(continuation_source),
+        apply_paused_(apply_paused) {}
 
   void Prepare(unsigned thread_count) override {
     if (thread_count != 1) {
@@ -2493,6 +2530,45 @@ class FailoverActionReconcileService final : public bycorf::Service {
       if (state != expected) co_return false;
     }
     co_return true;
+  }
+
+  // Removes the Owner while one of its writes is being applied. The write fails
+  // after the session was taken from the node, so only the join can notice it.
+  bycorf::Task<absl::Status> RemoveOwnerDuringFailingApply() {
+    // The key holds a string that is not a number.
+    const std::vector<std::string> args{"INCR", "cancelled-candidate-continue"};
+    auto source = lavik::ReplicationCommandPayloadSource::Create(0, args);
+    if (!source.ok()) co_return source.status();
+    std::string encoded(source->size(), '\0');
+    absl::Status read = co_await source->Read(
+        0, std::as_writable_bytes(std::span(encoded.data(), encoded.size())));
+    if (!read.ok()) co_return read;
+    continuation_source_->SendCommand(encoded);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!apply_paused_->load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      absl::Status waited = co_await bycorf::SleepFor(
+          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
+      if (!waited.ok()) co_return waited;
+    }
+    if (!apply_paused_->load(std::memory_order_acquire)) {
+      co_return TestFailure(
+          absl::StrCat("the replicated write did not reach its apply: error=",
+                       continuation_source_->error()));
+    }
+    absl::Status removed =
+        co_await replication_->ReconcileClusterFollowOwner(std::nullopt);
+    if (!removed.ok()) co_return removed;
+    const auto population = co_await CheckedPopulation(*replication_);
+    if (population.state_ != lavik::ReplicationGroupState::kNotReady ||
+        population.ready_token_.has_value() ||
+        population.applied_next_lsns_.has_value()) {
+      co_return TestFailure(
+          "a write that failed while its session was closing left the "
+          "population ready");
+    }
+    co_return absl::OkStatus();
   }
 
   bycorf::Task<absl::Status> Exercise() {
@@ -2573,6 +2649,8 @@ class FailoverActionReconcileService final : public bycorf::Service {
         disposition_ == PreparedActionDisposition::kRemoveWhilePreparing ||
         disposition_ ==
             PreparedActionDisposition::kRemoveWhilePreparingThenResumeFollow ||
+        disposition_ == PreparedActionDisposition::
+                            kRemoveWhilePreparingThenFailFollowApply ||
         disposition_ ==
             PreparedActionDisposition::kRemoveAfterDurabilityBoundary ||
         disposition_ ==
@@ -2727,6 +2805,10 @@ class FailoverActionReconcileService final : public bycorf::Service {
           co_return TestFailure(absl::StrCat(
               "cancelled Candidate retained a destructive FULL write fence: ",
               continued_write.status().ToString()));
+        }
+        if (disposition_ == PreparedActionDisposition::
+                                kRemoveWhilePreparingThenFailFollowApply) {
+          co_return co_await RemoveOwnerDuringFailingApply();
         }
         reconciled =
             co_await replication_->ReconcileClusterFollowOwner(std::nullopt);
@@ -3154,6 +3236,7 @@ class FailoverActionReconcileService final : public bycorf::Service {
       PreparedActionDisposition::kRetainForActivation;
   PromotionFaultBarrierPaths fault_barriers_;
   FollowOwnerSource* continuation_source_ = nullptr;
+  const std::atomic<bool>* apply_paused_ = nullptr;
   absl::Status result_ = absl::OkStatus();
 };
 
@@ -6246,7 +6329,9 @@ void RunFailoverActionDispositionCase(PreparedActionDisposition disposition,
   const bool remove_while_preparing =
       disposition == PreparedActionDisposition::kRemoveWhilePreparing ||
       disposition ==
-          PreparedActionDisposition::kRemoveWhilePreparingThenResumeFollow;
+          PreparedActionDisposition::kRemoveWhilePreparingThenResumeFollow ||
+      disposition ==
+          PreparedActionDisposition::kRemoveWhilePreparingThenFailFollowApply;
   const bool remove_after_durability =
       disposition ==
           PreparedActionDisposition::kRemoveAfterDurabilityBoundary ||
@@ -6268,13 +6353,22 @@ void RunFailoverActionDispositionCase(PreparedActionDisposition disposition,
   ASSERT_EQ(::setenv("LAVIK_REPLICATION_SEED_READY_PROMOTION_CANDIDATE",
                      "02020202020202020202020202020202", 1),
             0);
-  const bool resume_follow =
+  const bool fail_follow_apply =
       disposition ==
-      PreparedActionDisposition::kRemoveWhilePreparingThenResumeFollow;
+      PreparedActionDisposition::kRemoveWhilePreparingThenFailFollowApply;
+  const bool resume_follow =
+      fail_follow_apply ||
+      disposition ==
+          PreparedActionDisposition::kRemoveWhilePreparingThenResumeFollow;
   if (resume_follow) {
     ASSERT_EQ(::setenv("LAVIK_REPLICATION_SEED_CONTINUATION_PROOF",
                        "02020202020202020202020202020202", 1),
               0);
+  }
+  if (fail_follow_apply) {
+    ASSERT_EQ(
+        ::setenv("LAVIK_REPLICATION_PAUSE_BEFORE_COMMAND_APPLY_MS", "2000", 1),
+        0);
   }
   if (stall_before_durability) {
     ASSERT_EQ(::setenv("LAVIK_REPLICATION_STALL_PROMOTION_ACTION",
@@ -6319,6 +6413,7 @@ void RunFailoverActionDispositionCase(PreparedActionDisposition disposition,
       (void)::unsetenv("LAVIK_REPLICATION_SEED_READY_PROMOTION_CANDIDATE");
       if (resume_follow_) {
         (void)::unsetenv("LAVIK_REPLICATION_SEED_CONTINUATION_PROOF");
+        (void)::unsetenv("LAVIK_REPLICATION_PAUSE_BEFORE_COMMAND_APPLY_MS");
       }
       if (stall_before_durability_) {
         (void)::unsetenv("LAVIK_REPLICATION_STALL_PROMOTION_ACTION");
@@ -6374,9 +6469,28 @@ void RunFailoverActionDispositionCase(PreparedActionDisposition disposition,
     ASSERT_EQ(continuation_source->error(), 0)
         << std::strerror(continuation_source->error());
   }
+  // The server is not running yet, so no thread uses the logger.
+  std::atomic<bool> apply_paused{false};
+  auto& log_sinks = spdlog::default_logger()->sinks();
+  if (fail_follow_apply) {
+    log_sinks.push_back(std::make_shared<spdlog::sinks::callback_sink_mt>(
+        [&apply_paused](const spdlog::details::log_msg& message) {
+          const std::string_view text(message.payload.data(),
+                                      message.payload.size());
+          if (text.find("pausing before database admission") !=
+              std::string_view::npos) {
+            apply_paused.store(true, std::memory_order_release);
+          }
+        }));
+  }
+  struct SinkReset {
+    std::vector<spdlog::sink_ptr>& sinks_;
+    std::size_t size_;
+    ~SinkReset() { sinks_.resize(size_); }
+  } sink_reset{log_sinks, log_sinks.size() - (fail_follow_apply ? 1 : 0)};
   FailoverActionReconcileService service(
       &storage, &replication, /*expect_watchdog=*/false, disposition,
-      std::move(fault_barriers), continuation_source.get());
+      std::move(fault_barriers), continuation_source.get(), &apply_paused);
   bycorf::Server server;
   server.AddService(&service);
   bycorf::ServerOptions runtime;
@@ -6419,6 +6533,13 @@ TEST(ReplicationManagerIntegrationTest,
   RunFailoverActionDispositionCase(
       PreparedActionDisposition::kRemoveWhilePreparingThenResumeFollow,
       "cluster-failover-inflight-cancel-follow");
+}
+
+TEST(ReplicationManagerIntegrationTest,
+     ApplyFailureDuringOwnerRemovalInvalidatesPopulation) {
+  RunFailoverActionDispositionCase(
+      PreparedActionDisposition::kRemoveWhilePreparingThenFailFollowApply,
+      "cluster-follow-failed-apply");
 }
 
 TEST(ReplicationManagerIntegrationTest,

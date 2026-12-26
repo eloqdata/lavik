@@ -668,36 +668,6 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     single_shard &= ShardForKey(args[arg]) == first_owner;
     keys.emplace_back(args[arg]);
   }
-  struct SnapshotAttemptGuard {
-    bool snapshot_active_ = false;
-    bool order_active_ = false;
-    ~SnapshotAttemptGuard() {
-      if (snapshot_active_) EndSnapshotTransaction();
-      if (order_active_) EndReplicationTransactionOrder();
-    }
-  } snapshot_attempt;
-  if (!request.replication_origin_ && request.spec_ != nullptr &&
-      (request.spec_->flags_ & kCmdMayBlock) != 0 &&
-      g_storage->ReplicationLogActive()) {
-    while (!TryBeginReplicationTransactionOrder()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) {
-        co_return BuiltReply(reply_builder.AppendError(
-            CommandErrorReasonForStatus(waited), "ERR ", waited.message()));
-      }
-    }
-    snapshot_attempt.order_active_ = true;
-    while (!TryBeginSnapshotTransaction()) {
-      absl::Status waited = co_await bycorf::SleepFor(
-          *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
-      if (!waited.ok()) {
-        co_return BuiltReply(reply_builder.AppendError(
-            CommandErrorReasonForStatus(waited), "ERR ", waited.message()));
-      }
-    }
-    snapshot_attempt.snapshot_active_ = true;
-  }
   if (single_shard) {
     ReplicationTransactionGuard replication(request,
                                             std::vector<unsigned>{first_owner});
