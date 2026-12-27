@@ -906,6 +906,10 @@ Task<CommandReply> ExecuteBlockingWaitLoop(
       if (order_active_ && !snapshot_active_) {
         snapshot_active_ = TryBeginSnapshotTransaction();
       }
+      if (order_active_ && !snapshot_active_) {
+        EndReplicationTransactionOrder();
+        order_active_ = false;
+      }
       return snapshot_active_;
     }
     void Release() noexcept {
