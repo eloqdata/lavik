@@ -1008,7 +1008,8 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
       prepare_operation && exists &&
       CanPrepareCompactWriteUnlocked(store, partition, found, location, tx);
   const bool unlocked_create =
-      !exists && !read_only && IsPointOperation(operation.kind_) &&
+      !exists && !read_only && !operation.replace_existing_ &&
+      IsPointOperation(operation.kind_) &&
       operation.kind_ != HashOperationKind::kDelete &&
       CanPrepareCollectionCreateUnlocked(partition, tx);
   // Random pops acquire their own selected leaves when using IX. Externally

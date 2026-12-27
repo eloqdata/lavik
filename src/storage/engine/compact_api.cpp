@@ -188,7 +188,8 @@ Task<absl::Status> StorageEngine::Impl::ExecuteCompactLocked(
       CanPrepareCompactWriteUnlocked(store, partition, found, location, tx);
   const bool unlocked_create =
       value_type == ValueType::kSortedSet && prepare_unlocked && !read_only &&
-      !exists && CanPrepareCollectionCreateUnlocked(partition, tx);
+      !access.replace_existing_ && !exists &&
+      CanPrepareCollectionCreateUnlocked(partition, tx);
   std::optional<CompactWriteSnapshot> write_snapshot;
   if (unlocked_compact_write || unlocked_create)
     write_snapshot = CaptureCompactWriteSnapshot(store, partition, db_id);
