@@ -784,9 +784,21 @@ Task<absl::Status> StorageEngine::Impl::RetireTxBlockLocal(
     ++store.pending_record_block_retirements_;
     DestroyBlockState(store, block.block_id_);
   }
+  struct RetirementGuard {
+    std::size_t* pending_;
+    ~RetirementGuard() {
+      if (pending_ != nullptr) --(*pending_);
+    }
+    void Release() {
+      if (pending_ != nullptr) {
+        --(*pending_);
+        pending_ = nullptr;
+      }
+    }
+  } retirement_guard{&store.pending_record_block_retirements_};
   std::vector<ReservedBlock> blocks{{block.block_id_, block.allocation_epoch_}};
   const absl::Status returned = co_await ReturnColdBlocks(std::move(blocks));
-  --store.pending_record_block_retirements_;
+  retirement_guard.Release();
   co_await store.store_state_mutex_.Lock();
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   // DestroyBlockState already removed the runtime Tx entry. An allocator
