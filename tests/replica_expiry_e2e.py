@@ -109,6 +109,19 @@ ROLLBACKS = [
         ("SUNIONSTORE", "store", "{}"),
         ("APPEND", "store", "x"),
     ),
+    (
+        [
+            ("SET", "store", "old"),
+            ("ZADD", "{}", "1", LARGE[0], "2", LARGE[1], "3", LARGE[2]),
+        ],
+        ("ZUNIONSTORE", "store", "1", "{}"),
+        ("APPEND", "store", "x"),
+    ),
+    (
+        [("SET", "store", "old"), ("RPUSH", "{}", *LARGE)],
+        ("SORT", "{}", "ALPHA", "STORE", "store"),
+        ("APPEND", "store", "x"),
+    ),
 ]
 ROLLBACK_SCRIPT = """
 local count = tonumber(ARGV[1])
@@ -383,6 +396,10 @@ def exercise_rollback(primary, replica):
     """A command fails in a transaction, and a later one writes its key."""
     for mode in ("multi", "script"):
         for i, (seeds, failing, following) in enumerate(ROLLBACKS):
+            # Sorted-set store destination routing inside Lua scripts is added
+            # in a separate pull request.
+            if mode == "script" and failing[0] == "ZUNIONSTORE":
+                continue
             key = f"k:rollback:{mode}:{i}"
             for command in seeds:
                 primary.call(*fill(command, key))

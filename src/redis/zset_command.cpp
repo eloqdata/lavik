@@ -3063,6 +3063,8 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
           builder.outcome()};
     }
     storage::TxShardWrites& destination_writes = tx_writes[destination->owner_];
+    const std::size_t previous_expiration_effects =
+        destination_writes.expiration_effects_.size();
     absl::Status undo_ready = co_await bycorf::SubmitTaskTo(
         destination->owner_, [txid = destination_writes.txid_] {
           return g_storage->DiscardTxUndoLocal(txid);
@@ -3092,6 +3094,9 @@ Task<EncodedCommandReply> ExecuteZSetMultiKeyLocked(
                           : g_storage->DiscardTxUndoLocal(txid);
         });
     if (!status.ok()) {
+      if (undo_finished.ok()) {
+        destination_writes.DropExpirationEffects(previous_expiration_effects);
+      }
       co_return EncodedCommandReply{
           std::string(StorageError(
               builder, undo_finished.ok() ? status : undo_finished)),

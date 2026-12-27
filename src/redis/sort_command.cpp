@@ -887,9 +887,12 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
   const bool prior_missing =
       !prior.ok() && prior.status().code() == absl::StatusCode::kNotFound;
   if (!prior.ok() && !prior_missing) co_return EncodeSortError(prior.status());
+  auto& destination_writes = tx_writes[destination->owner_];
+  const std::size_t previous_expiration_effects =
+      destination_writes.expiration_effects_.size();
   auto replaced = co_await ReplaceDestinationLocked(
       request, *destination, product->stored_values_, request.now_ms_,
-      &tx_writes[destination->owner_]);
+      &destination_writes);
   if (!replaced.ok()) {
     // Command-local compensation must restore the value even when the
     // admission that rejected the second half of SORT STORE is now stale.
@@ -910,11 +913,14 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
       restored = co_await SubmitTaskTo(
           destination->owner_, [db = request.db_id_, name = destination->name_,
                                 digest = destination->digest_, value = &*prior,
-                                writes = &tx_writes[destination->owner_],
+                                writes = &destination_writes,
                                 bypass = &bypass_mutation_precondition] {
             return g_storage->WriteRawValueLocked(db, name, digest, *value,
                                                   writes, nullptr, bypass);
           });
+    }
+    if (restored.ok()) {
+      destination_writes.DropExpirationEffects(previous_expiration_effects);
     }
     co_return EncodeSortError(restored.ok() ? replaced.status() : restored);
   }
