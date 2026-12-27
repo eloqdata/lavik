@@ -208,23 +208,28 @@ SourceAvailability SourceState(const MetaFailoverCandidateAction& action,
 struct CandidateState {
   CandidateAvailability availability_ = CandidateAvailability::kWarmup;
   bool explicit_failure_ = false;
+  bool session_active_ = false;
   std::optional<MetaCandidateProgressObs> progress_;
 };
 
-CandidateState UnavailableCandidate(bool explicit_failure = false) {
+CandidateState UnavailableCandidate(bool explicit_failure = false,
+                                    bool session_active = false) {
   return {.availability_ = CandidateAvailability::kUnavailable,
           .explicit_failure_ = explicit_failure,
+          .session_active_ = session_active,
           .progress_ = std::nullopt};
 }
 
-CandidateState WarmupCandidate() {
+CandidateState WarmupCandidate(bool session_active = false) {
   return {.availability_ = CandidateAvailability::kWarmup,
+          .session_active_ = session_active,
           .progress_ = std::nullopt};
 }
 
 CandidateState HealthyCandidate(
     std::optional<MetaCandidateProgressObs> progress = std::nullopt) {
   return {.availability_ = CandidateAvailability::kHealthy,
+          .session_active_ = true,
           .progress_ = std::move(progress)};
 }
 
@@ -299,7 +304,7 @@ CandidateState CurrentCandidateState(
       // uncontrolled term fence, and authorized preparation has its own
       // typed failure/watchdog outcome.
       return omission_is_terminal ? UnavailableCandidate(true)
-                                  : WarmupCandidate();
+                                  : WarmupCandidate(true);
     }
     return HealthyCandidate(*same_node);
   }
@@ -317,7 +322,7 @@ CandidateState CurrentCandidateState(
     // At that point only disconnect or typed ActionFailed is terminal; the
     // action watchdog supplies the bounded failure outcome.
     return omission_is_terminal ? UnavailableCandidate(true)
-                                : WarmupCandidate();
+                                : WarmupCandidate(true);
   }
   // The session is still connected, so its heartbeats are only late. Without an
   // Owner that does not end an authorized action either: the candidate has
@@ -327,9 +332,10 @@ CandidateState CurrentCandidateState(
   // transition ends.
   if (transition.mode_ == MetaFailoverMode::kUncontrolled &&
       action.authorization_.has_value()) {
-    return WarmupCandidate();
+    return WarmupCandidate(true);
   }
-  return WarmupComplete(context) ? UnavailableCandidate() : WarmupCandidate();
+  return WarmupComplete(context) ? UnavailableCandidate(false, true)
+                                 : WarmupCandidate(true);
 }
 
 MetaFailoverTransitionRef TransitionRef(
@@ -497,8 +503,7 @@ absl::StatusOr<std::optional<MetaCommand>> PlanControlledTransition(
     // can be late, so only a failure or the end of its session drops it.
     const auto& action = *transition.candidate_action_;
     const bool retain =
-        !candidate.explicit_failure_ &&
-        observations.SessionStateFor(action.candidate_.node_id_).has_value() &&
+        !candidate.explicit_failure_ && candidate.session_active_ &&
         action.authorization_.has_value() &&
         action.authorization_->loss_if_cutover_ == MetaFailoverLoss::kNone;
     auto request_id = NextId(context);

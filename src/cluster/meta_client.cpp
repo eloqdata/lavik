@@ -2112,11 +2112,11 @@ struct MetaControlClientService::Impl {
 #if LAVIK_FAULTS_ENABLED
       // Hold the last queued authorization once, until the first lease grant
       // stops dispatch, so that a test can let the grant overtake it.
-      if (static bool held = false;
-          !held && state->directive_queue_.size() == 1 &&
+      if (static std::atomic<bool> held{false};
+          state->directive_queue_.size() == 1 &&
           kind == NodeDirective::Kind::kAuthorizeSource &&
-          std::getenv("LAVIK_TEST_META_HOLD_LAST_AUTHORIZATION") != nullptr) {
-        held = true;
+          std::getenv("LAVIK_TEST_META_HOLD_LAST_AUTHORIZATION") != nullptr &&
+          !held.exchange(true, std::memory_order_acq_rel)) {
         spdlog::warn("injected hold of the last source authorization");
         for (int step = 0; step < 500 && !state->closing_ &&
                            state->directive_dispatch_enabled_;
