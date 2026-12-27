@@ -384,9 +384,7 @@ def exercise_live(primary, replica):
                 primary.call("PERSIST", key)
                 primary.call("EXEC")
             else:
-                primary.call(
-                    "EVAL", script, 2, key, key + "2", *fill(command, key)
-                )
+                primary.call("EVAL", script, 2, key, key + "2", *fill(command, key))
     synchronized(primary, replica, "live")
     compare(primary, replica, keys, "no change before PERSIST")
     primary.call("DEL", *keys)
