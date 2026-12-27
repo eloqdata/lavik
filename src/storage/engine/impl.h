@@ -1321,6 +1321,8 @@ struct DeviceAllocator {
   std::vector<std::uint64_t> cold_free_;
   // Blocks removed from cold_free_/next_pristine_ and awaiting activation I/O.
   std::size_t activating_blocks_ = 0;
+  // Updated by the owner; defrag_live_limit_ resets only when all devices are.
+  std::atomic<bool> comfortable_{true};
   // One flag per block of the device: a read of it failed on the device. Any
   // worker sets it, normally under its read pin; the owner tests it before the
   // block can be allocated again. It describes the medium, not one allocation,
@@ -5454,7 +5456,8 @@ class StorageEngine::Impl {
   Task<absl::Status> QueueDefragUpTo(std::uint64_t max_live_permille);
   // Lets defrag take fuller blocks and queues those that now qualify. Returns
   // false when `limit`, the value the caller saw, is already the highest one.
-  Task<absl::StatusOr<bool>> RaiseDefragLiveLimit(std::uint32_t limit);
+  Task<absl::StatusOr<bool>> RaiseDefragLiveLimit(std::uint32_t limit,
+                                                  std::uint32_t* raised_to);
 
   bool TryAcquireDefragPermit(std::size_t device_index);
 

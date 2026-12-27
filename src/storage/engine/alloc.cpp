@@ -448,6 +448,7 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     reserve = ReservedBlocks(device_index, purpose);
   }
   if (allocator.ready_blocks_.size() <= reserve) {
+    allocator.comfortable_.store(false, std::memory_order_release);
     co_return absl::Status(absl::StatusCode::kResourceExhausted,
                            "device has no allocatable blocks");
   }
@@ -482,9 +483,15 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
       protected_blocks +
       std::max<std::size_t>(protected_blocks,
                             devices_[device_index].data_block_count_ / 32);
-  if (defrag_live_limit_.load(std::memory_order_relaxed) !=
+  const bool is_comfortable = left > comfortable;
+  allocator.comfortable_.store(is_comfortable, std::memory_order_release);
+  if (is_comfortable &&
+      defrag_live_limit_.load(std::memory_order_relaxed) !=
           kDefragLiveLimits.front() &&
-      left > comfortable) {
+      std::all_of(device_allocators_.begin(), device_allocators_.end(),
+                  [](const auto& each) {
+                    return each->comfortable_.load(std::memory_order_acquire);
+                  })) {
     defrag_live_limit_.store(kDefragLiveLimits.front(),
                              std::memory_order_relaxed);
   }
@@ -1152,6 +1159,7 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
       }
     }
   }
+  std::uint32_t raised_live_limit = kDefragLiveLimits.front();
   while (true) {
     if ((purpose == AllocationPurpose::kForeground ||
          purpose == AllocationPurpose::kDelete ||
@@ -1241,7 +1249,10 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
     if ((compact == CompactFullerBlocks::kAlways ||
          (compact == CompactFullerBlocks::kAfterCleaner && !cleaner_helps)) &&
         !defrag_config_.paused_.load(std::memory_order_acquire)) {
-      auto raised = co_await RaiseDefragLiveLimit(live_limit);
+      const std::uint32_t attempt_limit =
+          std::max(live_limit, raised_live_limit);
+      auto raised =
+          co_await RaiseDefragLiveLimit(attempt_limit, &raised_live_limit);
       if (!raised.ok()) co_return raised.status();
       if (*raised) continue;
     }

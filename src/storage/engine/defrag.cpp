@@ -243,7 +243,7 @@ Task<absl::Status> StorageEngine::Impl::QueueDefragUpTo(
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Impl::RaiseDefragLiveLimit(
-    std::uint32_t limit) {
+    std::uint32_t limit, std::uint32_t* raised_to) {
   const auto next = std::upper_bound(kDefragLiveLimits.begin(),
                                      kDefragLiveLimits.end(), limit);
   if (next == kDefragLiveLimits.end()) co_return false;
@@ -252,15 +252,31 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::RaiseDefragLiveLimit(
     absl::Status waited = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!waited.ok()) co_return waited;
+    if (raised_to != nullptr) {
+      *raised_to = std::max(*raised_to,
+                            defrag_live_limit_.load(std::memory_order_acquire));
+    }
     co_return true;
   }
-  if (defrag_live_limit_.compare_exchange_strong(limit, *next,
-                                                 std::memory_order_acq_rel)) {
+  std::uint32_t current = defrag_live_limit_.load(std::memory_order_acquire);
+  bool advanced = false;
+  while (current < *next) {
+    if (defrag_live_limit_.compare_exchange_weak(current, *next,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+      advanced = true;
+      break;
+    }
+  }
+  if (advanced) {
     spdlog::info("defrag: space is short, compacting blocks up to {}% live",
                  *next / 10.0);
     (void)co_await QueueDefragUpTo(*next);
   }
   defrag_limit_raising_.store(false, std::memory_order_release);
+  if (raised_to != nullptr) {
+    *raised_to = std::max(*raised_to, advanced ? *next : current);
+  }
   co_return true;
 }
 
