@@ -403,11 +403,14 @@ TEST(LuaEvalTest, PcallReturnsTheTextOfAnErrorTable) {
       RunWithHost("local _, a = pcall(error, {code = 7}) "
                   "local _, b = pcall(error, 'text', 0) "
                   "local _, c = pcall(error, {err = {}}) "
-                  "return {a.code, b, type(c), select('#', pcall(error)), "
+                  "local _, d = pcall(error, {err = 42}) "
+                  "return {a.code, b, type(c), type(d), d.err, "
+                  "select('#', pcall(error)), "
                   "select('#', pcall(function() return 1, nil, nil end))"
                   "}")
           .reply_,
-      "*5\r\n:7\r\n$4\r\ntext\r\n$5\r\ntable\r\n:2\r\n:4\r\n");
+      "*7\r\n:7\r\n$4\r\ntext\r\n$5\r\ntable\r\n$5\r\ntable\r\n"
+      ":42\r\n:2\r\n:4\r\n");
   EXPECT_EQ(RunWithHost("local t = {} for i = 1, 7000 do t[i] = i end "
                         "return select('#', pcall(unpack, t))")
                 .reply_,

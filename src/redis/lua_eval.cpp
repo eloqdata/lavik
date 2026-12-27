@@ -510,7 +510,7 @@ int RedisPcall(lua_State* state) {
   }
   if (lua_istable(state, -1)) {
     RawGetField(state, -1, "err");
-    if (lua_isstring(state, -1))
+    if (lua_type(state, -1) == LUA_TSTRING)
       lua_replace(state, -2);
     else
       lua_pop(state, 1);
@@ -1625,7 +1625,7 @@ LuaExecutionStep RuntimeErrorStep(lua_State* state) {
         lua_isboolean(state, -1) && lua_toboolean(state, -1) != 0;
     lua_pop(state, 1);
     RawGetField(state, -1, "err");
-    if (lua_isstring(state, -1)) {
+    if (lua_type(state, -1) == LUA_TSTRING) {
       std::size_t size = 0;
       const char* text = lua_tolstring(state, -1, &size);
       return LuaErrorStep(SanitizeRespLine({text, size}), counted);
