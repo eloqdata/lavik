@@ -5159,6 +5159,9 @@ class StorageEngine::Impl {
     bool expiration_ : 1 = false;
     // With for_defrag_: a copy out of a transaction block.
     bool promotion_ : 1 = false;
+    // Fail with ResourceExhausted instead of opening a new block when the
+    // active stream cannot hold the record.
+    bool no_allocate_ : 1 = false;
   };
   static_assert(sizeof(RecordWriteRequest) == 144);
 

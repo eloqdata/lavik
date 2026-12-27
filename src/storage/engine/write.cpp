@@ -3904,6 +3904,10 @@ acquire_active_stream:
       state->in_memory_ = true;
       continue;
     }
+    if (request.no_allocate_) {
+      co_return absl::ResourceExhaustedError(
+          "active block has no room without allocation");
+    }
     if (append_block_kind == BlockKind::kRecords &&
         !RecordFlushWindowHasRoom(store)) [[unlikely]] {
       // The current block was free to fill while its i-P predecessor flushed.

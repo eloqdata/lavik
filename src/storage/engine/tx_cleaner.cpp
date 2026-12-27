@@ -925,7 +925,8 @@ Task<absl::StatusOr<std::size_t>> StorageEngine::Impl::CopyTxCommitsLocal(
   // Awaiting the last record in a block covers the ones before it.
   std::vector<RelocationDurabilityFence> fences;
   std::size_t written = 0;
-  while (written < txids.size()) {
+  bool out_of_room = false;
+  while (written < txids.size() && !out_of_room) {
     co_await store.store_state_mutex_.Lock();
     UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
     std::size_t count = std::min(txids.size() - written, kYieldInterval);
@@ -936,6 +937,13 @@ Task<absl::StatusOr<std::size_t>> StorageEngine::Impl::CopyTxCommitsLocal(
           count, (kLimit - active->committed_bytes_) / record_bytes);
     }
     for (; count != 0; --count, ++written) {
+      if (!may_allocate) {
+        const auto& active = store.active_tx_block_;
+        if (!active || active->committed_bytes_ + record_bytes > kLimit) {
+          out_of_room = true;
+          break;
+        }
+      }
       // The transaction has settled. Its lease only identifies the record.
       TxShardWrites receipt;
       receipt.txid_ = txids[written];
@@ -949,10 +957,17 @@ Task<absl::StatusOr<std::size_t>> StorageEngine::Impl::CopyTxCommitsLocal(
           .kind_ = RecordKind::kTxCommit,
           .for_defrag_ = true,
           .unlock_writer_while_waiting_ = false,
+          .no_allocate_ = !may_allocate,
       };
       const absl::Status status =
           co_await WriteRecordLocked(store, record_write);
-      if (!status.ok()) co_return status;
+      if (!status.ok()) {
+        if (!may_allocate && absl::IsResourceExhausted(status)) {
+          out_of_room = true;
+          break;
+        }
+        co_return status;
+      }
       if (fences.empty() || fences.back().block_id_ != location.block_id())
         fences.push_back(RelocationDurabilityFence{
             .block_id_ = location.block_id(),
