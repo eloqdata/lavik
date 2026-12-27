@@ -4062,6 +4062,25 @@ class StorageEngine::Impl {
         ->read_failed_[LocalBlockId(block_id)]
         .store(true, std::memory_order_release);
   }
+  void NoteReadErrno(std::uint64_t block_id, int error) noexcept {
+    switch (error) {
+      case EAGAIN:
+      case EBUSY:
+      case ECANCELED:
+      case EINVAL:
+      case EBADF:
+      case ENOSPC:
+      case EMFILE:
+      case ENFILE:
+      case ENOMEM:
+      case ENOENT:
+        return;
+      default:
+        device_allocators_[DeviceIndexForBlock(block_id)]
+            ->read_failed_[LocalBlockId(block_id)]
+            .store(true, std::memory_order_release);
+    }
+  }
   std::uint64_t QuarantinedBlocks() const noexcept {
     std::uint64_t total = 0;
     for (const auto& allocator : device_allocators_)

@@ -485,8 +485,11 @@ ReadFlightRegistry* StorageEngine::Impl::ReadFlights(WorkerStore& store) {
         [](void* context, std::uint64_t block_id, unsigned owner, int result,
            bool quiesced) noexcept {
           auto& engine = *static_cast<Impl*>(context);
-          if (result < 0) [[unlikely]]
-            engine.NoteReadError(block_id, BatchReadError(-result));
+          if (result < 0) [[unlikely]] {
+            const int error =
+                result == std::numeric_limits<int>::min() ? EIO : -result;
+            engine.NoteReadErrno(block_id, error);
+          }
           auto& block = engine.BlockStateAt(block_id);
           if (quiesced) {
             // Stores may already be gone after the all-worker barrier. The
