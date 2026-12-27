@@ -1319,6 +1319,8 @@ struct DeviceAllocator {
   std::uint64_t next_allocation_epoch_ = 1;
   std::vector<std::uint64_t> ready_blocks_;
   std::vector<std::uint64_t> cold_free_;
+  // Blocks removed from cold_free_/next_pristine_ and awaiting activation I/O.
+  std::size_t activating_blocks_ = 0;
   // One flag per block of the device: a read of it failed on the device. Any
   // worker sets it, normally under its read pin; the owner tests it before the
   // block can be allocated again. It describes the medium, not one allocation,

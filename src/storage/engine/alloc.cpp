@@ -292,6 +292,20 @@ Task<absl::Status> StorageEngine::Impl::RefillReadyBlocksLocal(
   if (activated.empty()) {
     co_return absl::OkStatus();
   }
+  allocator.activating_blocks_ += activated.size();
+  struct ActivatingGuard {
+    std::size_t* count_;
+    std::size_t amount_;
+    ~ActivatingGuard() {
+      if (count_ != nullptr) *count_ -= amount_;
+    }
+    void Release() {
+      if (count_ != nullptr) {
+        *count_ -= amount_;
+        count_ = nullptr;
+      }
+    }
+  } activating_guard{&allocator.activating_blocks_, activated.size()};
 
   // The bitmap does not retain a durable high-water mark: after restart, even
   // offsets beyond next_pristine_ may contain retired records from an earlier
@@ -327,6 +341,7 @@ Task<absl::Status> StorageEngine::Impl::RefillReadyBlocksLocal(
   }
   allocator.ready_blocks_.insert(allocator.ready_blocks_.end(),
                                  activated.begin(), activated.end());
+  activating_guard.Release();
   co_return absl::OkStatus();
 }
 
@@ -375,7 +390,8 @@ std::size_t StorageEngine::Impl::ReservedBlocks(
 std::size_t StorageEngine::Impl::FreeBlocks(
     std::size_t device_index) const noexcept {
   const DeviceAllocator& allocator = *device_allocators_[device_index];
-  return allocator.ready_blocks_.size() + allocator.cold_free_.size() +
+  return allocator.ready_blocks_.size() + allocator.activating_blocks_ +
+         allocator.cold_free_.size() +
          (devices_[device_index].capacity_blocks_ - allocator.next_pristine_);
 }
 
@@ -422,13 +438,14 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     co_return *allocator.failed_;
   }
   const std::size_t protected_blocks = DefragReserveForDevice(device_index);
-  const std::size_t reserve = ReservedBlocks(device_index, purpose);
+  std::size_t reserve = ReservedBlocks(device_index, purpose);
   if (allocator.ready_blocks_.size() <= reserve) {
     absl::Status refill =
         co_await RefillReadyBlocksLocal(device_index, allocator);
     if (!refill.ok()) {
       co_return refill;
     }
+    reserve = ReservedBlocks(device_index, purpose);
   }
   if (allocator.ready_blocks_.size() <= reserve) {
     co_return absl::Status(absl::StatusCode::kResourceExhausted,
