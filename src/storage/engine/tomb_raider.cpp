@@ -336,6 +336,8 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
     const auto mode = tomb_raider_config_.mode_.load(std::memory_order_relaxed);
     if (configured != generation) {
       generation = configured;
+      repeat_round = false;
+      memory_rounds_time = {};
       interval_due =
           std::chrono::steady_clock::now() +
           std::chrono::milliseconds(
@@ -408,6 +410,8 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
         if (helped) {
           memory_pause = kMinMemoryRoundPause;
         } else if (!repeated && result.ok() && !TombRaiderShouldForfeit() &&
+                   tomb_raider_config_.generation_.load(
+                       std::memory_order_acquire) == generation &&
                    !defrag_config_.paused_.load(std::memory_order_acquire)) {
           // Either the keys were deleted while the round ran, or most
           // tombstones guard an older value in a block that is too full for the
