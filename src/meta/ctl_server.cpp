@@ -1676,10 +1676,21 @@ bycorf::Task<std::string> HandleTransitionOp(
     std::shared_ptr<MetaStateMachine> state_machine,
     AuthenticatedPrincipal principal, const MetaOperationId& id,
     const std::string& phase, const MetaReplicationHistoryId& history) {
+  const auto lifecycle = state_machine->ClusterLifecycle();
+  if (lifecycle.state_ != MetaClusterLifecycle::kUninitialized &&
+      lifecycle.root_operation_id_ == id) {
+    co_return "ERR workflow-owned";
+  }
   const std::optional<MetaOperationRecord> record =
       state_machine->FindOperation(id);
   if (!record.has_value()) {
     co_return "ERR not-found";
+  }
+  if (record->kind_ == kMetaMembershipOperationKind ||
+      record->kind_ == kMetaClusterCreateOperationKind ||
+      record->kind_ == kMetaClusterCreateV1GroupOperationKind ||
+      record->kind_ == kFailoverOperationKind) {
+    co_return "ERR workflow-owned";
   }
   if (IsTerminal(record->lifecycle_)) {
     co_return "ERR terminal";
