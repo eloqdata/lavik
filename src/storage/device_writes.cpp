@@ -50,8 +50,8 @@ PendingDeviceWrites& PendingDeviceWrites::Local() {
     WorkerNode* next = head.load(std::memory_order_relaxed);
     do {
       node->next_ = next;
-    } while (!head.compare_exchange_weak(
-        next, node, std::memory_order_release, std::memory_order_relaxed));
+    } while (!head.compare_exchange_weak(next, node, std::memory_order_release,
+                                         std::memory_order_relaxed));
     return &node->pending_;
   }();
   return *local;
