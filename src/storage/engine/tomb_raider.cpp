@@ -435,15 +435,13 @@ Task<bool> StorageEngine::Impl::MakeRoomOnFullDevice(
       refused_writes_.load(std::memory_order_relaxed) ==
           schedule.refused_writes_)
     co_return false;
-  // The caller has checked the mode, but it can change at every wait below. A
-  // round that already runs goes on, and no other one may follow.
-  const auto configured =
-      tomb_raider_config_.generation_.load(std::memory_order_acquire);
+  // The caller has checked the mode, but it can change before this call or at
+  // any wait below. A round that already runs goes on, and no other one may
+  // follow.
   const auto switched_off = [&] {
-    return tomb_raider_config_.generation_.load(std::memory_order_acquire) !=
-               configured &&
-           tomb_raider_config_.mode_.load(std::memory_order_relaxed) ==
-               TombRaiderMode::kOff;
+    (void)tomb_raider_config_.generation_.load(std::memory_order_acquire);
+    return tomb_raider_config_.mode_.load(std::memory_order_relaxed) ==
+           TombRaiderMode::kOff;
   };
   const std::size_t tombstones = co_await TombstonesOnFullDevice();
   if (tombstones == 0 || switched_off() || TombRaiderShouldForfeit()) {
