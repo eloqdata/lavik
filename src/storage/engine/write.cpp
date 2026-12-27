@@ -3746,14 +3746,16 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
                        : deletes             ? AllocationPurpose::kDelete
                                              : AllocationPurpose::kForeground;
   // Deletions may use every open transaction block.
-  const auto tier = request.for_defrag_ || rolls_back || commits ||
-                            (deletes && transaction_append)
-                        ? ReserveTier::kDefrag
-                    : deletes ? ReserveTier::kDelete
-                              : ReserveTier::kForeground;
+  const auto tier = [&] {
+    return request.for_defrag_ || rolls_back || commits ||
+                   (deletes && transaction_append)
+               ? ReserveTier::kDefrag
+           : deletes ? ReserveTier::kDelete
+                     : ReserveTier::kForeground;
+  };
   const auto append_ready = [&] {
     return fits() && active_stream()->write_buffer_id_ != 0 &&
-           active_stream()->tier_ <= tier;
+           active_stream()->tier_ <= tier();
   };
 acquire_active_stream:
   if (deferred_batch && deferred_batch->append_prefix_) {
@@ -3806,7 +3808,7 @@ acquire_active_stream:
     if (store.write_failed_ || RuntimeFailureLatched())
       co_return absl::FailedPreconditionError(
           "storage writer is stopped after an IO failure");
-    if (fits() && active_stream()->tier_ > tier) {
+    if (fits() && active_stream()->tier_ > tier()) {
       // This block came out of the reserve. Before the writer fills it, the
       // reserve has to be whole again, if necessary with a block that the
       // writer may use. Sealing the stream instead would waste the rest of its
@@ -3835,7 +3837,7 @@ acquire_active_stream:
       if (active_stream().has_value() &&
           active_stream()->block_id_ == block_id &&
           active_stream()->allocation_epoch_ == allocation_epoch)
-        active_stream()->tier_ = std::min(active_stream()->tier_, tier);
+        active_stream()->tier_ = std::min(active_stream()->tier_, tier());
       continue;
     }
     if (fits()) {
