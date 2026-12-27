@@ -16,10 +16,8 @@
 #include "lavik/storage/device_writes.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <memory>
-#include <mutex>
-#include <vector>
 
 namespace lavik::storage {
 namespace {
@@ -31,24 +29,30 @@ std::uint64_t NowNs() {
           .count());
 }
 
-// Locked only when a thread writes for the first time and when an age is read.
-struct Registry {
-  std::mutex mutex_;
-  std::vector<std::unique_ptr<PendingDeviceWrites>> workers_;
+// Workers are immortal, so an append-only intrusive list lets any thread read
+// the oldest pending write without taking a mutex on Bycorf workers.
+struct WorkerNode {
+  PendingDeviceWrites pending_;
+  WorkerNode* next_ = nullptr;
 };
 
-Registry& AllWorkers() {
-  static auto* registry = new Registry;
-  return *registry;
+std::atomic<WorkerNode*>& AllWorkersHead() {
+  static std::atomic<WorkerNode*> head{nullptr};
+  return head;
 }
 
 }  // namespace
 
 PendingDeviceWrites& PendingDeviceWrites::Local() {
   thread_local PendingDeviceWrites* local = [] {
-    Registry& registry = AllWorkers();
-    std::lock_guard lock(registry.mutex_);
-    return registry.workers_.emplace_back(new PendingDeviceWrites).get();
+    auto* node = new WorkerNode;
+    auto& head = AllWorkersHead();
+    WorkerNode* next = head.load(std::memory_order_relaxed);
+    do {
+      node->next_ = next;
+    } while (!head.compare_exchange_weak(
+        next, node, std::memory_order_release, std::memory_order_relaxed));
+    return &node->pending_;
   }();
   return *local;
 }
@@ -75,13 +79,11 @@ PendingDeviceWrites::Scope::~Scope() {
 
 std::uint64_t OldestDeviceWriteMs() {
   std::uint64_t oldest = 0;
-  {
-    Registry& registry = AllWorkers();
-    std::lock_guard lock(registry.mutex_);
-    for (const auto& worker : registry.workers_) {
-      const std::uint64_t start = worker->oldest_start_ns();
-      if (start != 0) oldest = oldest == 0 ? start : std::min(oldest, start);
-    }
+  for (const WorkerNode* node =
+           AllWorkersHead().load(std::memory_order_acquire);
+       node != nullptr; node = node->next_) {
+    const std::uint64_t start = node->pending_.oldest_start_ns();
+    if (start != 0) oldest = oldest == 0 ? start : std::min(oldest, start);
   }
   const std::uint64_t now = NowNs();
   return oldest == 0 || now <= oldest ? 0 : (now - oldest) / 1'000'000;
