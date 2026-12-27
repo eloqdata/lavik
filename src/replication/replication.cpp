@@ -5151,7 +5151,6 @@ auto ReplicationManager::ReplicationGroup::RetireClusterPopulation(
     role_epoch_.fetch_add(1, std::memory_order_acq_rel);
   }
   native_dataset_valid_.store(false, std::memory_order_release);
-  storage_->SetReplicaLoading(true);
   storage_->SetExpirationAuthority(false);
   StoreRole(ReplicationRole::kConnecting, std::memory_order_release);
   if (session != nullptr) session->Cancel();
@@ -5188,6 +5187,9 @@ auto ReplicationManager::ReplicationGroup::RetireClusterPopulation(
           "replication is failed-stopped until restart: ", *failure));
     }
   }
+  // Only now: storage rejects an ordinary replicated write while it is loading,
+  // so an earlier call would make the applies fail that were just joined.
+  storage_->SetReplicaLoading(true);
 
   if (context->directive_.flow_count_ == 0) {
     // Source-less initialization owns no ReplicaSession to cancel. Its
@@ -11452,8 +11454,8 @@ auto ReplicationManager::ReplicationGroup::RunMasterFullSync(
   // it is sent after the gates are open again. PUBLISH passes no gate. A
   // message that comes before the fence still joins the queue, and the backlog
   // delivers every later one.
-  auto backlog_cursor =
-      co_await storage_->FenceReplicationLog({}, session->id_);
+  auto backlog_cursor = co_await storage_->FenceReplicationLog(
+      [&session] { return session->cancelled(); }, session->id_);
   if (!backlog_cursor.ok()) {
     cleanup();
     co_return backlog_cursor.status();
