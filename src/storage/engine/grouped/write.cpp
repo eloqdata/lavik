@@ -184,10 +184,12 @@ Task<absl::Status> StorageEngine::Impl::QueueCommandBatchLocked(
   receipts.push_back(std::move(batch));
   if (!EnqueueTxCommit(txid, std::move(receipts), /*command_batch=*/true)) {
     store.store_state_mutex_.Unlock(*store.worker_);
-    // The queue owns the batch whatever this wait returns. If the batch cannot
-    // commit, its decision keeps the outer transaction from committing.
-    (void)co_await WaitForTxCommitCapacity(diagnostics);
+    // The queue owns the batch whatever this wait returns. Shutdown lets a
+    // queued batch finish, while a durability failure stops the transaction.
+    const absl::Status capacity =
+        co_await WaitForTxCommitCapacity(diagnostics);
     co_await store.store_state_mutex_.Lock();
+    if (!capacity.ok() && DurabilityFailed()) co_return capacity;
   }
   LAVIK_MAYBE_CRASH_AT("group-batch-queued-before-outer-decision");
   LAVIK_FAULT_INJECT({
