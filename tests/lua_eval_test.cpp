@@ -399,18 +399,17 @@ TEST(LuaEvalTest, PcallReturnsTheTextOfAnErrorTable) {
             "*3\r\n$6\r\nstring\r\n$9\r\nWRONGTYPE\r\n"
             "$20\r\nWRONGTYPE wrong kind\r\n");
   // Any other error and all results of a call that returns are unchanged.
-  EXPECT_EQ(
-      RunWithHost("local _, a = pcall(error, {code = 7}) "
-                  "local _, b = pcall(error, 'text', 0) "
-                  "local _, c = pcall(error, {err = {}}) "
-                  "local _, d = pcall(error, {err = 42}) "
-                  "return {a.code, b, type(c), type(d), d.err, "
-                  "select('#', pcall(error)), "
-                  "select('#', pcall(function() return 1, nil, nil end))"
-                  "}")
-          .reply_,
-      "*7\r\n:7\r\n$4\r\ntext\r\n$5\r\ntable\r\n$5\r\ntable\r\n"
-      ":42\r\n:2\r\n:4\r\n");
+  EXPECT_EQ(RunWithHost("local _, a = pcall(error, {code = 7}) "
+                        "local _, b = pcall(error, 'text', 0) "
+                        "local _, c = pcall(error, {err = {}}) "
+                        "local _, d = pcall(error, {err = 42}) "
+                        "return {a.code, b, type(c), type(d), d.err, "
+                        "select('#', pcall(error)), "
+                        "select('#', pcall(function() return 1, nil, nil end))"
+                        "}")
+                .reply_,
+            "*7\r\n:7\r\n$4\r\ntext\r\n$5\r\ntable\r\n$5\r\ntable\r\n"
+            ":42\r\n:2\r\n:4\r\n");
   EXPECT_EQ(RunWithHost("local t = {} for i = 1, 7000 do t[i] = i end "
                         "return select('#', pcall(unpack, t))")
                 .reply_,
