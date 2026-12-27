@@ -188,6 +188,24 @@ TEST(RedisConfigTest, ReplicaStaleReadsDefaultYesAndAcceptRedisBoolean) {
   EXPECT_TRUE(options.replication_options_.replica_serve_stale_data_);
 }
 
+TEST(RedisConfigTest, NativeReplicationStallTimeouts) {
+  ServerOptions options;
+  const auto& repl = options.replication_options_;
+  EXPECT_EQ(repl.fullsync_stall_timeout_seconds_, 30u);
+  EXPECT_EQ(repl.ack_stall_timeout_seconds_, 10u);
+  const std::string full = "replication-fullsync-stall-timeout-seconds";
+  const std::string ack = "replication-ack-stall-timeout-seconds";
+  ASSERT_TRUE(ApplyRedisConfigDirective({full, "45"}, &options).ok());
+  ASSERT_TRUE(ApplyRedisConfigDirective({ack, "5"}, &options).ok());
+  for (const auto& key : {full, ack}) {
+    for (const auto* value : {"0", "-1", "1.5", "4294967296"}) {
+      EXPECT_FALSE(ApplyRedisConfigDirective({key, value}, &options).ok());
+    }
+  }
+  EXPECT_EQ(repl.fullsync_stall_timeout_seconds_, 45u);
+  EXPECT_EQ(repl.ack_stall_timeout_seconds_, 5u);
+}
+
 TEST(RedisConfigTest, RespBufferCacheLimitIsIndependentOfRequestQuota) {
   ServerOptions options;
   EXPECT_EQ(options.resp_buffer_cache_limit_.WorkerShare(1000, 0, 3), 4u);

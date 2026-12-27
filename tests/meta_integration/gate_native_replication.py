@@ -2160,8 +2160,9 @@ def divergent_tail(root, flow):
             reader.close()
 
 
-def backpressured_shutdown(root):
-    with pair(root, "backpressure", source_workers=1, target_workers=1) as (
+def backpressured_source(root, *, expire_ack=False):
+    name = "ack-timeout" if expire_ack else "backpressure"
+    with pair(root, name, source_workers=1, target_workers=1) as (
         meta,
         source,
         target,
@@ -2171,6 +2172,15 @@ def backpressured_shutdown(root):
         writer.call("CONFIG", "SET", "replication-publish-queue-mb-per-worker", 1)
         writer.call("SET", "ack-baseline", "ready")
         assert writer.call("WAIT", 1, 5000) == 1
+        if expire_ack:
+            ack = "replication-ack-stall-timeout-seconds"
+            full = "replication-fullsync-stall-timeout-seconds"
+            for key, default in ((ack, "10"), (full, "30")):
+                assert writer.call("CONFIG", "GET", key) == [key, default]
+                rejects(writer, ["CONFIG", "SET", key, 0], "ERR")
+            assert writer.call("CONFIG", "SET", full, 45) == "OK"
+            assert writer.call("CONFIG", "GET", full) == [full, "45"]
+            assert writer.call("CONFIG", "GET", ack) == [ack, "10"]
         target.pause()
         try:
             payload = "x" * (4 * 1024 * 1024)
@@ -2197,6 +2207,16 @@ def backpressured_shutdown(root):
                 time.sleep(0.2)
                 assert not pending.done()
                 assert writer.call("PING") == "PONG"
+                if expire_ack:
+                    # The same connection must release retention while the
+                    # target is still stopped, without a TCP close from it.
+                    assert writer.call("CONFIG", "SET", ack, 2) == "OK"
+                    assert pending.result(timeout=7) == "OK"
+                    assert (
+                        "no backlog ACK progress for 2 seconds"
+                        in Path(source.log_path).read_text()
+                    )
+                    return
                 started = time.monotonic()
                 source.terminate()
                 assert time.monotonic() - started < 10
@@ -2565,7 +2585,8 @@ def main():
         replica_backup_during_exec(root)
         dense_collection_full_sync(root)
         full_tail(root)
-        backpressured_shutdown(root)
+        backpressured_source(root)
+        backpressured_source(root, expire_ack=True)
         if C.has_fault(C.DATA, b"LAVIK_REPLICATION_HOLD_FIRST_HANDOFF_UNTIL_NEXT_ACK"):
             population_finalization_failure(root)
             full_session_lifecycle(root)

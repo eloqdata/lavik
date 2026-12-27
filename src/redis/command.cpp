@@ -1415,6 +1415,8 @@ constexpr std::string_view kClientQueryBufferLimitConfig =
 enum class RuntimeConfigKey : std::uint8_t {
   kSnapshotReadConcurrency,
   kSnapshotBatchSize,
+  kFullSyncStallTimeoutSeconds,
+  kAckStallTimeoutSeconds,
   kReplicationBacklogSize,
   kRedisExportDiskBacklogSize,
   kReplicationBacklogBackpressure,
@@ -1475,6 +1477,10 @@ constexpr std::array kRuntimeConfigs{
                             RuntimeConfigKey::kLatencyThreshold},
     RuntimeConfigDescriptor{kSnapshotReadConcurrencyConfig,
                             RuntimeConfigKey::kSnapshotReadConcurrency},
+    RuntimeConfigDescriptor{"replication-fullsync-stall-timeout-seconds",
+                            RuntimeConfigKey::kFullSyncStallTimeoutSeconds},
+    RuntimeConfigDescriptor{"replication-ack-stall-timeout-seconds",
+                            RuntimeConfigKey::kAckStallTimeoutSeconds},
     RuntimeConfigDescriptor{kSnapshotBatchSizeConfig,
                             RuntimeConfigKey::kSnapshotBatchSize},
     RuntimeConfigDescriptor{"redis-export-disk-backlog-size",
@@ -1648,6 +1654,8 @@ Task<CommandReply> ExecuteConfig(const CommandRequest& request,
     for (const RuntimeConfigDescriptor& config : kRuntimeConfigs) {
       if ((config.key_ == RuntimeConfigKey::kSnapshotReadConcurrency ||
            config.key_ == RuntimeConfigKey::kSnapshotBatchSize ||
+           config.key_ == RuntimeConfigKey::kFullSyncStallTimeoutSeconds ||
+           config.key_ == RuntimeConfigKey::kAckStallTimeoutSeconds ||
            config.key_ == RuntimeConfigKey::kReplicationBacklogSize ||
            config.key_ == RuntimeConfigKey::kRedisExportDiskBacklogSize ||
            config.key_ == RuntimeConfigKey::kReplicationBacklogBackpressure ||
@@ -1667,6 +1675,11 @@ Task<CommandReply> ExecuteConfig(const CommandRequest& request,
       switch (key) {
         case RuntimeConfigKey::kSnapshotReadConcurrency:
           return std::to_string(g_replication->snapshot_read_concurrency());
+        case RuntimeConfigKey::kFullSyncStallTimeoutSeconds:
+          return std::to_string(
+              g_replication->fullsync_stall_timeout_seconds());
+        case RuntimeConfigKey::kAckStallTimeoutSeconds:
+          return std::to_string(g_replication->ack_stall_timeout_seconds());
         case RuntimeConfigKey::kSnapshotBatchSize:
           return std::to_string(g_replication->snapshot_batch_size());
         case RuntimeConfigKey::kRedisExportDiskBacklogSize:
@@ -1794,6 +1807,27 @@ Task<CommandReply> ExecuteConfig(const CommandRequest& request,
         configured =
             co_await g_replication->ApplyDirective(ReplicationDirective{
                 .kind_ = ReplicationDirective::Kind::kSnapshotReadConcurrency,
+                .upstream_ = std::nullopt,
+                .value_ = value,
+            });
+      }
+    } else if (config->key_ == RuntimeConfigKey::kFullSyncStallTimeoutSeconds ||
+               config->key_ == RuntimeConfigKey::kAckStallTimeoutSeconds) {
+      if (g_replication == nullptr) {
+        configured =
+            absl::FailedPreconditionError("replication backend is unavailable");
+      } else if (!ParseUint64(args[3], &value)) {
+        configured = absl::InvalidArgumentError(
+            "value is not an integer or out of range");
+      } else {
+        configured =
+            co_await g_replication->ApplyDirective(ReplicationDirective{
+                .kind_ =
+                    config->key_ ==
+                            RuntimeConfigKey::kFullSyncStallTimeoutSeconds
+                        ? ReplicationDirective::Kind::
+                              kFullSyncStallTimeoutSeconds
+                        : ReplicationDirective::Kind::kAckStallTimeoutSeconds,
                 .upstream_ = std::nullopt,
                 .value_ = value,
             });

@@ -892,6 +892,14 @@ consumers discover a floor gap and reconnect with whole-group full sync.
 Re-enabling it affects the next capacity conflict. A full-sync session pinned
 after its cut follows the same selected policy.
 
+The native source checks online flows once per second. A flow with
+unacknowledged history must advance its ACK cursor within the configured
+interval. New writes cannot extend this interval. A caught-up flow has no
+deadline. On expiry the source closes the stalled flow so session cleanup
+can release its retention claims. Both native stall limits are sampled on
+each check against elapsed time since progress, including for existing
+sessions. Runtime changes are local and do not persist across restarts.
+
 ACK advancement, session cancellation, publication completion, and quota changes
 actively reclaim whole safe events and release their physical blocks. No later
 write is required to return excess memory. Repaying borrowed blocks can shrink
@@ -1504,6 +1512,8 @@ still require Meta authorization.
 | `tls-replication`, `masteruser`, `masterauth` | Outgoing control and every data connection; only the `default` user is supported |
 | `repl-backlog-size` | Startup/CLI/runtime global memory backlog, default 1 GiB; at least one 8 MiB block per worker |
 | `redis-export-disk-backlog-size` | Startup/CLI/runtime temporary export disk quota, default 1 GiB; minimum 8 MiB, rounded down to blocks, sampled per session |
+| `replication-fullsync-stall-timeout-seconds` | Startup/CLI/runtime positive seconds without native FULL progress, default 30. There is no total transfer deadline. |
+| `replication-ack-stall-timeout-seconds` | Startup/CLI/runtime positive seconds without pending online ACK progress, default 10. |
 | `replication-backlog-backpressure` | Startup/CLI/runtime retained-history policy, default `yes`; `no` prefers primary write availability by forcing lagging consumers to full-sync at capacity |
 | `replication-publish-queue-mb-per-worker` | Startup/CLI/runtime staging waterline, default 16 MiB per active worker log and per active full-sync session |
 | `replication-snapshot-batch-size` | Startup/CLI/runtime scan scheduling batch, default 64 |

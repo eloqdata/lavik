@@ -187,6 +187,12 @@ constexpr ConfigOption kScalarOptions[] = {
                  &ReplicationOptions::replica_priority_>("replica-priority",
                                                          true),
     ScalarOption<&ServerOptions::replication_options_,
+                 &ReplicationOptions::fullsync_stall_timeout_seconds_>(
+        "replication-fullsync-stall-timeout-seconds"),
+    ScalarOption<&ServerOptions::replication_options_,
+                 &ReplicationOptions::ack_stall_timeout_seconds_>(
+        "replication-ack-stall-timeout-seconds"),
+    ScalarOption<&ServerOptions::replication_options_,
                  &ReplicationOptions::backlog_backpressure_>(
         "replication-backlog-backpressure"),
     ScalarOption<&ServerOptions::recv_buffer_count_>("recv-buffers-per-worker",
