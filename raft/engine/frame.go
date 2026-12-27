@@ -102,11 +102,15 @@ func validEntry(e *pb.Entry) bool {
 // validMemberChange requires the descriptor that a leader proposes with every
 // member it adds or promotes.
 func validMemberChange(id uint64, kind pb.ConfChangeType, descriptor []byte) bool {
-	if kind == pb.ConfChangeRemoveNode {
+	switch kind {
+	case pb.ConfChangeRemoveNode:
 		return id != 0
+	case pb.ConfChangeAddNode, pb.ConfChangeAddLearnerNode:
+		_, err := decodeMember(id, descriptor)
+		return err == nil
+	default:
+		return false
 	}
-	_, err := decodeMember(id, descriptor)
-	return err == nil
 }
 
 // beyondLog reports a message that claims more replicated entries than this

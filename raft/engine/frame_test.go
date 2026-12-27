@@ -94,6 +94,8 @@ func TestStepRefusesInconsistentFrames(t *testing.T) {
 		{"member entry for another ID", entryFrame(pb.EntryConfChange, confChange(t, pb.ConfChangeAddNode, 2, memberJSON(t, testMembers()[2]))), false},
 		{"member entry without descriptor", entryFrame(pb.EntryConfChange, confChange(t, pb.ConfChangeAddNode, 3, nil)), false},
 		{"member removal", entryFrame(pb.EntryConfChange, confChange(t, pb.ConfChangeRemoveNode, 3, nil)), true},
+		{"member update", entryFrame(pb.EntryConfChange, confChange(t, pb.ConfChangeUpdateNode, 3, memberJSON(t, testMembers()[2]))), false},
+		{"unknown member change", entryFrame(pb.EntryConfChange, confChange(t, pb.ConfChangeType(99), 3, memberJSON(t, testMembers()[2]))), false},
 		{"corrupt member entry", entryFrame(pb.EntryConfChange, []byte("\xff")), false},
 		{"joint entry", entryFrame(pb.EntryConfChangeV2, []byte("\x08\x02\x12\x04\x08\x01\x10\x03")), false},
 		{"leave joint entry", entryFrame(pb.EntryConfChangeV2, nil), false},
