@@ -268,9 +268,9 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
     }
     // The shielding bit is not persisted; recovery rebuilds it exactly,
     // since every surviving record of the key passes through this merge:
-    // whichever version currently wins learns whether a strictly older,
-    // still-unexpired value remains on disk. Equal sequences are relocated
-    // copies of the same version and shield nothing.
+    // whichever version currently wins learns whether an older,
+    // still-unexpired value remains on disk. Full-sync replay can write a
+    // value and its TTL effect with one sequence, ordered by LSN or revision.
     const auto sequence = recovered.location_.mutation_sequence_;
     bool candidate_newer =
         found == nullptr || sequence > found->value_.mutation_sequence_;
@@ -339,7 +339,7 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         winner.set_shielding(
             found->value_.shielding() ||
             (found->value_.kind() == RecordKind::kValue &&
-             found->value_.mutation_sequence_ <
+             found->value_.mutation_sequence_ <=
                  recovered.location_.mutation_sequence_ &&
              (ExpireAt(*found) == 0 ||
               ExpireAt(*found) > std::max(recovered.location_.expire_at_ms_,
@@ -407,7 +407,7 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         }
       }
     } else if (recovered.location_.kind() == RecordKind::kValue &&
-               recovered.location_.mutation_sequence_ <
+               recovered.location_.mutation_sequence_ <=
                    found->value_.mutation_sequence_ &&
                (recovered.location_.expire_at_ms_ == 0 ||
                 recovered.location_.expire_at_ms_ >

@@ -5043,6 +5043,8 @@ class StorageEngine::Impl {
   struct TombClaim {
     std::uint64_t mutation_sequence_ = 0;
     std::uint64_t replication_epoch_ = 0;
+    std::uint64_t block_id_ = 0;
+    std::uint32_t record_offset_ = 0;
     Digest digest_{};
     std::string key_;
     std::uint8_t db_id_ = 0;

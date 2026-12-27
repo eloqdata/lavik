@@ -536,13 +536,17 @@ Task<absl::Status> StorageEngine::Impl::TombClaimLocal(
       }
       auto* entry = *resolved;
       // A replica in a full sync writes a command and its TTL effect with one
-      // sequence, so a tombstone can share it with the value that it deleted.
-      // For an indexed value, an equal sequence can be the record itself.
+      // sequence, so either a tombstone or a newer expiring value can share it
+      // with the older value that it replaced. Exclude only the indexed record
+      // itself by comparing its physical coordinates.
+      const bool same_record =
+          entry != nullptr && claim.block_id_ == entry->value_.block_id() &&
+          claim.record_offset_ == entry->value_.record_offset();
       const bool older =
           entry != nullptr &&
           (claim.mutation_sequence_ < entry->value_.mutation_sequence_ ||
            (claim.mutation_sequence_ == entry->value_.mutation_sequence_ &&
-            entry->value_.kind() == RecordKind::kTombstone));
+            (entry->value_.kind() == RecordKind::kTombstone || !same_record)));
       // A value that expired by itself leaves an unshielded tombstone, which
       // is needed only for older values that are still valid.
       if (older && entry->value_.unclaimed() &&
@@ -729,6 +733,7 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
         round.cancelled_.store(true, std::memory_order_release);
         co_return absl::OkStatus();
       }
+      const std::uint32_t current_offset = record_offset;
       record_offset += record.total_disk_bytes_;
       // Only a value that could still be alive claims its key's candidate:
       // values that expired long ago are suppressed by their own timestamp,
@@ -786,6 +791,8 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
         pending[key_owner].push_back(TombClaim{
             .mutation_sequence_ = record.mutation_sequence_,
             .replication_epoch_ = record.replication_epoch_,
+            .block_id_ = snapshot.block_id_,
+            .record_offset_ = current_offset,
             .digest_ = ComputeDigest(record_key),
             .key_ = std::string(record_key),
             .db_id_ = record.db_id_,
