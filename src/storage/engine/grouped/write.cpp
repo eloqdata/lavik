@@ -186,8 +186,7 @@ Task<absl::Status> StorageEngine::Impl::QueueCommandBatchLocked(
     store.store_state_mutex_.Unlock(*store.worker_);
     // The queue owns the batch whatever this wait returns. Shutdown lets a
     // queued batch finish, while a durability failure stops the transaction.
-    const absl::Status capacity =
-        co_await WaitForTxCommitCapacity(diagnostics);
+    const absl::Status capacity = co_await WaitForTxCommitCapacity(diagnostics);
     co_await store.store_state_mutex_.Lock();
     if (!capacity.ok() && DurabilityFailed()) co_return capacity;
   }
