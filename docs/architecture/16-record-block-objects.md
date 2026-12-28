@@ -201,7 +201,18 @@ switching CURRENT. An interrupted baseline can be retried from local disks.
 A bound restart reads local dirty pages. For each marked allocation, the two
 header slots normally identify the last fragment, the only upload that can
 still be missing. An ambiguous previous boundary requires checking that
-allocation's chain. The provisioner repairs data before syncing fixed metadata,
+allocation's chain.
+
+The dirty bit can precede the first commit. With both headers zero, the slot
+remains available for native recovery. If the first header is invalid and
+nonzero while the second is zero, reconciliation lists only that physical
+slot across all epochs in the bound generation. Native recovery can reclaim
+it only if no fragment survives tombstone filtering. A live fragment, a
+failed check, or any other nonzero header pair with no valid copy stops
+startup. A new baseline lacks this evidence and rejects any nonzero pair
+with no valid copy.
+
+The provisioner repairs data before syncing fixed metadata,
 then replays pending retirements from the preserved headers of marked free
 slots. Startup consumes the bitmap after successful repair. No generation-wide
 listing is needed. A remote-only restore has no access to this local bitmap

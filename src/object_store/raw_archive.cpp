@@ -184,8 +184,9 @@ absl::Status InitializeEpochPages(
 
 absl::StatusOr<std::map<std::uint64_t, RemoteBlock>> RemoteBlocks(
     OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
-    const DeviceLayout& layout) {
-  const auto prefix = gen.BlockPrefix();
+    const DeviceLayout& layout, std::optional<std::uint64_t> only_block) {
+  const auto root = gen.BlockPrefix();
+  const auto prefix = only_block ? gen.FragmentPrefix(*only_block) : root;
   auto devices = layout.devices();
   generation_internal::ListCursor cursor;
   std::map<std::uint64_t, RemoteBlock> ids;
@@ -196,7 +197,7 @@ absl::StatusOr<std::map<std::uint64_t, RemoteBlock>> RemoteBlocks(
     auto keys = net.Run(cursor.Next(client, prefix, 1000));
     if (!keys.ok()) return keys.status();
     for (const auto& key : *keys) {
-      const auto name = std::string_view(key).substr(prefix.size());
+      const auto name = std::string_view(key).substr(root.size());
       if (name.starts_with("meta/") || name.starts_with("wal/")) continue;
       auto split = name.rfind('/');
       if (split == name.npos)
@@ -295,7 +296,8 @@ namespace {
 // has been acknowledged. The other header therefore gives the start offset
 // of the only possibly missing fragment. A new baseline starts at 8192.
 absl::Status SyncAllocatedSlot(OfflineNetwork& net, const ArchiveClient& client,
-                               const GenerationId& gen, const RawDisk& disk,
+                               const GenerationId& gen,
+                               const DeviceLayout& layout, const RawDisk& disk,
                                std::uint32_t slot,
                                std::uint64_t* baseline_max) {
   auto id = MakeBlockId(disk.label.device_id_, slot);
@@ -306,7 +308,18 @@ absl::Status SyncAllocatedSlot(OfflineNetwork& net, const ArchiveClient& client,
   std::uint8_t copy;
   if (!DecodeBlockHeaderPages(headers, &h, &copy)) {
     if (IsZero(headers)) return absl::OkStatus();
-    return absl::DataLossError("no usable header for archive synchronization");
+    // The first flush syncs a zero B before writing A and cannot publish
+    // until A is durable. A damaged A has no trustworthy epoch. Only the
+    // bound generation can tell us whether this slot has published data.
+    if (!baseline_max &&
+        IsZero(std::span(headers).last<kBlockHeaderSlotBytes>())) {
+      auto live = RemoteBlocks(net, client, gen, layout, id);
+      if (!live.ok()) return live.status();
+      if (live->empty()) return absl::OkStatus();  // Native scan reclaims it.
+    }
+    return absl::DataLossError(
+        absl::StrCat("no usable header for archive synchronization on device ",
+                     disk.label.device_id_, " slot ", slot));
   }
   if (!IsRecordFlushKind(h.kind_) && h.kind_ != BlockKind::kPayloadExtent)
     return absl::OkStatus();
@@ -436,7 +449,8 @@ absl::Status PublishBaseline(OfflineNetwork& net, const ArchiveClient& client,
           }
           continue;
         }
-        auto status = SyncAllocatedSlot(net, client, gen, disk, slot, &maximum);
+        auto status =
+            SyncAllocatedSlot(net, client, gen, layout, disk, slot, &maximum);
         if (!status.ok()) return status;
       }
     }
@@ -477,8 +491,8 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
           if (slot < DataBlockBegin(capacity) || slot >= capacity)
             return absl::DataLossError("dirty bit outside data region");
           if ((scan->payload_[b] & std::byte(1u << bit)) != std::byte{}) {
-            auto status =
-                SyncAllocatedSlot(net, client, gen, disk, slot, nullptr);
+            auto status = SyncAllocatedSlot(net, client, gen, layout, disk,
+                                            slot, nullptr);
             if (!status.ok()) return status;
           } else {
             auto epoch = RetiredEpoch(disk, slot);

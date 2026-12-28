@@ -4,6 +4,7 @@
  */
 #pragma once
 #include <map>
+#include <optional>
 #include <set>
 
 #include "lavik/object_store/database_archive.h"
@@ -43,9 +44,12 @@ struct RemoteBlock {
   std::uint64_t epoch = 0;
   bool has_first = false;
 };
+// List live allocations for restore, or restrict reconciliation to one
+// physical slot across all of its epochs.
 absl::StatusOr<std::map<std::uint64_t, RemoteBlock>> RemoteBlocks(
     OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
-    const DeviceLayout& layout);
+    const DeviceLayout& layout,
+    std::optional<std::uint64_t> only_block = std::nullopt);
 // Seed the high end of each device's published epochs and all tombstone
 // pages before a generation can become current.
 absl::Status InitializeEpochPages(

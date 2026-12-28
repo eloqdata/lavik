@@ -497,6 +497,101 @@ def incarnation_recovery(binary, store, directory):
     )
 
 
+def interrupted_first_header(binary, store, directory, retired):
+    """A dirty slot can have a torn first header before its first PUT."""
+    from native_ack_e2e import crc32c
+    from server_probe import command, dirty_slots, server, wait_for
+
+    root = directory / ("retired" if retired else "empty")
+    root.mkdir()
+    disk = root / "source"
+    with disk.open("wb") as f:
+        f.truncate(256 << 20)
+    args = [
+        "--object-store=s3",
+        f"--object-endpoint=http://127.0.0.1:{store.server_port}",
+        "--object-region=us-east-1",
+        "--object-container=headers",
+    ]
+    store.objects.clear()
+    store.faults = []
+
+    def start(**options):
+        return server(binary, args, [disk], os.environ, root, **options)
+
+    with start() as c:
+        assert command(c, "SET", "stable", "preserved") == b"OK"
+    with start(crash=True) as c:
+        before = set(store.objects)
+        assert command(c, "SET", "new", "first-flush") == b"OK"
+        wait_for(
+            lambda: any(re.search(FRAGMENT, k) for k in set(store.objects) - before),
+            "first fragment was not published",
+        )
+    key = next(
+        k for k in set(store.objects) - before if b"first-flush" in store.objects[k]
+    )
+    prefix, device, slot, epoch, offset = key.rsplit("/", 4)
+    slot = int(slot)
+    assert offset == "8192" and slot in dirty_slots(disk)
+    base = slot * (8 << 20)
+    with disk.open("r+b") as f:
+        f.seek(base)
+        assert f.read(8192) == store.objects[key][:4096] + bytes(4096)
+        # Keep only the beginning of A. Neither the checksum nor the
+        # allocation epoch can be trusted after this interruption.
+        f.seek(base + 8)
+        f.write(bytes(4096 - 8))
+
+    def refused(message):
+        (root / "server.log").unlink()
+        try:
+            with start():
+                raise RuntimeError("started with an unresolved damaged header")
+        except AssertionError as error:
+            assert message in str(error), error
+        assert slot in dirty_slots(disk)
+
+    if retired:
+        # Reproduce a delayed upload of a retired allocation in this slot.
+        tomb = f"{prefix}/meta/{device}/tomb/{slot // 507}"
+        page = bytearray(store.objects[tomb])
+        struct.pack_into("<Q", page, 40 + (slot % 507) * 8, int(epoch))
+        struct.pack_into("<I", page, 32, 0)
+        struct.pack_into("<I", page, 32, crc32c(page))
+        store.objects[tomb] = bytes(page)
+        store.fail("GET", TOMB, 403)
+        refused("HTTP 403")
+        assert store.failed == [tomb]
+        # A live epoch must still prevent reuse alongside the stale one.
+        live = f"{prefix}/{device}/{slot}/{int(epoch) + 1}/{offset}"
+        store.objects[live] = store.objects[key]
+        refused("no usable header for archive synchronization")
+        del store.objects[live]
+    else:
+        refused("no usable header for archive synchronization")
+        del store.objects[key]
+        with disk.open("r+b") as f:
+            f.seek(base + 4096)
+            f.write(b"x")
+        refused("no usable header for archive synchronization")
+        with disk.open("r+b") as f:
+            f.seek(base + 4096)
+            f.write(b"\0")
+        store.fail("GET", LISTING, 403)
+        refused("HTTP 403")
+        assert store.failed == [""]
+
+    # A generation-wide scan would encounter this unrelated invalid key.
+    store.objects[prefix + "/invalid-canary"] = b""
+    with start() as c:
+        assert command(c, "GET", "stable") == b"preserved"
+        assert command(c, "GET", "new") is None
+        assert slot not in dirty_slots(disk)
+        assert (key in store.objects) == retired
+    print(f"torn first header: recovered with {root.name} slot")
+
+
 def late_current(binary, store, directory):
     """A timed-out publication must lose to restart or candidate cleanup."""
     from server_probe import server, command, drain, current_generation, free_ports
@@ -700,6 +795,8 @@ def main():
         late_pages(binary, store, directory)
         interrupted_check(binary, store, directory)
         incarnation_recovery(binary, store, directory)
+        interrupted_first_header(binary, store, directory, retired=False)
+        interrupted_first_header(binary, store, directory, retired=True)
         late_current(binary, store, directory)
         upgrade_legacy(binary, store, directory)
     store.shutdown()

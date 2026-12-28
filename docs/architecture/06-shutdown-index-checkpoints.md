@@ -296,9 +296,10 @@ the installed offsets against the committed bounds of each record block.
 The normal header scan recognizes stale, partial, or invalid checkpoint
 blocks not selected by the bitmap and root and reclaims them through the
 same allocation-bitmap lifecycle. The consumed root
-makes interruption of either clearing operation safe. A checkpoint-bitmap
-clear I/O failure is reported but does not block authoritative record recovery;
-the consumed root still prevents reuse.
+makes interruption of either clearing operation safe. Without archiving,
+recovery logs a checkpoint-bitmap clear failure and continues because the
+consumed root prevents reuse. Archived startup must clear the bitmap before
+the device owner can safely publish dirty bits.
 
 With a valid checkpoint, recovery still scans the allocation bitmap and reads
 the two header pages of every remaining allocated block. It reads KeyRecord
