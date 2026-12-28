@@ -121,11 +121,12 @@ std::span<const CommandSpec> CommandSpecs() noexcept;
 std::string_view CommandCanonicalName(CommandKind kind) noexcept;
 
 // Key argument positions resolved against a concrete argc. Keys sit at
-// indices first, first + step, ..., last (inclusive).
+// indices first, first + step, ..., last (inclusive). The parser accepts
+// INT_MAX arguments, so 32 bits hold every index.
 struct KeyIndexView {
-  std::uint16_t first_ = 0;
-  std::uint16_t last_ = 0;
-  std::uint8_t step_ = 1;
+  std::uint32_t first_ = 0;
+  std::uint32_t last_ = 0;
+  std::uint32_t step_ = 1;
 
   bool empty() const { return first_ == 0; }
   std::size_t count() const {

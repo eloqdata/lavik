@@ -989,12 +989,17 @@ TEST_F(CommandResultsE2eTest, ExclusiveCommandsExcludeDatabaseDrainAdmission) {
     ASSERT_EQ(::setenv("LAVIK_DB_OPERATION_HOLD_KEY", "held:key", 1), 0);
     ASSERT_EQ(::setenv("LAVIK_DB_OPERATION_HOLD_FILE", held.c_str(), 1), 0);
     ASSERT_EQ(::setenv(boundary, marker.c_str(), 1), 0);
+    ASSERT_EQ(::setenv("LAVIK_DISABLE_ACTIVE_EXPIRATION", "1", 1), 0);
     server_ = std::make_unique<ServerProcess>(
         g_lavik_binary, port_, metrics_port_, data_path_, log_path_);
     ::unsetenv("LAVIK_DB_OPERATION_HOLD_KEY");
     ::unsetenv("LAVIK_DB_OPERATION_HOLD_FILE");
     ::unsetenv(boundary);
+    ::unsetenv("LAVIK_DISABLE_ACTIVE_EXPIRATION");
     client_ = std::make_unique<RespClient>(port_);
+    ASSERT_EQ(client_->Command({"SET", "expiring", "value", "PX", "2000"}),
+              "+OK");
+    const auto expired = std::chrono::steady_clock::now() + 2050ms;
     auto reader = std::async(std::launch::async, [&] {
       RespClient client(port_);
       return client.Command({"GET", "held:key"});
@@ -1010,9 +1015,11 @@ TEST_F(CommandResultsE2eTest, ExclusiveCommandsExcludeDatabaseDrainAdmission) {
     // The exclusive command has entered its real DB-drain loop while GET owns
     // an active operation. That admission wait must not become execution time.
     EXPECT_EQ(exclusive.wait_for(300ms), std::future_status::timeout);
+    // A key that expires during the drain is not part of the KEYS cut.
+    if (keys) std::this_thread::sleep_until(expired);
     ::unlink(held.c_str());
     EXPECT_EQ(reader.get(), "$5\r\nvalue");
-    EXPECT_FALSE(exclusive.get().starts_with('-'));
+    EXPECT_EQ(exclusive.get(), keys ? "*1\r\n$8\r\nheld:key\r\n" : "+OK\r\n");
     const auto stats = Stats(keys ? "keys" : "flushdb");
     const auto usec = stats.find(",usec=");
     ASSERT_NE(usec, std::string::npos) << stats;

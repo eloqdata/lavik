@@ -17,6 +17,7 @@
 #include "request_gate.h"
 
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -87,6 +88,16 @@ TEST(RequestGateTest, ConcurrentCloseCannotLoseAnAdmittedEntry) {
   for (unsigned worker = 0; worker < kWorkers; ++worker) {
     EXPECT_FALSE(gate.TryEnter(worker));
   }
+}
+
+TEST(RequestGateTest, BoundedWaitReportsRemainingWork) {
+  RequestGate gate;
+  gate.Prepare(2);
+  ASSERT_TRUE(gate.TryEnter(1));
+  gate.Close();
+  EXPECT_FALSE(gate.WaitUntilEmptyFor(std::chrono::milliseconds(20)));
+  gate.Leave(1);
+  EXPECT_TRUE(gate.WaitUntilEmptyFor(std::chrono::milliseconds(0)));
 }
 
 }  // namespace

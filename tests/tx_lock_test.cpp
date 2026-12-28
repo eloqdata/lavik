@@ -26,6 +26,7 @@
 
 #include "bycorf/runtime/worker.h"
 #include "lavik/tx/intent_lock.h"
+#include "lavik/tx/lock_set.h"
 #include "lavik/tx/tx_queue.h"
 #include "lavik/tx/tx_shard.h"
 
@@ -183,6 +184,43 @@ TEST(TxLockTest, DuplicateModesPreserveAllAccessRequirements) {
                 modes[first], lavik::tx::MergeLockModes(modes[second], third)));
       }
     }
+  }
+}
+
+TEST(TxLockTest, LockSetsMergeDuplicatesWithinOneShard) {
+  using Builder = lavik::tx::LockSetBuilder<std::vector<KeyRef>>;
+  constexpr std::uint16_t kAnySlot = lavik::storage::kLogicalStorageShards;
+  // Both the comparing and the indexed form, including one that needs 32-bit
+  // positions.
+  for (const std::size_t distinct :
+       {std::size_t{3}, Builder::kLinearKeys + 1, std::size_t{70000}}) {
+    SCOPED_TRACE(distinct);
+    std::vector<KeyRef> refs;
+    // An earlier shard's entry must survive even when the identity repeats.
+    refs.push_back(KeyRef{1, LockMode::kShared, 0, 9});
+    Builder locks(refs, distinct + 5);
+    for (std::size_t i = 0; i < distinct; ++i) {
+      locks.Add(KeyRef{i + 1, LockMode::kShared, 0, 7});
+    }
+    locks.Add(KeyRef{1, LockMode::kShared, 0, 7});
+    locks.Add(KeyRef{2, LockMode::kIntentExclusive, 0, 7});
+    locks.Add(KeyRef{3, LockMode::kShared, 0, 8});
+    locks.Add(KeyRef{distinct, LockMode::kExclusive, 0, 7});
+    locks.Add(KeyRef{1, LockMode::kExclusive, 1, 7});
+
+    ASSERT_EQ(refs.size(), 1 + distinct + 1);
+    EXPECT_EQ(refs[0].mode_, LockMode::kShared);
+    EXPECT_EQ(refs[0].slot_, 9);
+    for (std::size_t i = 0; i < distinct; ++i) {
+      const KeyRef& ref = refs[1 + i];
+      EXPECT_EQ(ref.fp_, i + 1);
+      EXPECT_EQ(ref.db_, 0);
+      EXPECT_EQ(ref.mode_, i == 1 || i + 1 == distinct ? LockMode::kExclusive
+                                                       : LockMode::kShared);
+      EXPECT_EQ(ref.slot_, i == 2 ? kAnySlot : 7);
+    }
+    EXPECT_EQ(refs.back().db_, 1);
+    EXPECT_EQ(refs.back().mode_, LockMode::kExclusive);
   }
 }
 

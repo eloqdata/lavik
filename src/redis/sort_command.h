@@ -29,7 +29,7 @@ class ReplyBuilder;
 struct SortExecKey {
   // EXEC supplies a command argument; scripts supply a declared key name.
   // The SORT adapter derives the digest and owner from that selected name.
-  std::uint16_t arg_ = 0;
+  std::uint32_t arg_ = 0;
   std::string_view name_{};
 };
 

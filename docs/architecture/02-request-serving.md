@@ -337,14 +337,15 @@ cross-worker registrations and liveness reads, so reset either waits and then
 dirties those registrations or wins first and makes WATCH reject its stale
 generation before registering. Each registration also retains that generation;
 EXEC treats a later generation mismatch as a watched-key modification even if
-the replacement has identical key liveness. Once KEYS has validated and
-committed its streamed reply, a later replacement waits for its exclusive
-database gate rather than disconnecting it mid-reply. A slowly draining KEYS
-client can therefore delay population replacement; the stream watchdog bounds
-lack of network progress, not total response duration. Opening a completed
-population publishes the role before the open bit. Trusted replication-origin
-commands bypass this client fence because they are the work that constructs
-the closed population.
+the replacement has identical key liveness. KEYS keeps its exclusive database
+gate through both passes, counting matches and then streaming their names in
+bounded batches. Both passes use one timestamp taken after active operations
+drain and expiration pauses. A slow reader can delay population replacement
+until the reply completes or the connection closes. Meta-managed client
+retirement can disconnect the reader and release the gate.
+Opening a completed population publishes the role before the open bit. Trusted
+replication-origin commands bypass this client fence because they are the work
+that constructs the closed population.
 
 Worker zero owns RDB backup scheduling. `SAVE`, `BGSAVE`, and `LASTSAVE`
 requests arriving on other workers submit their control step there, while an
@@ -386,8 +387,10 @@ before storage flush.
   transaction commits would deadlock the transaction with itself.
 - `MULTI` queues structurally validated `CommandRequest` objects with their
   database IDs; argument-dependent validation can remain deferred to `EXEC`.
-  `EXEC` builds a union lock set and runs queued commands through the
-  transaction module while preserving response order.
+  `EXEC` acquires database admission separately from the union of queued
+  and watched keys. A command such as `RANDOMKEY` needs admission without
+  contributing a lock. If the union is empty, `EXEC` runs the queue without
+  a storage transaction. Both paths preserve response order.
 - WATCH state is registered on key owners and is released after `UNWATCH`,
   `DISCARD`, an `EXEC` outcome that consumes the queued transaction, or
   connection close.
@@ -398,7 +401,7 @@ before storage flush.
   socket write. Direct disk replies keep their read lease; composite replies
   own their fragments until all writes finish, and unbounded replies use a
   chunk source. A 30-second no-progress watchdog closes a connection that
-  stalls while a streamed reply holds a database gate.
+  stalls during a streamed reply, releasing any database gate or snapshot.
   Negative-count random replies retain a charged, immutable command-time
   snapshot (including inside `EXEC`), without retaining DB/key locks during
   socket backpressure. Their encoder limits each output chunk to 1 MiB and
@@ -477,6 +480,7 @@ A kill connection accepted by that same worker cannot be read until the
 invocation yields; callers must retry through another connection while this
 worker-affinity limitation remains. An invocation that has written or came
 from replication cannot be killed in a way that would expose partial effects.
+Process shutdown follows the same rule and waits for such an invocation.
 
 ## Pub/Sub mode
 
@@ -603,7 +607,17 @@ Replication publisher admission occurs before database gates and key locks so
 a slow replica cannot suspend a write while holding state required by
 `FLUSHDB` or a full-sync cut. Memory-growing commands use the sampled memory
 guard before execution. Graceful shutdown closes admission, drains active
-requests, and only then asks storage for its final durable flush. After Bycorf
+requests, and only then asks storage for its final durable flush. A client that
+does not read its reply or waits in a blocking command, or a script that only
+reads, cannot hold it back: after 5 seconds the client sockets are shut down and
+such scripts end with the `SCRIPT KILL` error. A script that has written still
+delays shutdown until it ends. So does an `EVAL`, `EVALSHA`, or `FCALL` that
+declares keys and shares its `EXEC` with another command that may write, even if
+it has not written yet: `EXEC` continues after a failed command and would commit
+without the writes of the script. Another script counts as a command that may
+write, unless it is a read-only variant. `SCRIPT KILL` and `FUNCTION KILL` do end
+such a script as long as it has not written, and the `EXEC` then continues.
+After Bycorf
 has torn down a worker's I/O and coroutine frames, its native-thread service
 finalizer releases that worker's remaining `StorageEngine` state; worker-owned
 indexes are never destroyed from the shutdown thread.

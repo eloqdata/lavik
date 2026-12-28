@@ -663,8 +663,10 @@ absl::Status ReadCompact(std::span<const OrderedCollectionEntry> entries,
                          SortedSetResult* result) {
   ReadCursor cursor(operation, result);
   if (cursor.done_) return absl::OkStatus();
+  // Entries that share one score are in member order already.
   if (operation.kind_ == SortedSetOperationKind::kRange &&
-      operation.range_mode_ == SortedSetRangeMode::kLex) {
+      operation.range_mode_ == SortedSetRangeMode::kLex && !entries.empty() &&
+      entries.front().score_ != entries.back().score_) {
     std::optional<SortedSetMember> skipped;
     std::uint64_t offset = operation.limit_ ? operation.offset_ : 0;
     for (;;) {
@@ -3565,8 +3567,13 @@ StorageEngine::Impl::ExecuteGroupedSortedSetLocked(
   if (ScanRead(operation) && operation.kind_ != SortedSetOperationKind::kRank) {
     ReadCursor cursor(operation, &result);
     if (cursor.done_) co_return result;
+    // If all members share one score, pages and entries are in member order.
+    const bool lexical_pages =
+        operation.range_mode_ == SortedSetRangeMode::kLex &&
+        !metadata.empty() &&
+        metadata.front().min_score_ == metadata.back().max_score_;
     if (operation.kind_ == SortedSetOperationKind::kRange &&
-        operation.range_mode_ == SortedSetRangeMode::kLex) {
+        operation.range_mode_ == SortedSetRangeMode::kLex && !lexical_pages) {
       // Physical pages are score-ordered; mixed-score BYLEX historically
       // sorts members independently. Without a resident member index, select
       // one next lexical member per pass: O(N * (offset + output)) work, but
@@ -3626,6 +3633,22 @@ StorageEngine::Impl::ExecuteGroupedSortedSetLocked(
           operation.minimum_score_.value_, operation.minimum_score_.exclusive_);
       end_page = directory.UpperBoundScore(operation.maximum_score_.value_,
                                            operation.maximum_score_.exclusive_);
+      if (first_page >= end_page) co_return result;
+    } else if (lexical_pages && ReadOnly(operation)) {
+      const auto& low = operation.minimum_lex_;
+      const auto& high = operation.maximum_lex_;
+      if (low.infinity_ > 0 || high.infinity_ < 0) co_return result;
+      const double score = metadata.front().min_score_;
+      if (low.infinity_ == 0) {
+        auto page = co_await find_member_page(score, low.value_, false);
+        if (!page.ok()) co_return page.status();
+        first_page = *page;
+      }
+      if (high.infinity_ == 0) {
+        auto page = co_await find_member_page(score, high.value_, false);
+        if (!page.ok()) co_return page.status();
+        end_page = std::min(*page + 1, end_page);
+      }
       if (first_page >= end_page) co_return result;
     }
     const bool reverse = operation.reverse_;

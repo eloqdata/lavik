@@ -18,8 +18,10 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <thread>
 
 namespace lavik {
 
@@ -78,6 +80,22 @@ class RequestGate {
         state = counter.state_.load(std::memory_order_acquire);
       }
     }
+  }
+
+  // As WaitUntilEmpty, but gives up after `limit`. Returns whether all admitted
+  // commands have left. atomic::wait has no timeout, so this polls.
+  [[nodiscard]] bool WaitUntilEmptyFor(
+      std::chrono::milliseconds limit) const noexcept {
+    assert(closed());
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    for (unsigned worker_id = 0; worker_id < worker_count_; ++worker_id) {
+      while ((counters_[worker_id].state_.load(std::memory_order_acquire) &
+              kCountMask) != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+    return true;
   }
 
   [[nodiscard]] bool closed() const noexcept {

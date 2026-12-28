@@ -3977,6 +3977,121 @@ TEST(GroupedSortedSetWriteE2e, BoundedRangeAliasesRanksBoundsAndMixedScoreLex) {
       '-');
 }
 
+// Members with one common score are what BYLEX is specified for. The mixed set
+// keeps its own order, by member across all scores.
+TEST(GroupedSortedSetWriteE2e, LexRangesFollowMemberOrder) {
+  PrivateDisk disk;
+  Server server(disk);
+  Client client(server.port());
+  for (const int count : {12, 300}) {
+    for (const bool mixed : {false, true}) {
+      const std::string key =
+          std::to_string(count) + (mixed ? "-mixed" : "-equal");
+      SCOPED_TRACE(key);
+      std::vector<std::string> members;
+      std::vector<std::string> add{"ZADD", key};
+      for (int i = 0; i < count; ++i) {
+        // Even numbers only, so that bounds can fall between two members.
+        members.push_back("m" + std::to_string(1000 + 2 * i) +
+                          std::string(100, 'x'));
+        // Negative zero equals zero, so it does not make a set mixed.
+        add.push_back(mixed ? std::to_string(i % 3) : i % 2 ? "0" : "-0");
+        add.push_back(members.back());
+      }
+      ASSERT_EQ(client.Command(add).text_, std::to_string(count));
+      const std::vector<std::string> bounds{
+          "m",     members[0],         members[count / 3],   "m1007",
+          "m1011", members[count / 2], members.back() + "y", "zzz"};
+      auto expect = [&](const std::string& low, const std::string& high) {
+        std::vector<std::string> wanted;
+        for (const auto& member : members) {
+          const bool above =
+              low == "-" ||
+              (low != "+" && (low[0] == '[' ? member >= low.substr(1)
+                                            : member > low.substr(1)));
+          const bool below =
+              high == "+" ||
+              (high != "-" && (high[0] == '[' ? member <= high.substr(1)
+                                              : member < high.substr(1)));
+          if (above && below) wanted.push_back(member);
+        }
+        EXPECT_EQ(client.Command({"ZLEXCOUNT", key, low, high}).text_,
+                  std::to_string(wanted.size()));
+        for (const bool reverse : {false, true}) {
+          if (reverse) std::reverse(wanted.begin(), wanted.end());
+          for (const auto& [offset, limit] :
+               {std::pair{0, -1}, {0, 1}, {3, 5}, {count - 2, 10}, {-1, 1}}) {
+            const auto reply = client.Command(
+                {reverse ? "ZREVRANGEBYLEX" : "ZRANGEBYLEX", key,
+                 reverse ? high : low, reverse ? low : high, "LIMIT",
+                 std::to_string(offset), std::to_string(limit)});
+            std::vector<std::string> got, part;
+            for (const auto& item : reply.items_) got.push_back(item.text_);
+            for (int i = offset; offset >= 0 && i < std::ssize(wanted) &&
+                                 (limit < 0 || i < offset + limit);
+                 ++i)
+              part.push_back(wanted[i]);
+            EXPECT_EQ(got, part) << low << ' ' << high << ' ' << reverse << ' '
+                                 << offset << ' ' << limit;
+          }
+        }
+      };
+      expect("-", "+");
+      expect("+", "-");
+      for (const auto& bound : bounds) {
+        for (const std::string open : {"[", "("}) {
+          expect("-", open + bound);
+          expect(open + bound, "+");
+          expect(open + bound, "[" + members[count / 2]);
+          expect("(" + members[count / 3], open + bound);
+        }
+      }
+    }
+  }
+}
+
+TEST(GroupedSortedSetWriteE2e, LexBoundsSkipUnrelatedPagesAfterRecovery) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires selected ordered-page failure injection";
+#endif
+  PrivateDisk disk;
+  auto member = [](unsigned number) {
+    return std::to_string(1000 + number) + std::string(128, 'm');
+  };
+  {
+    Server server(disk, 1);
+    Client client(server.port());
+    std::vector<std::string> add{"ZADD", "routed"};
+    for (unsigned i = 0; i < 256; ++i) add.insert(add.end(), {"7", member(i)});
+    ASSERT_EQ(client.Command(add).text_, "256");
+    client.Durable();
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  ScopedEnvironment key_fault("LAVIK_FAIL_ZSET_ORDERED_READ_KEY", "routed");
+  ScopedEnvironment page_fault("LAVIK_FAIL_ZSET_ORDERED_READ_PAGE", "1");
+  Server recovered(disk, 3);
+  Client client(recovered.port());
+  auto range = client.Command(
+      {"ZRANGEBYLEX", "routed", "[" + member(220), "+", "LIMIT", "1", "2"});
+  ASSERT_EQ(range.items_.size(), 2) << range.text_;
+  EXPECT_EQ(range.items_[0].text_, member(221));
+  EXPECT_EQ(range.items_[1].text_, member(222));
+  range = client.Command({"ZREVRANGEBYLEX", "routed", "+", "(" + member(220)});
+  ASSERT_EQ(range.items_.size(), 35) << range.text_;
+  EXPECT_EQ(range.items_.back().text_, member(221));
+  EXPECT_EQ(client
+                .Command({"ZLEXCOUNT", "routed", "(" + member(210),
+                          "[" + member(220)})
+                .text_,
+            "10");
+  // Negative control: the fault must be armed, not merely skipped by Release.
+  const auto first =
+      client.Command({"ZRANGEBYLEX", "routed", "-", "+", "LIMIT", "0", "200"});
+  EXPECT_EQ(first.kind_, '-');
+  EXPECT_NE(first.text_.find("injected ordered-page"), std::string::npos);
+  EXPECT_EQ(recovered.Wait(true), 0) << recovered.Log();
+}
+
 TEST(GroupedSortedSetWriteE2e, PageScanRepliesOwnBinaryMembersAcrossRecovery) {
   PrivateDisk disk;
   std::vector<std::string> members;
