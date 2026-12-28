@@ -13,6 +13,7 @@
 namespace lavik::object_store {
 namespace {
 constexpr std::string_view kFormat = "lavik-layout-v1\n";
+constexpr std::string_view kEpochFormat = "lavik-layout-v2\n";
 
 template <typename T>
 bool Number(std::string_view text, T& value) {
@@ -26,7 +27,7 @@ bool Number(std::string_view text, T& value) {
 }  // namespace
 
 absl::StatusOr<DeviceLayout> DeviceLayout::Create(
-    std::vector<LayoutDevice> devices) {
+    std::vector<LayoutDevice> devices, bool epoch_keys) {
   if (devices.empty()) [[unlikely]] {
     return absl::InvalidArgumentError("empty device layout");
   }
@@ -34,6 +35,7 @@ absl::StatusOr<DeviceLayout> DeviceLayout::Create(
   std::uint32_t divisor = 0;
   for (const auto& d : devices) divisor = std::gcd(divisor, d.weight);
   DeviceLayout layout;
+  layout.epoch_keys_ = epoch_keys;
   layout.devices_.reserve(devices.size());
   std::uint64_t last_round = 0;
   for (const auto& d : devices) {
@@ -86,15 +88,17 @@ std::string DeviceLayout::Encode() const {
   for (const auto& disk : devices_)
     absl::StrAppend(&rows, disk.label.device_id, " ",
                     disk.label.capacity_blocks, " ", disk.label.weight, "\n");
-  return absl::StrCat(kFormat, storage::Crc32c(std::as_bytes(std::span(rows))),
-                      "\n", rows);
+  return absl::StrCat(epoch_keys_ ? kEpochFormat : kFormat,
+                      storage::Crc32c(std::as_bytes(std::span(rows))), "\n",
+                      rows);
 }
 
 absl::StatusOr<DeviceLayout> DeviceLayout::Decode(std::string_view bytes) {
-  if (!bytes.starts_with(kFormat)) [[unlikely]] {
+  const bool epoch_keys = bytes.starts_with(kEpochFormat);
+  if (!epoch_keys && !bytes.starts_with(kFormat)) [[unlikely]] {
     return absl::DataLossError("unknown device layout format");
   }
-  bytes.remove_prefix(kFormat.size());
+  bytes.remove_prefix(epoch_keys ? kEpochFormat.size() : kFormat.size());
   const auto newline = bytes.find('\n');
   std::uint32_t crc = 0;
   if (newline == bytes.npos || !Number(bytes.substr(0, newline), crc))
@@ -118,7 +122,7 @@ absl::StatusOr<DeviceLayout> DeviceLayout::Decode(std::string_view bytes) {
     }
     devices.push_back(d);
   }
-  auto layout = Create(std::move(devices));
+  auto layout = Create(std::move(devices), epoch_keys);
   if (!layout.ok()) [[unlikely]] {
     return absl::DataLossError(layout.status().message());
   }

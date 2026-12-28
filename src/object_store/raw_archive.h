@@ -23,6 +23,8 @@ inline const RawDisk& ArchiveAnchor(const RawSet& disks) {
   return *std::ranges::min_element(
       disks, {}, [](const RawDisk& d) { return d.label.device_id_; });
 }
+// Validate conditional replacement before enabling any archive writer.
+bycorf::Task<absl::Status> ProbeConditionalPut(const ArchiveClient& client);
 absl::Status CheckArchivePaths(const std::vector<std::string>& paths);
 absl::StatusOr<RawSet> ReadRawSet(const std::vector<std::string>& paths);
 absl::StatusOr<DeviceLayout> MakeLayout(const RawSet& disks,
@@ -35,14 +37,26 @@ bool CompatibleLayout(const DeviceLayout& actual, const DeviceLayout& saved,
 std::string SetIdentity(const RawSet& disks);
 std::string PageKey(const GenerationId& gen, std::uint64_t device,
                     std::uint64_t offset);
-// Delete the first fragment before any tail, and drain the prefix before reuse.
-bycorf::Task<absl::Status> RetireBlock(const ArchiveClient& client,
-                                       std::string prefix);
-// Per physical block, records whether listing found the first fragment on any
-// page.
-absl::StatusOr<std::map<std::uint64_t, bool>> RemoteBlocks(
+// A legacy fragment has epoch zero in the key. Headless v1 tails from
+// interrupted deletions are invisible.
+struct RemoteBlock {
+  std::uint64_t epoch = 0;
+  bool has_first = false;
+};
+absl::StatusOr<std::map<std::uint64_t, RemoteBlock>> RemoteBlocks(
     OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
     const DeviceLayout& layout);
+// Seed the high end of each device's published epochs and all tombstone
+// pages before a generation can become current.
+absl::Status InitializeEpochPages(
+    OfflineNetwork& net, const ArchiveClient& client, const GenerationId& gen,
+    const DeviceLayout& layout,
+    const std::map<std::uint64_t, std::uint64_t>& maxima);
+// The caller owns the device. Retry a concurrent update from a fresh page.
+bycorf::Task<absl::Status> PublishTombstone(const ArchiveClient& client,
+                                            const GenerationId& gen,
+                                            std::uint64_t block,
+                                            std::uint64_t epoch);
 absl::Status PublishRawMetadata(OfflineNetwork& net,
                                 const ArchiveClient& client,
                                 const GenerationId& gen, const RawSet& disks,

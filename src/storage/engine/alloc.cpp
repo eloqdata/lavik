@@ -126,7 +126,7 @@ void StorageEngine::Impl::ClearBitmapBit(DeviceAllocator& allocator,
 
 Task<absl::Status> StorageEngine::Impl::PersistBitmapPages(
     std::size_t device_index, DeviceAllocator& allocator,
-    std::vector<std::size_t> page_indexes) {
+    std::vector<std::size_t> page_indexes, bool archive) {
   assert(bycorf::ThisWorker().id_ == allocator.owner_);
   if (page_indexes.empty()) {
     co_return absl::OkStatus();
@@ -138,35 +138,43 @@ Task<absl::Status> StorageEngine::Impl::PersistBitmapPages(
   FixedBuffer buffer = allocator.metadata_write_buffer_;
   buffer.size_ = kDirectIoAlignment;
   const StorageDevice& device = devices_[device_index];
+  auto& bitmap =
+      archive ? allocator.checkpoint_bitmap_ : allocator.scan_bitmap_;
+  auto& states =
+      archive ? allocator.checkpoint_bitmap_pages_ : allocator.bitmap_pages_;
+  const auto kind = archive ? MetadataPageKind::kArchiveDirtyBitmap
+                            : MetadataPageKind::kScanBitmap;
+  const auto base =
+      archive ? CheckpointBitmapMetadataOffset(device.capacity_blocks_)
+              : kScanBitmapMetadataOffset;
   std::vector<MetadataPageState> committed;
   committed.reserve(page_indexes.size());
   for (const std::size_t page_index : page_indexes) {
-    if (page_index >= allocator.bitmap_pages_.size()) {
+    if (page_index >= states.size()) {
       co_return absl::Status(absl::StatusCode::kInternal,
                              "bitmap page index is out of range");
     }
     const std::size_t byte_offset = page_index * kMetadataPagePayloadBytes;
-    const std::size_t payload_bytes = std::min(
-        kMetadataPagePayloadBytes, allocator.scan_bitmap_.size() - byte_offset);
-    const MetadataPageState current = allocator.bitmap_pages_[page_index];
+    const std::size_t payload_bytes =
+        std::min(kMetadataPagePayloadBytes, bitmap.size() - byte_offset);
+    const MetadataPageState current = states[page_index];
+    if (current.generation_ == UINT64_MAX)
+      co_return absl::ResourceExhaustedError("bitmap generation exhausted");
     const std::uint8_t next_slot = current.active_slot_ == 0 ? 1 : 0;
     const std::uint64_t next_generation = current.generation_ + 1;
     std::span<std::byte, kDirectIoAlignment> output(buffer.data_,
                                                     kDirectIoAlignment);
     EncodeMetadataPage(
-        MetadataPageKind::kScanBitmap, static_cast<std::uint32_t>(page_index),
-        next_generation,
-        std::span<const std::byte>(allocator.scan_bitmap_.data() + byte_offset,
-                                   payload_bytes),
+        kind, static_cast<std::uint32_t>(page_index), next_generation,
+        std::span<const std::byte>(bitmap.data() + byte_offset, payload_bytes),
         output);
     auto written = co_await WriteStorageBuffer(
         *store.worker_, store.files_[device.file_index_], output,
         store.buffers_.workspace_registered(buffer), buffer,
-        MetadataPageSlotOffset(kScanBitmapMetadataOffset, page_index,
-                               next_slot));
+        MetadataPageSlotOffset(base, page_index, next_slot));
     if (!written.ok() || *written != kDirectIoAlignment) {
       co_return written.ok() ? absl::Status(absl::StatusCode::kInternal,
-                                            "short scan-bitmap metadata write")
+                                            "short bitmap metadata write")
                              : written.status();
     }
     committed.push_back(MetadataPageState{
@@ -180,9 +188,46 @@ Task<absl::Status> StorageEngine::Impl::PersistBitmapPages(
     co_return synced;
   }
   for (std::size_t i = 0; i < page_indexes.size(); ++i) {
-    allocator.bitmap_pages_[page_indexes[i]] = committed[i];
+    states[page_indexes[i]] = committed[i];
   }
   co_return absl::OkStatus();
+}
+
+Task<absl::Status> StorageEngine::Impl::SetArchiveDirty(std::uint64_t id,
+                                                        bool dirty) {
+  auto owner = device_allocators_[DeviceIndexForBlock(id)]->owner_;
+  if (owner == bycorf::ThisWorker().id_)
+    co_return co_await SetArchiveDirtyLocal(id, dirty);
+  co_return co_await bycorf::SubmitTaskTo(
+      owner, [this, id, dirty]() { return SetArchiveDirtyLocal(id, dirty); });
+}
+
+Task<absl::Status> StorageEngine::Impl::SetArchiveDirtyLocal(std::uint64_t id,
+                                                             bool dirty) {
+  const auto device = DeviceIndexForBlock(id);
+  auto& allocator = *device_allocators_[device];
+  co_await allocator.mutex_.Lock();
+  UnlockGuard unlock(&allocator.mutex_, stores_[allocator.owner_]->worker_);
+  if (allocator.failed_) co_return *allocator.failed_;
+  const auto local = LocalBlockId(id);
+  auto& byte = allocator.checkpoint_bitmap_[local / 8];
+  const auto mask = std::byte(1u << (local % 8));
+  if (((byte & mask) != std::byte{}) == dirty) co_return absl::OkStatus();
+  if (dirty)
+    byte |= mask;
+  else
+    byte &= ~mask;
+  // Keep the A/B writer serialized through sync. Another block sharing
+  // this page must never overwrite the last durable copy while this one
+  // is still in flight on a different worker.
+  std::vector<std::size_t> pages{(local / 8) / kMetadataPagePayloadBytes};
+  auto status =
+      co_await PersistBitmapPages(device, allocator, std::move(pages), true);
+  if (!status.ok()) {
+    allocator.failed_ = status;
+    LatchRuntimeFailure();
+  }
+  co_return status;
 }
 
 Task<absl::Status> StorageEngine::Impl::InvalidateActivatedBlockHeadersLocal(
@@ -312,6 +357,18 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     co_return absl::Status(absl::StatusCode::kResourceExhausted,
                            "device has no allocatable blocks");
   }
+  if (options_.archive_ &&
+      allocator.next_allocation_epoch_ > allocator.reserved_epoch_end_) {
+    auto range = co_await options_.archive_->ReserveEpochs(
+        device_index, allocator.next_allocation_epoch_);
+    if (!range.ok()) {
+      allocator.failed_ = range.status();
+      LatchRuntimeFailure();
+      co_return range.status();
+    }
+    allocator.next_allocation_epoch_ = range->first;
+    allocator.reserved_epoch_end_ = range->second;
+  }
   if (allocator.next_allocation_epoch_ > RecordLocation::kAllocationEpochMask) {
     // The durable epoch remains 64-bit, but publishing a block that the
     // runtime index cannot identify exactly would make reuse checks unsafe.
@@ -385,18 +442,18 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateFromDevice(
       });
 }
 
-Task<absl::Status> StorageEngine::Impl::WaitForArchiveMarkerDelete(
+Task<absl::Status> StorageEngine::Impl::WaitForArchiveClear(
     std::uint64_t block_id) {
-  auto& closer = BlockStateAt(block_id).archive_marker_closer_;
+  auto& closer = BlockStateAt(block_id).archive_clear_owner_;
   const auto owner = closer.load(std::memory_order_acquire);
   if (owner == kUnownedBlock) co_return absl::OkStatus();
   auto wait = [this, block_id, owner]() -> Task<absl::Status> {
     auto& store = *stores_[owner];
-    while (BlockStateAt(block_id).archive_marker_closer_.load(
+    while (BlockStateAt(block_id).archive_clear_owner_.load(
                std::memory_order_acquire) == owner) {
       if (RuntimeFailureLatched())
         co_return absl::FailedPreconditionError("archive cleanup failed");
-      co_await store.archive_marker_deleted_.Wait();
+      co_await store.archive_bit_cleared_.Wait();
     }
     co_return absl::OkStatus();
   };
@@ -404,8 +461,27 @@ Task<absl::Status> StorageEngine::Impl::WaitForArchiveMarkerDelete(
   co_return co_await bycorf::SubmitTaskTo(owner, std::move(wait));
 }
 
+Task<absl::Status> StorageEngine::Impl::CollectArchiveBlock(
+    WorkerStore& store, ReservedBlock block) {
+  auto status = co_await options_.archive_->CollectFragments(
+      block.block_id_, block.allocation_epoch_);
+  --store.archive_collections_;
+  if (!status.ok())
+    spdlog::warn("archive fragment GC failed for block {} epoch {}: {}",
+                 block.block_id_, block.allocation_epoch_, status.message());
+  co_return absl::OkStatus();
+}
+
+Task<absl::Status> StorageEngine::Impl::ReturnUnarchivedBlocks(
+    std::vector<std::uint64_t> ids) {
+  std::vector<ReservedBlock> blocks;
+  blocks.reserve(ids.size());
+  for (auto id : ids) blocks.push_back({id, 0});
+  co_return co_await ReturnColdBlocks(std::move(blocks));
+}
+
 Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
-    std::size_t device_index, std::vector<std::uint64_t> block_ids) {
+    std::size_t device_index, std::vector<ReservedBlock> blocks) {
   DeviceAllocator& allocator = *device_allocators_[device_index];
   assert(bycorf::ThisWorker().id_ == allocator.owner_);
   if (allocator.failed_) co_return *allocator.failed_;
@@ -419,11 +495,14 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
   };
   // The caller has exclusively retired these slots from the live set. They
   // are unavailable to refill until we publish them to cold_free_ below.
-  // Open the crash-recovery markers before changing any allocation bits.
+  // Epoch zero denotes a local-only allocation (checkpoint/export or
+  // never written). Preserve every archived header until the tombstone
+  // and the subsequent dirty-bit clear are both durable.
   if (options_.archive_) {
-    for (auto id : block_ids) {
-      auto status = co_await WaitForArchiveMarkerDelete(id);
-      if (status.ok()) status = co_await options_.archive_->MarkBlock(id);
+    for (auto [id, epoch] : blocks) {
+      if (!epoch) continue;
+      auto status = co_await WaitForArchiveClear(id);
+      if (status.ok()) status = co_await SetArchiveDirtyLocal(id, true);
       if (!status.ok()) {
         allocator.failed_ = status;
         LatchRuntimeFailure();
@@ -435,8 +514,9 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
   UnlockGuard unlock(&allocator.mutex_, stores_[allocator.owner_]->worker_);
   if (allocator.failed_) co_return *allocator.failed_;
   std::vector<std::size_t> dirty_pages;
-  dirty_pages.reserve(block_ids.size());
-  for (const std::uint64_t block_id : block_ids) {
+  dirty_pages.reserve(blocks.size());
+  for (const auto& block : blocks) {
+    const auto block_id = block.block_id_;
     assert(DeviceIndexForBlock(block_id) == device_index);
     const std::uint32_t local = LocalBlockId(block_id);
     if (BitmapBit(allocator, local)) {
@@ -453,30 +533,40 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
   }
   if (options_.archive_) {
     unlock.Unlock();
-    // Keep these slots out of the live free pool until deletion completes.
-    // A restart sees the cleared bits even if remote retirement never finished.
-    for (auto id : block_ids) {
-      auto removed = co_await options_.archive_->RetireRemoteBlock(id);
+    auto& store = *stores_[allocator.owner_];
+    for (const auto block : blocks) {
+      auto [id, epoch] = block;
+      if (!epoch) continue;
+      auto removed = co_await options_.archive_->RetireRemoteBlock(id, epoch);
+      if (removed.ok()) removed = co_await SetArchiveDirtyLocal(id, false);
       if (!removed.ok()) {
         allocator.failed_ = removed;
         LatchRuntimeFailure();
         co_return removed;
       }
+      // GC can fall behind the allocator, but cannot create an unbounded
+      // queue of tasks when the object service slows down.
+      ++store.archive_collections_;
+      if (store.archive_collections_ <= 4)
+        store.worker_->Spawn(CollectArchiveBlock(store, block));
+      else
+        (co_await CollectArchiveBlock(store, block)).IgnoreError();
     }
     co_await allocator.mutex_.Lock();
     unlock.Adopt();
     if (allocator.failed_) co_return *allocator.failed_;
   }
-  allocator.cold_free_.insert(allocator.cold_free_.end(), block_ids.begin(),
-                              block_ids.end());
+  for (const auto& block : blocks)
+    allocator.cold_free_.push_back(block.block_id_);
   co_return absl::OkStatus();
 }
 
 Task<absl::Status> StorageEngine::Impl::ReturnColdBlocks(
-    std::vector<std::uint64_t> block_ids) {
-  std::vector<std::vector<std::uint64_t>> by_device(devices_.size());
-  for (const std::uint64_t block_id : block_ids) {
-    by_device[DeviceIndexForBlock(block_id)].push_back(block_id);
+    std::vector<ReservedBlock> blocks) {
+  std::vector<std::vector<ReservedBlock>> by_device(devices_.size());
+  for (const auto& block : blocks) {
+    const auto block_id = block.block_id_;
+    by_device[DeviceIndexForBlock(block_id)].push_back(block);
   }
   for (std::size_t device_index = 0; device_index < by_device.size();
        ++device_index) {

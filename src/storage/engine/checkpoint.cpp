@@ -1785,6 +1785,14 @@ Task<absl::Status> StorageEngine::Impl::PersistCheckpointBitmapOnDeviceLocal(
   co_await allocator.mutex_.Lock();
   UnlockGuard unlock(&allocator.mutex_, stores_[allocator.owner_]->worker_);
 
+  // Startup clears the shared pages only after archive repair. Shutdown
+  // may take them over only after every dirty allocation has drained.
+  if (options_.archive_ &&
+      shutdown_flush_requested_.load(std::memory_order_acquire) &&
+      (allocator.failed_ || !IsZero(allocator.checkpoint_bitmap_)))
+    co_return absl::FailedPreconditionError(
+        "archive bitmap still in use at checkpoint publication");
+
   std::vector<std::byte> desired(allocator.checkpoint_bitmap_.size(),
                                  std::byte{0});
   for (const std::uint64_t block_id : block_ids) {
@@ -1828,6 +1836,8 @@ Task<absl::Status> StorageEngine::Impl::PersistCheckpointBitmapOnDeviceLocal(
         std::min(kMetadataPagePayloadBytes, desired.size() - byte_offset);
     const MetadataPageState current =
         allocator.checkpoint_bitmap_pages_[page_index];
+    if (current.generation_ == UINT64_MAX)
+      co_return absl::ResourceExhaustedError("bitmap generation exhausted");
     const std::uint8_t next_slot = current.active_slot_ == 0 ? 1 : 0;
     const std::uint64_t next_generation = current.generation_ + 1;
     std::span<std::byte, kDirectIoAlignment> output(buffer.data_,

@@ -12,6 +12,8 @@ import hashlib
 import os
 import re
 import sys
+import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -27,9 +29,9 @@ LOST = "take effect, close without an answer"
 LATE = "close without an answer, take effect when the test releases it"
 
 # Keys of the archive, after "blocks/<generation>/".
-FRAGMENT = r"^blocks/[^/]+/\d+/\d+/\d+$"
-MARKER = "/wal/"
-PAGE = "/meta/"
+FRAGMENT = r"^blocks/[^/]+/\d+/\d+/\d+/\d+$"
+TOMB = "/tomb/"
+PAGE = r"/meta/\d+/\d+(?: if-match)?$"
 LISTING = "^$"
 # Added to the key of a request with If-Match.
 CONDITIONAL = " if-match"
@@ -38,6 +40,7 @@ LIBRARY = "#!lua name=lib\nredis.register_function('f', function() return {} end
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):
         pass
@@ -74,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
         with store.lock:
             objects = store.objects
             found = objects.get(key)
-            if store.page_requests is not None and PAGE in key:
+            if store.page_requests is not None and re.search(PAGE, key):
                 store.page_requests.append(
                     (self.command, key, self.headers.get("If-Match"))
                 )
@@ -271,7 +274,9 @@ def cached_pages(binary, store, directory):
         # devices. The next pass must need neither a GET nor a stale-ETag retry.
         update_slots(0)
         with store.lock:
-            before = {k: etag(v) for k, v in store.objects.items() if PAGE in k}
+            before = {
+                k: etag(v) for k, v in store.objects.items() if re.search(PAGE, k)
+            }
             store.page_requests = []
         update_slots(2)
         with store.lock:
@@ -342,48 +347,229 @@ def interrupted_check(binary, store, directory):
         assert not started and not store.pending(), store.failed
         # --load-rdb-replace works only as long as this key does not exist.
         assert "CURRENT" not in store.objects
-    with process(binary, directory / "check", "started", extra=arguments) as (
+    for reject_probe in (False, True):
+        store.conditions = reject_probe
+        if reject_probe:
+            store.fail("PUT", "^probe/", 403)
+        try:
+            with process(binary, directory / "check", "refused", extra=arguments):
+                raise RuntimeError("started without reliable conditional PUT")
+        except AssertionError as failure:
+            assert "readiness deadline" not in str(failure)
+        assert "CURRENT" not in store.objects
+    [(key, _)] = store.release_late()
+    assert key.startswith("probe/")
+    with process(binary, directory / "check", "verified", extra=arguments) as (
         client,
         _,
-        log,
+        _,
     ):
-        assert "cannot use If-Match" in log.read_text()
         assert client.call("SET", "key", "value") == "OK"
-        # The service ignores the condition, so the request is stored now. It
-        # must not belong to the archive.
-        [(key, stored)] = store.release_late()
-        assert stored and not key.startswith("blocks/"), key
-    print("check: a failed start left nothing in the archive")
+    print("check: no publication until conditional writes work")
 
 
-def refused_check(binary, store, directory):
-    """Access rules for the keys of the archive alone do not stop the server."""
-    arguments = [
+def incarnation_recovery(binary, store, directory):
+    """A lost last PUT, a delayed old PUT and a one-use checkpoint."""
+    from server_probe import server, command, wait_for
+
+    root = directory / "epochs"
+    root.mkdir()
+    args = [
         "--object-store=s3",
         f"--object-endpoint=http://127.0.0.1:{store.server_port}",
         "--object-region=us-east-1",
-        "--object-container=rules",
+        "--object-container=epochs",
+        "--shutdown-checkpoint=yes",
     ]
+    disk = root / "source"
+    with disk.open("wb") as f:
+        f.truncate(256 << 20)
     store.objects.clear()
-    store.conditions = True
-    store.fail("PUT", "^probe/", 403)
-    with process(binary, directory / "rules", "first", extra=arguments) as (
-        client,
-        _,
-        log,
-    ):
-        assert not store.pending()
-        assert "cannot use If-Match" in log.read_text()
-        assert client.call("SET", "key", "value") == "OK"
-    assert "CURRENT" in store.objects
-    with process(binary, directory / "rules", "second", extra=arguments) as (
-        client,
-        _,
-        log,
-    ):
-        assert "cannot use If-Match" not in log.read_text()
-        assert client.call("GET", "key") == "value"
-    print("check: the server started without access to probe/")
+    store.faults = []
+
+    def keys():
+        with store.lock:
+            return {k for k in store.objects if re.search(FRAGMENT, k)}
+
+    with server(binary, args, [disk], os.environ, root, crash=True) as c:
+        assert command(c, "SET", "{a}foo", "initial") == b"OK"
+        wait_for(lambda: bool(keys()), "first flush did not arrive")
+        initial = keys()
+        assert command(c, "SET", "{a}foo", "repaired") == b"OK"
+        wait_for(lambda: bool(keys() - initial), "second flush did not arrive")
+    missing = next(k for k in keys() - initial if b"repaired" in store.objects[k])
+    fragment = store.objects.pop(missing)
+    prefix = missing.rsplit("/", 4)[0] + "/"
+    watermark = prefix + "meta/0/epoch-watermark"
+    high = struct.unpack_from("<Q", store.objects[watermark], 40)[0]
+    assert high == 1 << 18
+    assert not any("/wal/" in k for k in store.objects)
+    store.objects[prefix + "invalid-canary"] = b""
+    store.fail("PUT", "/epoch-watermark", LATE)
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert store.objects[missing] == fragment
+        assert command(c, "GET", "{a}foo") == b"repaired"
+        assert command(c, "SET", "{a}bar", "after restart") == b"OK"
+    assert not store.pending()
+    assert store.release_late() == [(watermark, False)]
+    assert struct.unpack_from("<Q", store.objects[watermark], 40)[0] > high
+    del store.objects[prefix + "invalid-canary"]
+    new = next(k for k in keys() if b"after restart" in store.objects[k])
+    assert int(new.split("/")[-2]) > high
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert command(c, "GET", "{a}bar") == b"after restart"
+    assert "loaded shutdown checkpoint" in (root / "server.log").read_text()
+    # Create an extent, retire it and replay an old upload after GC.
+    with server(binary, args, [disk], os.environ, root) as c:
+        before = keys()
+        assert command(c, "HSET", "blob", "field", b"retired!" * (1200 << 10)) == b"1"
+        old = next(k for k in keys() - before if b"retired!" * 8 in store.objects[k])
+        stale = store.objects[old]
+        store.fail("PUT", TOMB, LATE)
+        assert command(c, "HSET", "blob", "field", "live") == b"0"
+        wait_for(lambda: old not in keys(), "retirement did not complete", timeout=30)
+    assert not store.pending()
+    assert all(not ok for _, ok in store.release_late())
+    slot, epoch = map(int, old.split("/")[-3:-1])
+    tomb = prefix + f"meta/0/tomb/{slot // 507}"
+    assert (
+        struct.unpack_from("<Q", store.objects[tomb], 40 + (slot % 507) * 8)[0] >= epoch
+    )
+    # Crash after the local scan bit clears and before the tombstone PUT.
+    # This exercises replay from the old header even with no live BlockState.
+    with server(binary, args, [disk], os.environ, root, crash=True) as c:
+        before = keys()
+        assert (
+            command(c, "HSET", "pending", "field", b"pending!" * (1200 << 10)) == b"1"
+        )
+        pending = next(
+            k for k in keys() - before if b"pending!" * 8 in store.objects[k]
+        )
+        store.fail("PUT", TOMB, *([503] * 20))
+        failures = len(store.failed)
+        assert command(c, "HSET", "pending", "field", "updated") == b"0"
+        wait_for(lambda: len(store.failed) > failures, "no retirement PUT")
+    store.faults = []
+    slot, epoch = map(int, pending.split("/")[-3:-1])
+
+    def retired():
+        return (
+            struct.unpack_from("<Q", store.objects[tomb], 40 + (slot % 507) * 8)[0]
+            >= epoch
+        )
+
+    assert not retired()
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert retired()
+        assert command(c, "HGET", "pending", "field") == b"updated"
+    store.objects[old] = stale
+    target = root / "target"
+    with target.open("wb") as f:
+        f.truncate(256 << 20)
+
+    def restore():
+        return subprocess.run(
+            [
+                binary,
+                *args,
+                "--object-restore-local",
+                "--threads=2",
+                f"--data-file={target}",
+                "--logtostderr",
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+
+    saved = store.objects.pop(tomb)
+    assert restore().returncode != 0
+    store.objects[tomb] = saved
+    result = restore()
+    assert result.returncode == 0, result.stderr[-2000:]
+    with server(binary, args, [target], os.environ, root) as c:
+        assert command(c, "HGET", "blob", "field") == b"live"
+        assert command(c, "HGET", "pending", "field") == b"updated"
+        assert command(c, "GET", "{a}foo") == b"repaired"
+        assert store.objects["CURRENT"].decode() != prefix.split("/")[1]
+        assert not any(b"retired!" * 8 in store.objects[k] for k in keys())
+    print(
+        "epochs: tail repaired, checkpoint loaded, stale fragment excluded from restore"
+    )
+
+
+def upgrade_legacy(binary, store, directory):
+    """Read v1 fragments on replacement disks and upgrade on the original set."""
+    from server_probe import server, command
+
+    root = directory / "legacy"
+    root.mkdir()
+    args = [
+        "--object-store=s3",
+        f"--object-endpoint=http://127.0.0.1:{store.server_port}",
+        "--object-region=us-east-1",
+        "--object-container=legacy",
+    ]
+    disk = root / "source"
+    target = root / "target"
+    for path in (disk, target):
+        with path.open("wb") as f:
+            f.truncate(128 << 20)
+    store.objects.clear()
+    with server(binary, [], [disk], os.environ, root) as c:
+        assert command(c, "SET", "legacy", "original") == b"OK"
+    with disk.open("rb") as f:
+        label = f.read(4096)
+        assert struct.unpack_from("<I", label, 8)[0] == 2
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert command(c, "GET", "legacy") == b"original"
+    objects = store.objects
+    original = objects["CURRENT"].decode()
+    layout = "generation/" + original
+    # v1 has the same checksummed rows, no epoch pages or epoch key segment.
+    objects[layout] = objects[layout].replace(b"lavik-layout-v2", b"lavik-layout-v1")
+    for key in list(objects):
+        if re.search(FRAGMENT, key):
+            block, _, offset = key.rsplit("/", 2)
+            objects[f"{block}/{offset}"] = objects.pop(key)
+        elif "/tomb/" in key or key.endswith("/epoch-watermark"):
+            del objects[key]
+    subprocess.run(
+        [
+            binary,
+            *args,
+            "--object-restore-local",
+            "--threads=2",
+            f"--data-file={target}",
+        ],
+        check=True,
+        timeout=60,
+        cwd=root,
+    )
+    with server(binary, [], [target], os.environ, root) as c:
+        assert command(c, "GET", "legacy") == b"original"
+    assert objects["CURRENT"].decode() == original
+    # Reproduce a torn v2 -> v3 label upgrade. Archive preflight and native
+    # startup must both use the shadow in the last page of the metadata area.
+    shadow = bytes(byte ^ 255 for byte in label[:8]) + label[8:]
+    with disk.open("r+b", buffering=0) as f:
+        f.seek((8 << 20) - 4096)
+        f.write(shadow)
+        f.seek(0)
+        f.write(bytes(4096))
+        os.fsync(f.fileno())
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert command(c, "GET", "legacy") == b"original"
+        with disk.open("rb", buffering=0) as f:
+            assert struct.unpack_from("<I", f.read(4096), 8)[0] == 3
+            f.seek((8 << 20) - 4096)
+            assert f.read(4096) == bytes(4096)
+        current = objects["CURRENT"].decode()
+        assert current != original
+        assert objects["generation/" + current].startswith(b"lavik-layout-v2")
+        assert any(
+            re.search(FRAGMENT, k) and b"original" in v for k, v in objects.items()
+        )
+    print("legacy: v1 restore and v2 publication passed")
 
 
 def main():
@@ -400,10 +586,9 @@ def main():
             "transient",
             [
                 ("PUT", FRAGMENT, 503, 429, 500, DROP),
-                ("PUT", MARKER, 503, DROP),
+                ("PUT", TOMB, 503, DROP),
                 ("PUT", PAGE, 503),
-                ("DELETE", MARKER, 503, 429),
-                ("DELETE", FRAGMENT, 503, 429),
+                ("DELETE", FRAGMENT, 503, DROP, 429),
                 # The removal of a retired block lists its fragments.
                 ("GET", LISTING, 500, DROP),
             ],
@@ -414,21 +599,8 @@ def main():
         cached_pages(binary, store, directory)
         late_pages(binary, store, directory)
         interrupted_check(binary, store, directory)
-        refused_check(binary, store, directory)
-        # These keys are used again. A second request is not safe while the
-        # first one may still arrive. For a page this holds only if the service
-        # ignores If-Match.
-        for method, pattern in (("DELETE", MARKER), ("PUT", PAGE)):
-            store.conditions = method == "DELETE"
-            log = check(
-                binary,
-                store,
-                directory,
-                f"unanswered-{method.lower()}",
-                [(method, pattern, DROP)],
-                f"object storage: {method}",
-            )
-            assert ("cannot use If-Match" in log) != store.conditions, log
+        incarnation_recovery(binary, store, directory)
+        upgrade_legacy(binary, store, directory)
     store.shutdown()
 
 

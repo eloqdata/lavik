@@ -42,30 +42,37 @@ its response, the service may already hold it, with all its participant
 record prefixes. Foreground Redis acknowledgement continues to follow the
 command's existing commit-queue policy.
 
-Generation-scoped record fragments use
-`blocks/<generation>/<device_id>/<local_slot>/<offset>`. The durable device
-label and physical slot identify the same object across ordinary restarts.
-The fragment body is the encoded header slot followed by the data from that offset to
-the header's committed boundary. The first data offset is 8192. Subsequent
-offsets and header sequences advance contiguously. The archive of a running
-server repeats a request after a transient failure, with growing pauses for up
-to two minutes. Flushes wait during that time. A fragment or marker PUT is
-repeated with the same key and bytes even if an earlier attempt got no answer.
-A DELETE is repeated only if the earlier attempt was refused or never sent,
-because one still in flight could arrive after the key's next version. The PUT
-of a device page carries `If-Match` with the ETag of the version it replaces, so
-one that arrives late fails. After an attempt without an answer or a 412, the
-archive reads the page: if it holds the new bytes, the attempt had arrived,
-otherwise the PUT is repeated with the ETag just read. This relies on one writer
-for each archive. At startup, two PUTs to a temporary object `probe/<run_uuid>`,
-one with its ETag and one with an ETag that no version has, show whether the
-service honors the condition. This happens before an initial `CURRENT` is
-published, and outside the archive's keys because an unanswered PUT can arrive
-after a later start. If the service does not honor the condition, or refuses the
-temporary object, page PUTs are unconditional and follow the rule for a DELETE.
-A fragment key gets a next version only after its block has been retired and the
-slot reused, and the archive relies on no PUT staying in flight that long. Any
-other request error stops the writer.
+## Allocation identity and retries
+
+The writable layout stores immutable fragments at
+`blocks/<generation>/<device_id>/<local_slot>/<allocation_epoch>/<offset>`.
+The body contains the encoded header slot followed by the data up to its
+committed boundary. The first offset is 8192. A baseline can store a complete
+committed prefix there with its original header sequence. Subsequent offsets
+and header sequences advance contiguously. Retries use identical bytes.
+
+Each device owner reserves ranges of up to 2^18 epochs by advancing
+`blocks/<generation>/meta/<device_id>/epoch-watermark` with an ETag condition
+before assigning any epoch in the range. A new generation starts at the
+largest relevant local epoch. Restart and ambiguous reservations abandon
+unused epochs. This prevents reuse even when the highest assigned epoch has
+disappeared from every local header. The 53-bit runtime identity limit applies
+to the high end of the range.
+
+The same device prefix holds `tomb/<page_index>`. Each 4 KiB page stores the
+highest retired epoch for 507 consecutive slots. The watermark and tombstones
+use checksummed metadata pages with advancing sequences. Baseline publication
+creates every page. A missing required page fails the operation. The device
+owner loads tombstone pages on demand and serializes changes per page. Restore
+ignores fragments at or below the slot's tombstone and rejects two live
+epochs for one slot.
+
+The server requires a single writer and verifies conditional PUT support
+under `probe/<uuid>` before publishing. Mutable pages use create-if-absent
+or the current ETag. A lost reply or failed condition invalidates the cached
+version so the retry reads the service's bytes first. Live requests retry
+transient failures with increasing delays for up to two minutes. Pending
+flushes retain their buffers, bounding memory and slowing writers.
 
 A reader enumerates a quiesced block prefix using either the [S3](14-s3-object-client.md)
 or [Azure Blob](15-azure-blob-client.md) adapter. It checks offsets in numeric
@@ -82,25 +89,22 @@ syncs the data, and publishes the last encoded header in the slot selected by
 its sequence. A cold start discovers the restored block through the ordinary
 [recovery scan](04-storage-and-recovery.md#startup-and-recovery).
 
-When object storage is enabled, the storage engine writes synced epoch pages
-and committed system-root slots to the server's database archive. During live
-operation the device owner serializes updates to each physical slot through
-retries and exclusively owns that slot's cached ETag. The archive
-maps the original device and offset to an object in the current generation
-and submits the PUT through its configured provider. The scan bitmap is local
-to each disk. Before a local record stream first writes a staging buffer, the
-owner creates an empty `blocks/<generation>/wal/<run_uuid>/<device_id>/<local_slot>`
-object. The marker covers every flush until the sealed or yielded buffer has
-finished uploading. The writer queues marker deletion on its worker and can
-release the buffer as soon as readers unpin it. Single-write extents queue the
-same cleanup after publication. Reopening or retiring that slot waits for its
-previous DELETE. Shutdown drains each worker's cleanup queue.
+## Local reconciliation and retirement
 
-Retirement opens a marker before persisting the cleared allocation bit. It
-deletes the remote fragments and then the marker outside the device allocator
-lock. Only after both succeed does the allocator return the slot to its free
-pool. A terminal retirement error stops allocation. The run UUID isolates a
-restarted writer from delayed marker deletes by its predecessor.
+With archiving enabled the device owner mirrors synced epoch pages and
+committed system-root slots at their original A/B offsets. Both bitmaps
+remain local. During normal service the [checkpoint bitmap](06-shutdown-index-checkpoints.md)
+tracks pending archive work. Before the first local flush of an allocation
+the owner durably sets its bit. The bit covers every append, including across
+buffer yields. Sealing queues a local clear after the last upload completes.
+Single-write extents queue the same clear after their upload.
+
+Retirement waits for a previous clear, sets the bit again, then persists the
+cleared allocation bit. The owner keeps the old header and withholds the slot
+from allocation until the tombstone and subsequent local clear are durable.
+The tombstone PUT runs outside the allocator lock. A terminal failure stops
+reuse. Background deletion addresses only the retired epoch. A late PUT or
+interrupted deletion can leave unreachable objects until generation collection.
 
 ## Object storage generations
 
@@ -114,8 +118,11 @@ reconciled by reading `CURRENT` again.
 
 The [device layout](../../include/lavik/object_store/device_layout.h) records
 capacity and placement weight for each persistent device ID in ascending order.
-The encoding starts with `lavik-layout-v1`, followed by a decimal CRC32C
-and newline-terminated `device_id capacity_blocks weight` rows. Restore uses
+The writable encoding starts with `lavik-layout-v2`, followed by a decimal CRC32C
+and newline-terminated `device_id capacity_blocks weight` rows. Readers also
+accept `lavik-layout-v1`, whose keys omit the allocation epoch and whose first
+fragment determines visibility. Opening a legacy archive for writing publishes
+a complete new generation from local disks. Restore uses
 the target weights to distribute blocks across available data slots, skipping
 metadata and exhausted disks. A block's object key always names its physical
 slot on the devices belonging to that generation.
@@ -141,6 +148,9 @@ original device and slot. It preserves extent references and reads CURRENT
 again before releasing the local restore marker. Even a matching CURRENT
 cannot prove completion of a local restore because this path only reads the
 archive. Native startup rejects that marker until a local restore finishes.
+A completed local restore leaves the disks detached. The next archived start
+publishes a new generation so a delayed tail from the original writer cannot
+alter the restored image.
 
 Layout conversion assigns the archived blocks to available physical slots
 in target weight order. It rewrites physical extent references in records and
@@ -171,21 +181,18 @@ resolve the configured hostname while preserving it for signing and TLS verifica
 With a configured provider the server reads CURRENT before preparing local
 devices. An existing generation must match the storage-set identity and disk
 geometry. A replacement RDB can reset local devices only for a fresh archive.
-A baseline can store a complete
-committed block prefix at its first offset with its original header sequence.
-Subsequent increments extend that boundary. The lowest-ID disk records the
-bound generation. Ordinary starts and stops preserve that binding. Opening
-tracked storage paths without a provider marks them detached before native writes,
-including through SPDK. Reattachment publishes a complete baseline from the
-local allocation bitmaps into a new generation before switching CURRENT.
-An interrupted baseline can be retried from the local disks. On every restart
-of a bound generation, the provisioner lists all pages under its `wal/` prefix, checks
-marked slots against the local allocation bitmap and committed headers,
-repairs missing flushes, synchronizes fixed metadata, and removes retired fragments
-before enabling normal publication. After admission closes, outstanding writes
-and uploads drain and the workers stop. Shutdown synchronizes final fixed
-metadata and removes remaining slot markers. A block is visible in the archive while its
-first fragment exists. Retirement deletes that fragment first, then drains the
-remaining offsets before the local slot can be reused. Restart cleans up
-headless tails before republishing any locally committed block at the same ID. The initial baseline becomes visible
-only after all durable local dependencies and metadata have been uploaded.
+The lowest-ID disk records the bound generation. Ordinary starts and stops
+preserve that binding. Opening tracked storage without a provider marks it
+detached before native writes, including through SPDK. Reattachment publishes
+a complete baseline from local allocations into a new generation before
+switching CURRENT. An interrupted baseline can be retried from local disks.
+
+A bound restart reads local dirty pages. For each marked allocation, the two
+header slots normally identify the last fragment, the only upload that can
+still be missing. An ambiguous previous boundary requires checking that
+allocation's chain. The provisioner repairs data before syncing fixed metadata,
+then replays pending retirements from the preserved headers of marked free
+slots. Startup consumes the bitmap after successful repair. No generation-wide
+listing is needed. A remote-only restore has no access to this local bitmap
+and can recover only the uploaded prefixes. Shutdown drains uploads, clears
+and retirements before publishing a checkpoint, then mirrors final fixed pages.

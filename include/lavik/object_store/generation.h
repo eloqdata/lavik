@@ -21,9 +21,10 @@ class GenerationId {
   static absl::StatusOr<GenerationId> Random();
   const std::string& str() const { return text_; }
   std::string BlockPrefix() const;
-  // Returns the prefix ending in <device_id>/<local_slot>/ for listing a
-  // block or appending its decimal flush offset.
-  std::string FragmentPrefix(std::uint64_t block_id) const;
+  // Epoch zero selects the legacy layout. Database writers always pass
+  // a nonzero epoch so stale requests cannot touch a reused physical slot.
+  std::string FragmentPrefix(std::uint64_t block_id,
+                             std::uint64_t epoch = 0) const;
   bool operator==(const GenerationId&) const = default;
 
  private:

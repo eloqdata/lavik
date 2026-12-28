@@ -31,7 +31,7 @@ absl::Status RecordBlockImage::Install(const std::string& device,
   if (!status.ok()) return status;
   DeviceLabel label;
   if (!DecodeDeviceLabel(page, &label) ||
-      label.version_ != kStorageFormatVersion ||
+      label.version_ < kStorageFormatVersion ||
       label.capacity_blocks_ > geometry->size_bytes_ / kStorageBlockBytes ||
       local_slot < DataBlockBegin(label.capacity_blocks_) ||
       local_slot >= label.capacity_blocks_)

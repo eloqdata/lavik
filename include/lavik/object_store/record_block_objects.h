@@ -45,9 +45,9 @@ class RecordBlockImage {
 template <typename Client>
 class RecordBlockObjects {
  public:
-  // Scopes a physical block to its persistent device and slot in a generation.
+  // A nonzero epoch selects and validates one v2 allocation. Zero reads v1.
   RecordBlockObjects(const Client& client, const GenerationId& generation,
-                     std::uint64_t block_id);
+                     std::uint64_t block_id, std::uint64_t epoch = 0);
   RecordBlockObjects(const RecordBlockObjects&) = delete;
   RecordBlockObjects& operator=(const RecordBlockObjects&) = delete;
 
@@ -66,6 +66,7 @@ class RecordBlockObjects {
   const Client& client_;
   std::string prefix_;
   const std::uint64_t source_block_id_;
+  const std::uint64_t epoch_;
   storage::BlockHeader last_{};
   absl::Status failure_;
 };

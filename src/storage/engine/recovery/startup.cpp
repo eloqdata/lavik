@@ -326,6 +326,12 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     // The consumed root prevents reuse if clearing itself is interrupted.
     const absl::Status cleared = co_await PersistCheckpointBitmap({});
     if (!cleared.ok()) {
+      // The device owner must know which A/B slot is current before
+      // publishing even the first dirty bit, including recovery writes.
+      if (options_.archive_) {
+        Fail(cleared);
+        co_return cleared;
+      }
       spdlog::warn("failed to clear checkpoint bitmap: {}", cleared.message());
     }
   }
@@ -446,7 +452,8 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
   // worker may release a slot before all rereads finish, or start the root
   // scan while another worker is still changing the allocation bitmap.
   if (checkpoint_active_.load(std::memory_order_acquire)) {
-    status = co_await ReturnColdBlocks(std::move(checkpoint_load.blocks_));
+    status =
+        co_await ReturnUnarchivedBlocks(std::move(checkpoint_load.blocks_));
     if (!status.ok()) {
       Fail(status);
       co_return status;

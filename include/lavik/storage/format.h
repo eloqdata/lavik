@@ -41,6 +41,10 @@ inline constexpr std::uint32_t kCommonFormatVersion = 1;
 // Storage-set labels and block headers have their own compatibility history.
 inline constexpr std::uint32_t kStorageFormatVersionLegacyV1 = 1;
 inline constexpr std::uint32_t kStorageFormatVersion = 2;
+// The archive reuses checkpoint discovery pages while the server is live.
+// Fence older readers that would discard these pages as an optional cache.
+// Block headers and all data offsets retain the existing v2 format.
+inline constexpr std::uint32_t kArchiveDeviceLabelVersion = 3;
 inline constexpr unsigned kLocalBlockIdBits = 27;
 inline constexpr std::uint64_t kLocalBlockIdLimit = std::uint64_t{1}
                                                     << kLocalBlockIdBits;
@@ -79,6 +83,9 @@ enum class MetadataPageKind : std::uint16_t {
   kCheckpointBitmap = 3,
   kSystemState = 4,
   kArchiveState = 5,
+  kArchiveDirtyBitmap = 6,
+  kArchiveTombstone = 7,
+  kArchiveEpochWatermark = 8,
 };
 
 struct MetadataPageHeader {

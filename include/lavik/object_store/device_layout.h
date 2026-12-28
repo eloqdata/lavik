@@ -28,7 +28,11 @@ struct LayoutDevice {
 // Generation object keys use the physical device ID and local slot directly.
 class DeviceLayout {
  public:
-  static absl::StatusOr<DeviceLayout> Create(std::vector<LayoutDevice> devices);
+  // Database archives use epoch-qualified fragments. Standalone v1
+  // catalogs and readers retain their original physical-slot keys.
+  static absl::StatusOr<DeviceLayout> Create(std::vector<LayoutDevice> devices,
+                                             bool epoch_keys = false);
+  bool epoch_keys() const { return epoch_keys_; }
   static absl::StatusOr<DeviceLayout> Decode(std::string_view bytes);
   std::string Encode() const;
   std::vector<LayoutDevice> devices() const {
@@ -89,6 +93,7 @@ class DeviceLayout {
   DeviceLayout() = default;
   std::optional<std::uint64_t> LocalInRound(std::uint64_t index) const;
 
+  bool epoch_keys_ = false;
   std::vector<Disk> devices_;
   std::uint64_t size_ = 0, full_width_ = 0;
 };

@@ -6,6 +6,7 @@
 #include <map>
 #include <vector>
 
+#include "archive_epoch.h"
 #include "generation_impl.h"
 #include "gtest/gtest.h"
 #include "record_block_objects_impl.h"
@@ -135,6 +136,52 @@ struct PagedStore {
     co_return objects.at(key);
   }
 };
+
+TEST(RecordBlockObjects, EpochPagesValidateIndexKindChecksumAndRange) {
+  static_assert(kTombEntries == 507);
+  TombPage page;
+  page.epochs.back() = 123;
+  auto bytes = page.Encode(3);
+  TombPage loaded;
+  ASSERT_TRUE(loaded.Decode(bytes, 3).ok());
+  EXPECT_EQ(loaded.epochs, page.epochs);
+  EXPECT_FALSE(loaded.Decode(bytes, 4).ok());
+  EXPECT_FALSE(Watermark{}.Decode(bytes, 3).ok());
+  bytes.back() ^= 1;
+  EXPECT_FALSE(loaded.Decode(bytes, 3).ok());
+  page.epochs.front() = RecordLocationCore::kAllocationEpochMask + 1;
+  EXPECT_FALSE(loaded.Decode(page.Encode(3), 3).ok());
+}
+
+TEST(RecordBlockObjects, EpochInKeyMustMatchHeader) {
+  MemoryStore writes;
+  RecordBlockObjects writer(writes, kGeneration, kBlock, 7);
+  std::array<std::byte, kBlockHeaderSlotBytes> slot;
+  std::array<std::byte, kDirectIoAlignment> data{};
+  BlockHeader header{.allocation_epoch_ = 6,
+                     .committed_bytes_ = kBlockHeaderBytes + kDirectIoAlignment,
+                     .record_count_ = 1,
+                     .header_sequence_ = 1,
+                     .layout_worker_count_ = 1};
+  RecordBlockFlush flush{kBlock, kBlockHeaderBytes, slot, data};
+  EncodeBlockHeader(header, slot);
+  EXPECT_FALSE(RunImmediate(writer.Upload(flush)).ok());
+  EXPECT_TRUE(writes.puts.empty());
+  header.allocation_epoch_ = 7;
+  EncodeBlockHeader(header, slot);
+  ASSERT_TRUE(RunImmediate(writer.Upload(flush)).ok());
+  ASSERT_EQ(writes.puts.size(), 1);
+  EXPECT_EQ(writes.puts.front().first,
+            absl::StrCat(kGeneration.BlockPrefix(), "3/1001/7/8192"));
+  PagedStore archive;
+  archive.objects.emplace(writes.puts.front());
+  RecordBlockObjects reader(archive, kGeneration, kBlock, 7);
+  EXPECT_TRUE(RunImmediate(reader.Download()).ok());
+  header.allocation_epoch_ = 6;
+  EncodeBlockHeader(header, slot);
+  std::memcpy(archive.objects.begin()->second.data(), slot.data(), slot.size());
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(reader.Download()).status()));
+}
 
 TEST(RecordBlockObjects, OnlyRecoveryAcceptsAnExistingBlockPrefix) {
   MemoryStore writes;

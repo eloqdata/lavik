@@ -330,7 +330,7 @@ struct StagingSlot {
   std::uint32_t buffer_begin_ = kBlockHeaderBytes;
   // Stop appending until all dirty bytes and existing readers have drained.
   bool yield_requested_ = false;
-  bool archive_marked_ = false;
+  bool archive_dirty_ = false;
   // Owner-local flush cursor. Starts after the reserved header and advances
   // alongside BlockState's published record boundary on each successful flush.
   std::uint32_t durable_bytes_ = kBlockHeaderBytes;
@@ -424,7 +424,7 @@ struct alignas(32) BlockState {
   BlockKind kind_ = BlockKind::kRecords;
   // Physical-slot state, independent of the allocation. A retirement can
   // reach the device owner after Reset has discarded the writing owner.
-  std::atomic<std::uint16_t> archive_marker_closer_{kUnownedBlock};
+  std::atomic<std::uint16_t> archive_clear_owner_{kUnownedBlock};
 
   // The atomic owner makes this non-assignable. Initialization and clearing
   // publish the new owner last so an acquire load never observes a
@@ -989,6 +989,12 @@ absl::Status ResetStorageMetadata(const std::string& path,
                                   std::uint64_t capacity_blocks,
                                   FixedBuffer write_buffer);
 
+// Archive preflight must see the same label as native startup, even after
+// a crash between writing the upgrade shadow and replacing the primary.
+absl::StatusOr<std::optional<DeviceLabel>> ReadDeviceLabel(
+    const std::string& path, std::uint64_t physical_blocks, FixedBuffer scratch,
+    bool& recovered_upgrade);
+
 inline absl::Status WriteDeviceLabel(const std::string& path,
                                      const DeviceLabel& label,
                                      FixedBuffer scratch = {}) {
@@ -1005,6 +1011,7 @@ struct MetadataPageState {
 struct LoadedMetadataPage {
   std::vector<std::byte> payload_;
   MetadataPageState state_{};
+  MetadataPageKind kind_{};
 };
 
 inline absl::StatusOr<LoadedMetadataPage> ReadMetadataPagePair(
@@ -1029,10 +1036,25 @@ inline absl::StatusOr<LoadedMetadataPage> ReadMetadataPagePair(
     saw_nonzero = true;
     std::vector<std::byte> payload(payload_bytes, std::byte{0});
     std::uint64_t generation = 0;
+    // These roles share one sequence space. Filtering by the expected
+    // role before comparing generations could hide a newer dirty page.
+    auto actual = kind;
     if (!DecodeMetadataPage(page, kind, page_index, &generation, payload)) {
-      continue;
+      if (kind != MetadataPageKind::kCheckpointBitmap) continue;
+      actual = MetadataPageKind::kArchiveDirtyBitmap;
+      if (!DecodeMetadataPage(page, actual, page_index, &generation, payload))
+        continue;
+    }
+    if (kind == MetadataPageKind::kCheckpointBitmap) {
+      MetadataPageHeader header;
+      std::memcpy(&header, page.data(), sizeof(header));
+      if (header.payload_bytes_ != payload_bytes ||
+          (selected_valid && generation == selected.state_.generation_ &&
+           (actual != selected.kind_ || payload != selected.payload_)))
+        return absl::DataLossError("ambiguous checkpoint or archive bitmap");
     }
     if (!selected_valid || generation > selected.state_.generation_) {
+      selected.kind_ = actual;
       selected.payload_ = std::move(payload);
       selected.state_.generation_ = generation;
       selected.state_.active_slot_ = static_cast<std::uint8_t>(slot);
@@ -1225,8 +1247,9 @@ struct DeviceAllocator {
   std::vector<std::uint64_t> cold_free_;
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
-  // This is a discovery index for one-shot shutdown checkpoint blocks. It is
-  // independent of scan_bitmap_, which remains the allocation authority.
+  // Shared by archive dirty bits during writes and checkpoint discovery
+  // after the final drain. scan_bitmap_ remains allocation authority.
+  std::uint64_t reserved_epoch_end_ = 0;
   std::vector<std::byte> checkpoint_bitmap_;
   std::vector<MetadataPageState> checkpoint_bitmap_pages_;
   bool checkpoint_bitmap_valid_ = true;
@@ -2077,9 +2100,10 @@ class StorageEngine::Impl {
     // Durable sealed prefixes leave on rollover. Keeping allocation epochs
     // here makes physical slot reuse harmless without growing BlockState.
     RingBuffer<ReservedBlock> record_flush_window_;
-    // The front includes the in-flight DELETE. A single task drains the queue.
-    std::deque<std::uint64_t> archive_marker_deletes_;
-    AsyncNotification archive_marker_deleted_;
+    // Seal may detach the staging slot before the device owner clears its bit.
+    unsigned archive_collections_ = 0;
+    std::deque<std::uint64_t> archive_pending_clears_;
+    AsyncNotification archive_bit_cleared_;
     std::deque<std::uint64_t> defrag_queue_;
     std::vector<std::size_t> home_devices_;
     std::vector<std::uint64_t> home_device_allocations_;
@@ -3955,7 +3979,8 @@ class StorageEngine::Impl {
 
   Task<absl::Status> PersistBitmapPages(std::size_t device_index,
                                         DeviceAllocator& allocator,
-                                        std::vector<std::size_t> page_indexes);
+                                        std::vector<std::size_t> page_indexes,
+                                        bool archive = false);
 
   Task<absl::Status> InvalidateActivatedBlockHeadersLocal(
       std::size_t device_index, std::span<const std::uint64_t> block_ids);
@@ -3974,10 +3999,15 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<ReservedBlock>> AllocateFromDevice(
       std::size_t device_index, AllocationPurpose purpose);
 
-  Task<absl::Status> ReturnColdBlocksLocal(
-      std::size_t device_index, std::vector<std::uint64_t> block_ids);
+  Task<absl::Status> ReturnColdBlocksLocal(std::size_t device_index,
+                                           std::vector<ReservedBlock> blocks);
 
-  Task<absl::Status> ReturnColdBlocks(std::vector<std::uint64_t> block_ids);
+  Task<absl::Status> ReturnColdBlocks(std::vector<ReservedBlock> blocks);
+  Task<absl::Status> ReturnUnarchivedBlocks(std::vector<std::uint64_t> ids);
+  Task<absl::Status> SetArchiveDirty(std::uint64_t id, bool dirty);
+  Task<absl::Status> SetArchiveDirtyLocal(std::uint64_t id, bool dirty);
+  Task<absl::Status> CollectArchiveBlock(WorkerStore& store,
+                                         ReservedBlock block);
 
   // Device tasks are joined serially, so this commit state has one owner at
   // a time. A successful first check makes later device writes non-cancellable.
@@ -5026,9 +5056,9 @@ class StorageEngine::Impl {
   bool RecordFlushWindowHasRoom(WorkerStore& store);
   void StartPendingFlush(WorkerStore& store);
   Task<absl::Status> FlushPendingBlocks(WorkerStore* store);
-  void QueueArchiveMarkerDelete(WorkerStore& store, std::uint64_t block_id);
-  Task<absl::Status> DeleteArchiveMarkers(WorkerStore& store);
-  Task<absl::Status> WaitForArchiveMarkerDelete(std::uint64_t block_id);
+  void QueueArchiveClear(WorkerStore& store, std::uint64_t block_id);
+  Task<absl::Status> ClearArchiveBits(WorkerStore& store);
+  Task<absl::Status> WaitForArchiveClear(std::uint64_t block_id);
 
   bool IsActiveBlock(const WorkerStore& store,
                      std::uint64_t block_id) const noexcept;

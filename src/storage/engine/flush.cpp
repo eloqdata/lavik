@@ -252,7 +252,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     std::uint16_t write_buffer_id_ = 0;
     std::uint8_t slot_ = 0;
     BlockKind kind_;
-    bool open_archive_marker_;
+    bool set_archive_dirty_;
     StagedRecordBatch staged_records_;
   };
 
@@ -405,9 +405,9 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
           .write_buffer_id_ = staging_state.write_buffer_id_,
           .slot_ = slot,
           .kind_ = header.kind_,
-          .open_archive_marker_ = options_.archive_ &&
-                                  IsRecordFlushKind(header.kind_) &&
-                                  !staging_state.archive_marked_,
+          .set_archive_dirty_ = options_.archive_ &&
+                                IsRecordFlushKind(header.kind_) &&
+                                !staging_state.archive_dirty_,
           .staged_records_ = {},
       });
       if (auto found = store->staged_records_.find(block_id);
@@ -474,8 +474,8 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       co_return co_await fail_flush(
           absl::InternalError("invalid pending flush staging buffer"));
 
-    if (pending->open_archive_marker_) {
-      auto marked = co_await options_.archive_->MarkBlock(pending->block_id_);
+    if (pending->set_archive_dirty_) {
+      auto marked = co_await SetArchiveDirty(pending->block_id_, true);
       if (!marked.ok()) co_return co_await fail_flush(marked);
     }
     for (std::size_t write_offset = write_begin; write_offset < write_bytes;) {
@@ -578,7 +578,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
 
     if (StagingSlot* slot = StagingFor(*store, *state); slot != nullptr) {
       slot->durable_bytes_ = pending->committed_bytes_;
-      if (pending->open_archive_marker_) slot->archive_marked_ = true;
+      if (pending->set_archive_dirty_) slot->archive_dirty_ = true;
     }
     // Later appends may already be visible through the index. Publish only
     // the fdatasynced prefix, before waking waiters or releasing the buffer.
@@ -628,34 +628,36 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
   }
 }
 
-void StorageEngine::Impl::QueueArchiveMarkerDelete(WorkerStore& store,
-                                                   std::uint64_t block_id) {
-  auto& closer = BlockStateAt(block_id).archive_marker_closer_;
+void StorageEngine::Impl::QueueArchiveClear(WorkerStore& store,
+                                            std::uint64_t block_id) {
+  auto& closer = BlockStateAt(block_id).archive_clear_owner_;
   assert(closer.load(std::memory_order_relaxed) == kUnownedBlock);
-  store.archive_marker_deletes_.push_back(block_id);
+  store.archive_pending_clears_.push_back(block_id);
   closer.store(store.worker_->id(), std::memory_order_release);
-  if (store.archive_marker_deletes_.size() == 1)
-    store.worker_->Spawn(DeleteArchiveMarkers(store));
+  if (store.archive_pending_clears_.size() == 1)
+    store.worker_->Spawn(ClearArchiveBits(store));
 }
 
-Task<absl::Status> StorageEngine::Impl::DeleteArchiveMarkers(
-    WorkerStore& store) {
-  while (!store.archive_marker_deletes_.empty()) {
-    const auto id = store.archive_marker_deletes_.front();
-    auto status = co_await options_.archive_->UnmarkBlock(id);
+Task<absl::Status> StorageEngine::Impl::ClearArchiveBits(WorkerStore& store) {
+  while (!store.archive_pending_clears_.empty()) {
+    const auto id = store.archive_pending_clears_.front();
+    LAVIK_FAULT_INJECT({
+      auto paused = co_await fault_injection::PauseWhileFileExists(
+          "LAVIK_HOLD_ARCHIVE_CLEAR");
+      if (!paused.ok()) co_return paused;
+    });
+    auto status = co_await SetArchiveDirty(id, false);
     if (!status.ok()) {
-      // A timed-out DELETE may still reach the service. Keep this slot closed
-      // until restart, when new WAL keys have a different run UUID.
-      spdlog::error("archive marker DELETE failed for block {}: {}", id,
+      spdlog::error("archive dirty bit clear failed for block {}: {}", id,
                     status.message());
       LatchRuntimeFailure(store);
-      store.archive_marker_deleted_.NotifyAll(*store.worker_);
+      store.archive_bit_cleared_.NotifyAll(*store.worker_);
       co_return status;
     }
-    BlockStateAt(id).archive_marker_closer_.store(kUnownedBlock,
-                                                  std::memory_order_release);
-    store.archive_marker_deletes_.pop_front();
-    store.archive_marker_deleted_.NotifyAll(*store.worker_);
+    BlockStateAt(id).archive_clear_owner_.store(kUnownedBlock,
+                                                std::memory_order_release);
+    store.archive_pending_clears_.pop_front();
+    store.archive_bit_cleared_.NotifyAll(*store.worker_);
   }
   co_return absl::OkStatus();
 }
@@ -668,12 +670,6 @@ void StorageEngine::Impl::ReleaseFlushedStagingBuffer(WorkerStore& store,
     assert(store.returning_write_buffers_ > 0);
     --store.returning_write_buffers_;
     slot->yield_requested_ = false;
-  }
-  if (slot && slot->archive_marked_) {
-    // All fragments are acknowledged. The DELETE only needs the block ID;
-    // returning the borrowed memory still follows the reader pin protocol.
-    QueueArchiveMarkerDelete(store, block_id);
-    slot->archive_marked_ = false;
   }
   // Close before checking the count: a last remote unpin either precedes this
   // observation (release here) or sees the closed bit and notifies the owner.

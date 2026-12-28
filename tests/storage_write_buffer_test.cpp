@@ -179,7 +179,7 @@ class WriteBufferTestPeer {
                                   LocalBlockOffset(block->block_id_), true);
           if (!status.ok()) co_return status;
         }
-        status = co_await impl.ReturnColdBlocksLocal(device, blocks);
+        status = co_await impl.ReturnUnarchivedBlocks(blocks);
         if (!status.ok()) co_return status;
         {
           co_await allocator.mutex_.Lock();

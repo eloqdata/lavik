@@ -43,9 +43,12 @@ std::string GenerationId::BlockPrefix() const {
   return absl::StrCat("blocks/", text_, "/");
 }
 
-std::string GenerationId::FragmentPrefix(std::uint64_t block_id) const {
-  return absl::StrCat(BlockPrefix(), storage::DeviceIdForBlock(block_id), "/",
-                      storage::LocalBlockId(block_id), "/");
+std::string GenerationId::FragmentPrefix(std::uint64_t block_id,
+                                         std::uint64_t epoch) const {
+  auto prefix = absl::StrCat(BlockPrefix(), storage::DeviceIdForBlock(block_id),
+                             "/", storage::LocalBlockId(block_id), "/");
+  if (epoch) absl::StrAppend(&prefix, epoch, "/");
+  return prefix;
 }
 
 template class GenerationCatalog<S3Client>;

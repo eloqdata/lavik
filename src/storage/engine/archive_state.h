@@ -16,7 +16,7 @@ static_assert(kStorageBlockBytes % (4 * kDirectIoAlignment) == 0);
 enum class ArchivePhase : std::uint32_t {
   kUntracked,
   kBound,
-  kDetached,  // Native writes without a provider leave no remote slot markers.
+  kDetached,      // Local data requires a new baseline before archive writes.
   kLocalRestore,  // CURRENT names the source and cannot certify completion.
   kRestoreAndPublish,  // CURRENT matching the candidate proves publication.
   kUnknown  // Read result only: no intact copy of a recognized marker.

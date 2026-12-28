@@ -75,10 +75,12 @@ inline absl::StatusOr<BlockHeader> NextHeader(
 template <typename Client>
 RecordBlockObjects<Client>::RecordBlockObjects(const Client& client,
                                                const GenerationId& generation,
-                                               std::uint64_t block_id)
+                                               std::uint64_t block_id,
+                                               std::uint64_t epoch)
     : client_(client),
-      prefix_(generation.FragmentPrefix(block_id)),
-      source_block_id_(block_id) {}
+      prefix_(generation.FragmentPrefix(block_id, epoch)),
+      source_block_id_(block_id),
+      epoch_(epoch) {}
 
 template <typename Client>
 bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
@@ -89,6 +91,8 @@ bycorf::Task<absl::Status> RecordBlockObjects<Client>::Upload(
   auto header = record_block_internal::NextHeader(last_, flush.offset_,
                                                   flush.header_, flush.data_);
   if (!header.ok()) co_return header.status();
+  if (epoch_ && header->allocation_epoch_ != epoch_)
+    co_return absl::InvalidArgumentError("wrong allocation epoch");
   if (!last_.header_sequence_ && header->header_sequence_ != 1)
     co_return absl::DataLossError("first flush must have sequence 1");
   auto status = co_await record_block_internal::PutFlush(
@@ -157,6 +161,8 @@ RecordBlockObjects<Client>::Download() const {
     auto header = record_block_internal::NextHeader(
         last, offset, image.header_, std::as_bytes(std::span(data)));
     if (!header.ok()) co_return header.status();
+    if (epoch_ && header->allocation_epoch_ != epoch_)
+      co_return absl::DataLossError("fragment epoch disagrees with its key");
     // Offline seeding can atomically replace the first fragment with the
     // complete local prefix. Earlier fragments are covered by this snapshot.
     if (offset == storage::kBlockHeaderBytes && header->header_sequence_ > 1) {

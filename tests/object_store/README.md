@@ -81,15 +81,19 @@ cmake --build build --target lavik_transaction_block_probe
 
 The server probe uses real Redis commands, RustFS, Azurite and disposable storage paths.
 It exercises local restore and layout conversion between regular files and
-loop devices with 512-byte and 4 KiB logical sectors. It observes an empty marker on a live record stream, removes a marked
-flush, and checks that restart repairs the slot while skipping an unrelated
-unmarked key. The probe restores a one-device database onto three unequal disks, and verifies
+loop devices with 512-byte and 4 KiB logical sectors. It observes a local
+dirty bit on a live stream, removes its last fragment, and checks that restart
+repairs the slot while skipping an unrelated key. The probe restores a one-device database onto three unequal disks, and verifies
 its transaction, indirect key, retired extent, DB epoch and Function catalog
 through the running server. It changes the weights of the restored set, appends a new value and recovers the three disks onto one fresh device.
 With a Debug or fault-enabled binary, enable conversion crash points to
 exercise a fresh restore after partial installation and before publication,
 and completion of the local state marker after publication. The probe also
 checks clean restart and block repair after a killed writer.
+
+The offline `lavik_archive_retry_e2e` test runs a local S3 simulator. It
+delays conditional writes and retired fragments, interrupts retirement,
+checks checkpoint reuse and exercises v1 recovery and conversion to v2.
 
 ```sh
 cmake --build build --target lavik

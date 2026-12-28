@@ -483,7 +483,8 @@ bool DecodeDeviceLabel(std::span<const std::byte, kDirectIoAlignment> input,
   std::memcpy(&decoded, input.data(), sizeof(decoded));
   if (decoded.magic_ != kDeviceLabelMagic ||
       (decoded.version_ != kStorageFormatVersionLegacyV1 &&
-       decoded.version_ != kStorageFormatVersion) ||
+       decoded.version_ != kStorageFormatVersion &&
+       decoded.version_ != kArchiveDeviceLabelVersion) ||
       decoded.header_bytes_ != kDirectIoAlignment ||
       decoded.storage_set_id_ == 0 || decoded.device_id_ >= kDeviceIdLimit ||
       decoded.capacity_blocks_ < 2 ||
