@@ -512,6 +512,7 @@ absl::StatusOr<LocalTargets> MatchLocalTargets(
 
 absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
                           const GenerationId& source,
+                          std::string_view source_etag,
                           const DeviceLayout& layout,
                           const std::vector<std::string>& paths,
                           std::string_view identity, std::string_view weights) {
@@ -606,9 +607,10 @@ absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
   status = WriteFixed(disks, *meta, meta->root, bitmaps);
   if (!status.ok()) return status;
   GenerationCatalog<ArchiveClient> catalog(client);
-  auto current = net.Run(catalog.Current());
+  std::string etag;
+  auto current = net.Run(catalog.Current(&etag));
   if (!current.ok()) return current.status();
-  if (*current != source)
+  if (*current != source || etag != source_etag)
     return absl::AbortedError(
         "CURRENT changed during local restore; rerun local restore");
   state = ReadArchiveState(anchor.path, anchor.label);
@@ -649,7 +651,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
       paths, StorageEngineOptions{}.data_file_lock_wait_);
   if (!locks.ok()) return locks.status();
   if (options.restore_local)
-    return RestoreLocal(net, client, *source, *source_layout, paths,
+    return RestoreLocal(net, client, *source, etag, *source_layout, paths,
                         *source_identity, options.weights);
 
   status = net.Run(ProbeConditionalPut(client));
@@ -684,7 +686,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     }
     if (options.weights.empty() ||
         CompatibleLayout(*layout, *source_layout, true))
-      return net.Run(catalog.Collect());
+      return net.Run(catalog.Collect(*source));
     // The new generation changes the placement weights for later restores.
     // Keeping physical slots fixed also keeps all durable references valid
     // through a crash on either side of CURRENT publication.
@@ -703,7 +705,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     status = WriteArchiveState(anchor.path, anchor.label, *state,
                                ArchivePhase::kBound, next->str());
     if (!status.ok()) return status;
-    return net.Run(catalog.Collect());
+    return net.Run(catalog.Collect(*next));
   }
   auto meta = ReadSourceMetadata(net, client, *source, *source_layout);
   if (!meta.ok()) return meta.status();
@@ -795,6 +797,6 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   status = WriteArchiveState(anchor.path, anchor.label, *state,
                              ArchivePhase::kBound, target->str());
   if (!status.ok()) return status;
-  return net.Run(catalog.Collect());
+  return net.Run(catalog.Collect(*target));
 }
 }  // namespace lavik::object_store

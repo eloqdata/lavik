@@ -94,6 +94,9 @@ checks clean restart and block repair after a killed writer.
 The offline `lavik_archive_retry_e2e` test runs a local S3 simulator. It
 delays conditional writes and retired fragments, interrupts retirement,
 checks checkpoint reuse and exercises v1 recovery and conversion to v2.
+A delayed `CURRENT` switch must fail after a restart or candidate cleanup.
+The test restores onto a blank disk to verify that post-restart writes
+reached the generation still named by `CURRENT`.
 
 ```sh
 cmake --build build --target lavik

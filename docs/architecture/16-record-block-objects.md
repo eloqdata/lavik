@@ -111,10 +111,17 @@ interrupted deletion can leave unreachable objects until generation collection.
 A [generation catalog](../../include/lavik/object_store/generation.h) occupies
 one database's bucket or container. Each conversion registers its immutable
 layout at `generation/<uuid>` before writing any `blocks/<uuid>/`
-objects. Once the caller has uploaded all required objects, it publishes the
-UUID at `CURRENT`. Initial publication uses create-if-absent. Replacement
-uses the ETag read with the previous UUID. An ambiguous publication is
-reconciled by reading `CURRENT` again.
+objects. Once the caller has uploaded all required objects, it publishes
+`CURRENT`. Its body contains the generation UUID, one newline and a fresh
+writer UUID. Readers also accept a legacy generation UUID alone. Initial
+publication uses create-if-absent. Replacement requires the observed ETag.
+
+Before resuming writes to the same generation, the server conditionally
+refreshes the writer UUID. This changes even a content-derived ETag and
+invalidates any outstanding publication that used the previous version.
+A failed or ambiguous refresh stops startup before repair or admission.
+The next attempt reads `CURRENT` and must win its own conditional write.
+This protects against delayed requests under the single-writer rule.
 
 The [device layout](../../include/lavik/object_store/device_layout.h) records
 capacity and placement weight for each persistent device ID in ascending order.
@@ -129,13 +136,16 @@ slot on the devices belonging to that generation.
 
 Offline maintenance has exclusive ownership across conversion and collection.
 After readers and writers of obsolete generations have stopped, collection
-lists every page under `generation/` and retains the published UUID. An
-empty continuation token establishes completion, including after short or
-empty pages. For each obsolete or abandoned generation it drains bounded
-batches of block keys and confirms the prefix is empty before deleting its
-registration. The registration makes interrupted collection discoverable on
-restart. Collection requires a valid, registered `CURRENT`; abandoned initial
-conversions can be collected after the first successful publication.
+lists every page under `generation/` and retains the published UUID.
+Before deleting any candidate, collection conditionally refreshes the
+writer UUID. If an outstanding switch won the race, collection aborts
+without deleting objects. An empty continuation token establishes completion,
+including after short or empty pages. For each obsolete or abandoned
+generation it drains bounded batches of block keys and confirms the prefix
+is empty before deleting its registration. The registration makes interrupted
+collection discoverable on restart. Collection requires a valid, registered
+`CURRENT`. Abandoned initial conversions can be collected after the first
+successful publication.
 
 Local restore and layout conversion are mutually exclusive offline operations.
 Each accepts regular files and Linux block devices in any combination. Target
@@ -144,10 +154,11 @@ Each exits before the server starts accepting requests. Both read the published
 layout, epochs and highest common system-state root. Both discover blocks by their first
 fragment and build the target scan bitmaps from the installed blocks. Local restore adopts the archive's
 storage-set identity on matching blank disks and installs each block in its
-original device and slot. It preserves extent references and reads CURRENT
-again before releasing the local restore marker. Even a matching CURRENT
-cannot prove completion of a local restore because this path only reads the
-archive. Native startup rejects that marker until a local restore finishes.
+original device and slot. It preserves extent references and verifies both
+the generation and the ETag of `CURRENT` again before releasing the local
+restore marker. A matching `CURRENT` alone cannot prove completion of a local
+restore because this path only reads the archive. Native startup rejects
+that marker until a local restore finishes.
 A completed local restore leaves the disks detached. The next archived start
 publishes a new generation so a delayed tail from the original writer cannot
 alter the restored image.

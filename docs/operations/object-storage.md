@@ -72,7 +72,9 @@ lavik "${archive[@]}" --data-file=lavik.data
 
 On first startup Lavik uploads the existing committed blocks and metadata
 before publishing `CURRENT` and serving requests. In the bucket or container,
-`CURRENT` holds a UUID, `generation/<uuid>` describes the disk layout, and
+`CURRENT` holds the generation UUID on its first line and a writer UUID on
+the second. Legacy objects contain only the generation UUID.
+`generation/<uuid>` describes the disk layout, and
 `blocks/<uuid>/` holds the archived data and metadata. Lavik maintains these
 keys. Each start also writes a temporary object under `probe/` and attempts
 to delete it. Allow access to this prefix. The server refuses to start if it
@@ -105,9 +107,14 @@ archive objects manually.
 
 ## Restart on the same disks
 
-Use the original start command. After a crash, Lavik reads a local dirty
-bitmap and repairs affected slots before serving. An ordinary restart does
-not enumerate all archived blocks.
+Use the original start command. Resuming the same generation takes one
+conditional PUT to `CURRENT` before any repair or new writes. It changes
+the writer UUID to invalidate delayed generation switches. If this step
+fails, keep other writers stopped and retry startup. Collection performs
+the same check before deleting obsolete generations.
+
+After a crash, Lavik reads a local dirty bitmap and repairs affected slots
+before serving. An ordinary restart does not enumerate all archived blocks.
 If you opened the disks with archiving disabled, enabling it again uploads a
 full baseline. If the bucket belongs to a different storage set, normal
 startup fails. Use the explicit restore procedure to adopt its data.

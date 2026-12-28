@@ -381,13 +381,17 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     current = PublishLocalGeneration(net, client_, *local, *disks, etag);
     if (!current.ok()) return current.status();
     if (!fresh) {
-      status = net.Run(catalog.Collect());
+      status = net.Run(catalog.Collect(*current));
       if (!status.ok()) return status;
     }
     status = WriteArchiveState(anchor.path, anchor.label, *state,
                                ArchivePhase::kBound, current->str());
     if (!status.ok()) return status;
   } else {
+    // A previous offline conversion may have timed out while publishing
+    // CURRENT. Fence it before repairing this generation or admitting writes.
+    status = net.Run(catalog.RefreshCurrent(*current, etag));
+    if (!status.ok()) return status;
     spdlog::info("reconciling local blocks with the object archive");
     status = Reconcile(net, client_, *current, *local, *disks);
     if (!status.ok()) return status;

@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,18 +61,24 @@ class GenerationCatalog {
   // Retrieves the registered layout bytes for planning offline restoration.
   bycorf::Task<absl::StatusOr<std::string>> Layout(
       const GenerationId& id) const;
-  // Reads the published ID and optionally the ETag of the same response.
+  // Reads the generation from either a legacy UUID or a UUID pair. The
+  // optional ETag identifies the complete CURRENT, including the writer UUID.
   bycorf::Task<absl::StatusOr<GenerationId>> Current(
       std::string* etag = nullptr) const;
+  // Before resuming writes to an existing generation, invalidate delayed
+  // publications that used the same ETag. A failed refresh blocks admission.
+  bycorf::Task<absl::Status> RefreshCurrent(GenerationId id,
+                                            std::string etag) const;
   // After all data is durable, replace CURRENT at its observed ETag or
   // create it if absent (empty ETag). Re-read CURRENT after an ambiguous PUT.
   bycorf::Task<absl::Status> Publish(GenerationId id,
                                      std::string etag = {}) const;
   // Reads every page of metadata; block count does not affect the result size.
   bycorf::Task<absl::StatusOr<std::vector<GenerationId>>> List() const;
-  // Deletes quiesced generations other than CURRENT, metadata last. Retry
-  // after interruption. Requires a registered CURRENT before deleting anything.
-  bycorf::Task<absl::Status> Collect() const;
+  // Fence delayed publications before deleting quiesced generations.
+  // If supplied, expected must still be the published generation.
+  bycorf::Task<absl::Status> Collect(
+      std::optional<GenerationId> expected = std::nullopt) const;
 
  private:
   const Client& client_;

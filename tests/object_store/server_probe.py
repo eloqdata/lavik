@@ -74,6 +74,10 @@ def server(binary, arguments, devices, env, directory, *, crash=False):
                 raise AssertionError(log_path.read_text()[-4000:])
 
 
+def current_generation(raw):
+    return raw.partition(b"\n")[0].decode()
+
+
 def dirty_slots(path):
     # All probe devices have a single page pair per bitmap. Select the
     # latest sequence before interpreting the page role.
@@ -99,7 +103,7 @@ def check_delete_progress(binary, args, target, env, directory, list_keys, get):
         "LAVIK_HOLD_ARCHIVE_CLEAR": str(clear),
         "LAVIK_HOLD_ARCHIVE_RETIRE": str(retire),
     }
-    prefix = f"blocks/{get('CURRENT').decode()}/"
+    prefix = f"blocks/{current_generation(get('CURRENT'))}/"
 
     def reached(variable):
         wait_for(
@@ -207,7 +211,7 @@ def exercise(
         with server(binary, source_args, devices[:1], env, directory) as client:
             # A single small record in a fresh store leaves its slot active.
             # After the churn workload a flushed slot can already be sealed.
-            prefix = f"blocks/{get('CURRENT').decode()}/"
+            prefix = f"blocks/{current_generation(get('CURRENT'))}/"
             assert command(client, "SET", "dirty-probe", "first-flush") == b"OK"
 
             def first_flush_is_marked():
@@ -228,7 +232,8 @@ def exercise(
             assert command(client, "SET", long_key, b"external key") == b"OK"
             assert command(client, "SET", "large", large_value) == b"OK"
             assert command(client, "FUNCTION", "LOAD", library) == b"archived"
-        current = get("CURRENT").decode()
+        initial = get("CURRENT")
+        current = current_generation(initial)
         with devices[0].open("rb", buffering=0) as disk:
             label = disk.read(4096)
             rejected = subprocess.run(
@@ -279,7 +284,7 @@ def exercise(
                     lambda: "is in use; waiting" in waiting.read_text(),
                     "the replacement does not wait for the disk",
                 )
-                put("CURRENT", current.encode())
+                put("CURRENT", initial)
                 os.close(owner)
                 assert late.wait(timeout=40) == 1
             finally:
@@ -291,7 +296,7 @@ def exercise(
             ), waiting.read_text()[-4000:]
             disk.seek(0)
             assert disk.read(4096) == label
-        assert get("CURRENT").decode() == current
+        assert current_generation(get("CURRENT")) == current
         prefix = f"blocks/{current}/"
 
         def binding_pages():
@@ -313,6 +318,8 @@ def exercise(
         original_page = get(fixed_page)
         remove(fixed_page)
         with server(binary, args, devices[:1], env, directory):
+            assert current_generation(get("CURRENT")) == current
+            assert get("CURRENT") != initial
             assert get(fixed_page) == original_page
             assert binding_pages() == binding
         assert binding_pages() == binding
@@ -452,7 +459,7 @@ def exercise(
             assert list_keys(unmarked) == [unmarked]
             remove(unmarked)
             assert missing_page in list_keys(prefix)
-        assert get("CURRENT").decode() == current
+        assert current_generation(get("CURRENT")) == current
         if restore:
             # A nonempty scan bitmap exists locally after this workload. Only
             # epoch and system-root pages should have reached object storage.
@@ -512,6 +519,7 @@ def exercise(
             # remote objects preserved throughout staging and retry.
             with server(binary, [], devices[:1], env, directory) as client:
                 assert command(client, "SET", "local-only", "discard") == b"OK"
+            previous = get("CURRENT")
             archived = set(list_keys(""))
             conflict = subprocess.run(
                 [
@@ -614,20 +622,20 @@ def exercise(
                     ), refused.stderr[-4000:]
                 restore_disks(target=devices[:1], error=b"incomplete local restore")
             restore_disks(target=devices[:1], local=True)
-            assert get("CURRENT").decode() == current and set(list_keys("")) == archived
+            assert get("CURRENT") == previous and set(list_keys("")) == archived
             with server(binary, args, devices[:1], env, directory) as client:
                 verify(client)
                 assert command(client, "GET", "local-only") is None
             # The first writable open isolates late requests in the old generation.
-            assert get("CURRENT").decode() != current
-            current = get("CURRENT").decode()
+            assert current_generation(get("CURRENT")) != current
+            current = current_generation(get("CURRENT"))
             prefix = f"blocks/{current}/"
             # Disk 1 exhausts its nine physical data slots in the first weighted
             # round. The remaining placement must reach disk 2.
             weights = "0=1,1=127,2=1"
             if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
                 restore_disks(weights, "object-restore-block-installed")
-                assert get("CURRENT").decode() == current
+                assert current_generation(get("CURRENT")) == current
                 # A failed image is disposable. Damage its staged bytes to
                 # ensure the next attempt rewrites them from CURRENT.
                 with open(striped[0], "r+b", buffering=0) as staged:
@@ -658,7 +666,7 @@ def exercise(
                 ), blocked.stderr[-4000:]
                 restore_disks(None, "object-restore-before-publish")
                 assert set(list_keys("generation/")) > first_candidates
-                assert get("CURRENT").decode() == current
+                assert current_generation(get("CURRENT")) == current
                 # Another completed conversion can change CURRENT and collect
                 # the abandoned candidate between attempts.
                 with server(binary, args, devices[:1], env, directory) as client:
@@ -667,16 +675,16 @@ def exercise(
                         == b"OK"
                     )
                 restore_disks("0=2", target=devices[:1])
-                replacement = get("CURRENT").decode()
+                replacement = current_generation(get("CURRENT"))
                 assert replacement != current
                 restore_disks(weights, "object-restore-after-publish")
-                published = get("CURRENT").decode()
+                published = current_generation(get("CURRENT"))
                 assert published != replacement
                 restore_disks()
-                assert get("CURRENT").decode() == published
+                assert current_generation(get("CURRENT")) == published
             else:
                 restore_disks(weights)
-            converted = get("CURRENT").decode()
+            converted = current_generation(get("CURRENT"))
             assert converted != current
             block_prefix = f"blocks/{converted}/"
             restored_slots = {
@@ -706,7 +714,7 @@ def exercise(
                 assert command(client, "GET", "replaced") == b"new"
                 assert command(client, "GET", "repair") == b"survives"
             restore_disks("0=3,1=1,2=1")
-            reweighted = get("CURRENT").decode()
+            reweighted = current_generation(get("CURRENT"))
             assert reweighted != converted
             assert list_keys("generation/") == [f"generation/{reweighted}"]
             with server(binary, args, striped, env, directory) as client:
@@ -728,7 +736,9 @@ def exercise(
                 assert get("CURRENT") == previous
                 with server(binary, args, striped, env, directory):
                     pass
-                assert get("CURRENT") != previous
+                assert current_generation(get("CURRENT")) != current_generation(
+                    previous
+                )
             # Replace one disk with a blank disk of the same capacity, and
             # reorder paths. The archived IDs and set identity must survive.
             mixed = [striped[2], devices[5], striped[1]]
@@ -744,13 +754,13 @@ def exercise(
                 assert (
                     command(client, "GET", "after-restore") == b"written on three disks"
                 )
-            assert get("CURRENT") != previous
+            assert current_generation(get("CURRENT")) != current_generation(previous)
             # Recover without the three source devices. This exercises the
             # canonical epoch/root across multiple disks and a live append to
             # the previously restored generation.
             single = devices[4:5]
             restore_disks(target=single)
-            assert get("CURRENT").decode() != reweighted
+            assert current_generation(get("CURRENT")) != reweighted
             with server(binary, args, single, env, directory) as client:
                 verify(client)
                 assert (

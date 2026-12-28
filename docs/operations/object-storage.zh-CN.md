@@ -66,7 +66,8 @@ lavik "${archive[@]}" --data-file=lavik.data
 ```
 
 首次启用时，Lavik 会先上传本地已提交的块和元数据，发布 `CURRENT` 后才提供服务。
-打开 bucket 或 container 可以看到：`CURRENT` 保存当前 generation 的 UUID，
+`CURRENT` 第一行保存当前 generation 的 UUID，第二行保存本次写入的 UUID。
+旧格式只含 generation 的 UUID。
 `generation/<uuid>` 记录设备布局，`blocks/<uuid>/` 存放数据和元数据。
 每次启动还会在 `probe/` 下写一个小对象，随后尝试删除。如果有残留，可以手动删除。
 请授权访问这个前缀。启动时必须能验证服务支持带 `If-Match` 的条件 PUT，否则启动失败。
@@ -90,7 +91,11 @@ Tombstone 页按需加载到内存。
 
 ## 原盘重启
 
-直接用原来的启动命令。异常退出后，Lavik 根据本地脏位图检查并修复对应的槽位，
+直接用原来的启动命令。继续使用原 generation 时，Lavik 在修复数据和接受新写入前，
+会通过一次条件 PUT 更新 `CURRENT` 第二行的 UUID，使迟到的 generation 切换请求失效。
+如果更新失败，保持其他写入实例停机，再重试启动。清理旧 generation 前也会执行这项检查。
+
+异常退出后，Lavik 根据本地脏位图检查并修复对应的槽位，
 无需列举所有远端数据块。如果中途关闭归档并启动过这些盘，重新开启归档时会先做一次
 全量上传。如果 bucket 已绑定其他存储集，普通启动会失败；要采用其中的数据，需要显式执行恢复。
 通过 `--load-rdb-replace` 替换本地数据时，需要使用尚未发布 `CURRENT` 的新归档。

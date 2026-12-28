@@ -230,14 +230,29 @@ struct PagedCatalogStore {
   static constexpr char kCurrent[] = "00000000-0000-4000-8000-000000000002";
   bool fail_last_page = false;
   bool current_missing = false;
+  bool reject_refresh = false;
+  bool unchanged_etag = false;
+  mutable std::string current = kCurrent;
+  mutable std::string etag = "initial";
   std::vector<std::string> block_keys;
   mutable std::vector<std::string> deletes;
 
   bycorf::Task<absl::StatusOr<std::string>> Get(std::string key,
-                                                std::string*) const {
+                                                std::string* tag) const {
     EXPECT_EQ(key, "CURRENT");
     if (current_missing) co_return absl::NotFoundError("no CURRENT");
-    co_return std::string(kCurrent);
+    if (tag) *tag = etag;
+    co_return current;
+  }
+  bycorf::Task<absl::StatusOr<std::string>> Put(std::string key,
+                                                std::string_view bytes,
+                                                std::string match) const {
+    EXPECT_EQ(key, "CURRENT");
+    if (reject_refresh || match.empty() || match != etag)
+      co_return absl::FailedPreconditionError("stale ETag");
+    current = bytes;
+    if (!unchanged_etag) etag = current;
+    co_return etag;
   }
   bycorf::Task<absl::StatusOr<PagedStore::Page>> List(const std::string& prefix,
                                                       const std::string& token,
@@ -260,6 +275,42 @@ struct PagedCatalogStore {
     co_return absl::OkStatus();
   }
 };
+
+TEST(GenerationCatalog, RefreshRotatesWriterWithoutChangingGeneration) {
+  PagedCatalogStore store;
+  GenerationCatalog catalog(store);
+  std::string tag;
+  auto original = RunImmediate(catalog.Current(&tag));
+  ASSERT_TRUE(original.ok());
+  ASSERT_TRUE(RunImmediate(catalog.RefreshCurrent(*original, tag)).ok());
+  const auto first = store.current;
+  EXPECT_TRUE(first.starts_with(absl::StrCat(original->str(), "\n")));
+  EXPECT_FALSE(RunImmediate(catalog.RefreshCurrent(*original, tag)).ok());
+  EXPECT_EQ(store.current, first);
+  auto next = RunImmediate(catalog.Current(&tag));
+  ASSERT_TRUE(next.ok());
+  EXPECT_EQ(*original, *next);
+  ASSERT_TRUE(RunImmediate(catalog.RefreshCurrent(*next, tag)).ok());
+  EXPECT_NE(first, store.current);
+  for (const auto* suffix : {"\n", "\ninvalid", "\nextra\nfields"}) {
+    store.current = absl::StrCat(original->str(), suffix);
+    EXPECT_TRUE(absl::IsDataLoss(RunImmediate(catalog.Current()).status()));
+  }
+}
+
+TEST(GenerationCatalog, CollectionRequiresSuccessfulConditionalRefresh) {
+  PagedCatalogStore store;
+  GenerationCatalog catalog(store);
+  EXPECT_TRUE(absl::IsAborted(RunImmediate(catalog.Collect(kGeneration))));
+  store.reject_refresh = true;
+  EXPECT_TRUE(absl::IsFailedPrecondition(RunImmediate(catalog.Collect())));
+  store.reject_refresh = false;
+  store.unchanged_etag = true;
+  EXPECT_TRUE(absl::IsFailedPrecondition(RunImmediate(catalog.Collect())));
+  store.etag.clear();
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(catalog.Collect())));
+  EXPECT_TRUE(store.deletes.empty());
+}
 
 TEST(GenerationCatalog, ExactPrefixIsListableButNotAGenerationBlockName) {
   PagedCatalogStore store;

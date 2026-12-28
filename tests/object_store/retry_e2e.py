@@ -370,7 +370,7 @@ def interrupted_check(binary, store, directory):
 
 def incarnation_recovery(binary, store, directory):
     """A lost last PUT, a delayed old PUT and a one-use checkpoint."""
-    from server_probe import server, command, wait_for
+    from server_probe import server, command, wait_for, current_generation
 
     root = directory / "epochs"
     root.mkdir()
@@ -490,16 +490,115 @@ def incarnation_recovery(binary, store, directory):
         assert command(c, "HGET", "blob", "field") == b"live"
         assert command(c, "HGET", "pending", "field") == b"updated"
         assert command(c, "GET", "{a}foo") == b"repaired"
-        assert store.objects["CURRENT"].decode() != prefix.split("/")[1]
+        assert current_generation(store.objects["CURRENT"]) != prefix.split("/")[1]
         assert not any(b"retired!" * 8 in store.objects[k] for k in keys())
     print(
         "epochs: tail repaired, checkpoint loaded, stale fragment excluded from restore"
     )
 
 
+def late_current(binary, store, directory):
+    """A timed-out publication must lose to restart or candidate cleanup."""
+    from server_probe import server, command, drain, current_generation, free_ports
+
+    root = directory / "current"
+    root.mkdir()
+    disk = root / "source"
+    with disk.open("wb") as f:
+        f.truncate(256 << 20)
+    args = [
+        "--object-store=s3",
+        f"--object-endpoint=http://127.0.0.1:{store.server_port}",
+        "--object-region=us-east-1",
+        "--object-container=current",
+    ]
+    store.objects.clear()
+    store.faults = []
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert command(c, "SET", "original", "before") == b"OK"
+    original = store.objects["CURRENT"]
+    generation = current_generation(original)
+
+    def run(path, *options):
+        return subprocess.run(
+            [
+                binary,
+                *args,
+                "--threads=2",
+                "--logtostderr",
+                f"--data-file={path}",
+                *options,
+            ],
+            cwd=root,
+            capture_output=True,
+            timeout=60,
+        )
+
+    def convert(*options):
+        return run(disk, "--object-restore-and-publish", *options)
+
+    def hold_publication():
+        before = store.objects["CURRENT"]
+        store.fail("PUT", "^CURRENT if-match$", LATE)
+        failed = convert("--object-device-weights=0=2")
+        assert failed.returncode != 0 and len(store.held) == 1
+        assert store.objects["CURRENT"] == before
+        assert current_generation(store.held[0][1]) != generation
+
+    hold_publication()
+    with server(binary, args, [disk], os.environ, root, crash=True) as c:
+        assert command(c, "SET", "new", "durable-after-restart") == b"OK"
+        drain(c)
+        assert store.release_late() == [("CURRENT", False)]
+        refreshed = store.objects["CURRENT"]
+        assert refreshed != original and current_generation(refreshed) == generation
+        assert command(c, "SET", "later", "after-delayed-switch") == b"OK"
+        drain(c)
+    # Without a fresh ETag, cleanup could delete the very generation that
+    # a delayed PUT will subsequently make current.
+    hold_publication()
+    candidate = current_generation(store.held[0][1])
+    registration = "generation/" + candidate
+    assert registration in store.objects
+    snapshot = store.objects.copy()
+    store.fail("PUT", "^CURRENT if-match$", 412)
+    assert convert().returncode != 0 and not store.pending()
+    assert store.objects == snapshot
+    cleanup = convert()
+    assert cleanup.returncode == 0, cleanup.stderr[-2000:]
+    assert registration not in store.objects
+    assert store.release_late() == [("CURRENT", False)]
+    assert current_generation(store.objects["CURRENT"]) == generation
+
+    # A failed refresh must stop startup. Even if that request arrives
+    # later, the next successful start must have superseded its ETag.
+    store.fail("PUT", "^CURRENT if-match$", LATE)
+    port, metrics = free_ports()
+    failed = run(
+        disk, "--no-pin-workers", f"--port={port}", f"--metrics-port={metrics}"
+    )
+    assert failed.returncode != 0 and not store.pending(), failed.stderr[-2000:]
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert store.release_late() == [("CURRENT", False)]
+        assert command(c, "GET", "new") == b"durable-after-restart"
+        assert command(c, "GET", "later") == b"after-delayed-switch"
+    # Read the selected generation on a different disk, with no local repair.
+    target = root / "target"
+    with target.open("wb") as f:
+        f.truncate(256 << 20)
+    before = store.objects["CURRENT"]
+    restored = run(target, "--object-restore-local")
+    assert restored.returncode == 0, restored.stderr[-2000:]
+    assert store.objects["CURRENT"] == before
+    with server(binary, [], [target], os.environ, root) as c:
+        assert command(c, "GET", "new") == b"durable-after-restart"
+        assert command(c, "GET", "later") == b"after-delayed-switch"
+    print("CURRENT: late publication rejected after restart and cleanup")
+
+
 def upgrade_legacy(binary, store, directory):
     """Read v1 fragments on replacement disks and upgrade on the original set."""
-    from server_probe import server, command
+    from server_probe import server, command, current_generation
 
     root = directory / "legacy"
     root.mkdir()
@@ -523,7 +622,8 @@ def upgrade_legacy(binary, store, directory):
     with server(binary, args, [disk], os.environ, root) as c:
         assert command(c, "GET", "legacy") == b"original"
     objects = store.objects
-    original = objects["CURRENT"].decode()
+    original = current_generation(objects["CURRENT"])
+    objects["CURRENT"] = original.encode()  # Legacy CURRENT is a bare UUID.
     layout = "generation/" + original
     # v1 has the same checksummed rows, no epoch pages or epoch key segment.
     objects[layout] = objects[layout].replace(b"lavik-layout-v2", b"lavik-layout-v1")
@@ -547,7 +647,7 @@ def upgrade_legacy(binary, store, directory):
     )
     with server(binary, [], [target], os.environ, root) as c:
         assert command(c, "GET", "legacy") == b"original"
-    assert objects["CURRENT"].decode() == original
+    assert objects["CURRENT"] == original.encode()
     # Reproduce a torn v2 -> v3 label upgrade. Archive preflight and native
     # startup must both use the shadow in the last page of the metadata area.
     shadow = bytes(byte ^ 255 for byte in label[:8]) + label[8:]
@@ -563,7 +663,7 @@ def upgrade_legacy(binary, store, directory):
             assert struct.unpack_from("<I", f.read(4096), 8)[0] == 3
             f.seek((8 << 20) - 4096)
             assert f.read(4096) == bytes(4096)
-        current = objects["CURRENT"].decode()
+        current = current_generation(objects["CURRENT"])
         assert current != original
         assert objects["generation/" + current].startswith(b"lavik-layout-v2")
         assert any(
@@ -600,6 +700,7 @@ def main():
         late_pages(binary, store, directory)
         interrupted_check(binary, store, directory)
         incarnation_recovery(binary, store, directory)
+        late_current(binary, store, directory)
         upgrade_legacy(binary, store, directory)
     store.shutdown()
 
