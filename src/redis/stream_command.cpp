@@ -1870,8 +1870,11 @@ Task<CommandReply> ExecuteRead(
     };
     absl::Status attempted;
     if (group_read && locked_keys.empty()) {
-      attempted =
-          co_await RunReplicationAdmittedAttempt(attempt_request, attempt);
+      attempted = co_await RunReplicationAdmittedAttempt(
+          attempt_request, attempt, wait_handle.get());
+      if (absl::IsCancelled(attempted) && wait_handle &&
+          wait_handle->IsTerminal())
+        continue;
     } else {
       attempted = co_await attempt();
     }

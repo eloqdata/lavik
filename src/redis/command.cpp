@@ -2466,6 +2466,11 @@ bool DbGateHasActiveOperations(std::uint8_t db_id) noexcept {
   return false;
 }
 
+bool DbGateClosed(std::uint8_t db_id) noexcept {
+  return (LocalDbGate(db_id).load(std::memory_order_acquire) & kDbGateClosed) !=
+         0;
+}
+
 bool TryBeginDbOperation(std::uint8_t db_id) noexcept {
   auto& gate = LocalDbGate(db_id);
   std::uint64_t state = gate.load(std::memory_order_acquire);
@@ -2565,11 +2570,13 @@ class SnapshotTransactionOperationGuard {
       delete;
   SnapshotTransactionOperationGuard& operator=(
       const SnapshotTransactionOperationGuard&) = delete;
-  ~SnapshotTransactionOperationGuard() {
-    if (active_) EndSnapshotTransaction();
-  }
+  ~SnapshotTransactionOperationGuard() { Release(); }
 
   void Activate() noexcept { active_ = true; }
+  void Release() noexcept {
+    if (active_) EndSnapshotTransaction();
+    active_ = false;
+  }
 
  private:
   bool active_ = false;
@@ -2774,9 +2781,10 @@ Task<absl::Status> ReleaseReplicationPublisherAdmission(
 }
 
 Task<absl::StatusOr<ReplicationPublisherAdmission>>
-AcquireReplicationPublisherAdmission(
-    std::size_t logical_bytes, const CommandRequest* request = nullptr,
-    OnlineLatencyTrace* diagnostics = nullptr) {
+AcquireReplicationPublisherAdmission(std::size_t logical_bytes,
+                                     const CommandRequest* request = nullptr,
+                                     OnlineLatencyTrace* diagnostics = nullptr,
+                                     BlockingWaitHandle* waiter = nullptr) {
   TraceSpanScope admission_wait(diagnostics ? diagnostics
                                 : request   ? request->latency_trace_
                                             : nullptr,
@@ -2841,7 +2849,9 @@ AcquireReplicationPublisherAdmission(
     }
   }
   admission.worker_tokens_.reserve(scopes.size());
-  if (scopes.size() == 1) {
+  // Registered retries need an intent the coordinator can withdraw even
+  // when a single owner is waiting for space.
+  if (scopes.size() == 1 && waiter == nullptr) {
     // The ordinary owner-local path needs neither a global priority nor a
     // fanout round unless it actually encounters contention.
     const auto& scope = scopes.front();
@@ -2922,6 +2932,26 @@ AcquireReplicationPublisherAdmission(
         (void)co_await finish();
         co_return tried.ok() ? released : tried;
       }
+      // Only the command worker touches the callback. At this point no
+      // grants remain. Unlinking the intents on their owners also wakes
+      // capacity waits, including those racing with cancellation.
+      std::optional<WorkerJoin> cancellation;
+      if (waiter != nullptr) {
+        if (waiter->IsTerminal()) {
+          (void)co_await finish();
+          co_return absl::CancelledError("blocking publisher wait ended");
+        }
+        waiter->SetAdmissionCancel([&] {
+          auto& join = cancellation.emplace();
+          join.pending_ = 1;
+          SpawnOnCurrentWorker(RunJoinedStep(ThisWorker().id_, finish, &join));
+        });
+        LAVIK_FAULT_INJECT(
+            if (std::getenv("LAVIK_TRACE_REPLICATION_ADMISSION") != nullptr) {
+              spdlog::warn("replication publisher admission waiting for {}",
+                           request->args_.front());
+            });
+      }
       // Keep the SAME priority and queue positions while holding no capacity.
       // Every dependency now points to an earlier ID or an already-admitted
       // write, so retries cannot form a hold-and-wait cycle or be overtaken by
@@ -2936,6 +2966,14 @@ AcquireReplicationPublisherAdmission(
                       scope->waiter_, bytes, scope->target_);
                 }};
           });
+      if (waiter != nullptr) waiter->SetAdmissionCancel({});
+      if (cancellation) {
+        // Both fanouts borrow scopes. Neither may outlive this frame, even
+        // if the capacity notification arrived before the unlink ran.
+        co_await cancellation->Join();
+        assert(cancellation->error_.ok());
+        co_return absl::CancelledError("blocking publisher wait ended");
+      }
       if (!ready.ok()) {
         (void)co_await finish();
         co_return ready;
@@ -5581,6 +5619,15 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
                   ",link=" + (source.link_up_ ? "up" : "down") +
                   ",offset=" + std::to_string(source.offset_) +
                   ",slots=" + source.slots_ + "\r\n";
+          if (!source.link_up_ && !source.last_error_.empty()) {
+            // The text can quote the source, so keep it on one line.
+            std::string error = source.last_error_;
+            std::replace_if(
+                error.begin(), error.end(),
+                [](unsigned char c) { return std::iscntrl(c) != 0; }, ' ');
+            info += absl::StrCat("lavik_redis_source", index,
+                                 "_last_error:", error, "\r\n");
+          }
         }
       }
       info += std::string("slave_read_only:") +
@@ -13781,20 +13828,85 @@ Task<CommandReply> ExecuteCommandBody(
   const bool manages_own_db_gate = (cmd_flags & kCmdMayBlock) != 0 ||
                                    random_stream.has_value() ||
                                    request.kind_ == CommandKind::kCopy;
+  // Take the transaction gates before the DB admission, as EXEC does.
+  // FULLSYNC_CUT closes and drains the snapshot gate before it drains the DB
+  // gates, and FLUSH holds the order gate while it drains them. A command that
+  // waited for either gate while admitted to a database would never let those
+  // drains finish.
+  const auto needs_snapshot_transaction = [&] {
+    return !replication_origin && g_replication != nullptr &&
+           g_storage != nullptr && g_storage->ReplicationLogActive() &&
+           (cmd_flags & kCmdMultiShard) != 0 &&
+           (cmd_flags & (kCmdWrite | kCmdDynamicWrite)) != 0 &&
+           (cmd_flags & kCmdMayBlock) == 0;
+  };
+  // The global order gate keeps cross-flow transactions in one source order
+  // so overlapping flow subsets cannot rendezvous into an arrival/ACK cycle
+  // on the replica; it only needs to cover the window until every
+  // participant marker is queued (ExecuteMultiKey releases it from the
+  // participants-entered hook). A request whose participants all land on one
+  // shard publishes at most a single-flow envelope, and a single-flow marker
+  // never joins a cross-flow rendezvous cycle, so it may skip the gate --
+  // the same argument the one-key MSET fast path below already relies on.
+  // FLUSH still holds the gate and publishes an all-flow control barrier; a
+  // skipped single-shard write waits on no other flow, so it cannot form a
+  // wait cycle with that barrier. The snapshot gate below is intentionally
+  // unchanged: FULLSYNC_CUT close/drain semantics are the snapshot gate's
+  // job, not this gate's.
+  ReplicationTransactionOrderGuard local_replication_order;
+  ReplicationTransactionOrderGuard* replication_order =
+      preacquired_order != nullptr ? preacquired_order
+                                   : &local_replication_order;
+  SnapshotTransactionOperationGuard snapshot_transaction_guard;
+  auto enter_transaction_gates = [&]() -> Task<absl::Status> {
+    // MSET acquires the order gate after publisher credit but before entering
+    // the body. Reuse its complete key-view decision rather than parsing and
+    // hashing it again.
+    const bool spans_multiple_shards =
+        precomputed_spans_multiple_shards.has_value()
+            ? *precomputed_spans_multiple_shards
+            : RequestSpansMultipleShards(request);
+    if (spans_multiple_shards && !replication_order->active()) {
+      absl::Status entered =
+          co_await BeginReplicationTransactionOrder(replication_order);
+      if (!entered.ok()) co_return entered;
+    }
+    co_return co_await BeginSnapshotTransaction(&snapshot_transaction_guard);
+  };
+  const bool enters_db = uses_db && !manages_own_db_gate;
+  LAVIK_FAULT_INJECT(if (enters_db && !replication_origin &&
+                         (cmd_flags & (kCmdWrite | kCmdDynamicWrite)) != 0) {
+    absl::Status paused = co_await MaybePauseBeforeCommandDbAdmission();
+    if (!paused.ok()) {
+      co_return BuiltReply(reply_builder.AppendRejectedError(
+          CommandErrorReasonForStatus(paused),
+          absl::StrCat("ERR database admission failed: ", paused.message())));
+    }
+  });
   std::optional<DbOperationGuard> db_guard;
-  if (uses_db && !manages_own_db_gate) {
-    LAVIK_FAULT_INJECT(if (!replication_origin &&
-                           (cmd_flags & (kCmdWrite | kCmdDynamicWrite)) != 0) {
-      absl::Status paused = co_await MaybePauseBeforeCommandDbAdmission();
-      if (!paused.ok()) {
+  for (;;) {
+    // Asked again after every wait: the replication log can become active in
+    // the meantime.
+    if (needs_snapshot_transaction()) {
+      absl::Status entered = co_await enter_transaction_gates();
+      if (!entered.ok()) {
         co_return BuiltReply(reply_builder.AppendRejectedError(
-            CommandErrorReasonForStatus(paused),
-            absl::StrCat("ERR database admission failed: ", paused.message())));
+            CommandErrorReasonForStatus(entered),
+            absl::StrCat("ERR ", entered.message())));
       }
-    });
-    while (!TryBeginDbOperation(request.db_id_)) {
-      TraceSpanScope admission(request.latency_trace_,
-                               TraceStage::kAdmissionWait);
+    }
+    if (!enters_db) break;
+    if (TryBeginDbOperation(request.db_id_)) {
+      db_guard.emplace(request.db_id_);
+      break;
+    }
+    // The transaction gates serve all databases. Do not keep them while this
+    // one is closed, or a long cut here stops multi-key writes everywhere.
+    snapshot_transaction_guard.Release();
+    replication_order->Release();
+    TraceSpanScope admission(request.latency_trace_,
+                             TraceStage::kAdmissionWait);
+    do {
       absl::Status waited = co_await bycorf::SleepFor(
           *ThisWorker().self_, std::chrono::milliseconds(1));
       if (!waited.ok()) {
@@ -13802,8 +13914,9 @@ Task<CommandReply> ExecuteCommandBody(
             CommandErrorReasonForStatus(waited),
             absl::StrCat("ERR database admission failed: ", waited.message())));
       }
-    }
-    db_guard.emplace(request.db_id_);
+    } while (DbGateClosed(request.db_id_));
+  }
+  if (enters_db) {
     LAVIK_FAULT_INJECT(
         if (!replication_origin && request.kind_ == CommandKind::kGet &&
             LAVIK_FAULT_MATCHES("LAVIK_DB_OPERATION_HOLD_KEY", args[1])) {
@@ -13823,61 +13936,6 @@ Task<CommandReply> ExecuteCommandBody(
         error != nullptr) [[unlikely]] {
       co_return BuiltReply(reply_builder.AppendRejectedError(
           CommandErrorReason::kAuthority, error));
-    }
-  }
-
-  // Take the DB admission before the transaction gates. FULLSYNC_CUT closes
-  // the transaction gates first and then the DB gates, so commands admitted
-  // after either close suspend without holding a resource that the cut is
-  // trying to drain. This is backpressure, not a transient client error.
-  const bool snapshot_transaction =
-      !replication_origin && g_replication != nullptr && g_storage != nullptr &&
-      g_storage->ReplicationLogActive() && (cmd_flags & kCmdMultiShard) != 0 &&
-      (cmd_flags & (kCmdWrite | kCmdDynamicWrite)) != 0 &&
-      (cmd_flags & kCmdMayBlock) == 0;
-  // The global order gate keeps cross-flow transactions in one source order
-  // so overlapping flow subsets cannot rendezvous into an arrival/ACK cycle
-  // on the replica; it only needs to cover the window until every
-  // participant marker is queued (ExecuteMultiKey releases it from the
-  // participants-entered hook). A request whose participants all land on one
-  // shard publishes at most a single-flow envelope, and a single-flow marker
-  // never joins a cross-flow rendezvous cycle, so it may skip the gate --
-  // the same argument the one-key MSET fast path below already relies on.
-  // FLUSH still holds the gate and publishes an all-flow control barrier; a
-  // skipped single-shard write waits on no other flow, so it cannot form a
-  // wait cycle with that barrier. The snapshot gate below is intentionally
-  // unchanged: FULLSYNC_CUT close/drain semantics are the snapshot gate's
-  // job, not this gate's.
-  ReplicationTransactionOrderGuard local_replication_order;
-  ReplicationTransactionOrderGuard* replication_order =
-      preacquired_order != nullptr ? preacquired_order
-                                   : &local_replication_order;
-  // MSET acquires this gate after publisher credit but before entering the
-  // body, retaining its existing order relative to DB admission. Reuse its
-  // complete key-view decision rather than parsing and hashing it again.
-  const bool spans_multiple_shards =
-      snapshot_transaction && (precomputed_spans_multiple_shards.has_value()
-                                   ? *precomputed_spans_multiple_shards
-                                   : RequestSpansMultipleShards(request));
-  if (spans_multiple_shards) {
-    if (!replication_order->active()) {
-      absl::Status entered =
-          co_await BeginReplicationTransactionOrder(replication_order);
-      if (!entered.ok()) {
-        co_return BuiltReply(reply_builder.AppendRejectedError(
-            CommandErrorReasonForStatus(entered),
-            absl::StrCat("ERR ", entered.message())));
-      }
-    }
-  }
-  SnapshotTransactionOperationGuard snapshot_transaction_guard;
-  if (snapshot_transaction) {
-    absl::Status entered =
-        co_await BeginSnapshotTransaction(&snapshot_transaction_guard);
-    if (!entered.ok()) {
-      co_return BuiltReply(reply_builder.AppendRejectedError(
-          CommandErrorReasonForStatus(entered),
-          absl::StrCat("ERR ", entered.message())));
     }
   }
 
@@ -14277,9 +14335,10 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
   // Keep this wrapper non-coroutine. Reads, standalone requests, and
   // replica-applied writes need neither publisher admission nor final storage
   // outcome reconciliation, so they avoid a second coroutine frame.
-  // Stream group reads reserve per concrete attempt, before acquiring their
-  // DB/key holds. Dormant waiters must not retain FULL UNSTARTED guards.
-  if (!source_write || request.kind_ == CommandKind::kXReadGroup) [[likely]] {
+  // Blocking commands reserve per concrete attempt, before acquiring their
+  // DB/key holds. Dormant waiters must not retain publisher space, which the
+  // write that wakes them may need, nor FULL UNSTARTED guards.
+  if (!source_write || (request.spec_->flags_ & kCmdMayBlock) != 0) [[likely]] {
     if (request.cluster_authority_admission_ != nullptr &&
         ClusterRequestIsWrite(request) && !request.replication_origin_) {
       return ExecuteClusterFinalizedCommand(request, reply_builder, client_id,
@@ -14294,8 +14353,10 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
 }  // namespace
 
 Task<absl::Status> RunReplicationAdmittedAttempt(
-    const CommandRequest& request,
-    std::function<Task<absl::Status>()> attempt) {
+    const CommandRequest& request, std::function<Task<absl::Status>()> attempt,
+    BlockingWaitHandle* waiter) {
+  if (waiter && waiter->IsTerminal())
+    co_return absl::CancelledError("blocking publisher wait ended");
   if (request.replication_origin_ || g_storage == nullptr ||
       !g_storage->ReplicationLogActive()) {
     co_return co_await attempt();
@@ -14306,9 +14367,15 @@ Task<absl::Status> RunReplicationAdmittedAttempt(
         "replication event exceeds repl-backlog-size");
   }
   auto admission = co_await AcquireReplicationPublisherAdmission(
-      RequestArgumentBytes(request), &request);
+      RequestArgumentBytes(request), &request, nullptr, waiter);
   if (!admission.ok()) co_return admission.status();
-  absl::Status result = co_await attempt();
+  // A terminal wake may have raced the final grant. Return every reservation
+  // without starting a mutation. Once started, preserve the attempt's result.
+  absl::Status result;
+  if (waiter && waiter->IsTerminal())
+    result = absl::CancelledError("blocking publisher wait ended");
+  else
+    result = co_await attempt();
   absl::Status released =
       co_await ReleaseReplicationPublisherAdmission(*admission);
   co_return released.ok() ? result : released;
@@ -14652,6 +14719,12 @@ Task<absl::Status> ApplyReplicatedCommand(const ReplicatedCommand& command) {
   co_return absl::OkStatus();
 }
 
+absl::Status UnsupportedRedisSourceCommand(std::string_view name) {
+  return absl::UnimplementedError(
+      absl::StrCat("the Redis source sent '", name.substr(0, 64),
+                   "', which Lavik cannot replicate"));
+}
+
 Task<absl::Status> ApplyRedisReplicatedCommand(CommandRequest& request) {
   if (g_storage != nullptr && request.db_id_ >= g_storage->database_count()) {
     co_return absl::InvalidArgumentError("replicated database is not enabled");
@@ -14680,8 +14753,7 @@ Task<absl::Status> ApplyRedisReplicatedCommand(CommandRequest& request) {
     }
   }
   if (!replayable) {
-    co_return absl::InvalidArgumentError(
-        "Redis replication command is not a replayable write");
+    co_return UnsupportedRedisSourceCommand(request.args_.front());
   }
 
   ReplyBuilder reply_builder;
@@ -14726,8 +14798,7 @@ Task<absl::Status> ApplyRedisReplicatedTransaction(
         request->kind_ == CommandKind::kWatch ||
         request->kind_ == CommandKind::kUnwatch ||
         request->kind_ == CommandKind::kSelect) {
-      co_return absl::InvalidArgumentError(
-          "unsupported command in Redis replicated transaction");
+      co_return UnsupportedRedisSourceCommand(request->args_.front());
     }
     if ((request->spec_->flags_ & kCmdWrite) != 0) {
       auto keys = DetermineKeys(*request->spec_, request->args_);

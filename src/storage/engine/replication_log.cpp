@@ -452,7 +452,7 @@ StorageEngine::Impl::TryGrantReplicationPublisherAdmission(
     return std::nullopt;
   }
   for (const auto& [session_id, session] : store.fullsync_sessions_) {
-    if (session.db_epoch_invalidated_ || !session_needs_credit(session_id)) {
+    if (!session.Capturing() || !session_needs_credit(session_id)) {
       continue;
     }
     if (!PublisherHasCapacity(logical_bytes, capacity,
@@ -469,7 +469,7 @@ StorageEngine::Impl::TryGrantReplicationPublisherAdmission(
   admission.fullsync_unstarted_guards_.reserve(
       target.has_value() ? store.fullsync_sessions_.size() : 0);
   for (const auto& [session_id, session] : store.fullsync_sessions_) {
-    if (session.db_epoch_invalidated_) continue;
+    if (!session.Capturing()) continue;
     if (session_needs_credit(session_id)) {
       admission.fullsync_session_ids_.push_back(session_id);
     } else if (target.has_value()) {
@@ -593,7 +593,7 @@ Task<absl::Status> StorageEngine::Impl::WaitReplicationPublisherAdmission(
     }
     bool fullsync_available = true;
     for (const auto& [session_id, session] : store.fullsync_sessions_) {
-      if (session.db_epoch_invalidated_) continue;
+      if (!session.Capturing()) continue;
       if (target.has_value()) {
         const auto& partition = PartitionFor(store, target->partition_id_);
         const auto capture = partition.fullsync_subscribers_.find(session_id);
@@ -973,7 +973,8 @@ BuildReplicationTransactionEnvelope(const ReplicationTransaction& transaction,
 }  // namespace
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::FenceReplicationLog(
-    std::function<bool()> cancelled) {
+    std::function<bool()> cancelled,
+    std::optional<std::uint64_t> sealed_session) {
   WorkerStore& store = CurrentStore();
   auto& log = store.replication_log_;
   if (log.state_ != ReplicationLogState::kActive) {
@@ -987,9 +988,12 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::FenceReplicationLog(
       co_return absl::CancelledError("publisher fence cancelled");
     const std::size_t capacity =
         replication_publish_queue_bytes_.load(std::memory_order_acquire);
+    // Wait only for queued bytes, which the publisher frees without help. A
+    // write that was admitted but not queued can itself wait for a database
+    // that the caller of this fence keeps closed. Its queue slot stays reserved
+    // below.
     if (PublisherHasCapacity(kFenceStagingBytes, capacity,
-                             log.publish_queue_bytes_,
-                             log.publisher_admitted_bytes_)) {
+                             log.publish_queue_bytes_, /*admitted=*/0)) {
       break;
     }
     if (cancelled) {
@@ -1039,6 +1043,8 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::FenceReplicationLog(
     // as ordinary items keeps the externally-accounted ring within its fixed
     // staging budget.
     log.publish_queue_bytes_ += kFenceStagingBytes;
+    // Nothing else runs on this worker since the capacity check above.
+    if (sealed_session.has_value()) SealFullSyncSession(*sealed_session);
   }
   if (!log.publisher_running_) {
     log.publisher_running_ = true;

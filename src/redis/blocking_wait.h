@@ -111,6 +111,14 @@ class BlockingWaitHandle {
   BlockingWaitHandle& operator=(BlockingWaitHandle&&) noexcept;
   ~BlockingWaitHandle();
 
+  // Command worker only. Latch an elapsed deadline even if the timer task
+  // has not run yet. Readiness alone never cancels publisher admission.
+  bool IsTerminal() const;
+
+  // Install only while waiting on publisher capacity. Clear on the same
+  // worker before releasing any state borrowed by the callback.
+  void SetAdmissionCancel(std::function<void()> cancel);
+
   BlockingWaitHandle(const BlockingWaitHandle&) = delete;
   BlockingWaitHandle& operator=(const BlockingWaitHandle&) = delete;
 

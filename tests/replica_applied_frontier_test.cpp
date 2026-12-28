@@ -23,6 +23,7 @@
 
 #include "absl/status/status.h"
 #include "gtest/gtest.h"
+#include "replication_internal.h"
 
 namespace lavik::detail {
 
@@ -52,6 +53,19 @@ class ReplicaAppliedFrontierTestPeer {
 };
 
 namespace {
+
+TEST(ReplicaAppliedFrontierTest, AppliedVectorIsBoundedByTheFlowLimit) {
+  using namespace replication_internal;
+  std::string encoded = "1";
+  for (unsigned flow = 1; flow < cluster::control::kMaxCandidateFlows; ++flow)
+    encoded += ",7";
+  auto decoded = DecodeAppliedVector(encoded);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  EXPECT_EQ(decoded->size(), cluster::control::kMaxCandidateFlows);
+  EXPECT_EQ(EncodeAppliedVector(*decoded), encoded);
+
+  EXPECT_FALSE(DecodeAppliedVector(encoded + ",7").ok());
+}
 
 TEST(ReplicaAppliedFrontierTest, ReconnectLayoutMismatchResetsEveryFlow) {
   const std::vector<std::uint64_t> old_layout{11, 22};
