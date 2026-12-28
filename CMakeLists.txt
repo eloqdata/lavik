@@ -812,6 +812,43 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if (BUILD_TESTING)
+  # Data tests must see the same fault policy as the server. An empty or
+  # custom configuration may enable hooks, and compiler flags can override
+  # the usual NDEBUG setting even in a named configuration.
+  include(CheckCXXSourceCompiles)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/lavik/fault_injection.h")
+  function(lavik_check_data_faults config result)
+    # The probe project also needs the generator's custom configurations.
+    list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_TRY_COMPILE_CONFIGURATION "${config}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    set(CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    set(CMAKE_REQUIRED_QUIET TRUE)
+    # Recheck on reconfiguration, including changes to the compiler flags.
+    unset(lavik_faults_enabled CACHE)
+    check_cxx_source_compiles([=[
+      #include "lavik/fault_injection.h"
+      static_assert(LAVIK_FAULTS_ENABLED);
+    ]=] lavik_faults_enabled)
+    set(${result} "${lavik_faults_enabled}" PARENT_SCOPE)
+  endfunction()
+
+  if (LAVIK_ENABLE_TEST_FAULTS)
+    set(lavik_data_test_faults 1)
+  elseif (CMAKE_CONFIGURATION_TYPES)
+    set(lavik_data_test_faults 0)
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+      lavik_check_data_faults("${config}" enabled)
+      if (enabled)
+        set(lavik_data_test_faults "$<OR:${lavik_data_test_faults},$<CONFIG:${config}>>")
+      endif()
+    endforeach()
+  else()
+    lavik_check_data_faults("${CMAKE_BUILD_TYPE}" enabled)
+    set(lavik_data_test_faults "$<BOOL:${enabled}>")
+  endif()
+
   # Test-only executables do not ship, and their intentionally oversized
   # coroutine stress cases have triggered GCC IPO compiler ICEs. Preserve LTO
   # on the already-created production graph without adding IPO-specific risk
@@ -905,7 +942,7 @@ if (BUILD_TESTING)
     # These policies must never share module/PCH inline definitions: each
     # executable compiles the public fault header independently of the server
     # configuration, including an actually erased ordinary Release policy.
-    foreach(fault_mode IN ITEMS debug release release_fault)
+    foreach(fault_mode IN ITEMS configured debug release release_fault)
       set(fault_target lavik_fault_injection_${fault_mode}_test)
       add_executable(${fault_target} tests/fault_injection_test.cpp)
       target_link_libraries(${fault_target} PRIVATE GTest::gtest_main)
@@ -913,7 +950,12 @@ if (BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
       set_target_properties(${fault_target} PROPERTIES
         DISABLE_PRECOMPILE_HEADERS ON)
-      if (fault_mode STREQUAL "debug")
+      if (fault_mode STREQUAL "configured")
+        # The test statically compares the header with the value sent to CTest.
+        target_compile_definitions(${fault_target} PRIVATE
+          LAVIK_ENABLE_TEST_FAULTS=$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>
+          LAVIK_FAULT_TEST_EXPECTED_ENABLED=${lavik_data_test_faults})
+      elseif (fault_mode STREQUAL "debug")
         target_compile_options(${fault_target} PRIVATE -UNDEBUG)
         target_compile_definitions(${fault_target} PRIVATE
           LAVIK_ENABLE_TEST_FAULTS=0 LAVIK_FAULT_TEST_EXPECTED_ENABLED=1)
@@ -1396,7 +1438,7 @@ if (BUILD_TESTING)
 
       add_test(NAME meta_integration.gate_managed_wait
         COMMAND ${CMAKE_COMMAND} -E env
-                LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+                LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
                 ${LAVIK_PYTHON3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/meta_integration/gate_managed_wait.py
                 $<TARGET_FILE:lavik-meta> $<TARGET_FILE:lavik>
@@ -1870,7 +1912,7 @@ if (BUILD_TESTING)
     )
     target_compile_definitions(
       lavik_cluster_replication_manager_integration_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
     )
     add_test(
       NAME cluster_integration.replication_manager_control_api
@@ -1893,7 +1935,7 @@ if (BUILD_TESTING)
       GTest::gtest
     )
     target_compile_definitions(lavik_cluster_serving_generation_integration_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>)
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults})
     add_dependencies(lavik_cluster_serving_generation_integration_test lavik)
     find_program(LAVIK_REDIS_SERVER_EXECUTABLE NAMES redis-server)
     if (LAVIK_REDIS_SERVER_EXECUTABLE)
@@ -2122,7 +2164,7 @@ endforeach()
                 $<TARGET_FILE:lavik> ${LAVIK_REDIS_SERVER_EXECUTABLE} ${LAVIK_FOLLOWER_META_ARGS})
       set_tests_properties(lavik_redis_follower PROPERTIES
         TIMEOUT 240 RUN_SERIAL TRUE
-        ENVIRONMENT "LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>")
+        ENVIRONMENT "LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}")
       find_program(LAVIK_REDIS_SHAKE_EXECUTABLE redis-shake)
       if (LAVIK_REDIS_SHAKE_EXECUTABLE)
         foreach(export_mode standalone single cluster)
@@ -2185,7 +2227,7 @@ endforeach()
               COMMAND ${CMAKE_COMMAND} -E env
                 "PYTHONPATH=${LAVIK_CLUSTER_CLIENT_REDIS_PY}"
                 "LAVIK_IMPORT_GO_CLIENT=${import_client_go_bin}"
-                LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+                LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
                 ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/redis_sync_reader_e2e.py
                 $<TARGET_FILE:lavik> ${LAVIK_REDIS_SERVER_EXECUTABLE}
                 ${LAVIK_REDIS_SHAKE_EXECUTABLE} $<TARGET_FILE:lavik-meta>
@@ -2363,7 +2405,7 @@ endforeach()
       tests/multikey_e2e_test.cpp
     )
     target_compile_definitions(lavik_multikey_e2e_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>)
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults})
     add_test(
       NAME lavik_multikey_e2e
       COMMAND lavik_multikey_e2e_test $<TARGET_FILE:lavik>
@@ -2405,7 +2447,7 @@ endforeach()
     )
     target_link_libraries(lavik_metrics_e2e_test PRIVATE GTest::gtest)
     target_compile_definitions(lavik_metrics_e2e_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>)
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults})
     add_test(
       NAME lavik_metrics_e2e
       COMMAND lavik_metrics_e2e_test $<TARGET_FILE:lavik>
@@ -2459,7 +2501,7 @@ endforeach()
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/string_pin_e2e.py
               $<TARGET_FILE:lavik>
-              $<$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>:--faults>)
+              $<${lavik_data_test_faults}:--faults>)
     set_tests_properties(lavik_string_pin_e2e PROPERTIES TIMEOUT 180)
     add_test(NAME lavik_read_flight_e2e
       COMMAND ${Python3_EXECUTABLE}
@@ -2514,7 +2556,7 @@ endforeach()
           $<TARGET_FILE:lavik> --case ${retry_case})
       set_tests_properties(lavik_tx_commit_retry_e2e.${retry_case} PROPERTIES
         TIMEOUT 600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77
-        ENVIRONMENT "LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>")
+        ENVIRONMENT "LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}")
     endforeach()
 
     add_executable(lavik_grouped_recovery_e2e_test
@@ -2524,7 +2566,7 @@ endforeach()
       PRIVATE lavik::module GTest::gtest
     )
     target_compile_definitions(lavik_grouped_recovery_e2e_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
     )
     add_test(
       NAME lavik_grouped_recovery_e2e
@@ -2542,7 +2584,7 @@ endforeach()
         PRIVATE lavik::module GTest::gtest
       )
       target_compile_definitions(lavik_${collection}_read_packed_e2e_test PRIVATE
-        LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+        LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
       )
       add_test(
         NAME lavik_${collection}_read_packed_e2e
@@ -2560,7 +2602,7 @@ endforeach()
       PRIVATE lavik::module GTest::gtest
     )
     target_compile_definitions(lavik_grouped_hash_write_e2e_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
     )
     # Keep new concurrency cases out of a growing aggregate restart budget.
     # Like the ordered suite, discover every case for isolated CI scheduling.
@@ -2577,7 +2619,7 @@ endforeach()
       PRIVATE lavik::module GTest::gtest
     )
     target_compile_definitions(lavik_compact_collection_write_e2e_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
     )
     add_test(
       NAME lavik_compact_collection_write_e2e
@@ -2596,7 +2638,7 @@ endforeach()
       PRIVATE lavik::module GTest::gtest
     )
     target_compile_definitions(lavik_adaptive_flush_e2e_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
     )
     add_test(
       NAME lavik_adaptive_flush_e2e
@@ -2618,7 +2660,7 @@ endforeach()
       PRIVATE lavik::module GTest::gtest
     )
     target_compile_definitions(lavik_grouped_ordered_write_e2e_test PRIVATE
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
     )
     # Discover individual cases so CI can distribute repeated storage starts
     # and recoveries across its isolated runners. Each case retains a bounded
@@ -2638,7 +2680,7 @@ endforeach()
     )
     target_compile_definitions(lavik_list_e2e_test PRIVATE
       LAVIK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-      LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>
+      LAVIK_TEST_FAULTS_AVAILABLE=${lavik_data_test_faults}
     )
     add_test(
       NAME lavik_list_e2e
