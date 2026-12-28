@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -26,6 +27,7 @@ from redis_follower_smoke import H, process
 
 DROP = "close without an answer"
 LOST = "take effect, close without an answer"
+OTHER_WRITER = "another writer refreshes CURRENT before readback"
 LATE = "close without an answer, take effect when the test releases it"
 
 # Keys of the archive, after "blocks/<generation>/".
@@ -61,14 +63,20 @@ class Handler(BaseHTTPRequestHandler):
         key = unquote(url.path).lstrip("/").partition("/")[2]
         condition = CONDITIONAL if self.headers.get("If-Match") else ""
         fault = store.take_fault(self.command, key + condition)
-        if fault in (DROP, LOST, LATE):
+        if fault in (DROP, LOST, LATE, OTHER_WRITER):
             if fault != DROP:
                 assert self.command == "PUT"
                 with store.lock:
-                    if fault == LOST:
-                        store.put(key, body, self.headers)
-                    else:
+                    if fault == LATE:
                         store.held.append((key, body, self.headers))
+                    else:
+                        store.put(key, body, self.headers)
+                        if fault == OTHER_WRITER:
+                            assert key == "CURRENT" and store.objects[key] == body
+                            generation, _ = body.split(b"\n")
+                            store.objects[key] = (
+                                generation + b"\n" + str(uuid.uuid4()).encode()
+                            )
             self.close_connection = True
             return
         if fault:
@@ -610,9 +618,25 @@ def late_current(binary, store, directory):
         "--object-container=current",
     ]
     store.objects.clear()
-    store.faults = []
+    # Losing the reply to either form of publication must still bind the
+    # exact generation on disk. A second baseline would change its UUID.
+    store.fail("PUT", "^CURRENT$", LOST)
     with server(binary, args, [disk], os.environ, root) as c:
         assert command(c, "SET", "original", "before") == b"OK"
+    assert store.failed == ["CURRENT"]
+    first = current_generation(store.objects["CURRENT"])
+    with server(binary, args, [disk], os.environ, root):
+        assert current_generation(store.objects["CURRENT"]) == first
+    with server(binary, [], [disk], os.environ, root) as c:
+        assert command(c, "SET", "detached", "local") == b"OK"
+    store.fail("PUT", "^CURRENT if-match$", LOST)
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert command(c, "GET", "detached") == b"local"
+    assert store.failed == ["CURRENT if-match"]
+    replacement = current_generation(store.objects["CURRENT"])
+    assert replacement != first
+    with server(binary, args, [disk], os.environ, root):
+        assert current_generation(store.objects["CURRENT"]) == replacement
     original = store.objects["CURRENT"]
     generation = current_generation(original)
 
@@ -690,7 +714,96 @@ def late_current(binary, store, directory):
     with server(binary, [], [target], os.environ, root) as c:
         assert command(c, "GET", "new") == b"durable-after-restart"
         assert command(c, "GET", "later") == b"after-delayed-switch"
+    # The same generation with a different writer cannot confirm our switch.
+    store.fail("PUT", "^CURRENT if-match$", OTHER_WRITER)
+    assert convert("--object-device-weights=0=2").returncode != 0
+    assert (
+        not store.pending()
+        and current_generation(store.objects["CURRENT"]) != generation
+    )
+    assert f"generation/{generation}" in store.objects
     print("CURRENT: late publication rejected after restart and cleanup")
+
+
+def bitmap_bootstrap(binary, store, directory):
+    """Every first dirty update has a durable, checksummed predecessor."""
+    from native_ack_e2e import crc32c
+    from server_probe import command, server
+
+    root = directory / "bitmap"
+    root.mkdir()
+    disk = root / "source"
+    with disk.open("wb") as f:
+        f.truncate(256 << 20)
+    args = [
+        "--object-store=s3",
+        f"--object-endpoint=http://127.0.0.1:{store.server_port}",
+        "--object-region=us-east-1",
+        "--object-container=bitmap",
+    ]
+    store.objects.clear()
+    store.faults = []
+    # This device has one scan bitmap pair followed by one shared pair.
+    base = 71 * 4096
+    with server(binary, args, [disk], os.environ, root, crash=True):
+        with disk.open("rb") as f:
+            f.seek(base)
+            seed = bytearray(f.read(4096))
+            assert f.read(4096) == bytes(4096)
+        assert struct.unpack_from("<H", seed, 12)[0] == 6
+        assert struct.unpack_from("<IQ", seed, 20) == (4, 1)
+        assert not any(seed[40:])
+        checksum = struct.unpack_from("<I", seed, 32)[0]
+        struct.pack_into("<I", seed, 32, 0)
+        assert crc32c(seed) == checksum
+
+    # Simulate an incomplete first dirty write in B. A must remain usable.
+    with disk.open("r+b") as f:
+        f.seek(base + 4096)
+        f.write(seed[:16])
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert command(c, "SET", "after-torn-write", "saved") == b"OK"
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert command(c, "GET", "after-torn-write") == b"saved"
+
+    # Once the archive label is durable, neither copy can be discarded
+    # if both are corrupt. Even CURRENT must remain untouched.
+    previous = store.objects.copy()
+    with disk.open("r+b") as f:
+        f.seek(base)
+        f.write(b"x" * 8192)
+    try:
+        with server(binary, args, [disk], os.environ, root):
+            raise RuntimeError("discarded a damaged archive bitmap")
+    except AssertionError as error:
+        assert "both fixed-metadata page slots are corrupt" in str(error), error
+    assert previous == store.objects
+
+    # Retry an interrupted seed before the label upgrade. An otherwise
+    # usable checkpoint root must not prevent recovery from the record scan.
+    store.objects.clear()
+    legacy = root / "checkpoint"
+    with legacy.open("wb") as f:
+        f.truncate(256 << 20)
+    checkpoint = ["--shutdown-checkpoint=yes"]
+    with server(binary, checkpoint, [legacy], os.environ, root) as c:
+        assert command(c, "SET", "before-upgrade", "saved") == b"OK"
+    with legacy.open("r+b") as f:
+        f.seek(base)
+        pages = [f.read(4096), f.read(4096)]
+        assert any(
+            struct.unpack_from("<H", p, 12)[0] == 3 and any(p[40:]) for p in pages
+        )
+        f.seek(base)
+        f.write(seed[:16] + bytes(8192 - 16))
+    log = root / "server.log"
+    offset = log.stat().st_size
+    with server(binary, args + checkpoint, [legacy], os.environ, root) as c:
+        assert command(c, "GET", "before-upgrade") == b"saved"
+    startup = log.read_bytes()[offset:]
+    assert b"ignoring corrupt legacy checkpoint bitmap" in startup
+    assert b"loaded shutdown checkpoint" not in startup
+    print("bitmap: first dirty write recovered, damaged archive pair rejected")
 
 
 def upgrade_legacy(binary, store, directory):
@@ -751,6 +864,10 @@ def upgrade_legacy(binary, store, directory):
         f.write(shadow)
         f.seek(0)
         f.write(bytes(4096))
+        # The v2 label proves this unreadable pair held only optional
+        # checkpoint metadata. A torn attempt to seed the pair can retry.
+        f.seek(71 * 4096)
+        f.write(b"x" * 8192)
         os.fsync(f.fileno())
     # Publishing and binding the upgrade must not depend on listing the
     # generation catalog. Leave the old objects for offline collection.
@@ -770,6 +887,9 @@ def upgrade_legacy(binary, store, directory):
             re.search(FRAGMENT, k) and b"original" in v for k, v in objects.items()
         )
     assert store.pending() == 1 and layout in objects
+    assert (
+        "ignoring corrupt legacy checkpoint bitmap" in (root / "server.log").read_text()
+    )
     assert old and all(objects[k] == v for k, v in old.items())
     # A failed offline deletion must not cause the next server to upload
     # another baseline. Retrying on the published disks only runs GC.
@@ -824,6 +944,7 @@ def main():
         interrupted_first_header(binary, store, directory, retired=False)
         interrupted_first_header(binary, store, directory, retired=True)
         late_current(binary, store, directory)
+        bitmap_bootstrap(binary, store, directory)
         upgrade_legacy(binary, store, directory)
     store.shutdown()
 

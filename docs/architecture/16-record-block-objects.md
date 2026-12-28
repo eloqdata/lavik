@@ -115,6 +115,10 @@ objects. Once the caller has uploaded all required objects, it publishes
 `CURRENT`. Its body contains the generation UUID, one newline and a fresh
 writer UUID. Readers also accept a legacy generation UUID alone. Initial
 publication uses create-if-absent. Replacement requires the observed ETag.
+If the PUT result is uncertain, the publisher reads back `CURRENT`. It
+continues only when both UUIDs match the exact bytes it sent and the ETag is
+nonempty and new. This lets the running process bind the published generation
+after a lost reply. A crash before local binding can still require a new baseline.
 
 Before resuming writes to the same generation, the server conditionally
 refreshes the writer UUID. This changes even a content-derived ETag and

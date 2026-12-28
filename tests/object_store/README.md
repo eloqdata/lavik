@@ -99,6 +99,10 @@ deletion is retried offline after a restart on the published generation.
 It simulates a torn first block header and checks that reconciliation
 preserves live allocations and stops on listing or tombstone read failures.
 A delayed `CURRENT` switch must fail after a restart or candidate cleanup.
+The simulator drops replies during both creation and replacement of `CURRENT`
+and checks that restart reuses the published generation. It also interrupts
+the first dirty bitmap update and verifies that a corrupt pair permits a
+record scan on legacy disks and stops archived startup on v3 disks.
 The test restores onto a blank disk to verify that post-restart writes
 reached the generation still named by `CURRENT`.
 

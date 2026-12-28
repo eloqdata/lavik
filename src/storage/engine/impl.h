@@ -1062,8 +1062,7 @@ inline absl::StatusOr<LoadedMetadataPage> ReadMetadataPagePair(
     }
   }
   if (saw_nonzero && !selected_valid) {
-    return absl::Status(absl::StatusCode::kInternal,
-                        "both fixed-metadata page slots are corrupt");
+    return absl::DataLossError("both fixed-metadata page slots are corrupt");
   }
   return selected;
 }

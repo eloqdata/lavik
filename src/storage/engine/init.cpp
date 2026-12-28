@@ -77,6 +77,34 @@ absl::StatusOr<std::optional<DeviceLabel>> ReadDeviceLabel(
 }
 
 namespace {
+// Seed the shared bitmap before publishing the archive label. Until then a
+// torn seed is still optional checkpoint metadata and startup can retry it.
+// Preserve any valid page, including its A/B sequence and checkpoint bits.
+absl::Status SeedArchiveBitmap(const StorageDevice& device,
+                               DeviceAllocator& allocator) {
+  const auto base = CheckpointBitmapMetadataOffset(device.capacity_blocks_);
+  auto& pages = allocator.checkpoint_bitmap_pages_;
+  for (std::size_t i = 0; i < pages.size(); ++i) {
+    if (pages[i].generation_ != 0) continue;
+    const auto offset = i * kMetadataPagePayloadBytes;
+    const auto bytes = std::min(kMetadataPagePayloadBytes,
+                                allocator.checkpoint_bitmap_.size() - offset);
+    // Replace both slots of a rejected pair so a conflicting legacy slot
+    // cannot outrank the new empty page on the next read.
+    std::array<std::byte, 2 * kDirectIoAlignment> pair{};
+    EncodeMetadataPage(
+        MetadataPageKind::kArchiveDirtyBitmap, i, 1,
+        std::span(allocator.checkpoint_bitmap_).subspan(offset, bytes),
+        std::span(pair).first<kDirectIoAlignment>());
+    auto status =
+        WriteExactlyAt(device.path_, pair, MetadataPageSlotOffset(base, i, 0),
+                       true, allocator.metadata_write_buffer_);
+    if (!status.ok()) return status;
+    pages[i] = {.generation_ = 1, .active_slot_ = 0};
+  }
+  return absl::OkStatus();
+}
+
 absl::Status PublishDeviceLabel(const std::string& path, DeviceLabel label,
                                 std::uint32_t target_count, FixedBuffer scratch,
                                 bool recovered_upgrade, bool archived) {
@@ -932,8 +960,17 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
                                          static_cast<std::uint32_t>(page_index),
                                          payload_bytes, startup_read);
       if (!loaded.ok()) {
-        // A bound archive may have unsynchronized writes on this page.
-        if (options_.archive_) return loaded.status();
+        // Only pre-archive device labels prove that the damaged pair could
+        // not track pending work. Never turn a read failure into an empty page.
+        if (options_.archive_) {
+          if (labels[device.file_index_]->version_ >=
+                  kArchiveDeviceLabelVersion ||
+              !absl::IsDataLoss(loaded.status()))
+            return loaded.status();
+          spdlog::warn(
+              "ignoring corrupt legacy checkpoint bitmap on {} page {}: {}",
+              device.path_, page_index, loaded.status().message());
+        }
         // Checkpoint discovery metadata is only an accelerator. A damaged page
         // disables this generation and is overwritten with zero at startup;
         // it must not make authoritative record recovery unavailable.
@@ -1086,9 +1123,15 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   // All read-only preflight checks have passed. Fence older readers before
   // workers can publish new block headers or archive dirty bits.
   for (std::size_t i = 0; i < labels.size(); ++i) {
+    const auto device = assigned_device_ids[i];
+    if (options_.archive_) {
+      auto seeded =
+          SeedArchiveBitmap(devices_[device], *device_allocators_[device]);
+      if (!seeded.ok()) return seeded;
+    }
     auto status = PublishDeviceLabel(
         options_.data_files_[i], *labels[i], configured_device_count,
-        device_allocators_[assigned_device_ids[i]]->metadata_write_buffer_,
+        device_allocators_[device]->metadata_write_buffer_,
         recovered_upgrades[i], options_.archive_ != nullptr);
     if (!status.ok()) return status;
   }

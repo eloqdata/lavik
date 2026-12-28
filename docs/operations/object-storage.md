@@ -82,10 +82,17 @@ cannot verify conditional PUT with `If-Match`. You can remove leftover probe
 objects. The archive tracks the current database and has no point-in-time history.
 
 The first archived start upgrades device labels to version 3 without moving
-data. Older binaries cannot open these disks. Back up the disks first if you
+data. Before the upgrade, Lavik initializes the shared bitmap. If a legacy
+checkpoint bitmap is corrupt, Lavik logs a warning and scans records instead.
+After the upgrade, corruption of both copies can prevent archived startup
+because they may track pending uploads or retirements.
+Older binaries cannot open these disks. Back up the disks first if you
 need to downgrade. A legacy v1 archive is readable. Attaching it for writes
 uploads the complete local baseline to a new v2 generation and switches
-`CURRENT`. Server startup leaves old generations in place. Budget for their
+`CURRENT`. If the PUT reply is lost, Lavik can confirm the switch by reading
+back both UUIDs and the new ETag. A crash before saving the local binding
+can still cause another full upload.
+Server startup leaves old generations in place. Budget for their
 storage until [offline cleanup](#clean-up-old-generations).
 Each new generation also creates one 4 KiB tombstone object per
 507 physical slots and one epoch watermark per device. During use, a device

@@ -70,7 +70,8 @@ class GenerationCatalog {
   bycorf::Task<absl::Status> RefreshCurrent(GenerationId id,
                                             std::string etag) const;
   // After all data is durable, replace CURRENT at its observed ETag or
-  // create it if absent (empty ETag). Re-read CURRENT after an ambiguous PUT.
+  // create it if absent (empty ETag). An ambiguous PUT succeeds only if a
+  // read confirms this publication's generation, writer and new ETag.
   bycorf::Task<absl::Status> Publish(GenerationId id,
                                      std::string etag = {}) const;
   // Reads every page of metadata; block count does not affect the result size.

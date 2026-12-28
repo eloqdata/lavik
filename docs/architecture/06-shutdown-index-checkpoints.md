@@ -83,11 +83,18 @@ per-device 1 PiB limit).
 
 During archived operation these same A/B pairs hold the
 [archive dirty bitmap](16-record-block-objects.md#local-reconciliation-and-retirement).
+Before publishing the v3 device label, startup retains each valid page and
+durably initializes each unused pair with a checksummed empty page. A corrupt
+pair on an older device can only describe an optional checkpoint. Startup
+disables checkpoint loading, seeds that pair and falls back to a record scan.
+This ordering also lets startup retry an interrupted initialization. Restore
+installs an empty checkpoint page in each pair.
+
 Startup selects the highest valid sequence across both page kinds before
 interpreting any bits. Nonempty dirty pages disable checkpoint loading.
 Before bitmap reset, archived startup reconciles the bound generation or
-publishes and binds a new baseline. An unreadable pair or failed reset
-stops archived startup. Shutdown must drain the dirty bitmap
+publishes and binds a new baseline. A corrupt pair on a v3 device, a read
+error or a failed reset stops archived startup. Shutdown drains the dirty bitmap
 before writing checkpoint pages. Unchanged zero pages can retain either kind.
 
 Each worker serializes typed chunks into ordinary 8 MiB checkpoint blocks.

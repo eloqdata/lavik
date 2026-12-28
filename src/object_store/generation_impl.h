@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "absl/strings/str_cat.h"
+#include "lavik/net/http_client.h"
 #include "lavik/object_store/generation.h"
 
 namespace lavik::object_store {
@@ -106,12 +107,27 @@ bycorf::Task<absl::Status> GenerationCatalog<Client>::Publish(
     GenerationId id, std::string etag) const {
   auto layout = co_await Layout(id);
   if (!layout.ok()) co_return layout.status();
-  if (!etag.empty())
-    co_return co_await RefreshCurrent(std::move(id), std::move(etag));
   auto body = generation_internal::EncodeCurrent(id);
   if (!body.ok()) co_return body.status();
-  auto published = co_await client_.PutIfAbsent("CURRENT", *body);
-  co_return published.status();
+  absl::StatusOr<std::string> published;
+  if (etag.empty())
+    published = co_await client_.PutIfAbsent("CURRENT", *body);
+  else
+    published = co_await client_.Put("CURRENT", *body, etag);
+  if (!published.ok()) {
+    if (net::GetHttpRetry(published.status()) != net::HttpRetry::kIfRepeatable)
+      co_return published.status();
+    // A lost reply can leave a complete baseline published but unbound.
+    // Confirm the exact writer too. Never adopt a different publication or
+    // repeat the switch if the original request might still arrive.
+    std::string observed;
+    auto current = co_await client_.Get("CURRENT", &observed);
+    if (!current.ok() || *current != *body) co_return published.status();
+    published = std::move(observed);
+  }
+  if (published->empty() || *published == etag)
+    co_return absl::FailedPreconditionError("CURRENT ETag did not change");
+  co_return absl::OkStatus();
 }
 
 template <typename Client>

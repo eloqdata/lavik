@@ -309,7 +309,7 @@ absl::Status WriteFixed(const RawSet& disks, const SourceMetadata& metadata,
                         const std::optional<SystemStateRoot>& root,
                         const Bitmaps& bitmaps) {
   Page page{}, zero{};
-  const std::array<std::byte, 2 * kDirectIoAlignment> empty_pair{};
+  std::array<std::byte, 2 * kDirectIoAlignment> empty_pair{};
   for (const auto& disk : disks) {
     const auto bitmap = std::span(bitmaps.at(disk.label.device_id_));
     for (std::size_t i = 0;
@@ -328,6 +328,11 @@ absl::Status WriteFixed(const RawSet& disks, const SourceMetadata& metadata,
       if (!status.ok()) return status;
       // The rebuilt scan bitmap is authoritative. A reused disk can still
       // carry checkpoint or archive dirty pages describing its previous image.
+      // Leave a valid fallback for its first post-restore bitmap update.
+      EncodeMetadataPage(MetadataPageKind::kCheckpointBitmap, i, 1,
+                         std::span(zero).first(
+                             std::min(tail.size(), kMetadataPagePayloadBytes)),
+                         std::span(empty_pair).first<kDirectIoAlignment>());
       status = WriteExactlyAt(
           disk.path, empty_pair,
           MetadataPageSlotOffset(
