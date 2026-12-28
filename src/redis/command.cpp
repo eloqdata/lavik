@@ -2781,9 +2781,10 @@ Task<absl::Status> ReleaseReplicationPublisherAdmission(
 }
 
 Task<absl::StatusOr<ReplicationPublisherAdmission>>
-AcquireReplicationPublisherAdmission(
-    std::size_t logical_bytes, const CommandRequest* request = nullptr,
-    OnlineLatencyTrace* diagnostics = nullptr) {
+AcquireReplicationPublisherAdmission(std::size_t logical_bytes,
+                                     const CommandRequest* request = nullptr,
+                                     OnlineLatencyTrace* diagnostics = nullptr,
+                                     BlockingWaitHandle* waiter = nullptr) {
   TraceSpanScope admission_wait(diagnostics ? diagnostics
                                 : request   ? request->latency_trace_
                                             : nullptr,
@@ -2848,7 +2849,9 @@ AcquireReplicationPublisherAdmission(
     }
   }
   admission.worker_tokens_.reserve(scopes.size());
-  if (scopes.size() == 1) {
+  // Registered retries need an intent the coordinator can withdraw even
+  // when a single owner is waiting for space.
+  if (scopes.size() == 1 && waiter == nullptr) {
     // The ordinary owner-local path needs neither a global priority nor a
     // fanout round unless it actually encounters contention.
     const auto& scope = scopes.front();
@@ -2929,6 +2932,26 @@ AcquireReplicationPublisherAdmission(
         (void)co_await finish();
         co_return tried.ok() ? released : tried;
       }
+      // Only the command worker touches the callback. At this point no
+      // grants remain. Unlinking the intents on their owners also wakes
+      // capacity waits, including those racing with cancellation.
+      std::optional<WorkerJoin> cancellation;
+      if (waiter != nullptr) {
+        if (waiter->IsTerminal()) {
+          (void)co_await finish();
+          co_return absl::CancelledError("blocking publisher wait ended");
+        }
+        waiter->SetAdmissionCancel([&] {
+          auto& join = cancellation.emplace();
+          join.pending_ = 1;
+          SpawnOnCurrentWorker(RunJoinedStep(ThisWorker().id_, finish, &join));
+        });
+        LAVIK_FAULT_INJECT(
+            if (std::getenv("LAVIK_TRACE_REPLICATION_ADMISSION") != nullptr) {
+              spdlog::warn("replication publisher admission waiting for {}",
+                           request->args_.front());
+            });
+      }
       // Keep the SAME priority and queue positions while holding no capacity.
       // Every dependency now points to an earlier ID or an already-admitted
       // write, so retries cannot form a hold-and-wait cycle or be overtaken by
@@ -2943,6 +2966,14 @@ AcquireReplicationPublisherAdmission(
                       scope->waiter_, bytes, scope->target_);
                 }};
           });
+      if (waiter != nullptr) waiter->SetAdmissionCancel({});
+      if (cancellation) {
+        // Both fanouts borrow scopes. Neither may outlive this frame, even
+        // if the capacity notification arrived before the unlink ran.
+        co_await cancellation->Join();
+        assert(cancellation->error_.ok());
+        co_return absl::CancelledError("blocking publisher wait ended");
+      }
       if (!ready.ok()) {
         (void)co_await finish();
         co_return ready;
@@ -14322,8 +14353,10 @@ Task<CommandReply> ExecuteAdmittedCommand(CommandRequest& request,
 }  // namespace
 
 Task<absl::Status> RunReplicationAdmittedAttempt(
-    const CommandRequest& request,
-    std::function<Task<absl::Status>()> attempt) {
+    const CommandRequest& request, std::function<Task<absl::Status>()> attempt,
+    BlockingWaitHandle* waiter) {
+  if (waiter && waiter->IsTerminal())
+    co_return absl::CancelledError("blocking publisher wait ended");
   if (request.replication_origin_ || g_storage == nullptr ||
       !g_storage->ReplicationLogActive()) {
     co_return co_await attempt();
@@ -14334,9 +14367,15 @@ Task<absl::Status> RunReplicationAdmittedAttempt(
         "replication event exceeds repl-backlog-size");
   }
   auto admission = co_await AcquireReplicationPublisherAdmission(
-      RequestArgumentBytes(request), &request);
+      RequestArgumentBytes(request), &request, nullptr, waiter);
   if (!admission.ok()) co_return admission.status();
-  absl::Status result = co_await attempt();
+  // A terminal wake may have raced the final grant. Return every reservation
+  // without starting a mutation. Once started, preserve the attempt's result.
+  absl::Status result;
+  if (waiter && waiter->IsTerminal())
+    result = absl::CancelledError("blocking publisher wait ended");
+  else
+    result = co_await attempt();
   absl::Status released =
       co_await ReleaseReplicationPublisherAdmission(*admission);
   co_return released.ok() ? result : released;

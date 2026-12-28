@@ -41,6 +41,7 @@
 
 namespace lavik {
 
+class BlockingWaitHandle;
 class BlockingWakeCascade;
 struct OnlineLatencyTrace;
 class CapturedPubSubPublication;
@@ -616,10 +617,14 @@ void InitStorage(storage::StorageEngine* engine,
 
 // Reserves replication capacity before a top-level blocking write attempt
 // takes DB/key holds and releases it once all owner hops settle. The callback
-// must not wait for data or escape those hops. EXEC/Lua children instead use
-// their enclosing publisher admission and must call their attempt directly.
+// must not wait for data or escape those hops. A registered waiter can cancel
+// admission before the attempt starts. The caller then replies according to
+// the terminal wake reason. The initial lookup has no waiter and must run even
+// if admission outlasts the timeout. EXEC/Lua children use their enclosing
+// publisher admission and call their attempt directly.
 Task<absl::Status> RunReplicationAdmittedAttempt(
-    const CommandRequest& request, std::function<Task<absl::Status>()> attempt);
+    const CommandRequest& request, std::function<Task<absl::Status>()> attempt,
+    BlockingWaitHandle* waiter = nullptr);
 
 // Builds an owned command for the current worker's replication journal. The
 // storage mutation consumes it at the same ordering point that assigns the

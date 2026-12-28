@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from redis_follower_smoke import Client, process
+from redis_follower_smoke import Client, process, reject
 from replication_observability_e2e import faults, info, wait
 
 HOLD_MS = 3000
@@ -158,6 +158,102 @@ def sleeping_client(binary, root):
         assert replica.call("LLEN", "queue") == 0, "replica lost the pop"
 
 
+def blocked_retry(binary, root, *, stream):
+    """A terminal wake must interrupt publisher admission before any mutation."""
+    root.mkdir()
+    hold = root / "hold-keys"
+    with ExitStack() as stack:
+        with faults(
+            LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE=str(hold),
+            LAVIK_TRACE_REPLICATION_ADMISSION="1",
+        ):
+            source, port, log = stack.enter_context(
+                process(
+                    binary,
+                    root / "source",
+                    "source",
+                    extra=("--replication-publish-queue-mb-per-worker", "1"),
+                )
+            )
+        replica, _, _ = stack.enter_context(
+            process(binary, root / "replica", "replica")
+        )
+        attach(replica, port)
+        wait("replica did not attach", lambda: online(replica))
+        client = Client(port)
+        stack.callback(client.close)
+        client_id = client.call("CLIENT", "ID")
+        pool = stack.enter_context(ThreadPoolExecutor(4))
+        if stream:
+            for key in ("l:1", "l:2"):
+                assert source.call("XGROUP", "CREATE", key, "g", 0, "MKSTREAM") == "OK"
+            command = (
+                "XREADGROUP",
+                "GROUP",
+                "g",
+                "c",
+                "BLOCK",
+                0,
+                "STREAMS",
+                "l:1",
+                "l:2",
+                ">",
+                ">",
+            )
+            blocked = pool.submit(reject, client, command, "UNBLOCKED")
+            wake = ("XADD", "l:1", "1-0", "f", "v")
+        else:
+            command = ("BLPOP", "l:1", "l:2", 2)
+            blocked = pool.submit(client.call, *command)
+            wake = ("RPUSH", "l:1", "v")
+        wait(
+            "initial lookup and post-registration recheck did not run",
+            lambda: log.read_text().count(f"admission completed for {command[0]}") >= 2,
+            5,
+        )
+
+        # SET holds all of worker 1's credit while DB 1 is closed. The write
+        # on worker 0 in DB 0 can wake the reader, which needs both workers.
+        hold.touch()
+        stack.callback(hold.unlink, missing_ok=True)
+        keys = pool.submit(once, port, "KEYS", "*", db=1)
+        wait(
+            "KEYS did not close its database",
+            lambda: "LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE" in log.read_text(),
+            5,
+        )
+        write = pool.submit(once, port, "SET", "large", "v" * (3 * 512 * 1024), db=1)
+        wait(
+            "SET did not reserve credit",
+            lambda: "admission completed for SET" in log.read_text(),
+            5,
+        )
+        pushed = pool.submit(once, port, *wake)
+        wait(
+            "retry did not wait for publisher capacity",
+            lambda: f"admission waiting for {command[0]}" in log.read_text(),
+            5,
+        )
+        if stream:
+            assert source.call("CLIENT", "UNBLOCK", client_id, "ERROR") == 1
+            blocked.result(timeout=5)
+        else:
+            assert blocked.result(timeout=5) == []
+        assert not write.done(), "the retry waited for SET to release credit"
+        assert pushed.result(timeout=5) == ("1-0" if stream else 1)
+        hold.unlink()
+        assert keys.result() == []
+        assert write.result() == "OK"
+
+        # A subsequent read must still see the data and acquire both owners.
+        if stream:
+            assert source.call("XPENDING", "l:1", "g")[0] == 0
+            assert source.call(*command) == [["l:1", [["1-0", ["f", "v"]]]]]
+        else:
+            assert source.call("LLEN", "l:1") == 1
+            assert source.call(*command) == ["l:1", "v"]
+
+
 def once_read(client, key):
     client.call("READONLY")
     return client.call("GET", key)
@@ -171,6 +267,8 @@ def main():
     check(sys.argv[1], root / "attach", flush=False)
     closed_database(sys.argv[1], root / "closed")
     sleeping_client(sys.argv[1], root / "sleeping")
+    blocked_retry(sys.argv[1], root / "timeout", stream=False)
+    blocked_retry(sys.argv[1], root / "unblock", stream=True)
     print("replication gate order: PASS", flush=True)
 
 

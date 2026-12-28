@@ -937,7 +937,10 @@ coordinator joins every attempt and returns all partial grants before waiting,
 so competing requests cannot hold each other's missing capacity. Admission
 waiters own no database, key, or publication-order gates; an older pending
 request cannot be repeatedly bypassed by younger small requests. Uncontended
-single-worker requests enter directly without a shared priority allocation.
+single-worker requests normally enter directly without a shared priority
+allocation. A registered blocking command uses withdrawable intents even on
+one worker. On timeout or cancellation the coordinator removes each intent
+on its owner and joins all pending waits before reclaiming the intent nodes.
 After complete admission, the cross-flow publication-order slot keeps
 participant marker order consistent across worker FIFOs. Queue exhaustion
 therefore backpressures the client before commit instead of silently dropping
