@@ -6366,9 +6366,7 @@ void RunFailoverActionDispositionCase(PreparedActionDisposition disposition,
               0);
   }
   if (fail_follow_apply) {
-    ASSERT_EQ(
-        ::setenv("LAVIK_REPLICATION_PAUSE_BEFORE_COMMAND_APPLY_MS", "2000", 1),
-        0);
+    ASSERT_EQ(::setenv("LAVIK_REPLICATION_WAIT_FOR_OWNER_DETACH", "1", 1), 0);
   }
   if (stall_before_durability) {
     ASSERT_EQ(::setenv("LAVIK_REPLICATION_STALL_PROMOTION_ACTION",
@@ -6413,7 +6411,7 @@ void RunFailoverActionDispositionCase(PreparedActionDisposition disposition,
       (void)::unsetenv("LAVIK_REPLICATION_SEED_READY_PROMOTION_CANDIDATE");
       if (resume_follow_) {
         (void)::unsetenv("LAVIK_REPLICATION_SEED_CONTINUATION_PROOF");
-        (void)::unsetenv("LAVIK_REPLICATION_PAUSE_BEFORE_COMMAND_APPLY_MS");
+        (void)::unsetenv("LAVIK_REPLICATION_WAIT_FOR_OWNER_DETACH");
       }
       if (stall_before_durability_) {
         (void)::unsetenv("LAVIK_REPLICATION_STALL_PROMOTION_ACTION");
@@ -6471,15 +6469,21 @@ void RunFailoverActionDispositionCase(PreparedActionDisposition disposition,
   }
   // The server is not running yet, so no thread uses the logger.
   std::atomic<bool> apply_paused{false};
+  std::atomic<bool> resumed_after_detach{false};
   auto& log_sinks = spdlog::default_logger()->sinks();
   if (fail_follow_apply) {
     log_sinks.push_back(std::make_shared<spdlog::sinks::callback_sink_mt>(
-        [&apply_paused](const spdlog::details::log_msg& message) {
+        [&apply_paused,
+         &resumed_after_detach](const spdlog::details::log_msg& message) {
           const std::string_view text(message.payload.data(),
                                       message.payload.size());
-          if (text.find("pausing before database admission") !=
+          if (text.find("replication command waiting for Owner detach") !=
               std::string_view::npos) {
             apply_paused.store(true, std::memory_order_release);
+          } else if (text.find(
+                         "replication command resumed after Owner detach") !=
+                     std::string_view::npos) {
+            resumed_after_detach.store(true, std::memory_order_release);
           }
         }));
   }
@@ -6499,6 +6503,8 @@ void RunFailoverActionDispositionCase(PreparedActionDisposition disposition,
   runtime.recv_buffer_count_ = 0;
   ASSERT_TRUE(server.Start(runtime).ok());
   server.WaitUntilStopped();
+  if (fail_follow_apply)
+    EXPECT_TRUE(resumed_after_detach.load(std::memory_order_acquire));
   EXPECT_TRUE(service.result().ok()) << service.result();
 }
 

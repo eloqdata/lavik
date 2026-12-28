@@ -2120,7 +2120,9 @@ endforeach()
       add_test(NAME lavik_redis_follower
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/redis_follower_smoke.py
                 $<TARGET_FILE:lavik> ${LAVIK_REDIS_SERVER_EXECUTABLE} ${LAVIK_FOLLOWER_META_ARGS})
-      set_tests_properties(lavik_redis_follower PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
+      set_tests_properties(lavik_redis_follower PROPERTIES
+        TIMEOUT 240 RUN_SERIAL TRUE
+        ENVIRONMENT "LAVIK_TEST_FAULTS_AVAILABLE=$<OR:$<CONFIG:Debug>,$<BOOL:${LAVIK_ENABLE_TEST_FAULTS}>>")
       find_program(LAVIK_REDIS_SHAKE_EXECUTABLE redis-shake)
       if (LAVIK_REDIS_SHAKE_EXECUTABLE)
         foreach(export_mode standalone single cluster)

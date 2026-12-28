@@ -1467,6 +1467,8 @@ auto ReplicationManager::ReplicationGroup::ImportRedisRdb(
     }
     LAVIK_FAULT_INJECT(
         if (LAVIK_FAULT_MATCHES("LAVIK_SLOW_REDIS_IMPORT", "1")) {
+          if (imported == 0 && expired == 0)
+            spdlog::info("injecting slow Redis RDB import");
           auto paused = co_await bycorf::SleepFor(
               *bycorf::ThisWorker().self_, std::chrono::milliseconds(100));
           if (!paused.ok()) co_return paused;

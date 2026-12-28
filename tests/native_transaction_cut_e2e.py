@@ -119,8 +119,7 @@ def read(client, key):
         return str(error)
 
 
-PAUSE = "LAVIK_REPLICATION_PAUSE_BEFORE_TRANSACTION_APPLY_MS"
-FAIL = "LAVIK_REPLICATION_FAIL_TRANSACTION_AFTER_PAUSE"
+FAIL = "LAVIK_REPLICATION_FAIL_TRANSACTION_AFTER_CANCEL"
 # The replica logs which parts of a write have arrived.
 OBSERVE = {
     "LAVIK_REPLICATION_OBSERVE_TRANSACTION_ARRIVAL": "1",
@@ -194,7 +193,7 @@ def check_failed_apply(binary, root):
     """The first MSET is paused, the second fails after the link is gone."""
     root.mkdir()
     with (
-        faults(**OBSERVE, **{PAUSE: "2000", FAIL: "1"}),
+        faults(**OBSERVE, **{FAIL: "1"}),
         process(binary, root / "source", "source") as (source, port, source_log),
         process(binary, root / "replica", "replica") as (replica, _, replica_log),
     ):
@@ -214,14 +213,21 @@ def check_failed_apply(binary, root):
                 assert source.call("MSET", *keys) == "OK"
             wait(
                 "replica did not reach the paused write",
-                lambda: "pausing before database apply" in replica_log.read_text(),
+                lambda: "transaction waiting for session cancellation"
+                in replica_log.read_text(),
             )
             # The second write only fails after the cut if its apply waits by then.
             wait(
                 "replica did not receive the second write",
                 lambda: replica_log.read_text().count("arrived=2/2") == 2,
             )
+            failure = "injecting transaction apply failure after session cancellation"
+            assert failure not in replica_log.read_text()
             proxy.cut()
+            wait(
+                "second apply did not fail after the replica cancelled the session",
+                lambda: failure in replica_log.read_text(),
+            )
             wait(
                 "replica did not get a new copy",
                 lambda: read(replica, "after:0") == "second",

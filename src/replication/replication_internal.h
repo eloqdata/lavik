@@ -1196,6 +1196,19 @@ struct ReplicaSession {
   // detached session. The owner of such a join must therefore read this flag
   // before it uses the population or the cursors again.
   std::atomic<bool> apply_failed_{false};
+#if LAVIK_FAULTS_ENABLED
+  // Only the faulted session owns the latch. Owner removal releases the
+  // command after detach. Cancellation also releases a held transaction or
+  // an abandoned test command so teardown can always join its apply.
+  const bool wait_for_detach_ =
+      LAVIK_FAULT_MATCHES("LAVIK_REPLICATION_WAIT_FOR_OWNER_DETACH", "1");
+  const bool fail_after_cancel_ = LAVIK_FAULT_MATCHES(
+      "LAVIK_REPLICATION_FAIL_TRANSACTION_AFTER_CANCEL", "1");
+  std::unique_ptr<ReplicaCompletionLatch> apply_release_ =
+      wait_for_detach_ || fail_after_cancel_
+          ? std::make_unique<ReplicaCompletionLatch>()
+          : nullptr;
+#endif
   SocketSet sockets_;
   std::atomic<bool> cancelled_{false};
   std::vector<std::unique_ptr<ReplicaTransactionOwner>> transaction_owners_;
@@ -1431,6 +1444,10 @@ struct ReplicaSession {
 
   void Cancel() {
     if (cancelled_.exchange(true, std::memory_order_acq_rel)) return;
+    LAVIK_FAULT_INJECT(if (apply_release_) {
+      apply_release_->ResolveOnce(
+          storage::ReplicationTransactionResolution::kDiscard);
+    });
     sockets_.Cancel();
     std::vector<std::shared_ptr<ReplicaControlArrival>> controls;
     {
@@ -2838,9 +2855,11 @@ class ReplicationManager::ReplicationGroup {
 #if LAVIK_FAULTS_ENABLED
   // These coroutines and their call sites are test-only, so ordinary builds
   // do not allocate an empty pause task on each ONLINE mutation or barrier.
-  Task<absl::Status> MaybePauseBeforeReplicaCommandApply();
+  Task<absl::Status> MaybePauseBeforeReplicaCommandApply(
+      ReplicaSession& session);
 
-  Task<absl::Status> MaybePauseBeforeReplicaTransactionApply();
+  Task<absl::Status> MaybePauseBeforeReplicaTransactionApply(
+      ReplicaSession& session);
 
   Task<absl::Status> MaybePauseBeforeReplicaControlApply();
 

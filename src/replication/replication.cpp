@@ -4527,6 +4527,10 @@ auto ReplicationManager::ReplicationGroup::StopClusterFollowIngress(
   if (active_replica_session_ != nullptr &&
       active_replica_session_->cluster_follow_ == previous) {
     session = std::move(active_replica_session_);
+    LAVIK_FAULT_INJECT(if (session->wait_for_detach_) {
+      session->apply_release_->ResolveOnce(
+          storage::ReplicationTransactionResolution::kPublish);
+    });
   }
   SetDesiredUpstream(std::nullopt);
   role_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -8414,8 +8418,9 @@ auto ReplicationManager::ReplicationGroup::ApplyReadyReplicaTransaction(
   // incomplete arrivals; this task must publish its cursor into the frozen
   // frontier before the role transition can continue.
   const bool apply_started = status.ok();
-  LAVIK_FAULT_INJECT(if (status.ok()) status =
-                         co_await MaybePauseBeforeReplicaTransactionApply(););
+  LAVIK_FAULT_INJECT(
+      if (status.ok()) status =
+          co_await MaybePauseBeforeReplicaTransactionApply(*session););
   if (status.ok()) status = co_await ApplyReplicatedCommand(command);
 
   if (status.ok()) {
@@ -8776,7 +8781,7 @@ auto ReplicationManager::ReplicationGroup::StageReplicaOnlineCommands(
               "replicated command LSN cannot advance past UINT64_MAX");
         }
         LAVIK_FAULT_INJECT(if (applied.ok()) {
-          applied = co_await MaybePauseBeforeReplicaCommandApply();
+          applied = co_await MaybePauseBeforeReplicaCommandApply(*session);
         });
         if (applied.ok()) {
           applied = co_await ApplyReplicatedCommand(pending.command_);
@@ -10134,8 +10139,18 @@ auto ReplicationManager::ReplicationGroup::
 }
 
 #if LAVIK_FAULTS_ENABLED
-auto ReplicationManager::ReplicationGroup::MaybePauseBeforeReplicaCommandApply()
-    -> Task<absl::Status> {
+auto ReplicationManager::ReplicationGroup::MaybePauseBeforeReplicaCommandApply(
+    ReplicaSession& session) -> Task<absl::Status> {
+  if (session.wait_for_detach_ &&
+      !replication_command_apply_pause_used_.exchange(true)) {
+    spdlog::info("replication command waiting for Owner detach");
+    const auto release =
+        co_await session.apply_release_->Wait(*bycorf::ThisWorker().self_);
+    if (release != storage::ReplicationTransactionResolution::kPublish)
+      co_return absl::CancelledError("session cancelled before Owner detach");
+    spdlog::info("replication command resumed after Owner detach");
+    co_return absl::OkStatus();
+  }
   const char* configured = replication_pause_before_command_apply_ms_;
   if (configured == nullptr) co_return absl::OkStatus();
   std::uint64_t milliseconds = 0;
@@ -10157,7 +10172,23 @@ auto ReplicationManager::ReplicationGroup::MaybePauseBeforeReplicaCommandApply()
 
 #if LAVIK_FAULTS_ENABLED
 auto ReplicationManager::ReplicationGroup::
-    MaybePauseBeforeReplicaTransactionApply() -> Task<absl::Status> {
+    MaybePauseBeforeReplicaTransactionApply(ReplicaSession& session)
+        -> Task<absl::Status> {
+  if (session.fail_after_cancel_) {
+    // The second transaction waits for its predecessor before reaching this
+    // hook. Only the first one may suspend, and only cancellation releases it.
+    if (!replication_transaction_apply_pause_used_.exchange(true)) {
+      spdlog::info("replication transaction waiting for session cancellation");
+      (void)co_await session.apply_release_->Wait(*bycorf::ThisWorker().self_);
+      co_return absl::OkStatus();
+    }
+    if (!session.cancelled())
+      co_return absl::InternalError(
+          "transaction reached apply before cancellation");
+    spdlog::info(
+        "injecting transaction apply failure after session cancellation");
+    co_return absl::InternalError("injected transaction apply failure");
+  }
   const char* configured = replication_pause_before_transaction_apply_ms_;
   if (configured == nullptr) co_return absl::OkStatus();
   std::uint64_t milliseconds = 0;
@@ -10170,11 +10201,6 @@ auto ReplicationManager::ReplicationGroup::
   }
   if (replication_transaction_apply_pause_used_.exchange(
           true, std::memory_order_acq_rel)) {
-    // A transaction behind the paused one can fail after its session closed.
-    if (std::getenv("LAVIK_REPLICATION_FAIL_TRANSACTION_AFTER_PAUSE") !=
-        nullptr) {
-      co_return absl::InternalError("injected transaction apply failure");
-    }
     co_return absl::OkStatus();
   }
   spdlog::info(

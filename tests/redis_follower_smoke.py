@@ -325,28 +325,40 @@ def has_fault(binary, name):
 
 def slow_import(lavik, redis, root):
     """The source keeps the link while the import outlasts its repl-timeout."""
+    repl_timeout = 2
     with (
         process(
             redis,
             root / "slow-redis",
             "source",
             redis=True,
-            extra=("--repl-timeout", "2"),
+            extra=("--repl-timeout", str(repl_timeout)),
         ) as (source, port, _),
         slow_redis_import(),
         process(lavik, root / "slow-target", "target") as (target, _, log),
     ):
         for index in range(60):
             source.call("SET", f"key:{index}", index)
-        # The faulted import takes 100 ms per key, six seconds in all.
-        started = time.monotonic()
         target.call("REPLICAOF", "127.0.0.1", port)
+        # Exclude connection setup and snapshot transfer from the interval.
         H.wait_until(
-            "import longer than repl-timeout",
+            "slow import fault to fire",
             30,
+            lambda: "injecting slow Redis RDB import" in log.read_text(),
+        )
+        started = time.monotonic()
+        H.wait_until(
+            "completion of the delayed import",
+            30,
+            lambda: "Redis PSYNC loaded RDB" in log.read_text(),
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed > repl_timeout, f"import lasted only {elapsed:.2f}s"
+        H.wait_until(
+            "follower online after slow import",
+            10,
             lambda: "Redis PSYNC follower online" in log.read_text(),
         )
-        assert time.monotonic() - started > 4, "the import was not slowed down"
         source.call("SET", "tail", "after-import")
         H.wait_until(
             "stream after a slow import",
@@ -368,7 +380,12 @@ def slow_imports_of_a_cluster(lavik, redis, root):
         for index in range(3):
             # The default port of the bus is port + 10000, which can be too high.
             bus = H.free_port()
-            options = ("--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf")
+            options = (
+                "--cluster-enabled",
+                "yes",
+                "--cluster-config-file",
+                "nodes.conf",
+            )
             options += ("--cluster-port", str(bus), "--repl-timeout", "2")
             node, port, _ = stack.enter_context(
                 process(
@@ -925,10 +942,17 @@ if __name__ == "__main__":
         exercise(sys.argv[1], sys.argv[2], Path(directory))
         authenticated_startup(sys.argv[1], sys.argv[2], Path(directory))
         replication_keepalives(sys.argv[1], sys.argv[2], Path(directory))
-        if has_fault(sys.argv[1], SLOW_IMPORT):
+        # Direct script invocations may not have CTest's build setting.
+        faults = os.environ.get("LAVIK_TEST_FAULTS_AVAILABLE")
+        if faults == "1" or (faults is None and has_fault(sys.argv[1], SLOW_IMPORT)):
             slow_import(sys.argv[1], sys.argv[2], Path(directory))
             slow_imports_of_a_cluster(sys.argv[1], sys.argv[2], Path(directory))
             slow_role_change(sys.argv[1], sys.argv[2], Path(directory))
+        else:
+            print(
+                "SKIP: slow Redis imports and role change require test faults",
+                flush=True,
+            )
         acknowledge_while_busy(sys.argv[1], sys.argv[2], Path(directory))
         unsupported_commands(sys.argv[1], sys.argv[2], Path(directory))
         changing_endpoint(sys.argv[1], sys.argv[2], Path(directory))
