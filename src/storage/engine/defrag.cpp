@@ -105,7 +105,7 @@ Task<absl::Status> StorageEngine::Impl::ReclaimExtents(
   if (extents == nullptr) {
     co_return absl::OkStatus();
   }
-  std::vector<std::uint64_t> released;
+  std::vector<ReservedBlock> released;
   released.reserve(extents->size());
   for (const ExtentRef& ref : *extents) {
     // Retiring an extent means touching its BlockState, which only its owner
@@ -132,7 +132,7 @@ Task<absl::Status> StorageEngine::Impl::ReclaimExtents(
       co_return freed.status();
     }
     if (*freed) {
-      released.push_back(ref.block_id_);
+      released.push_back({ref.block_id_, ref.allocation_epoch_});
     }
   }
   absl::Status returned = co_await ReturnColdBlocks(std::move(released));
@@ -1163,6 +1163,7 @@ Task<absl::Status> StorageEngine::Impl::ReleaseEmptyBlock(
   // write failure fail-stops the allocator, so this block cannot be reused
   // in the ambiguous state.
   const auto allocation_epoch = source.allocation_epoch_;
+  const bool written = source.committed_bytes_ > kBlockHeaderBytes;
   absl::Status returned;
   {
     const bool record_block = source.kind_ == BlockKind::kRecords;
@@ -1175,7 +1176,9 @@ Task<absl::Status> StorageEngine::Impl::ReleaseEmptyBlock(
       }
     } retirement{store, record_block};
     DestroyBlockState(store, block_id);
-    returned = co_await ReturnColdBlocks({block_id});
+    std::vector<ReservedBlock> blocks{
+        {block_id, written ? allocation_epoch : 0}};
+    returned = co_await ReturnColdBlocks(std::move(blocks));
   }
   if (returned.ok()) {
     // The source's cleared allocation bit is now durable while its stale

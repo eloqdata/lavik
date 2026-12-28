@@ -74,14 +74,36 @@ def server(binary, arguments, devices, env, directory, *, crash=False):
                 raise AssertionError(log_path.read_text()[-4000:])
 
 
+def current_generation(raw):
+    return raw.partition(b"\n")[0].decode()
+
+
+def dirty_slots(path):
+    # All probe devices have a single page pair per bitmap. Select the
+    # latest sequence before interpreting the page role.
+    with Path(path).open("rb", buffering=0) as disk:
+        disk.seek(71 * 4096)
+        page = max(
+            [disk.read(4096), disk.read(4096)],
+            key=lambda p: struct.unpack_from("<Q", p, 24)[0],
+        )
+    if struct.unpack_from("<H", page, 12)[0] != 6:
+        return set()
+    return {
+        slot
+        for slot in range(8 * struct.unpack_from("<I", page, 20)[0])
+        if page[40 + slot // 8] & (1 << (slot % 8))
+    }
+
+
 def check_delete_progress(binary, args, target, env, directory, list_keys, get):
-    marker = Path(directory) / "hold-marker-delete"
+    clear = Path(directory) / "hold-archive-clear"
     retire = Path(directory) / "hold-retire-delete"
     holds = {
-        "LAVIK_HOLD_ARCHIVE_MARKER_DELETE": str(marker),
-        "LAVIK_HOLD_ARCHIVE_RETIRE_DELETE": str(retire),
+        "LAVIK_HOLD_ARCHIVE_CLEAR": str(clear),
+        "LAVIK_HOLD_ARCHIVE_RETIRE": str(retire),
     }
-    prefix = f"blocks/{get('CURRENT').decode()}/"
+    prefix = f"blocks/{current_generation(get('CURRENT'))}/"
 
     def reached(variable):
         wait_for(
@@ -93,31 +115,25 @@ def check_delete_progress(binary, args, target, env, directory, list_keys, get):
 
     with server(binary, args, target, env | holds, directory) as client:
         # This value spans two extents. Both must reach the archive
-        # before HSET returns. Keep its WAL DELETEs outstanding.
+        # before HSET returns. Keep the local dirty-bit clears outstanding.
         existing = set(list_keys(prefix + "0/"))
-        marker.touch()
+        clear.touch()
         retire.touch()
         try:
             value = b"pending-delete-probe" * (500 * 1024)
             assert command(client, "HSET", "{delete}extent", "f", value) == b"1"
-            reached("LAVIK_HOLD_ARCHIVE_MARKER_DELETE")
+            reached("LAVIK_HOLD_ARCHIVE_CLEAR")
             old_extents = {
                 k
                 for k in set(list_keys(prefix + "0/")) - existing
                 if k.endswith("/8192") and b"pending-delete-probe" in get(k)
             }
             assert len(old_extents) == 2, old_extents
-            old_slots = {k.removeprefix(prefix).rsplit("/", 1)[0] for k in old_extents}
-
-            def marked_slots():
-                return {
-                    k.split("/wal/")[1].split("/", 1)[1]
-                    for k in list_keys(prefix + "wal/")
-                }
-
-            assert old_slots <= marked_slots()
+            old_slots = {int(k.split("/")[-3]) for k in old_extents}
+            assert old_slots <= dirty_slots(target[0])
+            assert not list_keys(prefix + "wal/")
             # Fill and seal more ordinary blocks on this worker than
-            # it has write buffers while marker deletion is paused.
+            # it has write buffers while dirty-bit clearing is paused.
             for i in range(6):
                 writes = [[b"SET", b"{delete}inline", bytes([i]) * 4096]] * 256
                 for _ in range(8):
@@ -125,17 +141,17 @@ def check_delete_progress(binary, args, target, env, directory, list_keys, get):
                 drain(client)
             assert command(client, "HSET", "{delete}extent", "f", "retired") == b"0"
             drain(client)
-            marker.unlink()
-            reached("LAVIK_HOLD_ARCHIVE_RETIRE_DELETE")
+            clear.unlink()
+            reached("LAVIK_HOLD_ARCHIVE_RETIRE")
             # The retirement owns the old slots but has released the
             # device lock. A fresh extent can allocate from this disk.
             other = b"independent-allocation" * (450 * 1024)
             assert command(client, "HSET", "{delete}other", "f", other) == b"1"
-            assert old_slots <= marked_slots()
+            assert old_slots <= dirty_slots(target[0])
             assert all(b"pending-delete-probe" in get(k) for k in old_extents)
             assert command(client, "HGET", "{delete}other", "f") == other
         finally:
-            marker.unlink(missing_ok=True)
+            clear.unlink(missing_ok=True)
             retire.unlink(missing_ok=True)
         wait_for(
             lambda: not old_extents.intersection(list_keys(prefix + "0/")),
@@ -195,19 +211,16 @@ def exercise(
         with server(binary, source_args, devices[:1], env, directory) as client:
             # A single small record in a fresh store leaves its slot active.
             # After the churn workload a flushed slot can already be sealed.
-            prefix = f"blocks/{get('CURRENT').decode()}/"
-            assert command(client, "SET", "marker-probe", "first-flush") == b"OK"
+            prefix = f"blocks/{current_generation(get('CURRENT'))}/"
+            assert command(client, "SET", "dirty-probe", "first-flush") == b"OK"
 
             def first_flush_is_marked():
-                for mark in list_keys(prefix + "wal/"):
-                    device, slot = mark.rsplit("/", 2)[-2:]
-                    for fragment in list_keys(f"{prefix}{device}/{slot}/"):
-                        if b"first-flush" in get(fragment):
-                            assert get(mark) == b""
-                            return True
+                for fragment in list_keys(prefix + "0/"):
+                    if b"first-flush" in get(fragment):
+                        return int(fragment.split("/")[-3]) in dirty_slots(devices[0])
                 return False
 
-            wait_for(first_flush_is_marked, "active flush has no slot marker")
+            wait_for(first_flush_is_marked, "active flush has no dirty bit")
             assert command(client, "SELECT", 1) == b"OK"
             assert command(client, "SET", "obsolete", "value") == b"OK"
             assert command(client, "FLUSHDB") == b"OK"
@@ -219,7 +232,8 @@ def exercise(
             assert command(client, "SET", long_key, b"external key") == b"OK"
             assert command(client, "SET", "large", large_value) == b"OK"
             assert command(client, "FUNCTION", "LOAD", library) == b"archived"
-        current = get("CURRENT").decode()
+        initial = get("CURRENT")
+        current = current_generation(initial)
         with devices[0].open("rb", buffering=0) as disk:
             label = disk.read(4096)
             rejected = subprocess.run(
@@ -270,7 +284,7 @@ def exercise(
                     lambda: "is in use; waiting" in waiting.read_text(),
                     "the replacement does not wait for the disk",
                 )
-                put("CURRENT", current.encode())
+                put("CURRENT", initial)
                 os.close(owner)
                 assert late.wait(timeout=40) == 1
             finally:
@@ -282,30 +296,33 @@ def exercise(
             ), waiting.read_text()[-4000:]
             disk.seek(0)
             assert disk.read(4096) == label
-        assert get("CURRENT").decode() == current
+        assert current_generation(get("CURRENT")) == current
         prefix = f"blocks/{current}/"
 
-        def binding_pages():
+        def binding_pages(generation):
             # Both local archive slots live in the first 8 MiB on these disks.
             with devices[0].open("rb") as disk:
                 metadata = disk.read(8 * 1024 * 1024)
             return {
                 offset: metadata[offset : offset + 4096]
                 for offset in range(0, len(metadata), 4096)
-                if current.encode() in metadata[offset : offset + 128]
+                if generation.encode() in metadata[offset : offset + 128]
             }
 
-        # A normal shutdown drains the WAL. Even with an empty WAL the next
-        # start repairs fixed pages, without rotating the local binding.
-        binding = binding_pages()
+        # A normal shutdown clears local dirty bits. The next start still
+        # repairs fixed pages without rotating the local binding.
+        assert not dirty_slots(devices[0])
+        binding = binding_pages(current)
         assert binding and not list_keys(prefix + "wal/")
         fixed_page = min(list_keys(prefix + "meta/0/"))
         original_page = get(fixed_page)
         remove(fixed_page)
         with server(binary, args, devices[:1], env, directory):
+            assert current_generation(get("CURRENT")) == current
+            assert get("CURRENT") != initial
             assert get(fixed_page) == original_page
-            assert binding_pages() == binding
-        assert binding_pages() == binding
+            assert binding_pages(current) == binding
+        assert binding_pages(current) == binding
         if restore:
             # An ordinary start with an extra blank disk must fail before
             # native device discovery can expand and relabel the source set.
@@ -379,28 +396,18 @@ def exercise(
                     timeout=60,
                 )
 
-            # Model a crash after deleting the first fragment but before the
-            # remaining fragments. Pick an unpublished ID on the source disk.
-            def inject_tail():
-                published = fragments()
-                block = next(
-                    f"{prefix}0/{i}"
-                    for i in range(1, 64)
-                    if f"{prefix}0/{i}" not in published
-                )
-                tail = block + "/16384"
-                put(
-                    prefix
-                    + "wal/00000000-0000-4000-8000-000000000002/"
-                    + block.removeprefix(prefix),
-                    b"",
-                )
-                put(tail, b"interrupted retirement")
-                return tail
-
-            leftover = inject_tail()
+            # Simulate a PUT arriving after retirement and GC. Normal
+            # startup leaves the stale bytes alone. Restore must filter them.
+            tomb = get(prefix + "meta/0/tomb/0")
+            retired = next(
+                (slot, epoch)
+                for slot, (epoch,) in enumerate(struct.iter_unpack("<Q", tomb[40:]))
+                if epoch
+            )
+            leftover = f"{prefix}0/{retired[0]}/{retired[1]}/16384"
+            put(leftover, b"late obsolete fragment")
             with server(binary, args, devices[:1], env, directory) as client:
-                assert not list_keys(leftover)
+                assert list_keys(leftover) == [leftover]
                 assert command(client, "GET", "replaced") == b"new"
                 assert command(client, "GET", "churn-0") == b"new"
                 # Keep enough live extents to reach the third target disk
@@ -411,30 +418,32 @@ def exercise(
         with server(binary, args, devices[:1], env, directory, crash=True) as client:
             verify(client)
             assert command(client, "SET", "repair", "survives") == b"OK"
-
-            # Wait for the uploaded record before killing the server. Its slot
-            # may be sealed as soon as the PUT completes.
-            def repair_is_uploaded():
-                return any(
-                    b"survives" in get(k)
-                    for k in set(list_keys(prefix)) - before
-                    if "/meta/" not in k and "/wal/" not in k
-                )
-
-            wait_for(repair_is_uploaded, "repair fragment was not uploaded")
             drain(client)
-        # Recreate the observable state after local fdatasync and before PUT.
+        # A compaction or promotion can seal the slot containing "repair"
+        # while we query the provider. Remove only a dirty slot's last
+        # committed fragment, matching its header against the local A/B pair
+        # so a second, still in-flight tail cannot turn this into a gap.
+        dirty = dirty_slots(devices[0])
         new = [
-            k
-            for k in set(list_keys(prefix)) - before
-            if "/meta/" not in k and "/wal/" not in k
+            key
+            for key in set(list_keys(prefix + "0/")) - before
+            if int(key.split("/")[-3]) in dirty
         ]
-        chain = next(k.rsplit("/", 1)[0] + "/" for k in new if b"survives" in get(k))
-        missing = max(list_keys(chain), key=lambda k: int(k.rsplit("/", 1)[1]))
-        slot = missing.removeprefix(prefix).rsplit("/", 1)[0]
-        assert len(slot.split("/")) == 2
-        marker = prefix + "wal/00000000-0000-4000-8000-000000000001/" + slot
-        put(marker, b"")
+        with devices[0].open("rb", buffering=0) as disk:
+            for missing in sorted(
+                new, key=lambda k: int(k.split("/")[-1]), reverse=True
+            ):
+                slot = int(missing.split("/")[-3])
+                disk.seek(slot * (8 << 20))
+                latest = max(
+                    (disk.read(4096), disk.read(4096)),
+                    key=lambda page: struct.unpack_from("<I", page, 48)[0],
+                )
+                fragment = get(missing)
+                if fragment[:4096] == latest:
+                    break
+            else:
+                raise AssertionError(f"no matching dirty tail in {new}, dirty={dirty}")
         # Deliberately malformed, unmarked fragment: ordinary reconciliation
         # must never enumerate the generation-wide block prefix.
         unmarked = prefix + "unmarked-canary"
@@ -445,19 +454,23 @@ def exercise(
         with server(binary, args, devices[:1], env, directory) as client:
             verify(client)
             assert command(client, "GET", "repair") == b"survives"
-            assert missing in list_keys(prefix)
-            assert not list_keys(marker)
+            assert get(missing) == fragment
+            assert not list_keys(prefix + "wal/")
             assert list_keys(unmarked) == [unmarked]
             remove(unmarked)
             assert missing_page in list_keys(prefix)
-        assert get("CURRENT").decode() == current
+        assert current_generation(get("CURRENT")) == current
         if restore:
             # A nonempty scan bitmap exists locally after this workload. Only
             # epoch and system-root pages should have reached object storage.
             # The system-root A/B pair is the final archived pair; the local
             # bitmap follows it on disk, even when one of its pages is blank.
             pages = sorted(
-                list_keys(prefix + "meta/0/"),
+                (
+                    key
+                    for key in list_keys(prefix + "meta/0/")
+                    if key.removeprefix(prefix + "meta/0/").isdigit()
+                ),
                 key=lambda key: int(key.rsplit("/", 1)[1]),
             )
             kinds = [struct.unpack_from("<H", get(key), 12)[0] for key in pages]
@@ -506,6 +519,7 @@ def exercise(
             # remote objects preserved throughout staging and retry.
             with server(binary, [], devices[:1], env, directory) as client:
                 assert command(client, "SET", "local-only", "discard") == b"OK"
+            previous = get("CURRENT")
             archived = set(list_keys(""))
             conflict = subprocess.run(
                 [
@@ -608,20 +622,23 @@ def exercise(
                     ), refused.stderr[-4000:]
                 restore_disks(target=devices[:1], error=b"incomplete local restore")
             restore_disks(target=devices[:1], local=True)
-            assert get("CURRENT").decode() == current and set(list_keys("")) == archived
+            assert get("CURRENT") == previous and set(list_keys("")) == archived
             with server(binary, args, devices[:1], env, directory) as client:
                 verify(client)
                 assert command(client, "GET", "local-only") is None
-            assert get("CURRENT").decode() == current
-
-            # Conversion must ignore a retired tail without the source disks.
-            inject_tail()
+            # The first writable open isolates late requests and leaves the
+            # previous generation intact until offline conversion.
+            assert current_generation(get("CURRENT")) != current
+            assert f"generation/{current}" in list_keys("generation/")
+            assert list_keys(prefix)
+            current = current_generation(get("CURRENT"))
+            prefix = f"blocks/{current}/"
             # Disk 1 exhausts its nine physical data slots in the first weighted
             # round. The remaining placement must reach disk 2.
             weights = "0=1,1=127,2=1"
             if os.getenv("LAVIK_TEST_FAULTS_AVAILABLE") == "1":
                 restore_disks(weights, "object-restore-block-installed")
-                assert get("CURRENT").decode() == current
+                assert current_generation(get("CURRENT")) == current
                 # A failed image is disposable. Damage its staged bytes to
                 # ensure the next attempt rewrites them from CURRENT.
                 with open(striped[0], "r+b", buffering=0) as staged:
@@ -652,7 +669,7 @@ def exercise(
                 ), blocked.stderr[-4000:]
                 restore_disks(None, "object-restore-before-publish")
                 assert set(list_keys("generation/")) > first_candidates
-                assert get("CURRENT").decode() == current
+                assert current_generation(get("CURRENT")) == current
                 # Another completed conversion can change CURRENT and collect
                 # the abandoned candidate between attempts.
                 with server(binary, args, devices[:1], env, directory) as client:
@@ -660,21 +677,39 @@ def exercise(
                         command(client, "SET", "between-attempts", "new source")
                         == b"OK"
                     )
-                restore_disks("0=2", target=devices[:1])
-                replacement = get("CURRENT").decode()
-                assert replacement != current
+                # Reweighting uses the same baseline publisher as server
+                # startup. The local binding must be durable on both sides
+                # of the switch, even if the process never sees completion.
+                before = get("CURRENT")
+                registered = set(list_keys("generation/"))
+                restore_disks(
+                    "0=2", "object-baseline-before-publish", target=devices[:1]
+                )
+                assert get("CURRENT") == before
+                (abandoned,) = set(list_keys("generation/")) - registered
+                assert binding_pages(abandoned.removeprefix("generation/"))
+                restore_disks(
+                    "0=2", "object-baseline-after-publish", target=devices[:1]
+                )
+                replacement = current_generation(get("CURRENT"))
+                assert replacement != current and binding_pages(replacement)
+                with server(binary, args, devices[:1], env, directory) as client:
+                    assert current_generation(get("CURRENT")) == replacement
+                    assert command(client, "GET", "between-attempts") == b"new source"
+                restore_disks(target=devices[:1])
+                assert list_keys("generation/") == [f"generation/{replacement}"]
                 restore_disks(weights, "object-restore-after-publish")
-                published = get("CURRENT").decode()
+                published = current_generation(get("CURRENT"))
                 assert published != replacement
                 restore_disks()
-                assert get("CURRENT").decode() == published
+                assert current_generation(get("CURRENT")) == published
             else:
                 restore_disks(weights)
-            converted = get("CURRENT").decode()
+            converted = current_generation(get("CURRENT"))
             assert converted != current
             block_prefix = f"blocks/{converted}/"
             restored_slots = {
-                tuple(map(int, key.removeprefix(block_prefix).split("/")[:-1]))
+                tuple(map(int, key.removeprefix(block_prefix).split("/")[:2]))
                 for key in list_keys(block_prefix)
                 if "/meta/" not in key and "/wal/" not in key
             }
@@ -700,7 +735,7 @@ def exercise(
                 assert command(client, "GET", "replaced") == b"new"
                 assert command(client, "GET", "repair") == b"survives"
             restore_disks("0=3,1=1,2=1")
-            reweighted = get("CURRENT").decode()
+            reweighted = current_generation(get("CURRENT"))
             assert reweighted != converted
             assert list_keys("generation/") == [f"generation/{reweighted}"]
             with server(binary, args, striped, env, directory) as client:
@@ -722,7 +757,9 @@ def exercise(
                 assert get("CURRENT") == previous
                 with server(binary, args, striped, env, directory):
                     pass
-                assert get("CURRENT") != previous
+                assert current_generation(get("CURRENT")) != current_generation(
+                    previous
+                )
             # Replace one disk with a blank disk of the same capacity, and
             # reorder paths. The archived IDs and set identity must survive.
             mixed = [striped[2], devices[5], striped[1]]
@@ -738,13 +775,13 @@ def exercise(
                 assert (
                     command(client, "GET", "after-restore") == b"written on three disks"
                 )
-            assert get("CURRENT") == previous
+            assert current_generation(get("CURRENT")) != current_generation(previous)
             # Recover without the three source devices. This exercises the
             # canonical epoch/root across multiple disks and a live append to
             # the previously restored generation.
             single = devices[4:5]
             restore_disks(target=single)
-            assert get("CURRENT").decode() != reweighted
+            assert current_generation(get("CURRENT")) != reweighted
             with server(binary, args, single, env, directory) as client:
                 verify(client)
                 assert (

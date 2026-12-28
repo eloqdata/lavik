@@ -9,11 +9,21 @@
 #include <string_view>
 
 #include "absl/strings/str_cat.h"
+#include "lavik/net/http_client.h"
 #include "lavik/object_store/generation.h"
 
 namespace lavik::object_store {
 namespace generation_internal {
 inline constexpr std::string_view kGenerationPrefix = "generation/";
+
+// A content-derived ETag would stay unchanged if a writer merely rewrote
+// the same generation UUID. Every successful write must invalidate the
+// previous ETag, even after a timeout followed by another restart.
+inline absl::StatusOr<std::string> EncodeCurrent(const GenerationId& id) {
+  auto writer = GenerationId::Random();
+  if (!writer.ok()) return writer.status();
+  return absl::StrCat(id.str(), "\n", writer->str());
+}
 
 // A provider may return a short or empty page with an opaque continuation.
 // Only the final empty token marks the end of the listing.
@@ -66,7 +76,30 @@ bycorf::Task<absl::StatusOr<GenerationId>> GenerationCatalog<Client>::Current(
     std::string* etag) const {
   auto current = co_await client_.Get("CURRENT", etag);
   if (!current.ok()) co_return current.status();
+  if (etag && etag->empty())
+    co_return absl::DataLossError("missing CURRENT ETag");
+  const auto separator = current->find('\n');
+  if (separator != std::string::npos) {
+    auto writer = GenerationId::Parse(current->substr(separator + 1));
+    if (!writer.ok())
+      co_return absl::DataLossError("invalid CURRENT writer UUID");
+    current->resize(separator);
+  }
   co_return GenerationId::Parse(*std::move(current));
+}
+
+template <typename Client>
+bycorf::Task<absl::Status> GenerationCatalog<Client>::RefreshCurrent(
+    GenerationId id, std::string etag) const {
+  if (etag.empty())
+    co_return absl::FailedPreconditionError("missing CURRENT ETag");
+  auto body = generation_internal::EncodeCurrent(id);
+  if (!body.ok()) co_return body.status();
+  auto put = co_await client_.Put("CURRENT", *body, etag);
+  if (!put.ok()) co_return put.status();
+  if (put->empty() || *put == etag)
+    co_return absl::FailedPreconditionError("CURRENT ETag did not change");
+  co_return absl::OkStatus();
 }
 
 template <typename Client>
@@ -74,10 +107,26 @@ bycorf::Task<absl::Status> GenerationCatalog<Client>::Publish(
     GenerationId id, std::string etag) const {
   auto layout = co_await Layout(id);
   if (!layout.ok()) co_return layout.status();
-  auto put = etag.empty() ? client_.PutIfAbsent("CURRENT", id.str())
-                          : client_.Put("CURRENT", id.str(), std::move(etag));
-  auto published = co_await std::move(put);
-  co_return published.status();
+  auto body = generation_internal::EncodeCurrent(id);
+  if (!body.ok()) co_return body.status();
+  absl::StatusOr<std::string> published;
+  if (etag.empty())
+    published = co_await client_.PutIfAbsent("CURRENT", *body);
+  else
+    published = co_await client_.Put("CURRENT", *body, etag);
+  if (!published.ok()) {
+    if (net::GetHttpRetry(published.status()) != net::HttpRetry::kIfRepeatable)
+      co_return published.status();
+    // A lost reply can hide a successful switch. Confirm the exact writer
+    // before continuing. Never repeat a switch that might still arrive.
+    std::string observed;
+    auto current = co_await client_.Get("CURRENT", &observed);
+    if (!current.ok() || *current != *body) co_return published.status();
+    published = std::move(observed);
+  }
+  if (published->empty() || *published == etag)
+    co_return absl::FailedPreconditionError("CURRENT ETag did not change");
+  co_return absl::OkStatus();
 }
 
 template <typename Client>
@@ -99,13 +148,22 @@ GenerationCatalog<Client>::List() const {
 }
 
 template <typename Client>
-bycorf::Task<absl::Status> GenerationCatalog<Client>::Collect() const {
-  auto current = co_await Current();
+bycorf::Task<absl::Status> GenerationCatalog<Client>::Collect(
+    std::optional<GenerationId> expected) const {
+  std::string etag;
+  auto current = co_await Current(&etag);
   if (!current.ok()) co_return current.status();
+  if (expected && *expected != *current)
+    co_return absl::AbortedError("CURRENT changed before collection");
   auto generations = co_await List();
   if (!generations.ok()) co_return generations.status();
   if (std::ranges::find(*generations, *current) == generations->end())
     co_return absl::DataLossError("CURRENT has no generation metadata");
+  if (generations->size() == 1) co_return absl::OkStatus();
+  // An abandoned candidate can still have a publication in flight. Win
+  // the CAS before deleting its first object, or leave every candidate intact.
+  auto fenced = co_await RefreshCurrent(*current, std::move(etag));
+  if (!fenced.ok()) co_return fenced;
   for (const auto& id : *generations) {
     if (id == *current) continue;
     const auto prefix = id.BlockPrefix();

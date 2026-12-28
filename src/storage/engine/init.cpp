@@ -38,6 +38,8 @@ using LabelPage = std::array<std::byte, kDirectIoAlignment>;
 // restoring the normal signature, using the same codec as the primary.
 constexpr auto kUpgradeLabelMagic = ~kDeviceLabelMagic;
 
+}  // namespace
+
 absl::StatusOr<std::optional<DeviceLabel>> ReadDeviceLabel(
     const std::string& path, std::uint64_t physical_blocks, FixedBuffer scratch,
     bool& recovered_upgrade) {
@@ -74,13 +76,45 @@ absl::StatusOr<std::optional<DeviceLabel>> ReadDeviceLabel(
       "invalid device label and no valid upgrade copy: " + path);
 }
 
+namespace {
+// Seed the shared bitmap before publishing the archive label. Until then a
+// torn seed is still optional checkpoint metadata and startup can retry it.
+// Preserve any valid page, including its A/B sequence and checkpoint bits.
+absl::Status SeedArchiveBitmap(const StorageDevice& device,
+                               DeviceAllocator& allocator) {
+  const auto base = CheckpointBitmapMetadataOffset(device.capacity_blocks_);
+  auto& pages = allocator.checkpoint_bitmap_pages_;
+  for (std::size_t i = 0; i < pages.size(); ++i) {
+    if (pages[i].generation_ != 0) continue;
+    const auto offset = i * kMetadataPagePayloadBytes;
+    const auto bytes = std::min(kMetadataPagePayloadBytes,
+                                allocator.checkpoint_bitmap_.size() - offset);
+    // Replace both slots of a rejected pair so a conflicting legacy slot
+    // cannot outrank the new empty page on the next read.
+    std::array<std::byte, 2 * kDirectIoAlignment> pair{};
+    EncodeMetadataPage(
+        MetadataPageKind::kArchiveDirtyBitmap, i, 1,
+        std::span(allocator.checkpoint_bitmap_).subspan(offset, bytes),
+        std::span(pair).first<kDirectIoAlignment>());
+    auto status =
+        WriteExactlyAt(device.path_, pair, MetadataPageSlotOffset(base, i, 0),
+                       true, allocator.metadata_write_buffer_);
+    if (!status.ok()) return status;
+    pages[i] = {.generation_ = 1, .active_slot_ = 0};
+  }
+  return absl::OkStatus();
+}
+
 absl::Status PublishDeviceLabel(const std::string& path, DeviceLabel label,
                                 std::uint32_t target_count, FixedBuffer scratch,
-                                bool recovered_upgrade) {
+                                bool recovered_upgrade, bool archived) {
   LabelPage page{};
   const auto offset = UpgradeLabelOffset(label.capacity_blocks_);
   assert(offset >= FixedMetadataBytes(label.capacity_blocks_));
-  if (!recovered_upgrade && label.version_ == kStorageFormatVersion &&
+  const auto version = archived || label.version_ == kArchiveDeviceLabelVersion
+                           ? kArchiveDeviceLabelVersion
+                           : kStorageFormatVersion;
+  if (!recovered_upgrade && label.version_ == version &&
       label.device_count_ == target_count) {
     // The primary may have committed just before a crash. Retire any leftover
     // shadow before allowing an operator to clear this label for
@@ -100,8 +134,8 @@ absl::Status PublishDeviceLabel(const std::string& path, DeviceLabel label,
     if (!status.ok()) return status;
   }
   // On retry the shadow may be the only valid copy. Leave it intact until
-  // the canonical v2 label has reached stable storage.
-  label.version_ = kStorageFormatVersion;
+  // the new primary label has reached stable storage.
+  label.version_ = version;
   label.device_count_ = target_count;
   auto status = WriteDeviceLabel(path, label, scratch);
   if (!status.ok()) return status;
@@ -448,8 +482,8 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
           return absl::FailedPreconditionError(
               "incomplete object restore; rerun --object-restore-and-publish");
         if (!options_.archive_ && state->stamp.phase == ArchivePhase::kBound) {
-          // Both native backends can write without recording remote WAL
-          // markers. Persist this before admitting any such writes.
+          // Standalone writes bypass the archive dirty bitmap. Require a
+          // new baseline before the next archive attachment.
           auto status = WriteArchiveState(
               options_.data_files_[i], disk, *state, ArchivePhase::kDetached,
               std::string_view(state->stamp.generation.data(),
@@ -833,6 +867,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
   worker_count_ = worker_count;
   tx_commit_counters_ = std::vector<TxCommitCounters>(worker_count);
   epoch_values_ = InitialEpochValues();
+  bool pending_archive = false;
   std::vector<CheckpointRoot> loaded_checkpoint_roots;
   loaded_checkpoint_roots.reserve(devices_.size());
   for (std::size_t device_index = 0; device_index < devices_.size();
@@ -925,12 +960,28 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
                                          static_cast<std::uint32_t>(page_index),
                                          payload_bytes, startup_read);
       if (!loaded.ok()) {
+        // Only pre-archive device labels prove that the damaged pair could
+        // not track pending work. Never turn a read failure into an empty page.
+        if (options_.archive_) {
+          if (labels[device.file_index_]->version_ >=
+                  kArchiveDeviceLabelVersion ||
+              !absl::IsDataLoss(loaded.status()))
+            return loaded.status();
+          spdlog::warn(
+              "ignoring corrupt legacy checkpoint bitmap on {} page {}: {}",
+              device.path_, page_index, loaded.status().message());
+        }
         // Checkpoint discovery metadata is only an accelerator. A damaged page
         // disables this generation and is overwritten with zero at startup;
         // it must not make authoritative record recovery unavailable.
         allocator->checkpoint_bitmap_valid_ = false;
         continue;
       }
+      // A dirty page cannot select checkpoint blocks. Keep its actual
+      // bytes and sequence until archive reconciliation has succeeded.
+      if (loaded->kind_ == MetadataPageKind::kArchiveDirtyBitmap &&
+          !IsZero(loaded->payload_))
+        pending_archive = true;
       allocator->checkpoint_bitmap_pages_[page_index] = loaded->state_;
       std::memcpy(allocator->checkpoint_bitmap_.data() + byte_offset,
                   loaded->payload_.data(), payload_bytes);
@@ -995,7 +1046,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
                   });
   checkpoint_active_.store(
       ShutdownCheckpointEnabled() && checkpoint_root_coherent_ &&
-          checkpoint_root_valid && checkpoint_bitmaps_valid,
+          checkpoint_root_valid && checkpoint_bitmaps_valid && !pending_archive,
       std::memory_order_relaxed);
   epoch_values_[kCheckpointGenerationIndex] = checkpoint_root_.generation_;
   epoch_values_[kCheckpointConsumedGenerationIndex] =
@@ -1070,12 +1121,18 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
     if (!zero_header.ok()) return zero_header;
   }
   // All read-only preflight checks have passed. Fence older readers before
-  // workers can publish any v2 blocks.
+  // workers can publish new block headers or archive dirty bits.
   for (std::size_t i = 0; i < labels.size(); ++i) {
+    const auto device = assigned_device_ids[i];
+    if (options_.archive_) {
+      auto seeded =
+          SeedArchiveBitmap(devices_[device], *device_allocators_[device]);
+      if (!seeded.ok()) return seeded;
+    }
     auto status = PublishDeviceLabel(
         options_.data_files_[i], *labels[i], configured_device_count,
-        device_allocators_[assigned_device_ids[i]]->metadata_write_buffer_,
-        recovered_upgrades[i]);
+        device_allocators_[device]->metadata_write_buffer_,
+        recovered_upgrades[i], options_.archive_ != nullptr);
     if (!status.ok()) return status;
   }
   if (has_existing_device && configured_device_count > previous_device_count) {
@@ -1665,7 +1722,9 @@ Task<absl::Status> StorageEngine::Impl::FlushWorkerForShutdown(
       // itself what spawns them, and letting a worker tear down under one
       // frees the coroutine frame it is running on.
       done = !store->flush_running_ && store->flush_queue_.empty() &&
-             store->archive_marker_deletes_.empty() &&
+             store->archive_pending_clears_.empty() &&
+             store->archive_collections_ == 0 &&
+             active_archive_retirements_.load(std::memory_order_acquire) == 0 &&
              active_extent_reclaims_.load(std::memory_order_acquire) == 0 &&
              active_settlements_.load(std::memory_order_acquire) == 0;
       // A sibling flush can still own a staging buffer after one fails.

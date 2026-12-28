@@ -70,16 +70,36 @@ archive=(--object-store=azure
 lavik "${archive[@]}" --data-file=lavik.data
 ```
 
-On first startup Lavik uploads the existing committed blocks and metadata
-before publishing `CURRENT` and serving requests. In the bucket or container,
-`CURRENT` holds a UUID, `generation/<uuid>` describes the disk layout, and
+On first startup Lavik uploads the existing committed blocks and metadata,
+syncs the generation UUID to the local disks and publishes `CURRENT` before
+serving requests. In the bucket or container,
+`CURRENT` holds the generation UUID on its first line and a writer UUID on
+the second. Legacy objects contain only the generation UUID.
+`generation/<uuid>` describes the disk layout, and
 `blocks/<uuid>/` holds the archived data and metadata. Lavik maintains these
-keys, including deletion when a local block is retired. Each start also writes a
-small object under `probe/` and deletes it again. If one stays behind after a
-failed start, you can delete it. If your access rules name single prefixes, allow
-`probe/` as well; otherwise Lavik starts, but works as with a service that does
-not support `If-Match`, see below. This archive tracks the database as it
-changes; it provides no point-in-time history.
+keys. Each start also writes a temporary object under `probe/` and attempts
+to delete it. Allow access to this prefix. The server refuses to start if it
+cannot verify conditional PUT with `If-Match`. You can remove leftover probe
+objects. The archive tracks the current database and has no point-in-time history.
+
+The first archived start upgrades device labels to version 3 without moving
+data. Before the upgrade, Lavik initializes the shared bitmap. If a legacy
+checkpoint bitmap is corrupt, Lavik logs a warning and scans records instead.
+After the upgrade, corruption of both copies can prevent archived startup
+because they may track pending uploads or retirements.
+Older binaries cannot open these disks. Back up the disks first if you
+need to downgrade. A legacy v1 archive is readable. Attaching it for writes
+uploads the complete local baseline to a new v2 generation and switches
+`CURRENT`. If the PUT reply is lost, Lavik can confirm the switch by reading
+back both UUIDs and the new ETag. After a crash, the original disks can
+resume the new generation if `CURRENT` already names it. If the switch has
+not taken effect, startup can repeat the full upload.
+Server startup leaves old generations in place. Budget for their
+storage until [offline cleanup](#clean-up-old-generations).
+Each new generation also creates one 4 KiB tombstone object per
+507 physical slots and one epoch watermark per device. During use, a device
+reserves up to 262,144 allocation epochs per conditional watermark update.
+The server caches tombstone pages on demand.
 
 ## When the service fails
 
@@ -88,23 +108,23 @@ A running server repeats requests that the service refuses for the moment (HTTP
 Storage flushes wait during that time. Small writes still get their reply until
 the write buffers are full. Commands that need the upload itself wait, for
 example writes of large values, `FUNCTION LOAD` and `FLUSHDB`, and so do other
-commands on a key whose write waits. After any other error, such as HTTP 403 for
-expired credentials, the server refuses commands until it is restarted. The same
-happens at once if a deletion gets no clear answer (a broken connection, a
-timeout, or HTTP 500, 502 or 504), because it could still take effect later. The
-overwrite of a metadata page is safe to repeat if the service supports
-`If-Match` for PUT, as S3 and Azure Blob do. The server checks this at startup.
-Without it, an overwrite without a clear answer stops the server like a deletion
-does, and the log says so at startup. Block data has no such check: the server
-relies on the service not to apply a request that broke off after the repeated
-one succeeded, the block was removed and a new block took its place. On a small
-or almost full disk this can happen within seconds. The log line `object
-storage: … failed` names the request and the cause.
+commands on a key whose write waits. A terminal upload or retirement failure
+stops writes until restart. Check the log for the failing request and cause.
+Retirement records the old allocation epoch before the slot becomes reusable.
+Delayed uploads and deletions address only that old epoch. Failed cleanup
+can leave obsolete objects until generation collection. Do not delete
+archive objects manually.
 
 ## Restart on the same disks
 
-Use the original start command. After a crash, Lavik uses its remote write
-markers to reconcile affected slots with the local disks before serving.
+Use the original start command. Resuming the same generation takes one
+conditional PUT to `CURRENT` before any repair or new writes. It changes
+the writer UUID to invalidate delayed generation switches. If this step
+fails, keep other writers stopped and retry startup. Collection performs
+the same check before deleting obsolete generations.
+
+After a crash, Lavik reads a local dirty bitmap and repairs affected slots
+before serving. An ordinary restart does not enumerate all archived blocks.
 If you opened the disks with archiving disabled, enabling it again uploads a
 full baseline. If the bucket belongs to a different storage set, normal
 startup fails. Use the explicit restore procedure to adopt its data.
@@ -122,6 +142,12 @@ credentials; on a new host, define the Bash array again.
 |---|---|---|
 | Same device count and capacities in 8 MiB blocks | `--object-restore-local` | Reads the published generation and keeps `CURRENT` unchanged |
 | Different count, capacities, or placement weights | `--object-restore-and-publish` | Rebuilds the target, uploads a new generation, then switches `CURRENT` |
+
+If the original disks survive, restart there first to upload pending data.
+With only remote objects, recovery can lose a final locally committed flush
+that never reached the service. A local restore leaves the archive intact.
+The first archived server start on the restored disks uploads a new baseline
+and switches generations to isolate delayed requests from the previous host.
 
 For a same-layout restore of the single 1 GiB file above, provision a blank
 replacement at the same size. Existing device labels establish identity even
@@ -151,9 +177,15 @@ Wait for exit status 0 before starting the server. If interrupted, keep the
 old server stopped and repeat the same restore command on the same targets.
 Conversion collects obsolete generations after publication. To change only the
 weights on the original disks, use the conversion command with those disks
-and the new weights; existing local block positions are preserved. Running it
-on the published devices with the current weights resumes any unfinished
-generation cleanup.
+and the new weights. Existing local block positions are preserved.
+
+## Clean up old generations
+
+Stop all processes using the archive. Run `--object-restore-and-publish`
+with the **current storage set** and omit `--object-device-weights`. With
+matching disk identities and capacities, this collects obsolete and abandoned
+generations without uploading a new baseline. Using replacement disks can
+trigger a restore instead. If cleanup fails, retry on the same disks.
 
 For local device sizing see [Multi-device storage](multi-device-storage.md).
 For the archive format and recovery invariants see

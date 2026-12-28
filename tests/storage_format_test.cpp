@@ -580,7 +580,8 @@ TEST(StorageFormatTest, EncodesAndValidatesPersistentMetadata) {
   };
   std::array<std::byte, kDirectIoAlignment> label_page{};
   for (const auto version :
-       {kStorageFormatVersionLegacyV1, kStorageFormatVersion}) {
+       {kStorageFormatVersionLegacyV1, kStorageFormatVersion,
+        kArchiveDeviceLabelVersion}) {
     label.version_ = version;
     EncodeDeviceLabel(label, label_page);
     DeviceLabel decoded_label{};

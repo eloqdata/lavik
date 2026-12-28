@@ -165,7 +165,7 @@ three bytes per bitmap, so `P = 1`.
 | Epochs (33 A/B pairs) | 1 | 1–66 |
 | System-state root (one A/B pair) | 67 | 67–68 |
 | Allocation scan bitmap | 69 | 69–70 |
-| Checkpoint discovery bitmap | `69 + 2P` | 71–72 |
+| Checkpoint discovery or archive dirty bitmap | `69 + 2P` | 71–72 |
 | Archive state (one A/B pair on the lowest-ID device) | `69 + 4P` | 73–74 |
 | Alignment padding between the archive slots and label backup | `71 + 4P`, if space remains | 75–2046 |
 | Temporary device-label backup for upgrade or expansion | One page before the data region | 2047 |
@@ -266,9 +266,12 @@ and checkpoint chunks carry their payload length and checksum in the header.
 Redis export backlog blocks hold frames for an active full-sync session;
 startup reclaims them. [Block header codec](../../src/storage/format.cpp)
 
-Device label version 2 admits both block header formats. Startup upgrades
-version 1 labels before new block writes so older binaries reject the storage
-set. Version and member-count updates first sync a tagged copy of the old label
+Device label versions 2 and 3 admit both block header formats. Startup
+upgrades version 1 labels before new writes. Enabling archiving selects
+version 3 so older binaries cannot erase pending archive work by clearing
+the checkpoint bitmap. The two roles share offsets and A/B sequences and
+use distinct page kinds. A detached device retains its version 3 label.
+Version and member-count updates first sync a tagged copy of the old label
 to the last 4 KiB page of the metadata padding. Startup uses this copy if the
 primary tears, then clears it after the replacement primary is durable.
 Legacy blocks need no rewrite. Each slot carries its own format version.

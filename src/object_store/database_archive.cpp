@@ -7,6 +7,7 @@
 
 #include "../storage/engine/archive_state.h"
 #include "absl/strings/str_cat.h"
+#include "archive_epoch.h"
 #include "bycorf/io/storage.h"
 #include "bycorf/runtime/worker.h"
 #include "generation_impl.h"
@@ -63,51 +64,143 @@ void DatabaseArchive::Attach(StorageEngineOptions& options) {
   options.archive_ = this;
 }
 
-bycorf::Task<absl::Status> DatabaseArchive::MarkBlock(std::uint64_t id) const {
-  // A late duplicate only makes the next start check one more block.
-  const auto key = MarkerKey(id);
-  co_return co_await Retry(absl::StrCat("PUT ", key),
-                           net::HttpRetry::kIfRepeatable,
-                           [&]() -> bycorf::Task<absl::Status> {
-                             co_return (co_await client_.Put(key, "")).status();
-                           });
+namespace {
+// A 412 can be an earlier attempt with a lost response, or another slot
+// sharing this page. Always rebuild the update from the service's bytes.
+absl::Status ConditionalFailure(absl::Status status) {
+  if (absl::IsFailedPrecondition(status) || absl::IsAborted(status))
+    return net::MarkHttpRetry(status, net::HttpRetry::kAlways);
+  return status;
 }
-std::string DatabaseArchive::MarkerKey(std::uint64_t id) const {
-  return absl::StrCat(generation_->BlockPrefix(), "wal/", run_id_, "/",
-                      DeviceIdForBlock(id), "/", LocalBlockId(id));
+}  // namespace
+
+bycorf::Task<absl::StatusOr<std::pair<std::uint64_t, std::uint64_t>>>
+DatabaseArchive::ReserveEpochs(std::uint64_t device,
+                               std::uint64_t minimum) const {
+  const auto key = WatermarkKey(*generation_, device);
+  std::pair<std::uint64_t, std::uint64_t> range;
+  auto status = co_await Retry(
+      absl::StrCat("PUT ", key), net::HttpRetry::kIfRepeatable,
+      [&]() -> bycorf::Task<absl::Status> {
+        std::string tag;
+        auto bytes = co_await client_.Get(key, &tag);
+        if (!bytes.ok()) co_return bytes.status();
+        if (tag.empty())
+          co_return absl::DataLossError("missing epoch watermark ETag");
+        Watermark watermark;
+        auto decoded = watermark.Decode(*bytes, device);
+        if (!decoded.ok()) co_return decoded;
+        constexpr auto limit = RecordLocation::kAllocationEpochMask;
+        if (watermark.epochs[0] >= limit || minimum > limit ||
+            watermark.sequence == UINT64_MAX)
+          co_return absl::ResourceExhaustedError(
+              "archive allocation epochs exhausted");
+        // Never adopt an ambiguous reservation. If it arrived, skip that
+        // range on retry just as on restart.
+        range.first = std::max(minimum, watermark.epochs[0] + 1);
+        range.second = std::min(limit, range.first + (1u << 18) - 1);
+        watermark.epochs[0] = range.second;
+        ++watermark.sequence;
+        auto body = watermark.Encode(device);
+        auto result = co_await client_.Put(key, body, tag);
+        co_return ConditionalFailure(result.status());
+      });
+  if (!status.ok()) co_return status;
+  co_return range;
 }
-bycorf::Task<absl::Status> DatabaseArchive::UnmarkBlock(
-    std::uint64_t id) const {
+
+namespace {
+struct CachedTomb {
+  bycorf::AsyncMutex mutex;
+  TombPage page;
+  std::string tag;
+};
+
+bycorf::Task<absl::Status> UpdateTomb(const ArchiveClient& client,
+                                      const GenerationId& gen,
+                                      std::uint64_t block, std::uint64_t epoch,
+                                      CachedTomb& cache) {
+  const auto key = TombKey(gen, block);
+  const auto index = LocalBlockId(block) / kTombEntries;
+  co_return co_await Retry(
+      absl::StrCat("PUT ", key), net::HttpRetry::kIfRepeatable,
+      [&]() -> bycorf::Task<absl::Status> {
+        if (cache.tag.empty()) {
+          std::string tag;
+          auto bytes = co_await client.Get(key, &tag);
+          if (!bytes.ok()) co_return bytes.status();
+          if (tag.empty())
+            co_return absl::DataLossError("missing tombstone ETag");
+          auto decoded = cache.page.Decode(*bytes, index);
+          if (!decoded.ok()) co_return decoded;
+          cache.tag = std::move(tag);
+        }
+        auto& retired = cache.page.epochs[LocalBlockId(block) % kTombEntries];
+        if (retired >= epoch) co_return absl::OkStatus();
+        if (cache.page.sequence == UINT64_MAX)
+          co_return absl::ResourceExhaustedError(
+              "tombstone sequence exhausted");
+        retired = epoch;
+        ++cache.page.sequence;
+        auto body = cache.page.Encode(index);
+        auto result = co_await client.Put(key, body, cache.tag);
+        if (!result.ok()) {
+          // Discard the tentative update. A timeout or 412 must reread
+          // the page before deciding whether to retry or acknowledge it.
+          cache.tag.clear();
+          co_return ConditionalFailure(result.status());
+        }
+        cache.tag = *std::move(result);
+        co_return absl::OkStatus();
+      });
+}
+}  // namespace
+
+struct DatabaseArchive::Tombstones {
+  std::map<std::uint32_t, CachedTomb> pages;
+};
+
+DatabaseArchive::DatabaseArchive(ArchiveClient client)
+    : client_(std::move(client)) {}
+DatabaseArchive::~DatabaseArchive() = default;
+
+bycorf::Task<absl::Status> PublishTombstone(const ArchiveClient& client,
+                                            const GenerationId& gen,
+                                            std::uint64_t block,
+                                            std::uint64_t epoch) {
+  CachedTomb cache;
+  co_return co_await UpdateTomb(client, gen, block, epoch, cache);
+}
+
+bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
+    std::uint64_t block_id, std::uint64_t epoch) const {
   LAVIK_FAULT_INJECT({
     auto paused = co_await fault_injection::PauseWhileFileExists(
-        "LAVIK_HOLD_ARCHIVE_MARKER_DELETE");
+        "LAVIK_HOLD_ARCHIVE_RETIRE");
     if (!paused.ok()) co_return paused;
   });
-  co_return co_await DeleteObject(MarkerKey(id));
+  // Different slots on the same owner can suspend concurrently. Hold
+  // only the affected page across network awaits, never the allocator.
+  auto& tomb = tombstones_[DeviceIdForBlock(block_id)]
+                   ->pages[LocalBlockId(block_id) / kTombEntries];
+  co_await tomb.mutex.Lock();
+  UnlockGuard unlock(&tomb.mutex, bycorf::ThisWorker().self_);
+  co_return co_await UpdateTomb(client_, *generation_, block_id, epoch, tomb);
 }
 bycorf::Task<absl::Status> DatabaseArchive::DeleteObject(
     std::string key) const {
-  // The next owner of the slot uses the same keys. A DELETE without an answer
-  // could remove its object later, so only a finished attempt is repeated.
+  // The prefix belongs exclusively to an already tombstoned epoch.
   co_return co_await Retry(
-      absl::StrCat("DELETE ", key), net::HttpRetry::kAlways,
+      absl::StrCat("DELETE ", key), net::HttpRetry::kIfRepeatable,
       [&]() -> bycorf::Task<absl::Status> {
         auto status = co_await client_.Delete(key);
         co_return absl::IsNotFound(status) ? absl::OkStatus() : status;
       });
 }
-bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
-    std::uint64_t block_id) const {
-  LAVIK_FAULT_INJECT({
-    auto paused = co_await fault_injection::PauseWhileFileExists(
-        "LAVIK_HOLD_ARCHIVE_RETIRE_DELETE");
-    if (!paused.ok()) co_return paused;
-  });
-  // The same steps as RetireBlock. A block can have two thousand fragments, so
-  // the retry window has to apply to each request and not to all of them.
-  const auto prefix = generation_->FragmentPrefix(block_id);
-  auto status = co_await DeleteObject(absl::StrCat(prefix, kBlockHeaderBytes));
-  if (!status.ok()) co_return status;
+bycorf::Task<absl::Status> DatabaseArchive::CollectFragments(
+    std::uint64_t block_id, std::uint64_t epoch) const {
+  const auto prefix = generation_->FragmentPrefix(block_id, epoch);
+  absl::Status status;
   std::vector<std::string> keys;
   do {
     status = co_await Retry(
@@ -125,7 +218,7 @@ bycorf::Task<absl::Status> DatabaseArchive::RetireRemoteBlock(
       if (!status.ok()) co_return status;
     }
   } while (!keys.empty());
-  co_return co_await UnmarkBlock(block_id);
+  co_return absl::OkStatus();
 }
 bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
     std::uint64_t device_id, std::uint64_t offset,
@@ -133,15 +226,6 @@ bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
   const auto key = PageKey(*generation_, device_id, offset);
   const std::string_view bytes(reinterpret_cast<const char*>(page.data()),
                                page.size());
-  if (!conditional_put_) {
-    // Later versions of the page overwrite the same key, so an old PUT must
-    // not be left in flight.
-    co_return co_await Retry(
-        absl::StrCat("PUT ", key), net::HttpRetry::kAlways,
-        [&]() -> bycorf::Task<absl::Status> {
-          co_return (co_await client_.Put(key, bytes)).status();
-        });
-  }
   if (device_id >= device_page_etags_.size() || offset < kEpochMetadataOffset ||
       offset >= kScanBitmapMetadataOffset || offset % kDirectIoAlignment != 0)
     co_return absl::InvalidArgumentError("invalid archive metadata page");
@@ -161,8 +245,11 @@ bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
           if (!current.ok() && !absl::IsNotFound(current.status()))
             co_return current.status();
         }
-        auto put = version.empty() ? co_await client_.PutIfAbsent(key, bytes)
-                                   : co_await client_.Put(key, bytes, version);
+        // Await only the selected request. GCC can submit both branches
+        // when two co_await expressions share a conditional operator.
+        auto request = version.empty() ? client_.PutIfAbsent(key, bytes)
+                                       : client_.Put(key, bytes, version);
+        auto put = co_await std::move(request);
         if (put.ok()) {
           version = *std::move(put);
           co_return absl::OkStatus();
@@ -175,41 +262,38 @@ bycorf::Task<absl::Status> DatabaseArchive::WriteDevicePage(
         co_return put.status();
       });
 }
-bycorf::Task<absl::Status> DatabaseArchive::ProbeConditionalPut(
-    std::string key) {
+bycorf::Task<absl::Status> ProbeConditionalPut(const ArchiveClient& client) {
+  // An unanswered request can arrive after a later start. Use an isolated
+  // key so even a service that ignores conditions cannot alter archive data.
+  auto run = GenerationId::Random();
+  if (!run.ok()) co_return run.status();
+  auto key = absl::StrCat("probe/", run->str());
   constexpr std::string_view kContents = "if-match";
-  auto version = co_await client_.Put(key, kContents);
-  // Access rules that cover only the keys of the archive refuse this object.
-  // That must not stop a server that can write its archive.
+  auto version = co_await client.Put(key, kContents);
   absl::Status match = version.status(), mismatch = version.status();
   if (version.ok()) {
     // The current version must be accepted and a tag that no version has must
     // be refused.
-    match = (co_await client_.Put(key, kContents, *version)).status();
+    match = (co_await client.Put(key, kContents, *version)).status();
     mismatch =
-        (co_await client_.Put(key, kContents, "\"no-such-version\"")).status();
+        (co_await client.Put(key, kContents, "\"no-such-version\"")).status();
     // Nothing reads the object, so one that stays behind does no harm.
-    (co_await client_.Delete(key)).IgnoreError();
+    (co_await client.Delete(key)).IgnoreError();
   }
-  conditional_put_ = match.ok() && absl::IsFailedPrecondition(mismatch);
-  if (conditional_put_) co_return absl::OkStatus();
-  // A transient failure does not answer the question.
-  for (const auto& put : {match, mismatch})
-    if (net::GetHttpRetry(put) != net::HttpRetry::kNo) co_return put;
-  // The answers show if the service lacks If-Match or, say, a permission.
-  spdlog::warn(
-      "object storage: cannot use If-Match for PUT (answer to the current "
-      "version: {}, to a wrong one: {}); the server stops writing if the PUT "
-      "of a metadata page gets no answer",
-      match.ToString(), mismatch.ToString());
+  if (!match.ok()) co_return match;
+  if (!absl::IsFailedPrecondition(mismatch))
+    co_return absl::FailedPreconditionError(
+        "archive requires conditional PUT with If-Match");
   co_return absl::OkStatus();
 }
 bycorf::Task<absl::Status> DatabaseArchive::Flush(RecordBlockFlush part) const {
-  auto key = absl::StrCat(generation_->FragmentPrefix(part.source_block_id_),
+  BlockHeader decoded;
+  if (!DecodeBlockHeader(part.header_, &decoded) || !decoded.allocation_epoch_)
+    co_return absl::DataLossError("invalid archive allocation header");
+  auto key = absl::StrCat(generation_->FragmentPrefix(
+                              part.source_block_id_, decoded.allocation_epoch_),
                           part.offset_);
-  // Every attempt writes the same bytes, which the caller keeps pinned. An
-  // unanswered one could only do harm if it arrived after this block has been
-  // retired and its slot reused.
+  // Immutable within an epoch, including retries after an ambiguous PUT.
   // Not PutFlush: its own second attempt after a timeout would start outside
   // the retry window, and nothing would log the first one.
   const std::string_view header(
@@ -240,12 +324,15 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   auto current = net.Run(catalog.Current(&etag));
   const bool fresh = absl::IsNotFound(current.status());
   if (!fresh && !current.ok()) return current.status();
+  if (!fresh && reset_devices)
+    return absl::FailedPreconditionError(
+        "replacing a local storage set requires a fresh object namespace");
+  // Probe before upgrading labels or publishing the first CURRENT.
+  status = net.Run(ProbeConditionalPut(client_));
+  if (!status.ok()) return status;
   if (fresh) {
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
-  } else if (reset_devices) {
-    return absl::FailedPreconditionError(
-        "replacing a local storage set requires a fresh object namespace");
   }
   auto disks = ReadRawSet(paths);
   if (!disks.ok()) return disks.status();
@@ -257,6 +344,7 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   const auto& uuid = state->stamp.generation;
   const bool matches =
       !fresh && std::string_view(uuid.data(), uuid.size()) == current->str();
+  bool legacy = false;
   if (!fresh) {
     auto key = absl::StrCat(current->BlockPrefix(), "meta/storage-set");
     auto binding = net.Run(client_.Get(key));
@@ -269,7 +357,12 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     if (!CompatibleLayout(*local, *published, !options.weights.empty()))
       return absl::FailedPreconditionError(
           "published layout differs; convert to a new generation");
-    local = std::move(published);
+    legacy = !published->epoch_keys();
+    if (legacy)
+      local = DeviceLayout::Create(published->devices(), true);
+    else
+      local = std::move(published);
+    if (!local.ok()) return local.status();
     if (state->stamp.phase == ArchivePhase::kRestoreAndPublish) {
       // CURRENT can only name this candidate after all target data is durable.
       if (!matches)
@@ -282,32 +375,24 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     status = storage.Prepare(workers);
     if (!status.ok()) return status;
   }
-  auto run = GenerationId::Random();
-  if (!run.ok()) return run.status();
-  run_id_ = run->str();
-  // An unanswered request of this check can take effect after a later start has
-  // written new data, so it must not use a key of the archive. Check before the
-  // first CURRENT is published: --load-rdb-replace cannot be repeated after it.
-  status = net.Run(ProbeConditionalPut(absl::StrCat("probe/", run_id_)));
-  if (!status.ok()) return status;
-  if (!matches || state->stamp.phase == ArchivePhase::kDetached) {
-    // WAL covers writes made with this generation attached. Keep the old
-    // binding until the full local baseline has been published.
-    current = PublishLocalGeneration(net, client_, *local, *disks, etag);
+  if (legacy || !matches || state->stamp.phase == ArchivePhase::kDetached) {
+    // Never mix the old key space with epoch-qualified data. The original
+    // disks are authoritative for conversion, including unuploaded tails.
+    current =
+        PublishLocalGeneration(net, client_, *local, *disks, *state, etag);
     if (!current.ok()) return current.status();
-    if (!fresh) {
-      status = net.Run(catalog.Collect());
-      if (!status.ok()) return status;
-    }
-    status = WriteArchiveState(anchor.path, anchor.label, *state,
-                               ArchivePhase::kBound, current->str());
-    if (!status.ok()) return status;
   } else {
+    // A previous offline conversion may have timed out while publishing
+    // CURRENT. Fence it before repairing this generation or admitting writes.
+    status = net.Run(catalog.RefreshCurrent(*current, etag));
+    if (!status.ok()) return status;
     spdlog::info("reconciling local blocks with the object archive");
     status = Reconcile(net, client_, *current, *local, *disks);
     if (!status.ok()) return status;
   }
-  if (conditional_put_) device_page_etags_.resize(disks->size());
+  device_page_etags_.resize(disks->size());
+  for (std::size_t i = 0; i < disks->size(); ++i)
+    tombstones_.push_back(std::make_unique<Tombstones>());
   generation_.emplace(*std::move(current));
   return absl::OkStatus();
 }
@@ -326,9 +411,6 @@ absl::Status DatabaseArchive::FinishCleanShutdown(
         "published generation changed during server run");
   // Native shutdown can update checkpoint fields in the epoch pages after
   // the last data flush. Remote-only restore needs these final pages.
-  status = PublishRawMetadata(net, client_, *current, *disks, false);
-  if (!status.ok()) return status;
-  // Workers are stopped and all local writes and uploads have drained.
-  return net.Run(client_.Drain(absl::StrCat(current->BlockPrefix(), "wal/")));
+  return PublishRawMetadata(net, client_, *current, *disks, false);
 }
 }  // namespace lavik::object_store

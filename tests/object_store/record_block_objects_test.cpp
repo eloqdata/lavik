@@ -6,6 +6,7 @@
 #include <map>
 #include <vector>
 
+#include "archive_epoch.h"
 #include "generation_impl.h"
 #include "gtest/gtest.h"
 #include "record_block_objects_impl.h"
@@ -136,6 +137,52 @@ struct PagedStore {
   }
 };
 
+TEST(RecordBlockObjects, EpochPagesValidateIndexKindChecksumAndRange) {
+  static_assert(kTombEntries == 507);
+  TombPage page;
+  page.epochs.back() = 123;
+  auto bytes = page.Encode(3);
+  TombPage loaded;
+  ASSERT_TRUE(loaded.Decode(bytes, 3).ok());
+  EXPECT_EQ(loaded.epochs, page.epochs);
+  EXPECT_FALSE(loaded.Decode(bytes, 4).ok());
+  EXPECT_FALSE(Watermark{}.Decode(bytes, 3).ok());
+  bytes.back() ^= 1;
+  EXPECT_FALSE(loaded.Decode(bytes, 3).ok());
+  page.epochs.front() = RecordLocationCore::kAllocationEpochMask + 1;
+  EXPECT_FALSE(loaded.Decode(page.Encode(3), 3).ok());
+}
+
+TEST(RecordBlockObjects, EpochInKeyMustMatchHeader) {
+  MemoryStore writes;
+  RecordBlockObjects writer(writes, kGeneration, kBlock, 7);
+  std::array<std::byte, kBlockHeaderSlotBytes> slot;
+  std::array<std::byte, kDirectIoAlignment> data{};
+  BlockHeader header{.allocation_epoch_ = 6,
+                     .committed_bytes_ = kBlockHeaderBytes + kDirectIoAlignment,
+                     .record_count_ = 1,
+                     .header_sequence_ = 1,
+                     .layout_worker_count_ = 1};
+  RecordBlockFlush flush{kBlock, kBlockHeaderBytes, slot, data};
+  EncodeBlockHeader(header, slot);
+  EXPECT_FALSE(RunImmediate(writer.Upload(flush)).ok());
+  EXPECT_TRUE(writes.puts.empty());
+  header.allocation_epoch_ = 7;
+  EncodeBlockHeader(header, slot);
+  ASSERT_TRUE(RunImmediate(writer.Upload(flush)).ok());
+  ASSERT_EQ(writes.puts.size(), 1);
+  EXPECT_EQ(writes.puts.front().first,
+            absl::StrCat(kGeneration.BlockPrefix(), "3/1001/7/8192"));
+  PagedStore archive;
+  archive.objects.emplace(writes.puts.front());
+  RecordBlockObjects reader(archive, kGeneration, kBlock, 7);
+  EXPECT_TRUE(RunImmediate(reader.Download()).ok());
+  header.allocation_epoch_ = 6;
+  EncodeBlockHeader(header, slot);
+  std::memcpy(archive.objects.begin()->second.data(), slot.data(), slot.size());
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(reader.Download()).status()));
+}
+
 TEST(RecordBlockObjects, OnlyRecoveryAcceptsAnExistingBlockPrefix) {
   MemoryStore writes;
   RecordBlockObjects writer(writes, kGeneration, kBlock);
@@ -183,14 +230,29 @@ struct PagedCatalogStore {
   static constexpr char kCurrent[] = "00000000-0000-4000-8000-000000000002";
   bool fail_last_page = false;
   bool current_missing = false;
+  bool reject_refresh = false;
+  bool unchanged_etag = false;
+  mutable std::string current = kCurrent;
+  mutable std::string etag = "initial";
   std::vector<std::string> block_keys;
   mutable std::vector<std::string> deletes;
 
   bycorf::Task<absl::StatusOr<std::string>> Get(std::string key,
-                                                std::string*) const {
+                                                std::string* tag) const {
     EXPECT_EQ(key, "CURRENT");
     if (current_missing) co_return absl::NotFoundError("no CURRENT");
-    co_return std::string(kCurrent);
+    if (tag) *tag = etag;
+    co_return current;
+  }
+  bycorf::Task<absl::StatusOr<std::string>> Put(std::string key,
+                                                std::string_view bytes,
+                                                std::string match) const {
+    EXPECT_EQ(key, "CURRENT");
+    if (reject_refresh || match.empty() || match != etag)
+      co_return absl::FailedPreconditionError("stale ETag");
+    current = bytes;
+    if (!unchanged_etag) etag = current;
+    co_return etag;
   }
   bycorf::Task<absl::StatusOr<PagedStore::Page>> List(const std::string& prefix,
                                                       const std::string& token,
@@ -213,6 +275,42 @@ struct PagedCatalogStore {
     co_return absl::OkStatus();
   }
 };
+
+TEST(GenerationCatalog, RefreshRotatesWriterWithoutChangingGeneration) {
+  PagedCatalogStore store;
+  GenerationCatalog catalog(store);
+  std::string tag;
+  auto original = RunImmediate(catalog.Current(&tag));
+  ASSERT_TRUE(original.ok());
+  ASSERT_TRUE(RunImmediate(catalog.RefreshCurrent(*original, tag)).ok());
+  const auto first = store.current;
+  EXPECT_TRUE(first.starts_with(absl::StrCat(original->str(), "\n")));
+  EXPECT_FALSE(RunImmediate(catalog.RefreshCurrent(*original, tag)).ok());
+  EXPECT_EQ(store.current, first);
+  auto next = RunImmediate(catalog.Current(&tag));
+  ASSERT_TRUE(next.ok());
+  EXPECT_EQ(*original, *next);
+  ASSERT_TRUE(RunImmediate(catalog.RefreshCurrent(*next, tag)).ok());
+  EXPECT_NE(first, store.current);
+  for (const auto* suffix : {"\n", "\ninvalid", "\nextra\nfields"}) {
+    store.current = absl::StrCat(original->str(), suffix);
+    EXPECT_TRUE(absl::IsDataLoss(RunImmediate(catalog.Current()).status()));
+  }
+}
+
+TEST(GenerationCatalog, CollectionRequiresSuccessfulConditionalRefresh) {
+  PagedCatalogStore store;
+  GenerationCatalog catalog(store);
+  EXPECT_TRUE(absl::IsAborted(RunImmediate(catalog.Collect(kGeneration))));
+  store.reject_refresh = true;
+  EXPECT_TRUE(absl::IsFailedPrecondition(RunImmediate(catalog.Collect())));
+  store.reject_refresh = false;
+  store.unchanged_etag = true;
+  EXPECT_TRUE(absl::IsFailedPrecondition(RunImmediate(catalog.Collect())));
+  store.etag.clear();
+  EXPECT_TRUE(absl::IsDataLoss(RunImmediate(catalog.Collect())));
+  EXPECT_TRUE(store.deletes.empty());
+}
 
 TEST(GenerationCatalog, ExactPrefixIsListableButNotAGenerationBlockName) {
   PagedCatalogStore store;

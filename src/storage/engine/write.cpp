@@ -562,6 +562,10 @@ void StorageEngine::Impl::ReleaseStagingBuffer(WorkerStore& store,
       store.buffers_.ReleaseWriteBuffer(slot->write_buffer_id_);
     slot->write_buffer_id_ = 0;
     if (!store.engine_->IsActiveBlock(store, block_id)) {
+      // Yield keeps the slot, including its dirty bit. Only sealing drops
+      // the last possible append, even when the buffer is already gone.
+      if (slot->archive_dirty_)
+        store.engine_->QueueArchiveClear(store, block_id);
       *slot = StagingSlot{};
       slot->next_free_ = store.free_staging_slot_;
       store.free_staging_slot_ = state.staging_slot_;
@@ -2134,8 +2138,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
       const std::size_t write_bytes =
           kBlockHeaderBytes + AlignDirect(payload_bytes);
       if (options_.archive_) {
-        auto status =
-            co_await options_.archive_->MarkBlock(reserved->block_id_);
+        auto status = co_await SetArchiveDirty(reserved->block_id_, true);
         if (!status.ok()) co_return status;
       }
       bool write_ok = true;
@@ -2189,7 +2192,7 @@ StorageEngine::Impl::WriteExtentValueLocked(
              payload});
       }
       if (write_status.ok() && options_.archive_)
-        QueueArchiveMarkerDelete(store, reserved->block_id_);
+        QueueArchiveClear(store, reserved->block_id_);
       co_return write_status;
     };
     store.store_state_mutex_.Unlock(*store.worker_);
@@ -3246,16 +3249,6 @@ acquire_active_stream:
       auto* slot = state == nullptr ? nullptr : StagingFor(store, *state);
       if (slot == nullptr)
         co_return absl::InternalError("active append metadata is missing");
-      if (options_.archive_ &&
-          state->archive_marker_closer_.load(std::memory_order_acquire) !=
-              kUnownedBlock) {
-        // A yielded stream can reopen the same WAL key in this run. Keep its
-        // writer here so the flusher stays available to unrelated blocks.
-        store.store_state_mutex_.Unlock(*store.worker_);
-        co_await store.archive_marker_deleted_.Wait();
-        co_await store.store_state_mutex_.Lock();
-        continue;
-      }
       if (slot->write_buffer_id_ != 0) {
         // Yielding closes appends before flushing. The old slot may still be
         // in I/O or pinned by a reader; never bind a replacement over it.
@@ -3296,10 +3289,7 @@ acquire_active_stream:
       }
       state = FindBlockState(store, block_id);
       slot = StagingFor(store, *state);
-      if (slot->write_buffer_id_ != 0 ||
-          (options_.archive_ &&
-           state->archive_marker_closer_.load(std::memory_order_acquire) !=
-               kUnownedBlock)) {
+      if (slot->write_buffer_id_ != 0) {
         store.buffers_.ReleaseWriteBuffer(write_buffer_id);
         continue;
       }

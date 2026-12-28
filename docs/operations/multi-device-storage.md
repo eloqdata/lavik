@@ -138,8 +138,10 @@ archive state and temporary label backup, see the
 [device metadata layout](../architecture/04-storage-and-recovery.md#device-metadata-layout).
 
 Opening a supported version 1 storage set upgrades its device labels to
-version 2 after read-only preflight. Restart with the same member set if the
-upgrade is interrupted. Startup recovers a torn label from the copy in
+version 2 after read-only preflight. Enabling object storage upgrades the
+labels to version 3, which remains in effect after detaching the archive.
+The bitmap offsets and data region stay in place. Restart with the same
+member set if the upgrade is interrupted. Startup recovers a torn label from the copy in
 metadata padding. Existing blocks remain readable in place.
 Older binaries reject the upgraded labels. To retain a downgrade path,
 keep a pre-upgrade backup. Obsolete pre-deployment layouts that reused the

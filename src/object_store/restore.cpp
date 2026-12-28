@@ -138,17 +138,19 @@ absl::StatusOr<Plan> PlanRestore(OfflineNetwork& net,
   for (std::size_t disk = 0; disk < target.device_count(); ++disk)
     enqueue(disk, 0);
   Plan plan;
-  for (const auto& [id, has_first] : *ids) {
-    if (!has_first)
+  for (const auto& [id, remote] : *ids) {
+    if (!remote.has_first)
       continue;  // Only a tail from interrupted retirement remains.
-    auto head = net.Run(
-        client.Get(absl::StrCat(gen.FragmentPrefix(id), kBlockHeaderBytes)));
+    auto head = net.Run(client.Get(
+        absl::StrCat(gen.FragmentPrefix(id, remote.epoch), kBlockHeaderBytes)));
     if (!head.ok()) return head.status();
     BlockHeader first;
     if (head->size() < kBlockHeaderSlotBytes ||
         !DecodeBlockHeader(
             std::as_bytes(std::span(*head)).first<kBlockHeaderSlotBytes>(),
-            &first))
+            &first) ||
+        !first.allocation_epoch_ ||
+        (remote.epoch && first.allocation_epoch_ != remote.epoch))
       return absl::DataLossError("invalid first fragment in restore plan");
     if (available.empty())
       return absl::ResourceExhaustedError("insufficient target data slots");
@@ -307,7 +309,7 @@ absl::Status WriteFixed(const RawSet& disks, const SourceMetadata& metadata,
                         const std::optional<SystemStateRoot>& root,
                         const Bitmaps& bitmaps) {
   Page page{}, zero{};
-  const std::array<std::byte, 2 * kDirectIoAlignment> empty_pair{};
+  std::array<std::byte, 2 * kDirectIoAlignment> empty_pair{};
   for (const auto& disk : disks) {
     const auto bitmap = std::span(bitmaps.at(disk.label.device_id_));
     for (std::size_t i = 0;
@@ -325,7 +327,12 @@ absl::Status WriteFixed(const RawSet& disks, const SourceMetadata& metadata,
           MetadataPageSlotOffset(kScanBitmapMetadataOffset, i, 1), true);
       if (!status.ok()) return status;
       // The rebuilt scan bitmap is authoritative. A reused disk can still
-      // carry valid checkpoint discovery pages describing its previous image.
+      // carry checkpoint or archive dirty pages describing its previous image.
+      // Leave a valid fallback for its first post-restore bitmap update.
+      EncodeMetadataPage(MetadataPageKind::kCheckpointBitmap, i, 1,
+                         std::span(zero).first(
+                             std::min(tail.size(), kMetadataPagePayloadBytes)),
+                         std::span(empty_pair).first<kDirectIoAlignment>());
       status = WriteExactlyAt(
           disk.path, empty_pair,
           MetadataPageSlotOffset(
@@ -484,7 +491,7 @@ absl::StatusOr<LocalTargets> MatchLocalTargets(
     }
     DeviceLabel label;
     if (!DecodeDeviceLabel(page, &label) ||
-        label.version_ != kStorageFormatVersion ||
+        label.version_ < kStorageFormatVersion ||
         label.storage_set_id_ != set_id ||
         label.device_count_ != members.size() ||
         label.device_id_ >= members.size() ||
@@ -510,6 +517,7 @@ absl::StatusOr<LocalTargets> MatchLocalTargets(
 
 absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
                           const GenerationId& source,
+                          std::string_view source_etag,
                           const DeviceLayout& layout,
                           const std::vector<std::string>& paths,
                           std::string_view identity, std::string_view weights) {
@@ -530,7 +538,7 @@ absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
 
   if (meta->root) {
     auto pos = blocks->find(meta->root->manifest_.block_id_);
-    if (pos == blocks->end() || !pos->second)
+    if (pos == blocks->end() || !pos->second.has_first)
       return absl::DataLossError("archived system manifest is missing");
   }
   // Never interpret leftover metadata on a zero-label replacement as part
@@ -558,9 +566,10 @@ absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
   }
   auto bitmaps = EmptyBitmaps(disks);
   std::vector<ExtentRef> catalog_extents;
-  for (const auto& [block, has_first] : *blocks) {
-    if (!has_first) continue;
-    RecordBlockObjects<ArchiveClient> reader(client, source, block);
+  for (const auto& [block, remote] : *blocks) {
+    if (!remote.has_first) continue;
+    RecordBlockObjects<ArchiveClient> reader(client, source, block,
+                                             remote.epoch);
     auto image = net.Run(reader.Download());
     if (!image.ok()) return image.status();
     BlockHeader header;
@@ -589,7 +598,7 @@ absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
   for (std::size_t i = 0; i < catalog_extents.size(); ++i) {
     const auto& ref = catalog_extents[i];
     auto pos = blocks->find(ref.block_id_);
-    if (pos == blocks->end() || !pos->second)
+    if (pos == blocks->end() || !pos->second.has_first)
       return absl::DataLossError("archived system catalog extent is missing");
     std::array<std::byte, kBlockHeaderBytes> pages;
     status = ReadExactlyAt(disks[DeviceIdForBlock(ref.block_id_)].path, pages,
@@ -603,15 +612,19 @@ absl::Status RestoreLocal(OfflineNetwork& net, const ArchiveClient& client,
   status = WriteFixed(disks, *meta, meta->root, bitmaps);
   if (!status.ok()) return status;
   GenerationCatalog<ArchiveClient> catalog(client);
-  auto current = net.Run(catalog.Current());
+  std::string etag;
+  auto current = net.Run(catalog.Current(&etag));
   if (!current.ok()) return current.status();
-  if (*current != source)
+  if (*current != source || etag != source_etag)
     return absl::AbortedError(
         "CURRENT changed during local restore; rerun local restore");
   state = ReadArchiveState(anchor.path, anchor.label);
   if (!state.ok()) return state.status();
+  // A request issued before the disaster may still arrive in the source
+  // namespace. Keep restore read-only and publish a fresh baseline before
+  // admitting any future writes on the replacement disks.
   return WriteArchiveState(anchor.path, anchor.label, *state,
-                           ArchivePhase::kBound, source.str());
+                           ArchivePhase::kDetached, source.str());
 }
 }  // namespace
 
@@ -643,9 +656,11 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
       paths, StorageEngineOptions{}.data_file_lock_wait_);
   if (!locks.ok()) return locks.status();
   if (options.restore_local)
-    return RestoreLocal(net, client, *source, *source_layout, paths,
+    return RestoreLocal(net, client, *source, etag, *source_layout, paths,
                         *source_identity, options.weights);
 
+  status = net.Run(ProbeConditionalPut(client));
+  if (!status.ok()) return status;
   auto targets = PrepareTargets(paths, workers, *source_identity, *locks);
   if (!targets.ok()) return targets.status();
   const auto identity = SetIdentity(*targets);
@@ -676,24 +691,22 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     }
     if (options.weights.empty() ||
         CompatibleLayout(*layout, *source_layout, true))
-      return net.Run(catalog.Collect());
+      return net.Run(catalog.Collect(*source));
     // The new generation changes the placement weights for later restores.
     // Keeping physical slots fixed also keeps all durable references valid
     // through a crash on either side of CURRENT publication.
     state = ReadArchiveState(anchor.path, anchor.label);
     if (!state.ok()) return state.status();
-    if (state->stamp.phase != ArchivePhase::kDetached) {
+    if (source_layout->epoch_keys() &&
+        state->stamp.phase == ArchivePhase::kBound &&
+        saved_id == source->str()) {
       status = Reconcile(net, client, *source, *source_layout, *targets);
       if (!status.ok()) return status;
     }
-    auto next = PublishLocalGeneration(net, client, *layout, *targets, etag);
+    auto next =
+        PublishLocalGeneration(net, client, *layout, *targets, *state, etag);
     if (!next.ok()) return next.status();
-    state = ReadArchiveState(anchor.path, anchor.label);
-    if (!state.ok()) return state.status();
-    status = WriteArchiveState(anchor.path, anchor.label, *state,
-                               ArchivePhase::kBound, next->str());
-    if (!status.ok()) return status;
-    return net.Run(catalog.Collect());
+    return net.Run(catalog.Collect(*next));
   }
   auto meta = ReadSourceMetadata(net, client, *source, *source_layout);
   if (!meta.ok()) return meta.status();
@@ -707,7 +720,9 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
       if (!CompatibleLayout(*layout, *saved, false))
         return absl::FailedPreconditionError(
             "interrupted target geometry differs");
-      layout = *std::move(saved);
+      // Even an interrupted legacy conversion resumes into a v2 candidate.
+      layout = DeviceLayout::Create(saved->devices(), true);
+      if (!layout.ok()) return layout.status();
     } else if (!absl::IsNotFound(saved.status())) {
       return saved.status();
     }
@@ -720,7 +735,7 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
     if (!status.ok()) return status;
   }
   for (const auto& disk : *targets) {
-    if (disk.label.version_ != kStorageFormatVersion)
+    if (disk.label.version_ < kStorageFormatVersion)
       return absl::FailedPreconditionError(
           "restore requires current-format target devices");
     if (!interrupted) {
@@ -737,8 +752,12 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
                              ArchivePhase::kRestoreAndPublish, target->str());
   if (!status.ok()) return status;
   auto bitmaps = EmptyBitmaps(*targets);
+  std::map<std::uint64_t, std::uint64_t> maxima;
   for (const auto& [old, where] : *plan) {
-    RecordBlockObjects<ArchiveClient> reader(client, *source, old);
+    auto& max = maxima[DeviceIdForBlock(where.target_block)];
+    max = std::max(max, where.epoch);
+    RecordBlockObjects<ArchiveClient> reader(
+        client, *source, old, source_layout->epoch_keys() ? where.epoch : 0);
     auto image = net.Run(reader.Download());
     if (!image.ok()) return image.status();
     auto changed = RewriteImage(
@@ -757,14 +776,16 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
         reinterpret_cast<const char*>(changed->encoded_header().data()),
         kBlockHeaderSlotBytes);
     body.append(changed->data());
-    auto put = net.Run(
-        client.Put(absl::StrCat(target->FragmentPrefix(where.target_block),
-                                kBlockHeaderBytes),
-                   body));
+    auto put = net.Run(client.Put(
+        absl::StrCat(target->FragmentPrefix(where.target_block, where.epoch),
+                     kBlockHeaderBytes),
+        body));
     if (!put.ok()) return put.status();
     LAVIK_MAYBE_CRASH_AT("object-restore-block-installed");
   }
   status = WriteFixed(*targets, *meta, root, bitmaps);
+  if (!status.ok()) return status;
+  status = InitializeEpochPages(net, client, *target, *layout, maxima);
   if (!status.ok()) return status;
   status = PublishRawMetadata(net, client, *target, *targets, true);
   if (!status.ok()) return status;
@@ -777,6 +798,6 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
   status = WriteArchiveState(anchor.path, anchor.label, *state,
                              ArchivePhase::kBound, target->str());
   if (!status.ok()) return status;
-  return net.Run(catalog.Collect());
+  return net.Run(catalog.Collect(*target));
 }
 }  // namespace lavik::object_store

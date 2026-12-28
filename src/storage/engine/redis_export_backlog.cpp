@@ -442,7 +442,7 @@ Task<absl::Status> StorageEngine::Impl::ReleaseRedisExportDiskBacklog(
   disk.max_blocks_ = 0;
   disk.failure_.reset();
   if (released.empty()) co_return absl::OkStatus();
-  co_return co_await ReturnColdBlocks(std::move(released));
+  co_return co_await ReturnUnarchivedBlocks(std::move(released));
 }
 
 }  // namespace lavik::storage

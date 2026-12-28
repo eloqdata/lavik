@@ -732,8 +732,8 @@ Task<absl::Status> StorageEngine::Impl::RetireTxBlockLocal(
     // No suspension between the final checks and retiring the runtime block.
     DestroyBlockState(store, block.block_id_);
   }
-  const absl::Status returned =
-      co_await ReturnColdBlocks(std::vector<std::uint64_t>{block.block_id_});
+  std::vector<ReservedBlock> blocks{{block.block_id_, block.allocation_epoch_}};
+  const absl::Status returned = co_await ReturnColdBlocks(std::move(blocks));
   co_await store.store_state_mutex_.Lock();
   UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
   // DestroyBlockState already removed the runtime Tx entry. An allocator
