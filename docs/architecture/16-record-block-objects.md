@@ -134,7 +134,13 @@ the target weights to distribute blocks across available data slots, skipping
 metadata and exhausted disks. A block's object key always names its physical
 slot on the devices belonging to that generation.
 
-Offline maintenance has exclusive ownership across conversion and collection.
+Server startup persists the local binding immediately after publishing a
+baseline. It leaves obsolete generations for offline collection, so cleanup
+failures cannot delay startup or force a repeat upload. Offline conversion
+owns the archive exclusively and collects after binding. Running conversion
+on the published storage set with unchanged weights performs collection
+without publishing a new generation.
+
 After readers and writers of obsolete generations have stopped, collection
 lists every page under `generation/` and retains the published UUID.
 Before deleting any candidate, collection conditionally refreshes the
@@ -143,9 +149,9 @@ without deleting objects. An empty continuation token establishes completion,
 including after short or empty pages. For each obsolete or abandoned
 generation it drains bounded batches of block keys and confirms the prefix
 is empty before deleting its registration. The registration makes interrupted
-collection discoverable on restart. Collection requires a valid, registered
-`CURRENT`. Abandoned initial conversions can be collected after the first
-successful publication.
+collection discoverable on the next offline run. Collection requires a valid,
+registered `CURRENT`. Abandoned initial conversions can be collected after
+the first successful publication.
 
 Local restore and layout conversion are mutually exclusive offline operations.
 Each accepts regular files and Linux block devices in any combination. Target

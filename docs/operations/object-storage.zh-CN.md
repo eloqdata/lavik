@@ -75,7 +75,8 @@ lavik "${archive[@]}" --data-file=lavik.data
 
 首次启用归档会将本地设备标签升级到版本 3，数据块无需移动。旧版程序无法再打开这些盘。
 如需回退，请提前备份。新版能读取 v1 归档。首次以可写方式接入时，会从本地全量上传到
-新的 v2 generation，切换 `CURRENT` 后清理旧 generation。请为两份数据预留空间和上传时间。
+新的 v2 generation 并切换 `CURRENT`。服务启动时会保留旧 generation。
+在[离线清理](#离线清理旧-generation)之前，这些数据会继续占用存储空间。
 新建 generation 时，每 507 个物理槽位会创建一个 4 KiB 的 Tombstone 对象，每个设备还会
 创建一个 `epoch-watermark`。运行时每次条件更新水位最多预留 262,144 个分配序号。
 Tombstone 页按需加载到内存。
@@ -137,8 +138,14 @@ lavik "${archive[@]}" "${disks[@]}" --object-restore-and-publish \
 
 只有恢复命令返回 0 才启动服务。如果中途退出，保持原服务器停机，在同一组目标盘上
 重新执行相同的恢复命令。转换成功后会清理过期的 generation。如果只想修改原盘的
-权重，也可以在原盘上执行转换并传入新权重，本地块的位置会保留。在已发布的设备上
-用当前权重再次执行转换，可以完成中断的 generation 清理。
+权重，也可以在原盘上执行转换并传入新权重，本地块的位置会保留。
+
+## 离线清理旧 generation
+
+停止所有使用该归档的进程。用**当前已发布的存储集**执行
+`--object-restore-and-publish`，省略 `--object-device-weights`。
+设备身份和容量匹配时，命令会清理旧的和未完成发布的 generation，无需全量上传。
+使用替换盘可能触发数据恢复。清理失败后可在同一组盘上重试。
 
 本地设备容量要求见[多设备存储](multi-device-storage.md)。归档格式和恢复机制见
 [块和事务的归档格式](../architecture/16-record-block-objects.md)。

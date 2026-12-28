@@ -490,8 +490,10 @@ def incarnation_recovery(binary, store, directory):
         assert command(c, "HGET", "blob", "field") == b"live"
         assert command(c, "HGET", "pending", "field") == b"updated"
         assert command(c, "GET", "{a}foo") == b"repaired"
-        assert current_generation(store.objects["CURRENT"]) != prefix.split("/")[1]
-        assert not any(b"retired!" * 8 in store.objects[k] for k in keys())
+        published = f"blocks/{current_generation(store.objects['CURRENT'])}/"
+        assert published != prefix and store.objects[old] == stale
+        restored = [store.objects[k] for k in keys() if k.startswith(published)]
+        assert restored and not any(b"retired!" * 8 in body for body in restored)
     print(
         "epochs: tail repaired, checkpoint loaded, stale fragment excluded from restore"
     )
@@ -728,18 +730,16 @@ def upgrade_legacy(binary, store, directory):
             objects[f"{block}/{offset}"] = objects.pop(key)
         elif "/tomb/" in key or key.endswith("/epoch-watermark"):
             del objects[key]
-    subprocess.run(
-        [
-            binary,
-            *args,
-            "--object-restore-local",
-            "--threads=2",
-            f"--data-file={target}",
-        ],
-        check=True,
-        timeout=60,
-        cwd=root,
-    )
+
+    def offline(mode, path, *, check=True):
+        return subprocess.run(
+            [binary, *args, mode, "--threads=2", f"--data-file={path}"],
+            check=check,
+            timeout=60,
+            cwd=root,
+        )
+
+    offline("--object-restore-local", target)
     with server(binary, [], [target], os.environ, root) as c:
         assert command(c, "GET", "legacy") == b"original"
     assert objects["CURRENT"] == original.encode()
@@ -752,6 +752,11 @@ def upgrade_legacy(binary, store, directory):
         f.seek(0)
         f.write(bytes(4096))
         os.fsync(f.fileno())
+    # Publishing and binding the upgrade must not depend on listing the
+    # generation catalog. Leave the old objects for offline collection.
+    old_prefix = f"blocks/{original}/"
+    old = {k: v for k, v in objects.items() if k.startswith(old_prefix)}
+    store.fail("GET", LISTING, 403)
     with server(binary, args, [disk], os.environ, root) as c:
         assert command(c, "GET", "legacy") == b"original"
         with disk.open("rb", buffering=0) as f:
@@ -764,7 +769,28 @@ def upgrade_legacy(binary, store, directory):
         assert any(
             re.search(FRAGMENT, k) and b"original" in v for k, v in objects.items()
         )
-    print("legacy: v1 restore and v2 publication passed")
+    assert store.pending() == 1 and layout in objects
+    assert old and all(objects[k] == v for k, v in old.items())
+    # A failed offline deletion must not cause the next server to upload
+    # another baseline. Retrying on the published disks only runs GC.
+    store.fail("DELETE", "^" + old_prefix, 403)
+    failed = offline("--object-restore-and-publish", disk, check=False)
+    assert failed.returncode != 0 and not store.pending() and layout in objects
+    with server(binary, args, [disk], os.environ, root) as c:
+        assert current_generation(objects["CURRENT"]) == current
+        assert command(c, "GET", "legacy") == b"original"
+        assert command(c, "SET", "after-upgrade", "preserved") == b"OK"
+    assert layout in objects
+    offline("--object-restore-and-publish", disk)
+    assert layout not in objects and not any(k.startswith(old_prefix) for k in objects)
+    assert current_generation(objects["CURRENT"]) == current
+    offline("--object-restore-local", target)
+    with server(binary, [], [target], os.environ, root) as c:
+        assert command(c, "MGET", "legacy", "after-upgrade") == [
+            b"original",
+            b"preserved",
+        ]
+    print("legacy: v1 restore, v2 publication and offline generation cleanup passed")
 
 
 def main():

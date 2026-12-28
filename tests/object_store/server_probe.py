@@ -626,8 +626,11 @@ def exercise(
             with server(binary, args, devices[:1], env, directory) as client:
                 verify(client)
                 assert command(client, "GET", "local-only") is None
-            # The first writable open isolates late requests in the old generation.
+            # The first writable open isolates late requests and leaves the
+            # previous generation intact until offline conversion.
             assert current_generation(get("CURRENT")) != current
+            assert f"generation/{current}" in list_keys("generation/")
+            assert list_keys(prefix)
             current = current_generation(get("CURRENT"))
             prefix = f"blocks/{current}/"
             # Disk 1 exhausts its nine physical data slots in the first weighted

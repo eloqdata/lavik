@@ -380,10 +380,8 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
     // disks are authoritative for conversion, including unuploaded tails.
     current = PublishLocalGeneration(net, client_, *local, *disks, etag);
     if (!current.ok()) return current.status();
-    if (!fresh) {
-      status = net.Run(catalog.Collect(*current));
-      if (!status.ok()) return status;
-    }
+    // Bind immediately after publication. Offline conversion owns generation
+    // cleanup so a failed deletion cannot force another baseline on restart.
     status = WriteArchiveState(anchor.path, anchor.label, *state,
                                ArchivePhase::kBound, current->str());
     if (!status.ok()) return status;

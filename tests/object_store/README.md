@@ -94,6 +94,8 @@ checks clean restart and block repair after a killed writer.
 The offline `lavik_archive_retry_e2e` test runs a local S3 simulator. It
 delays conditional writes and retired fragments, interrupts retirement,
 checks checkpoint reuse and exercises v1 recovery and conversion to v2.
+The upgrade leaves old generations intact until offline collection. A failed
+deletion is retried offline after a restart on the published generation.
 It simulates a torn first block header and checks that reconciliation
 preserves live allocations and stops on listing or tombstone read failures.
 A delayed `CURRENT` switch must fail after a restart or candidate cleanup.

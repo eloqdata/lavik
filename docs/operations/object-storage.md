@@ -84,9 +84,10 @@ objects. The archive tracks the current database and has no point-in-time histor
 The first archived start upgrades device labels to version 3 without moving
 data. Older binaries cannot open these disks. Back up the disks first if you
 need to downgrade. A legacy v1 archive is readable. Attaching it for writes
-uploads the complete local baseline to a new v2 generation, switches
-`CURRENT` and collects obsolete generations. Allow time and space for both
-copies. Each new generation also creates one 4 KiB tombstone object per
+uploads the complete local baseline to a new v2 generation and switches
+`CURRENT`. Server startup leaves old generations in place. Budget for their
+storage until [offline cleanup](#clean-up-old-generations).
+Each new generation also creates one 4 KiB tombstone object per
 507 physical slots and one epoch watermark per device. During use, a device
 reserves up to 262,144 allocation epochs per conditional watermark update.
 The server caches tombstone pages on demand.
@@ -167,9 +168,15 @@ Wait for exit status 0 before starting the server. If interrupted, keep the
 old server stopped and repeat the same restore command on the same targets.
 Conversion collects obsolete generations after publication. To change only the
 weights on the original disks, use the conversion command with those disks
-and the new weights; existing local block positions are preserved. Running it
-on the published devices with the current weights resumes any unfinished
-generation cleanup.
+and the new weights. Existing local block positions are preserved.
+
+## Clean up old generations
+
+Stop all processes using the archive. Run `--object-restore-and-publish`
+with the **current storage set** and omit `--object-device-weights`. With
+matching disk identities and capacities, this collects obsolete and abandoned
+generations without uploading a new baseline. Using replacement disks can
+trigger a restore instead. If cleanup fails, retry on the same disks.
 
 For local device sizing see [Multi-device storage](multi-device-storage.md).
 For the archive format and recovery invariants see

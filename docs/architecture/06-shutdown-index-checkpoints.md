@@ -85,8 +85,9 @@ During archived operation these same A/B pairs hold the
 [archive dirty bitmap](16-record-block-objects.md#local-reconciliation-and-retirement).
 Startup selects the highest valid sequence across both page kinds before
 interpreting any bits. Nonempty dirty pages disable checkpoint loading.
-Archive reconciliation precedes bitmap reset, and an unreadable pair or
-failed reset stops archived startup. Shutdown must drain the dirty bitmap
+Before bitmap reset, archived startup reconciles the bound generation or
+publishes and binds a new baseline. An unreadable pair or failed reset
+stops archived startup. Shutdown must drain the dirty bitmap
 before writing checkpoint pages. Unchanged zero pages can retain either kind.
 
 Each worker serializes typed chunks into ordinary 8 MiB checkpoint blocks.
