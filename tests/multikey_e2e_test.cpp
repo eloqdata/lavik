@@ -599,6 +599,15 @@ int main(int argc, char** argv) {
            "RANDOMKEY seed");
     Expect(client.Command({"RANDOMKEY"}), Bulk("only-random-key"),
            "RANDOMKEY single key");
+    // RANDOMKEY needs database admission, but neither command supplies a
+    // transaction lock. EXEC must preserve both replies without sealing an
+    // empty lock set.
+    Expect(client.Command({"MULTI"}), "+OK", "keyless MULTI");
+    Expect(client.Command({"EVAL", "return 1", "0"}), "+QUEUED",
+           "queue script without keys");
+    Expect(client.Command({"RANDOMKEY"}), "+QUEUED", "queue RANDOMKEY");
+    Expect(client.Command({"EXEC"}), "*2\r\n:1\r\n" + Bulk("only-random-key"),
+           "keyless EXEC with RANDOMKEY");
     Expect(client.Command({"PEXPIRE", "only-random-key", "0"}), ":1",
            "RANDOMKEY expire seed");
     Expect(client.Command({"RANDOMKEY"}), "$-1",

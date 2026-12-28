@@ -383,8 +383,10 @@ before storage flush.
   transaction commits would deadlock the transaction with itself.
 - `MULTI` queues structurally validated `CommandRequest` objects with their
   database IDs; argument-dependent validation can remain deferred to `EXEC`.
-  `EXEC` builds a union lock set and runs queued commands through the
-  transaction module while preserving response order.
+  `EXEC` acquires database admission separately from the union of queued
+  and watched keys. A command such as `RANDOMKEY` needs admission without
+  contributing a lock. If the union is empty, `EXEC` runs the queue without
+  a storage transaction. Both paths preserve response order.
 - WATCH state is registered on key owners and is released after `UNWATCH`,
   `DISCARD`, an `EXEC` outcome that consumes the queued transaction, or
   connection close.

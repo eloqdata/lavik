@@ -10278,14 +10278,10 @@ Task<CommandReply> ExecuteExecBody(
   // Precompute every queued command's keys: digests, owners, slots, modes.
   std::vector<std::vector<ExecKey>> cmd_keys(queued.size());
   std::vector<EncodedCommandReply> key_errors(queued.size());
-  std::vector<std::uint8_t> dbs;  // distinct databases with keyed commands
+  std::vector<std::uint8_t> dbs;  // Databases with command or WATCH locks.
   for (std::size_t i = 0; i < queued.size(); ++i) {
     const CommandRequest& cmd = queued[i];
     if (cmd.spec_ == nullptr || (cmd.spec_->flags_ & kCmdNoKeys) != 0) {
-      if (cmd.kind_ == CommandKind::kRandomKey &&
-          std::find(dbs.begin(), dbs.end(), cmd.db_id_) == dbs.end()) {
-        dbs.push_back(cmd.db_id_);
-      }
       continue;
     }
     auto keys = DetermineKeys(*cmd.spec_, cmd.args_);
@@ -10486,14 +10482,13 @@ Task<CommandReply> ExecuteExecBody(
     }
   }
 
-  // Keep gate ownership separate from keyed transaction participation.
-  // FUNCTION commands still belong to the selected database's serving
-  // generation, but adding them to `dbs` would incorrectly change their
-  // existing ephemeral replication path into a storage-backed transaction
-  // with no shard owners.
+  // RANDOMKEY reads the database even without a serving generation. Like
+  // FUNCTION, it needs admission without contributing a lock to EXEC. Adding
+  // it to `dbs` could select a storage transaction with no shard owners.
   std::vector<std::uint8_t> gate_dbs = dbs;
   for (const CommandRequest& command : queued) {
-    if (command.serving_generation_valid_ &&
+    if ((command.kind_ == CommandKind::kRandomKey ||
+         command.serving_generation_valid_) &&
         std::find(gate_dbs.begin(), gate_dbs.end(), command.db_id_) ==
             gate_dbs.end()) {
       gate_dbs.push_back(command.db_id_);
