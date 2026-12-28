@@ -1305,9 +1305,9 @@ Task<absl::Status> RedisService::Serve(TcpStream stream) {
   co_return status;
 }
 
-// A streamed reply is paced by the peer: a client that stops reading parks the
-// chunk write in io_uring indefinitely while the reply keeps its charged
-// snapshot in memory and graceful shutdown cannot drain. Redis
+// A gate-holding streamed reply (KEYS) is paced by the peer: a client that
+// stops reading parks the chunk write in io_uring indefinitely while the
+// database gate stays closed and graceful shutdown cannot drain. Redis
 // bounds the analogous exposure with client output-buffer limits that
 // disconnect the offender; the streaming equivalent is a stall deadline —
 // no forward progress on the socket for this long ends the connection.
@@ -1444,8 +1444,8 @@ Task<absl::Status> WriteReplyContinuation(
   }
   continuation.fragments_.clear();
 
-  // Lazy producers may retain a large snapshot. Send each chunk before asking
-  // for the next one, so that they can release or reuse what was sent.
+  // Lazy producers may retain a database gate. Keep their original production
+  // order and send each chunk before asking for the next one.
   while (continuation.source_) {
     auto chunk = co_await continuation.source_();
     if (!chunk.ok()) co_return chunk.status();
@@ -1943,9 +1943,9 @@ Task<absl::Status> RedisService::Serve(TcpStream& stream,
       ctx.selected_db_ = *reply.selected_db_;
     }
 
-    // Streamed replies hold their snapshot at the peer's pace; arm the
-    // stall watchdog for the whole stream, header included. The scope guard
-    // retires it on every exit path, including error co_returns.
+    // A slow reader can pin the KEYS database gate or a reply snapshot even
+    // while writing the header. Arm the watchdog for the whole stream and
+    // retire it on every exit path, including error co_returns.
     StreamStallRef stall;
     struct RetireStall {
       StreamStallRef state_;

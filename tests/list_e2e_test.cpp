@@ -3942,6 +3942,8 @@ TEST(CollectionE2eTest, MemoryLimitStillAllowsShrinkingCommands) {
     RespClient client(port);
     EXPECT_TRUE(client.Command({"SET", "must-be-rejected", "value"})
                     .starts_with("-OOM command not allowed"));
+    // KEYS streams matching names without reserving the entire reply.
+    EXPECT_EQ(client.Command({"KEYS", "z-l*"}), BulkArray({"z-lex"}));
     for (int i = 0; i < 16; ++i) {
       const std::string key = "{memory-recovery}:" + std::to_string(i);
       EXPECT_EQ(client.Command({"GET", key}), Bulk("value"));

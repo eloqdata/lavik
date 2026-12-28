@@ -333,12 +333,12 @@ cross-worker registrations and liveness reads, so reset either waits and then
 dirties those registrations or wins first and makes WATCH reject its stale
 generation before registering. Each registration also retains that generation;
 EXEC treats a later generation mismatch as a watched-key modification even if
-the replacement has identical key liveness. KEYS copies the matching names
-into a charged buffer under its exclusive database gate and reopens the gate
-before the first reply byte, so a replacement waits for that walk but never
-for the client. The new population does not end a reply that is already being
-sent, but the retirement of client connections in Meta-managed mode, described
-above, does.
+the replacement has identical key liveness. KEYS keeps its exclusive database
+gate through both passes, counting matches and then streaming their names in
+bounded batches. Both passes use one timestamp taken after active operations
+drain and expiration pauses. A slow reader can delay population replacement
+until the reply completes or the connection closes. Meta-managed client
+retirement can disconnect the reader and release the gate.
 Opening a completed population publishes the role before the open bit. Trusted
 replication-origin commands bypass this client fence because they are the work
 that constructs the closed population.
@@ -395,9 +395,7 @@ before storage flush.
   socket write. Direct disk replies keep their read lease; composite replies
   own their fragments until all writes finish, and unbounded replies use a
   chunk source. A 30-second no-progress watchdog closes a connection that
-  stalls while a streamed reply retains its snapshot. `KEYS` fails with an OOM
-  error when its names do not fit in the memory left below `maxmemory`; `SCAN`
-  has no such limit.
+  stalls during a streamed reply, releasing any database gate or snapshot.
   Negative-count random replies retain a charged, immutable command-time
   snapshot (including inside `EXEC`), without retaining DB/key locks during
   socket backpressure. Their encoder limits each output chunk to 1 MiB and
