@@ -3452,10 +3452,10 @@ struct KeysReplyState {
 struct KeysWorkerBatch {
   absl::Status status_;
   KeysReplyState::Chunk chunk_;
-  bool out_of_memory_ = false;
   std::uint64_t matches_ = 0;
-  unsigned partition_ = 0;
   std::uint64_t cursor_ = 0;
+  unsigned partition_ = 0;
+  bool out_of_memory_ = false;
   bool worker_done_ = false;
 };
 
