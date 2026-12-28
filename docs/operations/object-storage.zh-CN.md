@@ -65,7 +65,8 @@ archive=(--object-store=azure
 lavik "${archive[@]}" --data-file=lavik.data
 ```
 
-首次启用时，Lavik 会先上传本地已提交的块和元数据，发布 `CURRENT` 后才提供服务。
+首次启用时，Lavik 会先上传本地已提交的块和元数据，将新 generation 的 UUID 同步到本地磁盘，
+再发布 `CURRENT`，成功后才提供服务。
 `CURRENT` 第一行保存当前 generation 的 UUID，第二行保存本次写入的 UUID。
 旧格式只含 generation 的 UUID。
 `generation/<uuid>` 记录设备布局，`blocks/<uuid>/` 存放数据和元数据。
@@ -78,7 +79,8 @@ lavik "${archive[@]}" --data-file=lavik.data
 尚未完成的上传或回收，两份副本都损坏时会阻止归档启动。旧版程序无法再打开这些盘。
 如需回退，请提前备份。新版能读取 v1 归档。首次以可写方式接入时，会从本地全量上传到
 新的 v2 generation 并切换 `CURRENT`。如果 PUT 响应丢失，Lavik 可以回读两个 UUID 和
-新 ETag 来确认切换。如果在保存本地绑定前进程崩溃，下次启动仍可能重复全量上传。
+新 ETag 来确认切换。进程崩溃后，如果 `CURRENT` 已指向新 generation，原盘重启可以直接
+复用它。如果切换尚未生效，重启时仍可能重复全量上传。
 服务启动时会保留旧 generation。
 在[离线清理](#离线清理旧-generation)之前，这些数据会继续占用存储空间。
 新建 generation 时，每 507 个物理槽位会创建一个 4 KiB 的 Tombstone 对象，每个设备还会

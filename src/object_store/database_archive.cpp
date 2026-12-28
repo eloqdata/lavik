@@ -378,13 +378,9 @@ absl::Status DatabaseArchive::Prepare(StorageEngine& storage, unsigned workers,
   if (legacy || !matches || state->stamp.phase == ArchivePhase::kDetached) {
     // Never mix the old key space with epoch-qualified data. The original
     // disks are authoritative for conversion, including unuploaded tails.
-    current = PublishLocalGeneration(net, client_, *local, *disks, etag);
+    current =
+        PublishLocalGeneration(net, client_, *local, *disks, *state, etag);
     if (!current.ok()) return current.status();
-    // Bind immediately after publication. Offline conversion owns generation
-    // cleanup so a failed deletion cannot force another baseline on restart.
-    status = WriteArchiveState(anchor.path, anchor.label, *state,
-                               ArchivePhase::kBound, current->str());
-    if (!status.ok()) return status;
   } else {
     // A previous offline conversion may have timed out while publishing
     // CURRENT. Fence it before repairing this generation or admitting writes.

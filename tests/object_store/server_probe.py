@@ -299,20 +299,20 @@ def exercise(
         assert current_generation(get("CURRENT")) == current
         prefix = f"blocks/{current}/"
 
-        def binding_pages():
+        def binding_pages(generation):
             # Both local archive slots live in the first 8 MiB on these disks.
             with devices[0].open("rb") as disk:
                 metadata = disk.read(8 * 1024 * 1024)
             return {
                 offset: metadata[offset : offset + 4096]
                 for offset in range(0, len(metadata), 4096)
-                if current.encode() in metadata[offset : offset + 128]
+                if generation.encode() in metadata[offset : offset + 128]
             }
 
         # A normal shutdown clears local dirty bits. The next start still
         # repairs fixed pages without rotating the local binding.
         assert not dirty_slots(devices[0])
-        binding = binding_pages()
+        binding = binding_pages(current)
         assert binding and not list_keys(prefix + "wal/")
         fixed_page = min(list_keys(prefix + "meta/0/"))
         original_page = get(fixed_page)
@@ -321,8 +321,8 @@ def exercise(
             assert current_generation(get("CURRENT")) == current
             assert get("CURRENT") != initial
             assert get(fixed_page) == original_page
-            assert binding_pages() == binding
-        assert binding_pages() == binding
+            assert binding_pages(current) == binding
+        assert binding_pages(current) == binding
         if restore:
             # An ordinary start with an extra blank disk must fail before
             # native device discovery can expand and relabel the source set.
@@ -677,9 +677,27 @@ def exercise(
                         command(client, "SET", "between-attempts", "new source")
                         == b"OK"
                     )
-                restore_disks("0=2", target=devices[:1])
+                # Reweighting uses the same baseline publisher as server
+                # startup. The local binding must be durable on both sides
+                # of the switch, even if the process never sees completion.
+                before = get("CURRENT")
+                registered = set(list_keys("generation/"))
+                restore_disks(
+                    "0=2", "object-baseline-before-publish", target=devices[:1]
+                )
+                assert get("CURRENT") == before
+                (abandoned,) = set(list_keys("generation/")) - registered
+                assert binding_pages(abandoned.removeprefix("generation/"))
+                restore_disks(
+                    "0=2", "object-baseline-after-publish", target=devices[:1]
+                )
                 replacement = current_generation(get("CURRENT"))
-                assert replacement != current
+                assert replacement != current and binding_pages(replacement)
+                with server(binary, args, devices[:1], env, directory) as client:
+                    assert current_generation(get("CURRENT")) == replacement
+                    assert command(client, "GET", "between-attempts") == b"new source"
+                restore_disks(target=devices[:1])
+                assert list_keys("generation/") == [f"generation/{replacement}"]
                 restore_disks(weights, "object-restore-after-publish")
                 published = current_generation(get("CURRENT"))
                 assert published != replacement

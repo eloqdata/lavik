@@ -15,7 +15,7 @@ static_assert(kScanBitmapMetadataOffset / kDirectIoAlignment % 4 == 1);
 static_assert(kStorageBlockBytes % (4 * kDirectIoAlignment) == 0);
 enum class ArchivePhase : std::uint32_t {
   kUntracked,
-  kBound,
+  kBound,         // Resume only if CURRENT also names this generation.
   kDetached,      // Local data requires a new baseline before archive writes.
   kLocalRestore,  // CURRENT names the source and cannot certify completion.
   kRestoreAndPublish,  // CURRENT matching the candidate proves publication.

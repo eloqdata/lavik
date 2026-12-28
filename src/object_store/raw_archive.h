@@ -11,6 +11,10 @@
 #include "lavik/object_store/record_block_objects.h"
 #include "offline_network.h"
 
+namespace lavik::storage {
+struct ArchiveState;
+}
+
 namespace lavik::object_store {
 using Page = std::array<std::byte, storage::kDirectIoAlignment>;
 struct RawDisk {
@@ -68,11 +72,10 @@ absl::Status PublishRawMetadata(OfflineNetwork& net,
 absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
                        const GenerationId& gen, const DeviceLayout& layout,
                        const RawSet& disks);
-// Publish a full local baseline in an isolated generation. CURRENT keeps its
-// old value until every allocated slot and fixed page is durable.
-absl::StatusOr<GenerationId> PublishLocalGeneration(OfflineNetwork& net,
-                                                    const ArchiveClient& client,
-                                                    const DeviceLayout& layout,
-                                                    const RawSet& disks,
-                                                    const std::string& etag);
+// Upload the full local baseline, sync its binding on the locked disks and
+// then switch CURRENT. On failure the local binding may be ahead of CURRENT.
+absl::StatusOr<GenerationId> PublishLocalGeneration(
+    OfflineNetwork& net, const ArchiveClient& client,
+    const DeviceLayout& layout, const RawSet& disks,
+    const storage::ArchiveState& state, const std::string& etag);
 }  // namespace lavik::object_store

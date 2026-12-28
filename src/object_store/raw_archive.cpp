@@ -8,12 +8,13 @@
 #include <linux/major.h>
 #include <sys/sysmacros.h>
 
-#include "../storage/engine/impl.h"
+#include "../storage/engine/archive_state.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_split.h"
 #include "archive_epoch.h"
 #include "generation_impl.h"
+#include "lavik/fault_injection.h"
 #include "record_block_objects_impl.h"
 
 namespace lavik::object_store {
@@ -517,6 +518,7 @@ absl::StatusOr<GenerationId> PublishLocalGeneration(OfflineNetwork& net,
                                                     const ArchiveClient& client,
                                                     const DeviceLayout& layout,
                                                     const RawSet& disks,
+                                                    const ArchiveState& state,
                                                     const std::string& etag) {
   GenerationCatalog<ArchiveClient> catalog(client);
   auto next = net.Run(catalog.Begin(layout));
@@ -529,8 +531,17 @@ absl::StatusOr<GenerationId> PublishLocalGeneration(OfflineNetwork& net,
   if (!status.ok()) return status;
   status = PublishRawMetadata(net, client, *next, disks, true);
   if (!status.ok()) return status;
+  // A matching CURRENT must be enough to resume even if the writer dies
+  // before receiving the PUT reply. Leave the binding in place on failure:
+  // the PUT may still arrive, and a mismatch forces a fresh baseline.
+  const auto& anchor = ArchiveAnchor(disks);
+  status = WriteArchiveState(anchor.path, anchor.label, state,
+                             ArchivePhase::kBound, next->str());
+  if (!status.ok()) return status;
+  LAVIK_MAYBE_CRASH_AT("object-baseline-before-publish");
   status = net.Run(catalog.Publish(*next, etag));
   if (!status.ok()) return status;
+  LAVIK_MAYBE_CRASH_AT("object-baseline-after-publish");
   return next;
 }
 }  // namespace lavik::object_store

@@ -637,8 +637,6 @@ def late_current(binary, store, directory):
     assert replacement != first
     with server(binary, args, [disk], os.environ, root):
         assert current_generation(store.objects["CURRENT"]) == replacement
-    original = store.objects["CURRENT"]
-    generation = current_generation(original)
 
     def run(path, *options):
         return subprocess.run(
@@ -658,10 +656,44 @@ def late_current(binary, store, directory):
     def convert(*options):
         return run(disk, "--object-restore-and-publish", *options)
 
+    # The client exits after readback sees the old CURRENT. If the switch
+    # later succeeds, restart must recognize its generation without a new
+    # upload. If it is still pending, the fresh baseline must fence it out.
+    for arrives in (True, False):
+        with server(binary, [], [disk], os.environ, root) as c:
+            assert command(c, "SET", "unpublished", str(arrives)) == b"OK"
+        before = store.objects["CURRENT"]
+        store.fail("PUT", "^CURRENT if-match$", LATE)
+        port, metrics = free_ports()
+        failed = run(
+            disk, "--no-pin-workers", f"--port={port}", f"--metrics-port={metrics}"
+        )
+        assert failed.returncode != 0 and len(store.held) == 1
+        assert store.objects["CURRENT"] == before
+        candidate = current_generation(store.held[0][1])
+        assert candidate != current_generation(before)
+        if arrives:
+            assert store.release_late() == [("CURRENT", True)]
+        with server(binary, args, [disk], os.environ, root) as c:
+            assert command(c, "GET", "unpublished") == str(arrives).encode()
+            selected = current_generation(store.objects["CURRENT"])
+            assert selected != current_generation(before)
+            assert (selected == candidate) == arrives
+            if not arrives:
+                assert store.release_late() == [("CURRENT", False)]
+
+    original = store.objects["CURRENT"]
+    generation = current_generation(original)
+    # Conversion onto separate disks leaves the source bound to CURRENT.
+    # Restart and cleanup must each fence delayed switches in this case too.
+    other = root / "other"
+    with other.open("wb") as f:
+        f.truncate(256 << 20)
+
     def hold_publication():
         before = store.objects["CURRENT"]
         store.fail("PUT", "^CURRENT if-match$", LATE)
-        failed = convert("--object-device-weights=0=2")
+        failed = run(other, "--object-restore-and-publish")
         assert failed.returncode != 0 and len(store.held) == 1
         assert store.objects["CURRENT"] == before
         assert current_generation(store.held[0][1]) != generation

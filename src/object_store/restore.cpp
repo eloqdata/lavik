@@ -703,13 +703,9 @@ absl::Status RestoreDatabase(const ArchiveOptions& options,
       status = Reconcile(net, client, *source, *source_layout, *targets);
       if (!status.ok()) return status;
     }
-    auto next = PublishLocalGeneration(net, client, *layout, *targets, etag);
+    auto next =
+        PublishLocalGeneration(net, client, *layout, *targets, *state, etag);
     if (!next.ok()) return next.status();
-    state = ReadArchiveState(anchor.path, anchor.label);
-    if (!state.ok()) return state.status();
-    status = WriteArchiveState(anchor.path, anchor.label, *state,
-                               ArchivePhase::kBound, next->str());
-    if (!status.ok()) return status;
     return net.Run(catalog.Collect(*next));
   }
   auto meta = ReadSourceMetadata(net, client, *source, *source_layout);

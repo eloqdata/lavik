@@ -117,8 +117,7 @@ writer UUID. Readers also accept a legacy generation UUID alone. Initial
 publication uses create-if-absent. Replacement requires the observed ETag.
 If the PUT result is uncertain, the publisher reads back `CURRENT`. It
 continues only when both UUIDs match the exact bytes it sent and the ETag is
-nonempty and new. This lets the running process bind the published generation
-after a lost reply. A crash before local binding can still require a new baseline.
+nonempty and new.
 
 Before resuming writes to the same generation, the server conditionally
 refreshes the writer UUID. This changes even a content-derived ETag and
@@ -138,10 +137,16 @@ the target weights to distribute blocks across available data slots, skipping
 metadata and exhausted disks. A block's object key always names its physical
 slot on the devices belonging to that generation.
 
-Server startup persists the local binding immediately after publishing a
-baseline. It leaves obsolete generations for offline collection, so cleanup
+When publishing from the original disks, server startup and offline reweighting
+upload the complete baseline, sync the local binding and then conditionally
+switch `CURRENT`. A failed switch leaves the binding in place because the PUT
+can still arrive. On restart a matching generation can resume after the writer
+refresh, even if the publisher died before receiving the reply. A missing or
+different generation in the same compatible archive requires a fresh baseline.
+
+Server startup leaves obsolete generations for offline collection, so cleanup
 failures cannot delay startup or force a repeat upload. Offline conversion
-owns the archive exclusively and collects after binding. Running conversion
+owns the archive exclusively and collects after publication. Running conversion
 on the published storage set with unchanged weights performs collection
 without publishing a new generation.
 

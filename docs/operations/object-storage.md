@@ -70,8 +70,9 @@ archive=(--object-store=azure
 lavik "${archive[@]}" --data-file=lavik.data
 ```
 
-On first startup Lavik uploads the existing committed blocks and metadata
-before publishing `CURRENT` and serving requests. In the bucket or container,
+On first startup Lavik uploads the existing committed blocks and metadata,
+syncs the generation UUID to the local disks and publishes `CURRENT` before
+serving requests. In the bucket or container,
 `CURRENT` holds the generation UUID on its first line and a writer UUID on
 the second. Legacy objects contain only the generation UUID.
 `generation/<uuid>` describes the disk layout, and
@@ -90,8 +91,9 @@ Older binaries cannot open these disks. Back up the disks first if you
 need to downgrade. A legacy v1 archive is readable. Attaching it for writes
 uploads the complete local baseline to a new v2 generation and switches
 `CURRENT`. If the PUT reply is lost, Lavik can confirm the switch by reading
-back both UUIDs and the new ETag. A crash before saving the local binding
-can still cause another full upload.
+back both UUIDs and the new ETag. After a crash, the original disks can
+resume the new generation if `CURRENT` already names it. If the switch has
+not taken effect, startup can repeat the full upload.
 Server startup leaves old generations in place. Budget for their
 storage until [offline cleanup](#clean-up-old-generations).
 Each new generation also creates one 4 KiB tombstone object per

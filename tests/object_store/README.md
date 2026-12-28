@@ -89,7 +89,9 @@ through the running server. It changes the weights of the restored set, appends 
 With a Debug or fault-enabled binary, enable conversion crash points to
 exercise a fresh restore after partial installation and before publication,
 and completion of the local state marker after publication. The probe also
-checks clean restart and block repair after a killed writer.
+checks clean restart and block repair after a killed writer. During reweighting
+it crashes on each side of the `CURRENT` switch and verifies the local binding
+and reuse of the published generation.
 
 The offline `lavik_archive_retry_e2e` test runs a local S3 simulator. It
 delays conditional writes and retired fragments, interrupts retirement,
@@ -100,7 +102,8 @@ It simulates a torn first block header and checks that reconciliation
 preserves live allocations and stops on listing or tombstone read failures.
 A delayed `CURRENT` switch must fail after a restart or candidate cleanup.
 The simulator drops replies during both creation and replacement of `CURRENT`
-and checks that restart reuses the published generation. It also interrupts
+and checks that restart reuses the published generation. A delayed publication
+is tested both before and after restart chooses its generation. It also interrupts
 the first dirty bitmap update and verifies that a corrupt pair permits a
 record scan on legacy disks and stops archived startup on v3 disks.
 The test restores onto a blank disk to verify that post-restart writes

@@ -93,7 +93,7 @@ installs an empty checkpoint page in each pair.
 Startup selects the highest valid sequence across both page kinds before
 interpreting any bits. Nonempty dirty pages disable checkpoint loading.
 Before bitmap reset, archived startup reconciles the bound generation or
-publishes and binds a new baseline. A corrupt pair on a v3 device, a read
+binds and publishes a new baseline. A corrupt pair on a v3 device, a read
 error or a failed reset stops archived startup. Shutdown drains the dirty bitmap
 before writing checkpoint pages. Unchanged zero pages can retain either kind.
 

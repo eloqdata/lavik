@@ -117,9 +117,8 @@ bycorf::Task<absl::Status> GenerationCatalog<Client>::Publish(
   if (!published.ok()) {
     if (net::GetHttpRetry(published.status()) != net::HttpRetry::kIfRepeatable)
       co_return published.status();
-    // A lost reply can leave a complete baseline published but unbound.
-    // Confirm the exact writer too. Never adopt a different publication or
-    // repeat the switch if the original request might still arrive.
+    // A lost reply can hide a successful switch. Confirm the exact writer
+    // before continuing. Never repeat a switch that might still arrive.
     std::string observed;
     auto current = co_await client_.Get("CURRENT", &observed);
     if (!current.ok() || *current != *body) co_return published.status();
