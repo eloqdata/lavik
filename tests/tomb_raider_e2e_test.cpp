@@ -1413,11 +1413,20 @@ class TombRaiderControllerService final : public bycorf::Service {
 
   // A busy device can refuse a read. Only that round is lost.
   bycorf::Task<absl::Status> ExerciseRefusedRead() {
+    // Force a disk read so the injected refusal exercises the pinned read
+    // path, including cleanup before the next round.
+    auto wrote = co_await storage_->Set(0, "refused-read", "value");
+    if (!wrote.ok()) co_return wrote.status();
+    auto sealed = co_await Peer::SealForSweep(*storage_);
+    if (!sealed.ok()) co_return sealed;
     bool refused = false;
-    Peer::SetHook(*storage_, [&](Peer::Point) -> bycorf::Task<absl::Status> {
-      if (std::exchange(refused, true)) co_return absl::OkStatus();
-      co_return absl::UnavailableError("injected refused read");
-    });
+    Peer::SetHook(*storage_,
+                  [&](Peer::Point point) -> bycorf::Task<absl::Status> {
+                    if (point != Peer::Point::kRecordBlockRead ||
+                        std::exchange(refused, true))
+                      co_return absl::OkStatus();
+                    co_return absl::UnavailableError("injected refused read");
+                  });
     const auto rounds = storage_->TombRaiderStats().rounds_;
     auto status = co_await storage_->ConfigureTombRaider(
         {.action_ = Action::kInterval, .value_ = 1});

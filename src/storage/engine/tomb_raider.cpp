@@ -925,9 +925,10 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
             store.buffers_.workspace_registered(part),
             block_offset + read_offset);
 #if LAVIK_FAULTS_ENABLED
-        if (snapshot.transaction_ && tomb_raider_test_hook_) {
+        if (tomb_raider_test_hook_) {
           const auto injected = co_await tomb_raider_test_hook_(
-              TombRaiderTestPoint::kTransactionBlockRead);
+              snapshot.transaction_ ? TombRaiderTestPoint::kTransactionBlockRead
+                                    : TombRaiderTestPoint::kRecordBlockRead);
           if (!injected.ok()) read = injected;
         }
 #endif

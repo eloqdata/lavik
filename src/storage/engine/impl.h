@@ -5075,6 +5075,7 @@ class StorageEngine::Impl {
     kAfterStagingPin,
     kAfterStagingSweep,
     kAfterSweepRead,
+    kRecordBlockRead,
     kTransactionBlockRead,
     kBeforeRetirementWait,
   };
