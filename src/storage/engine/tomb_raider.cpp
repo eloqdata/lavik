@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include <cstdlib>
 #include <ctime>
 #include <optional>
 
@@ -36,19 +35,6 @@ constexpr auto kMaxScheduleSleep = std::chrono::seconds(1);
 // Long operator-configured pacing sleeps stay cheap while replica transition
 // latency remains independent of that setting.
 constexpr auto kMaxForfeitCheckpointSleep = std::chrono::milliseconds(100);
-
-// The wall clock can run ahead, for example after a boot. A value that looks
-// expired by less than this may become valid again when the clock is corrected.
-// Only an entry with the shielding bit gets this grace. A record scan rebuilds
-// the bit with the clock of that moment, so it does not help when the clock was
-// already ahead during recovery.
-std::uint64_t ClockErrorGraceMs() {
-#if LAVIK_FAULTS_ENABLED
-  if (const char* value = std::getenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"))
-    return std::strtoull(value, nullptr, 10);
-#endif
-  return std::chrono::milliseconds(std::chrono::hours(24)).count();
-}
 
 template <typename Duration>
 std::chrono::milliseconds ScheduleSleep(Duration remaining) {
@@ -547,10 +533,7 @@ Task<absl::Status> StorageEngine::Impl::TombClaimLocal(
           (claim.mutation_sequence_ < entry->value_.mutation_sequence_ ||
            (claim.mutation_sequence_ == entry->value_.mutation_sequence_ &&
             (entry->value_.kind() == RecordKind::kTombstone || !same_record)));
-      // A value that expired by itself leaves an unshielded tombstone, which
-      // is needed only for older values that are still valid.
-      if (older && entry->value_.unclaimed() &&
-          (!claim.expired_ || entry->value_.shielding())) {
+      if (older && entry->value_.unclaimed()) {
         entry->value_.set_unclaimed(false);
       }
     }
@@ -687,8 +670,6 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
   auto scan_records = [&](const BlockSnapshot& snapshot, const std::byte* data,
                           std::uint32_t begin, std::uint32_t end,
                           bool pinned) -> Task<absl::Status> {
-    const std::uint64_t now_ms = UnixTimeMillis();
-    const std::uint64_t grace_ms = ClockErrorGraceMs();
     std::uint32_t record_offset = begin;
     std::size_t decoded = 0;
     while (record_offset < end) {
@@ -735,17 +716,15 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
       }
       const std::uint32_t current_offset = record_offset;
       record_offset += record.total_disk_bytes_;
-      // Only a value that could still be alive claims its key's candidate:
-      // values that expired long ago are suppressed by their own timestamp,
-      // tombstones and commit records suppress nothing worth keeping a marker
-      // for, and records from a flushed database epoch are already condemned.
+      // A clock correction can make an expired value visible to recovery
+      // again. Protect the marker until the older record is physically
+      // retired, even for natural expiry and after a restart. An obsolete
+      // database epoch, in contrast, cannot become current again.
       // Skip the pages of a grouped value before loading their key: recovery
       // reads them only through a root, and the root is a record of its own.
       if (record.kind_ == RecordKind::kValue && !record.auxiliary_group_ &&
           record.db_id_ < options_.database_count_ &&
-          record.db_epoch_ == round.db_epochs_[record.db_id_] &&
-          (record.expire_at_ms_ == 0 || record.expire_at_ms_ > now_ms ||
-           now_ms - record.expire_at_ms_ < grace_ms)) {
+          record.db_epoch_ == round.db_epochs_[record.db_id_]) {
         std::string loaded_key;
         if (record.key_indirect_) [[unlikely]] {
           // Resolve on this physical owner before yielding. The per-block
@@ -796,8 +775,6 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
             .digest_ = ComputeDigest(record_key),
             .key_ = std::string(record_key),
             .db_id_ = record.db_id_,
-            .expired_ =
-                record.expire_at_ms_ != 0 && record.expire_at_ms_ <= now_ms,
             .transaction_ = snapshot.transaction_,
         });
         if (pending[key_owner].size() >= 512) {

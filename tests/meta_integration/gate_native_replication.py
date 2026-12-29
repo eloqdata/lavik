@@ -222,14 +222,7 @@ def tomb_raider(root):
         finally:
             probe.close()
 
-    # Without the grace period for clock errors, which lasts a day.
-    faults = {"LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS": "1"}
-    with pair(root, "tomb-raider", source_faults=faults, target_faults=faults) as (
-        meta,
-        source,
-        target,
-        writer,
-    ):
+    with pair(root, "tomb-raider") as (meta, source, target, writer):
         ready(meta)
         H.wait_until(
             "complete native follower",
@@ -252,9 +245,17 @@ def tomb_raider(root):
             assert writer.call("DEL", *keys) == len(keys)
             assert writer.call("WAIT", 1, 5000) == 1
             assert reader.call("EXISTS", *keys) == 0
+            # Roll the ordinary block on both owners of this slot. Repeated
+            # overwrites leave enough dead space for defrag to retire it.
+            padding = b"x" * 4096
+            for _ in range(8 * 1024 * 1024 // len(padding)):
+                assert writer.call("SET", "{native}roll", padding) == "OK"
+            assert writer.call("WAIT", 1, 5000) == 1
+            for client in (writer, reader):
+                assert client.call("DEFRAG", "RESUME") == "OK"
             assert writer.call("CONFIG", "SET", "tomb-raider-interval-ms", 20) == "OK"
             H.wait_until(
-                "managed Owner physically reaps expired buried values",
+                "managed Owner reaps tombstones after defrag",
                 20,
                 lambda: int(info(source)["tomb_raider_reaped"])
                 >= before_source + len(keys),
@@ -2582,8 +2583,6 @@ def main():
                 H.log("PASS")
                 return
             assert sys.argv[5:] == ["tomb_raider"], sys.argv[5:]
-            if not C.has_fault(C.DATA, b"LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"):
-                sys.exit(77)
             tomb_raider(root)
             if C.has_fault(C.DATA, b"LAVIK_REPLICATION_FAIL_POPULATION_FINALIZE"):
                 population_finalization_failure(root)

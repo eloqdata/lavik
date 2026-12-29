@@ -42,22 +42,16 @@ Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero
 starts in off mode.
 
-When a key is deleted before its TTL expires, an older value still on disk
-can keep the tombstone for up to one extra day after that value's deadline
-in case the system clock is ahead. Cleanup can remove the tombstone sooner
-if all older values have been reclaimed. An older value without a TTL can
-keep it longer. Removal requires a successful cleanup round.
+A key becomes invisible on deletion or expiry. Its tombstone can still
+occupy an index slot for as long as an older value survives in the same
+database epoch. Tomb Raider ignores the older value's TTL because a clock
+correction could make that value visible again during recovery.
 
-A restart from a shutdown checkpoint preserves this grace period. A restart
-that scans records after the deadline can end it early because recovery
-treats the deleted value as expired.
-
-Recovery judges the deadline by the system clock too. If the clock is already
-ahead when the server scans the records, for example when a machine boots after a
-crash, tombstones of deleted values that look expired do not get the extra day.
-A round can then remove them, and after the clock is corrected another restart
-that scans the records can return a deleted value until its original deadline.
-Make sure that the clock is synchronized before the server starts.
+A successful sweep can remove the tombstone once defrag or transaction
+cleaning has reclaimed all such older values. There is no time limit on
+retention. For example, a mostly live block can stay above the defrag
+threshold indefinitely. Increasing the sweep frequency alone cannot free
+the corresponding index slots.
 
 ## Population availability
 

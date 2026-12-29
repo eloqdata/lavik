@@ -24,7 +24,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -40,6 +39,7 @@
 #include "../src/redis/sort_command.h"
 #include "../src/redis/string_command.h"
 #include "../src/redis/zset_command.h"
+#include "../src/storage/engine/impl.h"
 #include "bycorf/net/server.h"
 #include "lavik/command.h"
 #include "lavik/command_table.h"
@@ -57,6 +57,27 @@
 #include "lavik/tx/tx_shard.h"
 #include "support/test_data_path.h"
 
+namespace lavik::storage {
+
+// Isolate the soon-to-be-deleted versions so defrag can retire them while
+// the replication cursor or the queued after-image is still outstanding.
+class TombRaiderTestPeer {
+ public:
+  static void SealRecords(StorageEngine& storage) {
+    auto& store = storage.impl_->CurrentStore();
+    storage.impl_->SealAppendStream(store, store.active_block_);
+  }
+
+  static bool Indexed(StorageEngine& storage, std::uint8_t db,
+                      std::string_view key) {
+    auto& impl = *storage.impl_;
+    auto& partition = impl.PartitionForKey(impl.CurrentStore(), key);
+    return partition.indexes_[db].Find(ComputeDigest(key), key) != nullptr;
+  }
+};
+
+}  // namespace lavik::storage
+
 namespace {
 
 using lavik::ReplicatedCommand;
@@ -70,6 +91,7 @@ using lavik::storage::ReplicationLogState;
 using lavik::storage::ScanHashMapEntryArena;
 using lavik::storage::StorageEngine;
 using lavik::storage::StorageEngineOptions;
+using lavik::storage::TombRaiderTestPeer;
 
 constexpr std::size_t kMiB = 1024 * 1024;
 
@@ -490,8 +512,10 @@ class ReplicationLogService final : public bycorf::Service {
     co_return co_await storage_->DisableReplicationLog();
   }
 
-  // Waits until the tomb raider has completed two whole rounds from here on.
-  bycorf::Task<absl::Status> RunTombRaiderRounds() {
+  // Other tests share this engine. A global reaped count can include
+  // unrelated keys before defrag has even retired our source block.
+  bycorf::Task<absl::Status> WaitForReaping(std::uint8_t db,
+                                            std::string_view key) {
     using Action = lavik::storage::TombRaiderConfigAction;
     for (const lavik::storage::TombRaiderConfigUpdate update :
          {lavik::storage::TombRaiderConfigUpdate{.action_ = Action::kBlockSleep,
@@ -501,13 +525,11 @@ class ReplicationLogService final : public bycorf::Service {
       absl::Status status = co_await storage_->ConfigureTombRaider(update);
       if (!status.ok()) co_return status;
     }
-    // A round that runs already may have passed the key.
-    const auto rounds = storage_->TombRaiderStats().rounds_ + 3;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (storage_->TombRaiderStats().rounds_ < rounds) {
+    while (TombRaiderTestPeer::Indexed(*storage_, db, key)) {
       Check(std::chrono::steady_clock::now() < deadline,
-            "the tomb raider completes no rounds");
+            "the tomb raider did not remove the deleted key");
       auto status =
           co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(10));
       if (!status.ok()) co_return status;
@@ -546,9 +568,9 @@ class ReplicationLogService final : public bycorf::Service {
 
     // Direct storage writes stand for all effects without a command, such as
     // grouped collection writes and transactions.
-    // The values expire, so that the tomb raider can forget the key below.
+    TombRaiderTestPeer::SealRecords(*storage_);
     const auto expire_at =
-        std::chrono::system_clock::now() + std::chrono::seconds(2);
+        std::chrono::system_clock::now() + std::chrono::hours(1);
     lavik::storage::SetOptions expiring;
     expiring.expire_at_ms_ =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -566,6 +588,7 @@ class ReplicationLogService final : public bycorf::Service {
     if (!status.ok()) co_return status;
     const auto queued_bytes =
         storage_->LocalReplicationLogInfo().fullsync_publish_queue_bytes_;
+    TombRaiderTestPeer::SealRecords(*storage_);
     auto removed = co_await storage_->Delete(kDb, hot);
     if (!removed.ok()) co_return removed.status();
     auto queued = storage_->PeekFullSyncPublishItems(kSession, 16);
@@ -583,18 +606,10 @@ class ReplicationLogService final : public bycorf::Service {
     // The item is older than the queued SET but stands for the deletion after
     // it. Its tombstone must cover that SET, or the target would revive the
     // key. The sequence cannot come from the index, which forgets the key here.
-    [[maybe_unused]] const auto reaped = storage_->TombRaiderStats().reaped_;
-    while (std::chrono::system_clock::now() <= expire_at) {
-      status =
-          co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(20));
-      if (!status.ok()) co_return status;
-    }
-    status = co_await RunTombRaiderRounds();
+    Check(TombRaiderTestPeer::Indexed(*storage_, kDb, hot),
+          "missing tombstone before reaping");
+    status = co_await WaitForReaping(kDb, hot);
     if (!status.ok()) co_return status;
-#if LAVIK_FAULTS_ENABLED
-    Check(storage_->TombRaiderStats().reaped_ > reaped,
-          "the tomb raider did not remove the deleted key");
-#endif
     auto read = co_await storage_->MaterializeFullSyncPublishRecord(
         kSession, partition_id, *(*queued)[0].record_);
     if (!read.ok()) co_return read.status();
@@ -4581,6 +4596,14 @@ class ReplicationLogService final : public bycorf::Service {
     constexpr std::uint64_t kSession = 0x534852494e4b;
     constexpr std::size_t kKeys = 256;
     constexpr std::size_t kPermanent = 16;
+    // Keep partially expired blocks in place until all TTL entries have
+    // tombstones, so none can be relocated into the active append tail.
+    using Defrag = lavik::storage::DefragConfigAction;
+    auto paused =
+        co_await storage_->ConfigureDefrag({.action_ = Defrag::kPause});
+    if (!paused.ok()) co_return paused;
+    const auto live_before = storage_->LocalSize(kDb);
+    TombRaiderTestPeer::SealRecords(*storage_);
     std::vector<std::string> keys;
     const auto expire_at =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -4595,6 +4618,7 @@ class ReplicationLogService final : public bycorf::Service {
           co_await storage_->Set(kDb, keys.back(), "baseline", options);
       if (!written.ok()) co_return written.status();
     }
+    TombRaiderTestPeer::SealRecords(*storage_);
     const auto partition_id = lavik::storage::StorageShardForKey(keys[0]);
     auto session = storage_->BeginFullSyncSession(kSession);
     if (!session.ok()) co_return session.status();
@@ -4646,6 +4670,15 @@ class ReplicationLogService final : public bycorf::Service {
     }
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (storage_->LocalSize(kDb) > live_before + kPermanent) {
+      Check(std::chrono::steady_clock::now() < deadline,
+            "TTL entries did not expire during full sync");
+      status =
+          co_await bycorf::SleepFor(*worker_, std::chrono::milliseconds(10));
+      if (!status.ok()) co_return status;
+    }
+    status = co_await storage_->ConfigureDefrag({.action_ = Defrag::kResume});
+    if (!status.ok()) co_return status;
     while (storage_->TombRaiderStats().reaped_ <
            reaped_before + kKeys - kPermanent) {
       Check(std::chrono::steady_clock::now() < deadline,
@@ -5328,9 +5361,6 @@ int RunOnce(const std::string& path, bool exercise) {
 int main(int argc, char** argv) {
   try {
     CheckReplicationTransactionEnvelopeCodec();
-    // A tombstone goes soon after the deadline of the deleted value, not a day
-    // later. Only builds with test faults read this.
-    (void)::setenv("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS", "1", 1);
     if (argc == 3 && std::string_view(argv[1]) == "--recover") {
       return RunOnce(argv[2], false);
     }

@@ -1417,7 +1417,7 @@ if (BUILD_TESTING)
                 tomb_raider
       )
       set_tests_properties(meta_integration.gate_tomb_raider PROPERTIES
-        LABELS meta-integration TIMEOUT 180 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+        LABELS meta-integration TIMEOUT 180 RUN_SERIAL TRUE)
 
       add_test(
         NAME meta_integration.gate_bootstrap

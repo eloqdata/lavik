@@ -753,14 +753,17 @@ def exercise(lavik, redis, root):
                 lambda: target.call("GET", "reaped-delete") == "buried",
             )
             assert source.call("DEL", "reaped-delete") == 1
-            # Without test faults the tombstone stays for a day.
-            if has_fault(lavik, b"LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"):
-                H.wait_until(
-                    "standalone replica physically reaps replicated delete",
-                    20,
-                    lambda: int(tomb_stats(target)["tomb_raider_reaped"])
-                    > reaped_before,
-                )
+            # Advance this slot's ordinary append stream by a block. Defrag
+            # can then retire the old value before the next successful sweep.
+            padding = "x" * 4096
+            for _ in range(8 * 1024 * 1024 // len(padding)):
+                assert source.call("SET", "{reaped-delete}roll", padding) == "OK"
+            assert target.call("DEFRAG", "RESUME") == "OK"
+            H.wait_until(
+                "standalone replica physically reaps replicated delete",
+                20,
+                lambda: int(tomb_stats(target)["tomb_raider_reaped"]) > reaped_before,
+            )
             assert source.call("MULTI") == "OK"
             assert source.call("SET", "tx-a", "a") == "QUEUED"
             assert source.call("SET", "tx-b", "b") == "QUEUED"
@@ -941,8 +944,6 @@ def authenticated_startup(lavik, redis, root):
 
 if __name__ == "__main__":
     fragmented_disconnect()
-    # The tests delete live keys with a TTL and wait for the tombstones to go.
-    os.environ["LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS"] = "1"
     with tempfile.TemporaryDirectory(
         prefix="lavik-redis-follower-", dir=os.environ.get("LAVIK_TEST_DATA_DIR")
     ) as directory:

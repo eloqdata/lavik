@@ -346,6 +346,12 @@ class RecordImage {
                         .expire_at_ms_ = expiry});
   }
 
+  void Tombstone(std::string_view key, std::uint64_t sequence) {
+    Append(key, {},
+           RecordHeader{.kind_ = RecordKind::kTombstone,
+                        .mutation_sequence_ = sequence});
+  }
+
   void IndirectValue(const IndirectKeyId& id, std::string_view key,
                      std::string_view value, std::uint64_t sequence,
                      std::uint64_t expiry = 0) {
@@ -2020,13 +2026,13 @@ TEST(GroupedRecoveryE2e, CheckpointRestoresGroupedGraphAndExternalPayload) {
 // writes after a checkpoint restart must still get sequences above it, or the
 // next record scan prefers the tombstone and drops them.
 TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
-#if defined(NDEBUG) && !LAVIK_TEST_FAULTS_AVAILABLE
-  GTEST_SKIP() << "requires the clock grace override of the tomb raider";
-#endif
-  // The round takes the tombstone soon after the deadline, not a day later.
-  const grouped_e2e::ScopedEnvironment grace("LAVIK_TOMB_RAIDER_CLOCK_GRACE_MS",
-                                             "1");
   RecordImage image(64);
+  // Put the old value in its own block so defrag can retire it without
+  // moving the later tombstone out of the checkpoint fixture.
+  image.InlineValue("{k}", 1, 1);
+  image.FinishBlock(BlockKind::kRecords);
+  image.InlineValue("{k}neighbor", 2, 0);
+  image.Tombstone("{k}", 3);
   image.Finish();
   const auto info = [](ChildServer& server, std::string_view field) {
     const std::string text = server.Command({"INFO"});
@@ -2037,16 +2043,19 @@ TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
   };
   {
     ChildServer server(image, true);
-    // A live record of the same slot keeps the tombstone's block in use.
-    ASSERT_EQ(server.Command({"SET", "{k}neighbor", "kept"}), "+OK");
-    // The deadline leaves time for the DEL on a slow machine.
-    ASSERT_EQ(server.Command({"SET", "{k}", "old", "PX", "2000"}), "+OK");
-    ASSERT_EQ(server.Command({"DEL", "{k}"}), ":1");
+    // A cold scan sees an expired value and rebuilds an unshielded
+    // tombstone. The record still protects it until defrag resumes.
     ASSERT_EQ(
         server.Command({"CONFIG", "SET", "tomb-raider-interval-ms", "100"}),
         "+OK");
-    // The old value stops needing its tombstone when it expires.
     const auto until = std::chrono::steady_clock::now() + 20s;
+    while (info(server, "tomb_raider_rounds") == 0 &&
+           std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(20ms);
+    }
+    ASSERT_GT(info(server, "tomb_raider_rounds"), 0u);
+    ASSERT_EQ(info(server, "tomb_raider_reaped"), 0u);
+    ASSERT_EQ(server.Command({"DEFRAG", "RESUME"}), "+OK");
     while (info(server, "tomb_raider_reaped") == 0 &&
            std::chrono::steady_clock::now() < until) {
       std::this_thread::sleep_for(20ms);
@@ -2066,7 +2075,7 @@ TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
   }
   ChildServer scanned(image);
   EXPECT_EQ(scanned.Command({"GET", "{k}"}), "new");
-  EXPECT_EQ(scanned.Command({"GET", "{k}neighbor"}), "kept");
+  EXPECT_EQ(scanned.Command({"GET", "{k}neighbor"}), "v");
 }
 
 // Transaction ids also name object incarnations and revisions. The records of

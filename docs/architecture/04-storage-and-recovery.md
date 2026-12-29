@@ -1355,12 +1355,12 @@ nodes, including replicas disconnected from their source. Owner leases,
 physical roles, and transport connectivity do not grant or revoke this local
 maintenance capability. Tomb Raider marks tombstones and shielding values as
 initially unclaimed, sweeps all ordinary and transaction record blocks, claims
-candidates for which an older unexpired value still exists, and only then
-clears stale shielding or erases unclaimed tombstones. A value whose deadline
-passed less than a day ago also claims candidates with the shielding bit,
-because it becomes valid again if the wall clock was ahead and is corrected.
-The tombstone of a value that expired by itself does not have that bit. Each
-worker captures its blocks' durable and append boundaries, scans their
+candidates for which an older value survives in the current database epoch,
+and only then clears stale shielding or erases unclaimed tombstones. The
+sweep ignores TTLs for both explicit deletion and natural expiration. A
+clock correction can make an expired record visible during recovery, so
+its physical retirement must be durable before that record can be ignored.
+Each worker captures its blocks' durable and append boundaries, scans their
 unflushed staging tails, and then reads the corresponding disk prefixes. A
 staging scan pins one buffer across key lookups and claim batches, releasing it
 before disk-prefix scanning or retirement waits. A disk-prefix read pins its

@@ -5040,8 +5040,8 @@ class StorageEngine::Impl {
 
   // Tomb raider: a full-disk sweep that retires tombstones nothing on disk
   // needs any more, and re-validates stale shielding bits along the way.
-  // One dangerous older record for a claimed key, seen anywhere on any
-  // worker's blocks, exempts the entry for the round.
+  // Any surviving older value, even an expired one on another worker,
+  // exempts the entry for the round.
   struct TombClaim {
     std::uint64_t mutation_sequence_ = 0;
     std::uint64_t replication_epoch_ = 0;
@@ -5050,7 +5050,6 @@ class StorageEngine::Impl {
     Digest digest_{};
     std::string key_;
     std::uint8_t db_id_ = 0;
-    bool expired_ = false;
     bool transaction_ = false;
   };
 
