@@ -4,8 +4,8 @@
  */
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
+#include <future>
 #include <string_view>
 #include <thread>
 
@@ -222,7 +222,7 @@ TEST(AdaptiveFlushE2e, ReportsAgeOfOldestUnflushedWrite) {
   CheckRecovered(disk, keys, value);
 }
 
-TEST(AdaptiveFlushE2e, OptionalAgeLimitLetsWritesWaitForSlowFlush) {
+void CheckAgeLimitDuringSlowFlush(bool multi_key) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires a deterministic snapshot pause";
 #endif
@@ -244,24 +244,29 @@ TEST(AdaptiveFlushE2e, OptionalAgeLimitLetsWritesWaitForSlowFlush) {
     while (Stat(client, "storage_oldest_unflushed_ms") < 2000)
       std::this_thread::sleep_for(50ms);
 
-    std::atomic<bool> done = false;
-    std::vector<std::string> late = {"late-0", "late-1"};
-    std::thread writer([&] {
-      EXPECT_EQ(client.Command({"SET", late[0], value}).text_, "OK");
-      EXPECT_EQ(client.Command({"MSET", late[1], value, "late-2", value}).text_,
-                "OK");
-      done = true;
+    auto writer = std::async(std::launch::async, [&] {
+      if (multi_key)
+        return client.Command({"MSET", "late-0", value, "late-1", value});
+      return client.Command({"SET", "late-0", value});
     });
-    std::this_thread::sleep_for(500ms);
-    EXPECT_FALSE(done);
+    EXPECT_EQ(writer.wait_for(500ms), std::future_status::timeout);
     EXPECT_EQ(observer.Command({"GET", keys[0]}).text_, value);
     gate.Release();
-    writer.join();
-    keys.insert(keys.end(), late.begin(), late.end());
+    ASSERT_EQ(writer.get().text_, "OK");
+    keys.push_back("late-0");
+    if (multi_key) keys.push_back("late-1");
     client.Durable();
     EXPECT_EQ(Stat(client, "storage_oldest_unflushed_ms"), 0);
   }
   CheckRecovered(disk, keys, value);
+}
+
+TEST(AdaptiveFlushE2e, OptionalAgeLimitMakesSetWaitForSlowFlush) {
+  CheckAgeLimitDuringSlowFlush(false);
+}
+
+TEST(AdaptiveFlushE2e, OptionalAgeLimitMakesMSetWaitForSlowFlush) {
+  CheckAgeLimitDuringSlowFlush(true);
 }
 
 }  // namespace

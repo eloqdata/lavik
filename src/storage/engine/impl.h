@@ -5549,8 +5549,8 @@ class StorageEngine::Impl {
   std::function<void()> staging_release_count_test_hook_;
 #endif
   std::atomic<unsigned> active_flushes_{0};
-  // During shutdown, each completed block data write or data sync resets
-  // the stall deadline in FlushForShutdown. Only changes in the count matter.
+  // FlushForShutdown watches for successful writes and syncs of both data
+  // and headers. Only changes in the count during shutdown matter.
   std::atomic<std::uint64_t> flush_progress_{0};
   // Extent reclaims in flight (from the moment they are spawned): the block
   // allocator must not report the device full while one may still free space.

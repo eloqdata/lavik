@@ -550,11 +550,13 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
                               : header_written.status();
       co_return co_await fail_flush(std::move(header_status));
     }
+    note_shutdown_progress();
     synced =
         co_await bycorf::Fdatasync(*store->worker_, store->files_[file_id]);
     if (!synced.ok()) {
       co_return co_await fail_flush(synced);
     }
+    note_shutdown_progress();
 
     const auto& publisher = pending->kind_ == BlockKind::kIndirectKeys
                                 ? options_.dependency_block_flush_

@@ -1020,7 +1020,11 @@ def overwritten_backpressure(binary, path):
             other.socket.settimeout(60)
             replies = b""
             while len(replies) < 5 * requests:
-                replies += other.socket.recv(65536)
+                chunk = other.socket.recv(65536)
+                assert chunk, (
+                    f"connection closed after {len(replies)} of {5 * requests} reply bytes"
+                )
+                replies += chunk
             assert replies == b"+OK\r\n" * requests, replies[:100]
             other.close()
         drain(client)
