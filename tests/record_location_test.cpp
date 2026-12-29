@@ -838,6 +838,14 @@ TEST(RecordIndexTest, BlockWidthTracksDeviceCountAndLargestCapacity) {
           if (old) index.DestroyDetached(old);
           entry = next;
           ASSERT_EQ(entry->value_.sequence_extra(), extra);
+          // Exercise the writer's arena-bound decode across every device
+          // split, including a widened sequence and an optional expiry.
+          const auto decoded =
+              RecordIndexEntryPolicy(*arena).Decode(entry->value_);
+          EXPECT_EQ(decoded.block_id_, last);
+          EXPECT_EQ(decoded.sequence_, sequence);
+          EXPECT_EQ(decoded.logical_size_, 1024);
+          EXPECT_EQ(index.Find(digest, "key"), entry);
           ASSERT_EQ(MaterializeForTest(*entry, 9).mutation_sequence_, sequence);
           for (const auto block : std::array<std::uint64_t, 2>{0, last}) {
             entry->assign(

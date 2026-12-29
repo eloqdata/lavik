@@ -3807,8 +3807,10 @@ acquire_active_stream:
   RecordIndex::Entry* previous_entry = nullptr;
   if (index_ptr != nullptr) {
     previous_entry = index_ptr->Find(request.digest_, request.key_);
-    if (previous_entry != nullptr && !previous_entry->key_complete())
-        [[unlikely]] {
+    // Find checked the stored logical length even for a digest match. Use
+    // the request length to avoid fetching the page tag again for this test.
+    if (previous_entry != nullptr &&
+        !RecordIndex::Entry::KeyCompleteFor(request.key_.size())) [[unlikely]] {
       index_write.Reset();
       index_write = co_await AwaitAllIndexReaders(*index_ptr);
       auto resolved = co_await FindVerifiedEntry(store, *index_ptr,
@@ -3851,8 +3853,8 @@ acquire_active_stream:
     previous_entry = index_ptr != nullptr
                          ? index_ptr->Find(request.digest_, request.key_)
                          : nullptr;
-    if (previous_entry != nullptr && !previous_entry->key_complete())
-        [[unlikely]] {
+    if (previous_entry != nullptr &&
+        !RecordIndex::Entry::KeyCompleteFor(request.key_.size())) [[unlikely]] {
       auto resolved = co_await FindVerifiedEntry(store, *index_ptr,
                                                  request.digest_, request.key_);
       if (!resolved.ok()) co_return resolved.status();
@@ -4026,10 +4028,12 @@ acquire_active_stream:
         }
       }
     }
-    previous = previous_entry == nullptr
-                   ? std::nullopt
-                   : std::optional<RecordLocation>(
-                         MaterializeIndexLocation(*previous_entry));
+    previous =
+        previous_entry == nullptr
+            ? std::nullopt
+            : std::optional<RecordLocation>(MaterializeIndexLocation(
+                  previous_entry->value_, previous_entry->optional_extra(),
+                  policy.Decode(previous_entry->value_)));
     if (previous && previous->tx_tagged() && !request.for_defrag_) {
       auto [writer, lease] = PendingTxWriterLocal(store, *previous);
       if (request.tx_ != nullptr) {
