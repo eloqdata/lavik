@@ -220,7 +220,14 @@ def main():
         history.record(op_id, probe)
         history.check([node6], timeout=30, desc="serialized learner catch-up")
         for removed in (node6, node5):
-            reply = leader.ctl(f"removesrv {removed.id}")
+            # Admin can observe completion before the reconciler releases
+            # its lease. Only retry an explicit refusal before admission.
+            request = f"removesrv {removed.id}"
+            deadline = time.monotonic() + 5
+            reply = leader.ctl(request)
+            while reply == "ERR config-changing" and time.monotonic() < deadline:
+                time.sleep(0.025)
+                reply = leader.ctl(request)
             if reply != "OK":
                 raise H.Failure(f"removesrv node {removed.id}: {reply}")
         node6.kill9()
