@@ -463,6 +463,12 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     }
     allocator.next_allocation_epoch_ = range->first;
     allocator.reserved_epoch_end_ = range->second;
+    reserve = ReservedBlocks(device_index, purpose);
+    if (allocator.ready_blocks_.size() <= reserve) {
+      allocator.comfortable_.store(false, std::memory_order_release);
+      co_return absl::Status(absl::StatusCode::kResourceExhausted,
+                             "device has no allocatable blocks");
+    }
   }
   if (allocator.next_allocation_epoch_ > RecordLocation::kAllocationEpochMask) {
     // The durable epoch remains 64-bit, but publishing a block that the
@@ -644,10 +650,11 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
   // never written). Preserve every archived header until the tombstone
   // and the subsequent dirty-bit clear are both durable.
   if (options_.archive_) {
-    for (auto [id, epoch] : blocks) {
-      if (!epoch) continue;
-      auto status = co_await WaitForArchiveClear(id);
-      if (status.ok()) status = co_await SetArchiveDirtyLocal(id, true);
+    for (const auto& block : blocks) {
+      if (!block.allocation_epoch_) continue;
+      auto status = co_await WaitForArchiveClear(block.block_id_);
+      if (status.ok())
+        status = co_await SetArchiveDirtyLocal(block.block_id_, true);
       if (!status.ok()) {
         allocator.failed_ = status;
         LatchRuntimeFailure();
@@ -679,11 +686,12 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
   if (options_.archive_) {
     unlock.Unlock();
     auto& store = *stores_[allocator.owner_];
-    for (const auto block : blocks) {
-      auto [id, epoch] = block;
-      if (!epoch) continue;
-      auto removed = co_await options_.archive_->RetireRemoteBlock(id, epoch);
-      if (removed.ok()) removed = co_await SetArchiveDirtyLocal(id, false);
+    for (const auto& block : blocks) {
+      if (!block.allocation_epoch_) continue;
+      auto removed = co_await options_.archive_->RetireRemoteBlock(
+          block.block_id_, block.allocation_epoch_);
+      if (removed.ok())
+        removed = co_await SetArchiveDirtyLocal(block.block_id_, false);
       if (!removed.ok()) {
         allocator.failed_ = removed;
         LatchRuntimeFailure();
