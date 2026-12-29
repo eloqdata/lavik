@@ -437,6 +437,13 @@ Task<absl::Status> StorageEngine::Impl::DefragRecordCheckpoint(
   co_return absl::OkStatus();
 }
 
+absl::Status StorageEngine::Impl::RelocationWriteError(
+    const WorkerStore& destination, absl::Status failure) {
+  if (destination.write_failed_)
+    failure.SetPayload(kRelocationWriteFailure, absl::Cord());
+  return failure;
+}
+
 Task<absl::StatusOr<std::optional<RelocationDurabilityFence>>>
 StorageEngine::Impl::RelocateIfCurrent(unsigned key_owner, std::string_view key,
                                        std::string_view value,
@@ -562,7 +569,8 @@ StorageEngine::Impl::RelocateIfCurrent(unsigned key_owner, std::string_view key,
     };
     absl::Status written =
         co_await WriteRecordLocked(key_store, record_write, extents);
-    if (!written.ok()) co_return written;
+    if (!written.ok())
+      co_return RelocationWriteError(key_store, std::move(written));
     // Physical allocation can suspend owner serialization. Re-resolve the
     // incarnation and exact group address afterward; a client update, another
     // relocation or FLUSHDB must not be overwritten by this staged copy.
@@ -707,7 +715,7 @@ StorageEngine::Impl::RelocateIfCurrent(unsigned key_owner, std::string_view key,
     co_return std::optional<RelocationDurabilityFence>{};
   }
   if (!written.ok()) {
-    co_return written;
+    co_return RelocationWriteError(key_store, std::move(written));
   }
   // The index now names the copied record, but its relocation fence has
   // not been awaited. A crash here must still find a complete durable source.

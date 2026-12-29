@@ -289,6 +289,15 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     co_return promotion_scan_result_;
   }
 
+  absl::Status RemotePublicationError(absl::Status status) {
+    On(1);
+    Store(1).write_failed_ = true;
+    auto failure =
+        StorageEngine::Impl::RelocationWriteError(Store(1), std::move(status));
+    On(0);
+    return failure;
+  }
+
   void ResumePromotionScan() {
     On(0);
     pause_promotion_scan_ = false;
@@ -1634,6 +1643,21 @@ TEST_F(TxCleanerPipelineTestPeer, QuarantineIsBounded) {
   ASSERT_EQ(ReturnBlock(2), absl::OkStatus());
   EXPECT_EQ(ReclaimedBlocks(), 1);
   EXPECT_EQ(storage_.QuarantinedBlocks(), 1);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, RemotePublicationFailureDoesNotDelaySource) {
+  PreparePromotion();
+  // Root validation and publication can fail after the destination owner
+  // has latched a write failure. Neither failure invalidates the source.
+  promotion_scan_result_ = RemotePublicationError(
+      absl::DataLossError("grouped root validation failed"));
+  EXPECT_TRUE(absl::IsDataLoss(Promote()));
+  promotion_scan_result_ = RemotePublicationError(
+      absl::InvalidArgumentError("grouped root publication failed"));
+  EXPECT_TRUE(absl::IsInvalidArgument(Promote()));
+  promotion_scan_result_ = absl::OkStatus();
+  EXPECT_EQ(Promote(), absl::OkStatus());
+  EXPECT_EQ(promotion_scans_, 3);
 }
 
 TEST_F(TxCleanerPipelineTestPeer, UnreadableBlockWaitsForCooldown) {

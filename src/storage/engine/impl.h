@@ -5196,6 +5196,13 @@ class StorageEngine::Impl {
 
   Task<absl::Status> DefragRecordCheckpoint(WorkerStore& store);
 
+  // A relocation can publish on a different owner. The source cannot inspect
+  // that owner's write_failed_ flag when deciding whether to retry a read.
+  static constexpr absl::string_view kRelocationWriteFailure =
+      "type.googleapis.com/lavik.storage.RelocationWriteFailure";
+  static absl::Status RelocationWriteError(const WorkerStore& destination,
+                                           absl::Status failure);
+
   Task<absl::StatusOr<std::optional<RelocationDurabilityFence>>>
   RelocateIfCurrent(unsigned key_owner, std::string_view key,
                     std::string_view value, const RecordHeader& record,

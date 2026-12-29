@@ -677,14 +677,16 @@ Task<absl::Status> StorageEngine::Impl::PromoteTxBlockLocal(
               MaintenanceReadKind::kTxCleaner),
           committed, !shutdown_drain);
   }
-  // Any other error comes from this block's own bytes or from a key they name.
-  // It says nothing about the other blocks or about new writes, so it must not
-  // end the round. That includes Aborted: a damaged header of a separately
-  // stored key is reported that way, because it does not match its location.
-  const bool scan_failed = !promoted.ok() && !absl::IsCancelled(promoted) &&
-                           !absl::IsFailedPrecondition(promoted) &&
-                           !absl::IsResourceExhausted(promoted) &&
-                           !store.write_failed_ && !RuntimeFailureLatched();
+  // Exclude destination write failures even when the key owner is remote.
+  // A source read or decode failure leaves other blocks eligible. This
+  // includes Aborted when a separately stored key has a damaged header
+  // that no longer matches its location.
+  const bool scan_failed =
+      !promoted.ok() && !absl::IsCancelled(promoted) &&
+      !absl::IsFailedPrecondition(promoted) &&
+      !absl::IsResourceExhausted(promoted) && !store.write_failed_ &&
+      !RuntimeFailureLatched() &&
+      !promoted.GetPayload(kRelocationWriteFailure).has_value();
   std::vector<RelocationDurabilityFence> fences;
   co_await store.store_state_mutex_.Lock();
   if (scan_needed) {
