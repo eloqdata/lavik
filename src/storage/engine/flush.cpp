@@ -244,6 +244,12 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     store->durability_progress_.NotifyAll(*store->worker_);
     return status;
   };
+  // Check at completion so shutdown sees I/O already in flight. During normal
+  // operation workers need not contend on the shared shutdown counter.
+  const auto note_shutdown_progress = [this] {
+    if (shutdown_started_.load(std::memory_order_relaxed))
+      flush_progress_.fetch_add(1, std::memory_order_relaxed);
+  };
 
   struct PendingFlush {
     std::uint64_t block_id_ = 0;
@@ -516,7 +522,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
             absl::InternalError("short block flush write"));
       }
       write_offset += chunk_bytes;
-      flush_progress_.fetch_add(1, std::memory_order_relaxed);
+      note_shutdown_progress();
     }
     // The header is the block's commit record, so it must land strictly
     // after the data it describes is durable. Otherwise a crash between the
@@ -526,7 +532,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     if (!synced.ok()) {
       co_return co_await fail_flush(synced);
     }
-    flush_progress_.fetch_add(1, std::memory_order_relaxed);
+    note_shutdown_progress();
 
     const std::uint64_t slot_offset =
         block_offset + pending->slot_ * kBlockHeaderSlotBytes;
