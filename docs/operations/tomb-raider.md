@@ -42,11 +42,15 @@ Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero
 starts in off mode.
 
-A tombstone of a key that was deleted before its TTL ended stays until one day
-after that deadline, in case the system clock is ahead.
-This extra day ends early when the server restarts after the deadline and scans
-the records, because recovery then treats the deleted value as expired. A
-restart from a shutdown checkpoint keeps the extra day.
+When a key is deleted before its TTL expires, an older value still on disk
+can keep the tombstone for up to one extra day after that value's deadline
+in case the system clock is ahead. Cleanup can remove the tombstone sooner
+if all older values have been reclaimed. An older value without a TTL can
+keep it longer. Removal requires a successful cleanup round.
+
+A restart from a shutdown checkpoint preserves this grace period. A restart
+that scans records after the deadline can end it early because recovery
+treats the deleted value as expired.
 
 Recovery judges the deadline by the system clock too. If the clock is already
 ahead when the server scans the records, for example when a machine boots after a
