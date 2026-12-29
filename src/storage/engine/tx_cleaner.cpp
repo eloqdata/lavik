@@ -95,11 +95,12 @@ void StorageEngine::Impl::InitializeTxWrites(
     std::uint64_t txid, std::span<TxShardWrites> writes,
     MutationPrecondition precondition) {
   if (writes.empty()) return;
-  auto lease = std::shared_ptr<void>(new std::uint8_t{0}, [this](void* token) {
-    delete static_cast<std::uint8_t*>(token);
-    tx_cleaner_dirty_.store(true, std::memory_order_release);
-    RequestTxCleaner(true);
-  });
+  auto lease = std::shared_ptr<TransactionLease>(
+      new TransactionLease(txid), [this](TransactionLease* token) {
+        delete token;
+        tx_cleaner_dirty_.store(true, std::memory_order_release);
+        RequestTxCleaner(true);
+      });
   for (TxShardWrites& shard : writes) {
     shard.txid_ = txid;
     shard.transaction_lease_ = lease;
@@ -110,8 +111,8 @@ void StorageEngine::Impl::InitializeTxWrites(
 void StorageEngine::Impl::NoteTxRecordLocal(
     WorkerStore& store, std::uint64_t block_id, std::uint64_t allocation_epoch,
     std::uint64_t txid, std::uint32_t bytes, bool commit,
-    const TxShardWrites* receipt, std::uint32_t record_end,
-    std::uint64_t dependency_txid) {
+    const std::shared_ptr<TransactionLease>& lease, std::uint32_t record_end,
+    std::uint64_t dependency_txid, std::uint32_t record_offset) {
   assert(txid != 0 && bytes != 0);
   WorkerStore::TxBlockRuntime& block = store.tx_blocks_[block_id];
   if (block.allocation_epoch_ != allocation_epoch) {
@@ -127,17 +128,23 @@ void StorageEngine::Impl::NoteTxRecordLocal(
     block.commit_ends_.insert_or_assign(txid, record_end);
   }
   block.NotePromotionProgress();
-  block.txids_.Record(txid,
-                      receipt != nullptr
-                          ? std::weak_ptr<void>(receipt->transaction_lease_)
-                          : std::weak_ptr<void>{});
-  if (dependency_txid != 0)
-    block.txids_.Record(dependency_txid,
-                        receipt != nullptr
-                            ? std::weak_ptr<void>(receipt->transaction_lease_)
-                            : std::weak_ptr<void>{});
+  block.txids_.Record(txid, lease, record_offset);
+  if (dependency_txid != 0) block.txids_.Record(dependency_txid, lease);
   block.last_append_ms_ = MonotonicMillis();
   tx_cleaner_dirty_.store(true, std::memory_order_release);
+}
+
+std::pair<std::uint64_t, std::shared_ptr<TransactionLease>>
+StorageEngine::Impl::PendingTxWriterLocal(const WorkerStore& store,
+                                          const RecordLocation& location) {
+  // A worker appends its own transaction records; other owners' blocks are
+  // recovered ones, whose transactions have committed.
+  const auto found = store.tx_blocks_.find(location.block_id());
+  if (location.block_owner() != store.worker_->id() ||
+      found == store.tx_blocks_.end() ||
+      found->second.allocation_epoch_ != location.allocation_epoch())
+    return {};
+  return found->second.txids_.PendingWriter(location.record_offset());
 }
 
 void StorageEngine::Impl::DropTaggedRecordLocal(WorkerStore& store,

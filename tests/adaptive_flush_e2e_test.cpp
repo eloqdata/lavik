@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <future>
 #include <string_view>
+#include <thread>
 
 #include "grouped/write_e2e_support.h"
 
@@ -188,6 +190,83 @@ TEST(AdaptiveFlushE2e, AgeTimerFlushesPrefixBelowThreshold) {
     EXPECT_EQ(Stat(client, "storage_dirty_staging_bytes"), 0);
   }
   CheckRecovered(disk, keys, value);
+}
+
+TEST(AdaptiveFlushE2e, ReportsAgeOfOldestUnflushedWrite) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires a deterministic snapshot pause";
+#endif
+  PrivateDisk disk;
+  std::vector<std::string> keys;
+  const std::string value(4096, 'o');
+  constexpr std::string_view kAge = "storage_oldest_unflushed_ms";
+  {
+    SnapshotGate gate(disk);
+    Server server(disk, 1);
+    Client client(server.port());
+    EXPECT_EQ(Stat(client, kAge), 0);
+    AppendCompact(client, keys, value);
+    ASSERT_TRUE(WaitForLog(
+        server, "fault pause reached: LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE"))
+        << server.Log();
+    std::this_thread::sleep_for(500ms);
+    // The record in the paused flush counts, not only the newer tail.
+    AppendCompact(client, keys, value);
+    EXPECT_GE(Stat(client, kAge), 500);
+    std::this_thread::sleep_for(300ms);
+    EXPECT_GE(Stat(client, kAge), 800);
+    gate.Release();
+    client.Durable();
+    EXPECT_EQ(Stat(client, kAge), 0);
+  }
+  CheckRecovered(disk, keys, value);
+}
+
+void CheckAgeLimitDuringSlowFlush(bool multi_key) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires a deterministic snapshot pause";
+#endif
+  PrivateDisk disk;
+  std::vector<std::string> keys;
+  const std::string value(4096, 'l');
+  {
+    SnapshotGate gate(disk);
+    constexpr std::string_view args[] = {"--unflushed-write-max-ms=2000"};
+    Server server(disk, 1, {}, {}, false, 2, "1G", {}, {}, 0, 100, args);
+    Client client(server.port());
+    Client observer(server.port());
+    AppendCompact(client, keys, value);
+    ASSERT_TRUE(WaitForLog(
+        server, "fault pause reached: LAVIK_FLUSH_SNAPSHOT_PAUSE_FILE"))
+        << server.Log();
+    // Younger than the limit: the write does not wait for the paused flush.
+    AppendCompact(client, keys, value);
+    while (Stat(client, "storage_oldest_unflushed_ms") < 2000)
+      std::this_thread::sleep_for(50ms);
+
+    auto writer = std::async(std::launch::async, [&] {
+      if (multi_key)
+        return client.Command({"MSET", "late-0", value, "late-1", value});
+      return client.Command({"SET", "late-0", value});
+    });
+    EXPECT_EQ(writer.wait_for(500ms), std::future_status::timeout);
+    EXPECT_EQ(observer.Command({"GET", keys[0]}).text_, value);
+    gate.Release();
+    ASSERT_EQ(writer.get().text_, "OK");
+    keys.push_back("late-0");
+    if (multi_key) keys.push_back("late-1");
+    client.Durable();
+    EXPECT_EQ(Stat(client, "storage_oldest_unflushed_ms"), 0);
+  }
+  CheckRecovered(disk, keys, value);
+}
+
+TEST(AdaptiveFlushE2e, OptionalAgeLimitMakesSetWaitForSlowFlush) {
+  CheckAgeLimitDuringSlowFlush(false);
+}
+
+TEST(AdaptiveFlushE2e, OptionalAgeLimitMakesMSetWaitForSlowFlush) {
+  CheckAgeLimitDuringSlowFlush(true);
 }
 
 }  // namespace

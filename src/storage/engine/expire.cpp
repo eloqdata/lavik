@@ -421,6 +421,11 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   if (current->value_.shielding()) co_return durable;
 
   const RecordLocation dropped = MaterializeIndexLocation(*current);
+  // A crash can still undo the transaction that wrote this record. A later
+  // write must find the entry to become part of that transaction. Without it,
+  // the write could survive the crash alone.
+  if (dropped.tx_tagged() && PendingTxWriterLocal(store, dropped).second)
+    co_return durable;
   const ExtentManifest dropped_extents = ExtentsFor(store, current);
   const ExtentManifest dropped_dependent_extents = ExtentManifest{};
   GroupedObject::Handle grouped;

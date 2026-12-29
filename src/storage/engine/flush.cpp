@@ -16,6 +16,7 @@
 
 #include "impl.h"
 #include "lavik/object_store/database_archive.h"
+#include "tx_commit_test_hook.h"
 
 namespace lavik::storage {
 
@@ -243,6 +244,12 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     store->durability_progress_.NotifyAll(*store->worker_);
     return status;
   };
+  // Check at completion so shutdown sees I/O already in flight. During normal
+  // operation workers need not contend on the shared shutdown counter.
+  const auto note_shutdown_progress = [this] {
+    if (shutdown_started_.load(std::memory_order_relaxed))
+      flush_progress_.fetch_add(1, std::memory_order_relaxed);
+  };
 
   struct PendingFlush {
     std::uint64_t block_id_ = 0;
@@ -374,6 +381,8 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
             store->active_tx_block_->block_id_ == block_id)
           store->active_tx_block_->committed_bytes_ = padded;
       }
+      staging_state.flushing_since_ns_ =
+          std::exchange(staging_state.dirty_since_ns_, 0);
       ++staging_state.header_sequence_;
       const std::uint8_t slot = HeaderSlot(staging_state.header_sequence_);
 
@@ -467,6 +476,8 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
         state->flush_queued_ = false;
       }
       LatchRuntimeFailure(*store);
+      for (auto& lease : pending->staged_records_.commit_leases_)
+        store->failed_tx_leases_.push_back(std::move(lease));
       co_return finish(status);
     };
 
@@ -482,6 +493,21 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
       const std::size_t chunk_bytes =
           std::min(options_.max_flush_write_bytes_, write_bytes - write_offset);
       LAVIK_FAULT_INJECT(
+          while (TxCommitTestGate(".flush-pause") &&
+                 !shutdown_started_.load(std::memory_order_acquire)) {
+            const auto waited = co_await bycorf::SleepFor(
+                *store->worker_, std::chrono::milliseconds(1));
+            if (!waited.ok()) break;
+          });
+      LAVIK_FAULT_INJECT({
+        // Stands for a disk that needs this long for each write.
+        if (TxCommitTestGate(".flush-slow")) {
+          const auto waited = co_await bycorf::SleepFor(
+              *store->worker_, std::chrono::milliseconds(700));
+          (void)waited;
+        }
+      });
+      LAVIK_FAULT_INJECT(
           if (std::getenv("LAVIK_TRACE_FLUSH_SUBMISSIONS") != nullptr)
               spdlog::info("test flush data submission bytes={}",
                            chunk_bytes););
@@ -496,6 +522,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
             absl::InternalError("short block flush write"));
       }
       write_offset += chunk_bytes;
+      note_shutdown_progress();
     }
     // The header is the block's commit record, so it must land strictly
     // after the data it describes is durable. Otherwise a crash between the
@@ -505,6 +532,7 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
     if (!synced.ok()) {
       co_return co_await fail_flush(synced);
     }
+    note_shutdown_progress();
 
     const std::uint64_t slot_offset =
         block_offset + pending->slot_ * kBlockHeaderSlotBytes;
@@ -522,11 +550,13 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
                               : header_written.status();
       co_return co_await fail_flush(std::move(header_status));
     }
+    note_shutdown_progress();
     synced =
         co_await bycorf::Fdatasync(*store->worker_, store->files_[file_id]);
     if (!synced.ok()) {
       co_return co_await fail_flush(synced);
     }
+    note_shutdown_progress();
 
     const auto& publisher = pending->kind_ == BlockKind::kIndirectKeys
                                 ? options_.dependency_block_flush_
@@ -576,13 +606,30 @@ Task<absl::Status> StorageEngine::Impl::FlushPendingBlocks(WorkerStore* store) {
                                  std::move(staged.publication_retirements_)));
     }
 
+    if (!staged.joined_retirements_.empty()) {
+      store->joined_retirements_.insert(
+          store->joined_retirements_.end(),
+          std::make_move_iterator(staged.joined_retirements_.begin()),
+          std::make_move_iterator(staged.joined_retirements_.end()));
+      if (!store->joined_retirement_runner_) {
+        store->joined_retirement_runner_ = true;
+        active_settlements_.fetch_add(1, std::memory_order_acq_rel);
+        store->worker_->Spawn(SettleJoinedRetirements(store));
+      }
+    }
+
     if (StagingSlot* slot = StagingFor(*store, *state); slot != nullptr) {
       slot->durable_bytes_ = pending->committed_bytes_;
+      slot->flushing_since_ns_ = 0;
+      RefreshOldestUnflushed(*store);
       if (pending->set_archive_dirty_) slot->archive_dirty_ = true;
     }
     // Later appends may already be visible through the index. Publish only
     // the fdatasynced prefix, before waking waiters or releasing the buffer.
     state->PublishDurableBytes(pending->committed_bytes_);
+    for (const auto& lease : staged.commit_leases_)
+      lease->durable_.store(true, std::memory_order_release);
+    staged.commit_leases_.clear();
     state->flush_in_progress_ = false;
     state->flush_queued_ = false;
 

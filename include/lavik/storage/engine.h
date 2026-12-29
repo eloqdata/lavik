@@ -43,6 +43,7 @@
 #include "lavik/storage/collection_page.h"
 #include "lavik/storage/data_file_lock.h"
 #include "lavik/storage/detail/record_location.h"
+#include "lavik/storage/detail/transaction_lease.h"
 #include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
 #include "lavik/storage/packed_values.h"
@@ -90,6 +91,9 @@ struct StorageEngineOptions {
   bool shutdown_checkpoint_ = false;
   // Maximum partial-block age before periodic flushing requests submission.
   std::uint32_t flush_max_ms_ = 100;
+  // Client writes wait while the worker's oldest unflushed record is older
+  // than this. Zero never waits for age, only for write buffers.
+  std::uint32_t unflushed_write_max_ms_ = 0;
   // Delay between idle transaction-cleaner checks. Sealed work keeps draining
   // independently, with bounded retries when pins or leases prevent progress.
   // Zero disables online cleaning; runtime CONFIG can change this setting.
@@ -192,6 +196,8 @@ struct DefragTotals {
 // observations rather than a per-command durability barrier.
 struct StorageDurabilityStats {
   std::uint64_t dirty_staging_bytes_ = 0;
+  // Age of the oldest record counted in dirty_staging_bytes_, over all workers.
+  std::uint64_t oldest_unflushed_ms_ = 0;
   // Active per-worker flush runners, not queued blocks or individual I/Os.
   unsigned flushes_pending_ = 0;
   std::uint64_t tx_commits_pending_ = 0;
@@ -1371,8 +1377,12 @@ struct TxShardWrites {
   std::vector<IndirectKeyCache> indirect_keys_;
   std::uint64_t txid_ = 0;  // input: stamped into every record written
   // All shards share one lease. A Tx block may be cleaned only after the last
-  // receipt is destroyed, so no participant can append another record.
-  std::shared_ptr<void> transaction_lease_;
+  // receipt is destroyed, so no participant can append another record. The
+  // staged commit record holds it as well until its flush completes.
+  std::shared_ptr<TransactionLease> transaction_lease_;
+  // Transactions whose records this one replaced before their commit record was
+  // durable. This commit record must not become durable before theirs.
+  std::vector<TransactionPredecessor> predecessors_;
   // Client transactions carry the same final mutation check on every shard.
   // It is deliberately not consulted for the later durability-only commit
   // record: each keyspace publication already linearized under this check.
@@ -1451,6 +1461,9 @@ struct TxShardWrites {
   // predecessors use admitted, shared links across command-batch receipts.
   std::shared_ptr<GroupedCommitDecision> grouped_predecessor_;
   std::shared_ptr<GroupedCommitDependency> grouped_dependencies_;
+  // The newest command batch of this transaction in the owner's commit queue.
+  // Each batch depends on the one before it, so this decision covers them all.
+  std::shared_ptr<GroupedCommitDecision> grouped_batch_;
   // A pull-based collection restore shares one uncommitted command decision
   // across all its page writes. Only its owner may commit this borrowed batch
   // at complete EOF; ordinary grouped commands leave the pointer null.

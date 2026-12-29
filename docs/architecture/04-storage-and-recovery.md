@@ -875,7 +875,11 @@ Multi-key durable writes use transaction blocks. Each participant's
 tagged records become durable first. `CommitTxWrites` waits for all participant
 durability fences, then appends a keyless `kTxCommit` and requests its flush.
 Recovery keeps tagged records only when that decision exists. Superseded
-versions remain charged until the commit record itself is durable.
+versions remain charged until the commit record itself is durable. Until then,
+an ordinary write that replaces a tagged record is itself tagged with the same
+transaction, and a transaction that replaces one orders its commit record after
+the pending one. See
+[Durable commit handoff](03-transaction-coordination.md#durable-commit-handoff).
 
 Successful common multi-key, keyed write-capable Lua, and EXEC paths hand their
 receipts to a worker-local commit coordinator instead of spawning one coroutine
@@ -1183,11 +1187,13 @@ suspended. It drains accepted requests, joins the Meta control client when
 configured, joins target apply work, aborts partial replacement roots,
 and drains source handshakes, exports, and history. No accepted directive,
 replication apply, or source-log transition can therefore mutate storage behind
-the checkpoint boundary. Queue-owned transaction commits retain the existing
-bounded normal drain before the final flush. Failed commits are discarded
-without further retry or an added drain period. Terminal failure or timeout
-fails shutdown and prohibits a clean certificate, even when pending work has
-already returned to zero.
+the checkpoint boundary. Before the final flush, storage waits for queue-owned
+transaction commits as long as they keep finishing or block flushes make
+progress, however long a full queue or the write buffers ahead of it take. It
+gives up when neither happens for five seconds. Failed commits are
+discarded without further retry or an added drain period. Terminal failure or
+timeout fails shutdown and prohibits a clean certificate, even when pending
+work has already returned to zero.
 
 For the optional index checkpoint, storage performs two freeze-and-drain rounds around transaction cleaning.
 The first resets even header-only active streams and drains flushes, extent
@@ -1340,7 +1346,10 @@ remaining safe across wall-clock rollback. If foreground space is exhausted,
 runtime expiration and startup cleanup may instead remove an unshielded expired
 value from the indexes and live-byte accounting to restore write capacity.
 Shielding values require a tombstone because an older durable value could
-otherwise reappear. For grouped values, the root and side view leave the
+otherwise reappear. A value of a pending transaction stays in the index until
+its commit record is durable, because a later write to the key has to find it to
+[become part of that transaction](03-transaction-coordination.md#durable-commit-handoff).
+For grouped values, the root and side view leave the
 indexes together and the auxiliary graph is retired; UUIDs remain dependencies
 of their source record blocks. A surviving root can therefore name reclaimed
 children; [grouped recovery](09-grouped-collections.md#recovery-reclamation-and-snapshots)
@@ -1541,7 +1550,9 @@ failure skips the checkpoint rather than weakening cold recovery.
 - Extent children become durable before a manifest root can reference them,
   and dependent extents outlive every root record that can still recover.
 - Tagged transaction records survive only with a global durable commit
-  decision; a missing decision drops the complete transaction at recovery.
+  decision; a missing decision drops the complete transaction at recovery,
+  together with the ordinary writes that replaced its records before the
+  decision was durable.
 - Database and partition epochs are persisted before logical invalidation is
   published, so recovery cannot resurrect a detached population.
 - A replica handoff belongs to the target-local epoch returned by its reset;

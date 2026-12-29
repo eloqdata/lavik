@@ -29,7 +29,7 @@ using IngestPhysical = std::tuple<std::uint64_t, std::uint64_t, std::uint32_t>;
 // actual commit/abort owner releases them, without retaining the ingest itself.
 struct IngestReceiptLease {
   RetainedMemoryCharge charge_;
-  std::shared_ptr<void> transaction_;
+  std::shared_ptr<TransactionLease> transaction_;
 };
 
 template <typename T>
@@ -220,7 +220,10 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
       receipt_owner};
   writes.collect_undo_ = true;
   receipt_owner->transaction_ = writes.transaction_lease_;
-  writes.transaction_lease_ = receipt_owner;
+  // Keep naming the same lease: its state is the transaction's, whoever owns
+  // it.
+  writes.transaction_lease_ = std::shared_ptr<TransactionLease>(
+      receipt_owner, receipt_owner->transaction_.get());
   TxShardWrites batch;
   batch.txid_ =
       tx::TxRuntime::Get()->next_txid_.fetch_add(1, std::memory_order_relaxed);
