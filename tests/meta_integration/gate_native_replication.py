@@ -210,6 +210,112 @@ def ready(meta):
     C.wait_cluster_ready(meta, "native population and authority ready", 90)
 
 
+def expired_full_failover(root):
+    # One source flow starts scanning slot zero. Keep the baseline and the
+    # optional concurrent replacement in that slot for a single EXISTS probe.
+    tag = "{expired-83948}"
+    assert C.redis_slot(tag) == 0
+    baseline = (tag + "string", tag + "list")
+    replacement = tag + "replacement"
+    pause = "LAVIK_REPLICATION_FULLSYNC_SCAN_PAUSE_FILE"
+    marker = root / "hold-expired-scan"
+    faults = {}
+    keys = baseline
+    if C.has_fault(C.DATA, pause.encode()):
+        marker.touch()
+        faults[pause] = str(marker)
+        keys += (replacement,)
+    expected = 1 + len(keys)  # Includes the fixture's persistent seed.
+
+    def seed(writer):
+        assert (
+            writer.call("CONFIG", "SET", "active-expiration-interval-ms", 60000) == "OK"
+        )
+        # Allow the previous 10 ms maintenance sleep to finish.
+        time.sleep(0.1)
+        if faults:
+            assert writer.call("SET", replacement, "initial") == "OK"
+        assert writer.call("SET", baseline[0], "value", "PX", 250) == "OK"
+        assert writer.call("RPUSH", baseline[1], "item") == 1
+        assert writer.call("PEXPIRE", baseline[1], 250) == 1
+        H.wait_until(
+            "expired before FULL", 5, lambda: writer.call("EXISTS", *baseline) == 0
+        )
+        assert writer.call("DBSIZE") == expected
+
+    def check(node, expected):
+        client = Client(node, readonly=True)
+        try:
+            assert client.call("GET", "{native}seed") == "baseline"
+            assert client.call("EXISTS", *keys) == 0
+            return client.call("DBSIZE") == expected
+        finally:
+            client.close()
+
+    with pair(
+        root,
+        "expired-full-failover",
+        seed=seed,
+        require_seed_before_full=True,
+        source_workers=1,
+        source_faults=faults,
+    ) as (meta, source, target, writer):
+        if faults:
+            # Capture is active but the key is still uncovered. Its after-image
+            # must retain the value even if the deadline passes before the read.
+            H.wait_until(
+                "baseline capture paused",
+                20,
+                lambda: f"fault pause reached: {pause}"
+                in Path(source.log_path).read_text(),
+            )
+            assert writer.call("SET", replacement, "updated", "PX", 250) == "OK"
+            H.wait_until(
+                "replacement expired during FULL",
+                5,
+                lambda: writer.call("EXISTS", replacement) == 0,
+            )
+            assert (
+                source.metric("lavik_fullsync_publish_queue_bytes", '{worker="0"}') > 0
+            )
+            marker.unlink()
+        ready(meta)
+        assert check(source, expected)
+        # Follow Owner may briefly close read admission after Meta reports ready.
+        # A wrong count or any error other than LOADING must fail immediately.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                assert check(target, expected), (
+                    "FULL dropped expired values before their DEL"
+                )
+                break
+            except H.Failure as error:
+                if (
+                    not str(error).startswith("LOADING ")
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+        # A second FULL could hide a lost after-image by rescanning the key.
+        assert Path(source.log_path).read_text().count("selected=FULL") == 1
+        C.command(
+            os.environ.copy(), [C.CTL, "failover", "group-1", "--socket", meta.ctl_path]
+        )
+        H.wait_until(
+            "FULL target becomes owner",
+            60,
+            lambda: C.cluster_status(meta)["groups"][0]["owner_node_id"]
+            == target.node_id,
+        )
+        ready(meta)
+        H.wait_until(
+            "new owner removes expired records on both nodes",
+            30,
+            lambda: check(target, 1) and check(source, 1),
+        )
+
+
 def tomb_raider(root):
     def info(node, section="stats"):
         probe = Client(node)
@@ -2588,6 +2694,7 @@ def main():
                 population_finalization_failure(root)
             H.log("PASS")
             return
+        expired_full_failover(root)
         grouped_streams(root)
         replay_and_reconnect(root)
         replica_backup_during_exec(root)

@@ -216,13 +216,13 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
       if (status.ok() && current != nullptr &&
           current->value_.kind() == RecordKind::kValue) {
         const RecordLocation location = MaterializeIndexLocation(*current);
-        if (IsExpiredNow(location)) {
-          QueueExpiredCandidate(store, partition.id_, db_id, *current, *key);
-        } else if (!TryConsumeFullSyncCoverageCredit(
-                       store, session_id, capture->second,
-                       WorkerStore::FullSyncCapture::KeyPhaseMap::Entry::
-                           KeyPayloadBytesFor(coverage_key.size()),
-                       /*allocates_arena_entry=*/true)) {
+        // FULL transfers the indexed value and its absolute deadline. Only
+        // an ordered deletion can remove it on both sides of a role change.
+        if (!TryConsumeFullSyncCoverageCredit(
+                store, session_id, capture->second,
+                WorkerStore::FullSyncCapture::KeyPhaseMap::Entry::
+                    KeyPayloadBytesFor(coverage_key.size()),
+                /*allocates_arena_entry=*/true)) {
           status = absl::ResourceExhaustedError(
               "full-sync coverage memory credit exhausted");
         } else {
@@ -363,8 +363,9 @@ StorageEngine::Impl::ReadFullSyncOverrideRecord(
     if (!resolved.ok()) co_return resolved.status();
     current = *resolved;
   }
-  if (current == nullptr || current->value_.kind() != RecordKind::kValue ||
-      IsExpiredNow(*current)) {
+  // An after-image follows the same physical version as the baseline.
+  // Crossing a deadline does not publish a new mutation sequence.
+  if (current == nullptr || current->value_.kind() != RecordKind::kValue) {
     const std::uint64_t sequence =
         current == nullptr ? requested.mutation_sequence_
                            : std::max(requested.mutation_sequence_,
@@ -440,9 +441,6 @@ ScanPartitionAwaitable StorageEngine::Impl::ScanPartition(
     std::size_t count, std::uint64_t now_ms, std::size_t max_bytes) {
   assert(db_id < kLogicalDatabaseCount);
   assert(count > 0);
-  if (now_ms == 0) {
-    now_ms = UnixTimeMillis();
-  }
   const std::size_t max_iterations =
       count > std::numeric_limits<std::size_t>::max() / 10
           ? std::numeric_limits<std::size_t>::max()
@@ -908,10 +906,11 @@ StorageEngine::Impl::SnapshotPartition(std::uint64_t session_id,
   const std::uint64_t baseline_version = capture->second.baseline_version_;
   if (!partition.indexes_.Get(db_id)) co_return PartitionSnapshotBatch{};
   auto& index = partition.indexes_[db_id];
-  const std::uint64_t now_ms = UnixTimeMillis();
   if (capture->second.pending_snapshot_keys_.empty()) {
+    // At time zero no absolute TTL has elapsed. Include every indexed
+    // value, even if the owner has yet to publish its expiration.
     auto scanned = co_await ScanPartition(partition_id, db_id, cursor, count,
-                                          now_ms, max_bytes);
+                                          /*now_ms=*/0, max_bytes);
     if (!scanned.ok()) {
       co_return scanned.status();
     }
