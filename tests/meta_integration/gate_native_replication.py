@@ -210,6 +210,57 @@ def ready(meta):
     C.wait_cluster_ready(meta, "native population and authority ready", 90)
 
 
+def expired_full_failover(root):
+    # Let deadlines pass before the initial FULL, while the old owner still
+    # holds the values. Only the new owner should issue their ordered DELs.
+    keys = ("{native}expired", "{native}expired-list")
+
+    def seed(writer):
+        assert (
+            writer.call("CONFIG", "SET", "active-expiration-interval-ms", 60000) == "OK"
+        )
+        # Allow the previous 10 ms maintenance sleep to finish.
+        time.sleep(0.1)
+        assert writer.call("SET", keys[0], "value", "PX", 250) == "OK"
+        assert writer.call("RPUSH", keys[1], "item") == 1
+        assert writer.call("PEXPIRE", keys[1], 250) == 1
+        H.wait_until(
+            "expired before FULL", 5, lambda: writer.call("EXISTS", *keys) == 0
+        )
+        assert writer.call("DBSIZE") == 3  # Includes the fixture's persistent seed.
+
+    def check(node, expected):
+        client = Client(node, readonly=True)
+        try:
+            assert client.call("GET", "{native}seed") == "baseline"
+            assert client.call("EXISTS", *keys) == 0
+            return client.call("DBSIZE") == expected
+        finally:
+            client.close()
+
+    with pair(
+        root, "expired-full-failover", seed=seed, require_seed_before_full=True
+    ) as (meta, source, target, _):
+        ready(meta)
+        assert check(source, 3)
+        assert check(target, 3), "FULL dropped expired values before their DEL"
+        C.command(
+            os.environ.copy(), [C.CTL, "failover", "group-1", "--socket", meta.ctl_path]
+        )
+        H.wait_until(
+            "FULL target becomes owner",
+            60,
+            lambda: C.cluster_status(meta)["groups"][0]["owner_node_id"]
+            == target.node_id,
+        )
+        ready(meta)
+        H.wait_until(
+            "new owner removes expired records on both nodes",
+            30,
+            lambda: check(target, 1) and check(source, 1),
+        )
+
+
 def tomb_raider(root):
     def info(node, section="stats"):
         probe = Client(node)
@@ -2588,6 +2639,7 @@ def main():
                 population_finalization_failure(root)
             H.log("PASS")
             return
+        expired_full_failover(root)
         grouped_streams(root)
         replay_and_reconnect(root)
         replica_backup_during_exec(root)

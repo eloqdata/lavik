@@ -1748,6 +1748,8 @@ class StorageEngine {
   // worker and is idempotent.
   void EndPartitionReplication(std::uint64_t session_id,
                                std::uint16_t partition_id);
+  // Native FULL includes indexed values past their absolute deadline until
+  // the owner removes them. Readers still enforce the original deadline.
   bycorf::Task<absl::StatusOr<PartitionSnapshotBatch>> SnapshotPartition(
       std::uint64_t session_id, std::uint16_t partition_id, std::uint8_t db_id,
       std::uint64_t cursor, std::size_t count, std::size_t read_concurrency = 1,

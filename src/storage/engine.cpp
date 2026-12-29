@@ -182,6 +182,9 @@ Task<absl::StatusOr<std::optional<std::string>>> StorageEngine::RandomKeyLocal(
 ScanPartitionAwaitable StorageEngine::ScanPartition(
     std::uint16_t partition_id, std::uint8_t db_id, std::uint64_t cursor,
     std::size_t count, std::uint64_t now_ms, std::size_t max_bytes) {
+  // Resolve the public default here. The internal scan takes a literal
+  // timestamp so native FULL can also enumerate expired physical values.
+  if (now_ms == 0) now_ms = UnixTimeMillis();
   return impl_->ScanPartition(partition_id, db_id, cursor, count, now_ms,
                               max_bytes);
 }
