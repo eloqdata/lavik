@@ -211,9 +211,21 @@ def ready(meta):
 
 
 def expired_full_failover(root):
-    # Let deadlines pass before the initial FULL, while the old owner still
-    # holds the values. Only the new owner should issue their ordered DELs.
-    keys = ("{native}expired", "{native}expired-list")
+    # One source flow starts scanning slot zero. Keep the baseline and the
+    # optional concurrent replacement in that slot for a single EXISTS probe.
+    tag = "{expired-83948}"
+    assert C.redis_slot(tag) == 0
+    baseline = (tag + "string", tag + "list")
+    replacement = tag + "replacement"
+    pause = "LAVIK_REPLICATION_FULLSYNC_SCAN_PAUSE_FILE"
+    marker = root / "hold-expired-scan"
+    faults = {}
+    keys = baseline
+    if C.has_fault(C.DATA, pause.encode()):
+        marker.touch()
+        faults[pause] = str(marker)
+        keys += (replacement,)
+    expected = 1 + len(keys)  # Includes the fixture's persistent seed.
 
     def seed(writer):
         assert (
@@ -221,13 +233,15 @@ def expired_full_failover(root):
         )
         # Allow the previous 10 ms maintenance sleep to finish.
         time.sleep(0.1)
-        assert writer.call("SET", keys[0], "value", "PX", 250) == "OK"
-        assert writer.call("RPUSH", keys[1], "item") == 1
-        assert writer.call("PEXPIRE", keys[1], 250) == 1
+        if faults:
+            assert writer.call("SET", replacement, "initial") == "OK"
+        assert writer.call("SET", baseline[0], "value", "PX", 250) == "OK"
+        assert writer.call("RPUSH", baseline[1], "item") == 1
+        assert writer.call("PEXPIRE", baseline[1], 250) == 1
         H.wait_until(
-            "expired before FULL", 5, lambda: writer.call("EXISTS", *keys) == 0
+            "expired before FULL", 5, lambda: writer.call("EXISTS", *baseline) == 0
         )
-        assert writer.call("DBSIZE") == 3  # Includes the fixture's persistent seed.
+        assert writer.call("DBSIZE") == expected
 
     def check(node, expected):
         client = Client(node, readonly=True)
@@ -239,11 +253,52 @@ def expired_full_failover(root):
             client.close()
 
     with pair(
-        root, "expired-full-failover", seed=seed, require_seed_before_full=True
-    ) as (meta, source, target, _):
+        root,
+        "expired-full-failover",
+        seed=seed,
+        require_seed_before_full=True,
+        source_workers=1,
+        source_faults=faults,
+    ) as (meta, source, target, writer):
+        if faults:
+            # Capture is active but the key is still uncovered. Its after-image
+            # must retain the value even if the deadline passes before the read.
+            H.wait_until(
+                "baseline capture paused",
+                20,
+                lambda: f"fault pause reached: {pause}"
+                in Path(source.log_path).read_text(),
+            )
+            assert writer.call("SET", replacement, "updated", "PX", 250) == "OK"
+            H.wait_until(
+                "replacement expired during FULL",
+                5,
+                lambda: writer.call("EXISTS", replacement) == 0,
+            )
+            assert (
+                source.metric("lavik_fullsync_publish_queue_bytes", '{worker="0"}') > 0
+            )
+            marker.unlink()
         ready(meta)
-        assert check(source, 3)
-        assert check(target, 3), "FULL dropped expired values before their DEL"
+        assert check(source, expected)
+        # Follow Owner may briefly close read admission after Meta reports ready.
+        # A wrong count or any error other than LOADING must fail immediately.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                assert check(target, expected), (
+                    "FULL dropped expired values before their DEL"
+                )
+                break
+            except H.Failure as error:
+                if (
+                    not str(error).startswith("LOADING ")
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+        # A second FULL could hide a lost after-image by rescanning the key.
+        assert Path(source.log_path).read_text().count("selected=FULL") == 1
         C.command(
             os.environ.copy(), [C.CTL, "failover", "group-1", "--socket", meta.ctl_path]
         )
