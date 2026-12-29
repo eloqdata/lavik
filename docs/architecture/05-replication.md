@@ -180,7 +180,8 @@ The externally reported roles are `master`, `connecting`, `syncing`, and
 replica are LOADING: ordinary commands cannot observe a partial rebuild. A
 disconnected Redis follower with a valid dataset retains read-only access. A configured replica does not perform
 authoritative active expiration; it applies the source's absolute deadlines
-and replicated deletion effects instead.
+and replicated deletion effects instead. Its clients do not see an expired
+value, but the source's [commands still do](#expired-keys-during-replay).
 
 Only an unfenced master can accept ordinary native LVPSYNC/LVFLOW.
 An online follower rejects those source handshakes because cascading is not
@@ -766,8 +767,43 @@ in-place update can inherit persistence from a live persistent key. During
 transaction settlement the source considers the predecessor of the first write
 to each database/key pair and the canonical effects in replay order. FULL
 capture requires the effects themselves to establish the final TTL, since its
-baseline can differ from the predecessor seen by the source. Updates that can
-recreate an expired key carry its absolute deadline for delayed replay.
+baseline can differ from the predecessor seen by the source.
+
+### Expired keys during replay
+
+The source alone decides whether a key still exists for a command. The target
+usually applies the command later, when more deadlines have passed, so its own
+clock would give another result: `RENAME` would fail, and `APPEND` or `PERSIST`
+would lose the value. Replay therefore treats an expired value as existing, and
+the source publishes `DEL` as the first child of an envelope when an in-place
+mutation, or the first in-place child of a transaction, creates a key. That
+removes an expired value which the target may still hold. Commands that replace
+the value, such as `SET`, `MSET` and `RESTORE`, need no `DEL`. A mutation that
+gives a key an elapsed deadline publishes its deletion, and active expiration
+publishes a `DEL` for each key that it removes. Until that arrives, a target
+stores the expired value, which only trusted replay can observe.
+
+A target asks for this rule before the control hello with `REPLCONF
+explicit-expiry ?`, and a source that follows it answers `+explicit-expiry`.
+Sources without the option answer `+OK`; the target then decides with its own
+clock, as those sources expect. A target without the option applies the `DEL`
+as an ordinary child. Redis sources always follow the rule, so an import also
+keeps the expired keys of an RDB until the source deletes them.
+
+A process does not remember the answer. After a restart, records that the target
+had received and not yet applied are replayed with its own clock until the
+next control handshake.
+
+A command of a transaction or script that changes nothing is not published. It
+could fail on an expired value of the target, and the leading `DEL` relies on
+the first published in-place command to be one that wrote.
+A command that fails and is rolled back inside a transaction or script is not
+published either. The source also drops the expiration effects of its writes and
+of the writes that restore its keys. Otherwise a restored key would look like
+one that the next in-place command creates, and the leading `DEL` would remove
+its value on the target.
+A transaction or script that deletes an expired key leaves it to active
+expiration.
 
 Canonical commands use the LRC1 command-body encoding: a four-byte magic,
 one-byte version, one-byte logical database, argument count, per-argument
@@ -1082,7 +1118,8 @@ physical source version with the incoming sequence, including expired records
 and tombstones. An equal or newer record covers that key's effects before Redis
 type checks or non-idempotent operations run. Canonical envelope children share
 a pre-execution coverage decision per `(database, key)`, so the mutation and its
-absolute-expiration or persistence companion are applied or skipped together.
+deletion, absolute-expiration or persistence companions are applied or skipped
+together.
 The serialized partition flow and LOADING admission preserve those decisions
 through execution; commands retain their session-bound source sequence.
 
@@ -1493,6 +1530,10 @@ exclusive entry lease so different keys cannot interleave bytes, including
 across streamed collection pages. The queue holds bounded encoded fragments.
 After RDB EOF, another short gate and publisher fence fix the disk stream's end
 cursors.
+Active expiration publishes without passing the command gates. It is paused
+while the snapshot starts, so that the `DEL` of a key in the RDB follows the
+first cursors. At the end it keeps running: the disk stream can go past the end
+cursors, and the live stream continues from the cursors that it reached.
 A nonzero FULLRESYNC initial offset and an initial ACK after EOF separate the
 RDB from incremental bytes without depending on TCP packet boundaries. ACKs
 may include Redis's optional FACK durability offset; it is validated but does

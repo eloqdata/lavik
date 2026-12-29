@@ -88,15 +88,14 @@ template <typename Reader>
 bycorf::Task<absl::StatusOr<SetAggregateResult>> AggregateSetPages(
     CommandArgsView arguments, std::size_t first_source,
     std::size_t last_source, SetAggregate kind, bool cardinality_only,
-    std::uint64_t limit, Reader& read,
+    std::uint64_t limit, Reader& read, std::uint64_t now_ms,
     OnlineLatencyTrace* diagnostics = nullptr) {
   // Exclude awaited page/probe reads from coordinator value processing.
   std::optional<TraceSpanScope> processing;
   if (diagnostics) processing.emplace(diagnostics, TraceStage::kValueProcess);
   SetAggregateResult result;
-  // Key holds prevent writes; a pinned command clock also prevents expiration
-  // from changing the source between metadata, scan, and membership probes.
-  const std::uint64_t now_ms = RedisUnixTimeMillis();
+  // Key holds prevent writes; the fixed now_ms also prevents expiration from
+  // changing the source between metadata, scan, and membership probes.
   std::size_t bytes = 4096;
   if (!AddSetWorkingBytes(
           &bytes, last_source - first_source + 1,

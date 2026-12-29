@@ -141,6 +141,13 @@ absl::StatusOr<ReplicatedCommand> DecodeReplicationCommand(
 // replay still validates enabled databases and command execution.
 bool IsPublishOnlyReplicationCommand(const ReplicatedCommand& command) noexcept;
 
+// Puts a delete of `key` in front of an in-place mutation that found no live
+// key. A replica keeps an expired key until its primary deletes it, and the
+// mutation must not continue that value. Returns false without a change if the
+// mutation replaces the key anyway.
+bool PrependReplicationDelete(std::vector<std::string>* args,
+                              std::uint8_t db_id, std::string_view key);
+
 // When the canonical mutation does not encode the deadline, append the
 // exact committed after-image for the key's expiration metadata. A past
 // absolute deadline intentionally deletes the value on a delayed replica.
@@ -151,7 +158,7 @@ void AppendReplicationExpirationEffect(std::vector<std::string>* args,
                                        std::uint64_t expire_at_ms);
 
 // Append final deadlines that ordered replay cannot infer for the affected
-// keys.
+// keys, and delete the keys that an in-place mutation created first.
 void AppendTransactionExpirationEffects(
     std::vector<std::string>& args, std::uint8_t db_id,
     std::span<const storage::TxShardWrites> shards);

@@ -443,6 +443,9 @@ std::optional<std::string_view> PrepareReplicationHandshake(
         CommandErrorReason::kArity,
         "ERR wrong number of arguments for 'replconf' command");
   }
+  if (args[1] == kExplicitExpiryOption) {
+    return ctx.reply_builder_.AppendSimpleString(kExplicitExpiryOption);
+  }
   for (std::size_t index = 1; index + 1 < args.size(); index += 2) {
     if (absl::EqualsIgnoreCase(args[index], "capa") &&
         absl::EqualsIgnoreCase(args[index + 1], "eof")) {

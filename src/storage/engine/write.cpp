@@ -237,7 +237,7 @@ Task<absl::StatusOr<SetResult>> StorageEngine::Impl::SetWithLockState(
   // Expiry metadata is out-of-line and uncommon in the no-TTL workload. Do
   // not read wall time for the ordinary overwrite path; it is irrelevant when
   // the index entry cannot expire.
-  if (exists && found->value_.has_expiry() && IsExpiredNow(*found)) {
+  if (exists && IsExpiredAt(*found, options.now_ms_)) {
     exists = false;
   }
   if (trace != nullptr && !trace->diagnostics_)
@@ -298,7 +298,7 @@ Task<absl::StatusOr<SetResult>> StorageEngine::Impl::SetWithLockState(
 Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpiration(
     std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
     ExpirationCondition condition, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition,
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms,
     OnlineLatencyTrace* diagnostics) {
   assert(db_id < kLogicalDatabaseCount);
   const Digest digest = ComputeDigest(key);
@@ -307,16 +307,16 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpiration(
       db_id, tx::FingerprintOf(digest), tx::LockMode::kExclusive,
       lavik::storage::RedisSlot(key));
   key_wait.End();
-  co_return co_await UpdateExpirationLocked(db_id, key, digest, expire_at_ms,
-                                            condition, nullptr, replication,
-                                            mutation_precondition, diagnostics);
+  co_return co_await UpdateExpirationLocked(
+      db_id, key, digest, expire_at_ms, condition, nullptr, replication,
+      mutation_precondition, now_ms, diagnostics);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     std::uint64_t expire_at_ms, ExpirationCondition condition,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition,
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms,
     OnlineLatencyTrace* diagnostics) {
   assert(db_id < kLogicalDatabaseCount);
   if (!diagnostics && tx) diagnostics = tx->diagnostics_;
@@ -340,7 +340,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
     }
     found = *resolved;
   }
-  const std::uint64_t now_ms = UnixTimeMillis();
+  if (now_ms == 0) now_ms = UnixTimeMillis();
   if (found == nullptr || found->value_.kind() != RecordKind::kValue ||
       IsExpired(*found, now_ms)) {
     co_return false;
@@ -369,6 +369,8 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
 
   lookup.End();
   if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
+    // The deadline can pass after the command was prepared.
+    if (replication) replication->args_ = {"DEL", std::string(key)};
     absl::Status status = co_await AppendLocked(
         store, partition, db_id, key, digest, {}, RecordKind::kTombstone,
         ValueType::kNone, 0, tx, 0, nullptr, nullptr, replication, true,
@@ -434,13 +436,13 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::Delete(
       lavik::storage::RedisSlot(key));
   key_wait.End();
   co_return co_await DeleteLocked(db_id, key, digest, nullptr, replication,
-                                  mutation_precondition, diagnostics);
+                                  mutation_precondition, 0, diagnostics);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Impl::DeleteLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition,
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms,
     OnlineLatencyTrace* diagnostics) {
   if (!diagnostics && tx) diagnostics = tx->diagnostics_;
   auto detail = MakeSetTrace(diagnostics);
@@ -468,7 +470,11 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::DeleteLocked(
     co_return false;
   }
   lookup.End();
-  const bool expired = IsExpiredNow(*found);
+  const bool expired = IsExpiredAt(*found, now_ms);
+  // A transaction publishes only the keys that existed for it. Leave an expired
+  // one to active expiration, which also deletes it on the replicas.
+  if (expired && tx != nullptr && CurrentExpirationAuthority(store) != nullptr)
+    co_return false;
   absl::Status status = co_await AppendLocked(
       store, partition, db_id, key, digest, {}, RecordKind::kTombstone,
       ValueType::kNone, 0, tx, 0, nullptr, nullptr, replication, true, nullptr,
@@ -502,7 +508,7 @@ Task<absl::Status> StorageEngine::Impl::WriteRawValueLocked(
 Task<absl::StatusOr<RestoreRawResult>> StorageEngine::Impl::RestoreRawValue(
     std::uint8_t db_id, std::string_view key, const RawValue& value,
     bool replace, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
   assert(db_id < kLogicalDatabaseCount);
   const Digest digest = ComputeDigest(key);
   auto key_lock = co_await tx::CurrentTxShard().AcquireKey(
@@ -510,7 +516,7 @@ Task<absl::StatusOr<RestoreRawResult>> StorageEngine::Impl::RestoreRawValue(
       lavik::storage::RedisSlot(key));
   co_return co_await RestoreRawValueLocked(db_id, key, digest, value, replace,
                                            nullptr, replication,
-                                           mutation_precondition);
+                                           mutation_precondition, now_ms);
 }
 
 Task<absl::StatusOr<RestoreRawResult>>
@@ -518,13 +524,15 @@ StorageEngine::Impl::RestoreRawValueLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     const RawValue& value, bool replace, TxShardWrites* tx,
     ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition) {
-  const bool exists = co_await ExistsLocked(db_id, key, digest);
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms) {
+  if (now_ms == 0) now_ms = UnixTimeMillis();
+  const bool exists = co_await ExistsLocked(db_id, key, digest, now_ms);
   if (exists && !replace) co_return RestoreRawResult{.busy_ = true};
-  if (value.expire_at_ms_ != 0 && value.expire_at_ms_ <= UnixTimeMillis()) {
+  if (value.expire_at_ms_ != 0 && value.expire_at_ms_ <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
+    if (replication) replication->args_ = {"DEL", std::string(key)};
     auto deleted = co_await DeleteLocked(db_id, key, digest, tx, replication,
-                                         mutation_precondition);
+                                         mutation_precondition, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     co_return RestoreRawResult{.changed_ = *deleted, .deleted_ = *deleted};
   }
@@ -2601,9 +2609,15 @@ Task<absl::Status> StorageEngine::Impl::AppendLocked(
   std::shared_ptr<ReplicationCommandAppend> fullsync_command;
   if (replication != nullptr) {
     // FULL replay cannot inherit persistence from the source predecessor.
-    // Its canonical mutation or a companion must establish the final TTL.
-    if (!replication->persistent_predecessor_ || expire_at_ms != 0 ||
-        !partition.fullsync_subscribers_.empty()) {
+    // Its canonical mutation or a companion must establish the final TTL. A
+    // delete does so for a key that has none afterwards.
+    const bool deletes_first =
+        replication->absent_predecessor_ && kind == RecordKind::kValue &&
+        PrependReplicationDelete(&replication->args_, db_id, key);
+    if (deletes_first
+            ? expire_at_ms != 0
+            : !replication->persistent_predecessor_ || expire_at_ms != 0 ||
+                  !partition.fullsync_subscribers_.empty()) {
       AppendReplicationExpirationEffect(
           &replication->args_, db_id, db_id, key, kind == RecordKind::kValue,
           kind == RecordKind::kValue ? expire_at_ms : 0);

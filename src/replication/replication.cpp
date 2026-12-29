@@ -628,6 +628,21 @@ Task<absl::Status> AuthenticateUpstream(TcpStream& stream,
   co_return absl::OkStatus();
 }
 
+// Returns the time for ApplyReplicatedCommand() with commands of this source.
+Task<absl::StatusOr<std::uint64_t>> NegotiateReplayTime(TcpStream& stream) {
+  const std::vector<std::string> query{"REPLCONF",
+                                       std::string(kExplicitExpiryOption), "?"};
+  const std::string encoded = EncodeRespCommand(query);
+  absl::Status sent = co_await WriteText(stream, encoded);
+  if (!sent.ok()) co_return sent;
+  auto response = co_await ReadLine(stream);
+  if (!response.ok()) co_return response.status();
+  // Versions without the option answer OK.
+  co_return *response == absl::StrCat("+", kExplicitExpiryOption)
+      ? kReplayTimeMs
+      : 0;
+}
+
 absl::Status WriteFileAll(int fd, std::span<const std::byte> bytes) {
   while (!bytes.empty()) {
     const ssize_t written = ::write(fd, bytes.data(), bytes.size());
@@ -3526,7 +3541,9 @@ auto ReplicationManager::ReplicationGroup::RunCandidateRecovery(
         // live root. Loading is only its serving fence, not a FULL apply
         // context. FDS/lease and expiration fencing remain closed here.
         if (recovered_population_fenced_) storage_->SetReplicaLoading(false);
-        result = co_await ApplyReplicatedCommand(effect->command_);
+        result = co_await ApplyReplicatedCommand(
+            effect->command_,
+            ReplayTimeMs(action->desired_.domain_.source_history_id_));
         if (result.ok())
           result = replay.PublishAfterApply(0, effect->updates_,
                                             std::move(effect->records_));
@@ -7438,7 +7455,8 @@ auto ReplicationManager::ReplicationGroup::ReplayAndSwitchParent(
         // Parent replay extends a complete Active, including a certified
         // recovered root; it never writes into a FULL staging context.
         if (recovered_population_fenced_) storage_->SetReplicaLoading(false);
-        status = co_await ApplyReplicatedCommand(effect->command_);
+        status = co_await ApplyReplicatedCommand(
+            effect->command_, ReplayTimeMs(parent.source_history_id_));
         if (status.ok())
           status = replay.PublishAfterApply(0, effect->updates_,
                                             std::move(effect->records_));
@@ -7631,6 +7649,12 @@ auto ReplicationManager::ReplicationGroup::RunReplicaSession(
     session->sockets_.Remove(control_fd);
     control.Close().IgnoreError();
     co_return authenticated;
+  }
+  auto replay_time_ms = co_await NegotiateReplayTime(control);
+  if (!replay_time_ms.ok()) {
+    session->sockets_.Remove(control_fd);
+    control.Close().IgnoreError();
+    co_return replay_time_ms.status();
   }
 
   StoreRole(ReplicationRole::kSyncing, std::memory_order_release);
@@ -7928,10 +7952,14 @@ auto ReplicationManager::ReplicationGroup::RunReplicaSession(
         session->applied_frontier_, session->retained_histories_,
         std::string(words[5]));
     session->InitializeFullSyncState(*initial_next_lsns);
+    session->replay_time_ms_ = *replay_time_ms;
     if (active_replica_session_ == session) {
       upstream_node_id_ = std::string(words[2]);
       group_id_ = std::string(words[3]);
       upstream_history_id_ = std::string(words[5]);
+      explicit_expiry_history_id_.reset();
+      if (*replay_time_ms != 0)
+        explicit_expiry_history_id_ = upstream_history_id_;
       PublishHeartbeatObservation();
       replica_session_id_ = session_id;
       source_worker_count_ = source_workers;
@@ -8421,7 +8449,8 @@ auto ReplicationManager::ReplicationGroup::ApplyReadyReplicaTransaction(
   LAVIK_FAULT_INJECT(
       if (status.ok()) status =
           co_await MaybePauseBeforeReplicaTransactionApply(*session););
-  if (status.ok()) status = co_await ApplyReplicatedCommand(command);
+  if (status.ok())
+    status = co_await ApplyReplicatedCommand(command, session->replay_time_ms_);
 
   if (status.ok()) {
     // Cursor publication is part of the apply completion, not network ACK.
@@ -8661,7 +8690,8 @@ auto ReplicationManager::ReplicationGroup::ApplyReplicaControl(
       }
     }
     if (status.ok()) {
-      status = co_await ApplyReplicatedCommand(apply_command);
+      status = co_await ApplyReplicatedCommand(apply_command,
+                                               session->replay_time_ms_);
     }
     if (status.ok()) {
       status = session->replay_->PublishAfterApply(
@@ -8784,7 +8814,8 @@ auto ReplicationManager::ReplicationGroup::StageReplicaOnlineCommands(
           applied = co_await MaybePauseBeforeReplicaCommandApply(*session);
         });
         if (applied.ok()) {
-          applied = co_await ApplyReplicatedCommand(pending.command_);
+          applied = co_await ApplyReplicatedCommand(pending.command_,
+                                                    session->replay_time_ms_);
         }
         LAVIK_FAULT_INJECT(if (applied.ok()) {
           InjectPeerFlowCancelAfterCommandApply(session, flow_id,
@@ -9521,9 +9552,11 @@ auto ReplicationManager::ReplicationGroup::ReceiveReplicaFlowData(
               "full-sync publish queue contains a non-mutation event");
         } else if (desired_partition && !partitionless) {
           applied = co_await ApplyFullSyncCommand(
-              *command, session->session_id_, partition_id, partition_sequence);
+              *command, session->session_id_, partition_id, partition_sequence,
+              session->replay_time_ms_);
         } else if (desired_partition) {
-          applied = co_await ApplyReplicatedCommand(*command);
+          applied = co_await ApplyReplicatedCommand(*command,
+                                                    session->replay_time_ms_);
         } else {
           // Destructive reset covers every physical partition, but a sparse
           // cluster manifest installs records only for member slots. Source
