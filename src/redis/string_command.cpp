@@ -74,11 +74,10 @@ absl::Status WrongType() { return WrongTypeError(); }
 
 bycorf::Task<absl::StatusOr<std::optional<storage::RawValue>>>
 ReadOptionalStringLocked(std::uint8_t db_id, std::string_view key,
-                         const storage::Digest& digest,
-                         OnlineLatencyTrace* diagnostics,
-                         std::uint64_t now_ms) {
+                         const storage::Digest& digest, std::uint64_t now_ms,
+                         OnlineLatencyTrace* diagnostics) {
   auto value = co_await g_storage->ReadRawValueLocked(db_id, key, digest,
-                                                      diagnostics, now_ms);
+                                                      now_ms, diagnostics);
   if (!value.ok()) {
     if (value.status().code() == absl::StatusCode::kNotFound) {
       co_return std::optional<storage::RawValue>{};
@@ -1211,7 +1210,7 @@ bycorf::Task<absl::Status> LcsReadCallback(void* opaque,
   for (const tx::TxKey& key : slice.keys_) {
     auto value = co_await ReadOptionalStringLocked(
         context->request_->db_id_, context->request_->args_[key.arg_index_],
-        key.digest_, context->request_->latency_trace_, slice.now_ms_);
+        key.digest_, slice.now_ms_, context->request_->latency_trace_);
     if (!value.ok()) {
       if (value.status().message().starts_with("WRONGTYPE ")) {
         co_return absl::InvalidArgumentError(
@@ -1352,7 +1351,7 @@ bycorf::Task<absl::Status> ReadBitOpSources(BitOpContext* context,
     if (key.arg_index_ < 3) continue;
     auto value = co_await ReadOptionalStringLocked(
         context->request_->db_id_, context->request_->args_[key.arg_index_],
-        key.digest_, context->request_->latency_trace_, slice.now_ms_);
+        key.digest_, slice.now_ms_, context->request_->latency_trace_);
     if (!value.ok()) co_return value.status();
     context->inputs_[key.arg_index_] =
         value->has_value() ? std::move((**value).encoded_) : std::string{};
@@ -1375,7 +1374,7 @@ bycorf::Task<absl::Status> WriteBitOpDestination(BitOpContext* context,
   if (context->output_.empty()) {
     auto deleted = co_await g_storage->DeleteLocked(
         request.db_id_, request.args_[2], digest, tx, nullptr,
-        mutation_precondition, request.latency_trace_, now_ms);
+        mutation_precondition, now_ms, request.latency_trace_);
     co_return deleted.ok() ? absl::OkStatus() : deleted.status();
   }
   auto detail =
@@ -1508,7 +1507,7 @@ bycorf::Task<CommandReply> ExecuteBitOpCommand(const CommandRequest& request,
         CommandErrorReasonForStatus(operation.status()),
         absl::StrCat("ERR ", operation.status().message())));
   }
-  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
   transaction.AddKey(g_storage->OwnerForKey(request.args_[2]), request.db_id_,
                      storage::ComputeDigest(request.args_[2]), 2,
                      tx::LockMode::kExclusive,
@@ -1610,8 +1609,8 @@ bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
       co_return EncodeCommandError("ERR BITOP source key is missing");
     auto read = [&request, key, argument]() {
       return ReadOptionalStringLocked(request.db_id_, request.args_[argument],
-                                      key->digest_, request.latency_trace_,
-                                      request.now_ms_);
+                                      key->digest_, request.now_ms_,
+                                      request.latency_trace_);
     };
     absl::StatusOr<std::optional<storage::RawValue>> value{
         absl::UnknownError("BITOP source read was not dispatched")};
@@ -1653,7 +1652,7 @@ bycorf::Task<EncodedCommandReply> ExecuteBitOpLocked(
 template <class Builder>
 bycorf::Task<CommandReply> ExecuteLcsCommand(const CommandRequest& request,
                                              Builder& reply_builder) {
-  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
   for (std::size_t argument = 1; argument <= 2; ++argument) {
     transaction.AddKey(
         g_storage->OwnerForKey(request.args_[argument]), request.db_id_,
@@ -1699,8 +1698,8 @@ bycorf::Task<EncodedCommandReply> ExecuteLcsLocked(
     if (key == nullptr) co_return EncodeCommandError("ERR LCS key is missing");
     auto read = [&request, key, argument]() {
       return ReadOptionalStringLocked(request.db_id_, request.args_[argument],
-                                      key->digest_, request.latency_trace_,
-                                      request.now_ms_);
+                                      key->digest_, request.now_ms_,
+                                      request.latency_trace_);
     };
     absl::StatusOr<std::optional<storage::RawValue>> value{
         absl::UnknownError("LCS source read was not dispatched")};

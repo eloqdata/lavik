@@ -2274,7 +2274,7 @@ class StorageEngine::Impl {
 
   Task<std::vector<BatchGetValue>> BatchGetLocked(
       std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
 
   Task<absl::StatusOr<std::uint64_t>> StringLength(
       std::uint8_t db_id, std::string_view key,
@@ -2283,7 +2283,7 @@ class StorageEngine::Impl {
   // Caller holds the key lock (shared); see GetLocked.
   Task<absl::StatusOr<std::uint64_t>> StringLengthLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
 
   Task<absl::StatusOr<SetResult>> Set(
       std::uint8_t db_id, std::string_view key, std::string_view value,
@@ -2775,7 +2775,7 @@ class StorageEngine::Impl {
       OnlineLatencyTrace* diagnostics = nullptr);
   Task<absl::StatusOr<ExpirationInfo>> ReadKeyMetadataLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   // Multi-field reads retain only requested output and one encoded group at a
   // time; the request views and immutable directory outlive the awaited call.
   Task<absl::StatusOr<HashResult>> ReadGroupedHashFields(
@@ -2813,13 +2813,13 @@ class StorageEngine::Impl {
 
   Task<absl::StatusOr<RawValue>> ReadRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   Task<absl::StatusOr<RawValue>> ReadRawValue(std::uint8_t db_id,
                                               std::string_view key);
   Task<absl::StatusOr<TransferValue>> ReadValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       std::optional<StreamRangeAccess> stream_range = std::nullopt,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   Task<absl::Status> WriteValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const TransferValue& value, TxShardWrites* tx = nullptr,
@@ -2859,8 +2859,8 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<bool>> UpdateExpiration(
       std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
       ExpirationCondition condition, ReplicationCommandAppend* replication,
-      const MutationPrecondition* mutation_precondition,
-      OnlineLatencyTrace* diagnostics, std::uint64_t now_ms);
+      const MutationPrecondition* mutation_precondition, std::uint64_t now_ms,
+      OnlineLatencyTrace* diagnostics);
 
   // Caller holds the key lock (exclusive); takes store_state_mutex internally.
   Task<absl::StatusOr<bool>> UpdateExpirationLocked(
@@ -2869,7 +2869,7 @@ class StorageEngine::Impl {
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
 
   Task<absl::StatusOr<bool>> Delete(
       std::uint8_t db_id, std::string_view key,
@@ -2883,7 +2883,7 @@ class StorageEngine::Impl {
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
 
   // Freezes the keyspace against expiration writes for stable-count scans
   // (KEYS): client writes are already excluded by the closed database gate;

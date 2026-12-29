@@ -2078,7 +2078,7 @@ class StorageEngine {
       ExpirationCondition condition,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<bool>> Delete(
       std::uint8_t db_id, std::string_view key,
       ReplicationCommandAppend* replication = nullptr,
@@ -2124,10 +2124,10 @@ class StorageEngine {
       const MutationPrecondition* mutation_precondition = nullptr);
   bycorf::Task<std::vector<BatchGetValue>> BatchGetLocked(
       std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<std::uint64_t>> StringLengthLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<SetResult>> SetLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       std::string_view value, SetOptions options = {},
@@ -2175,10 +2175,10 @@ class StorageEngine {
       OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<ExpirationInfo>> ReadKeyMetadataLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<RawValue>> ReadRawValueLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<RawValue>> ReadRawValue(std::uint8_t db_id,
                                                       std::string_view key);
   // Captures a graph under the caller's key intent. The returned reader pins
@@ -2189,7 +2189,7 @@ class StorageEngine {
   bycorf::Task<absl::StatusOr<TransferValue>> ReadValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       std::optional<StreamRangeAccess> stream_range = std::nullopt,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::Status> WriteValueForTransferLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       const TransferValue& value, TxShardWrites* tx = nullptr,
@@ -2240,13 +2240,13 @@ class StorageEngine {
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<absl::StatusOr<bool>> DeleteLocked(
       std::uint8_t db_id, std::string_view key, const Digest& digest,
       TxShardWrites* tx = nullptr,
       ReplicationCommandAppend* replication = nullptr,
       const MutationPrecondition* mutation_precondition = nullptr,
-      OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0);
+      std::uint64_t now_ms = 0, OnlineLatencyTrace* diagnostics = nullptr);
   bycorf::Task<bool> ExistsLocked(std::uint8_t db_id, std::string_view key,
                                   const Digest& digest,
                                   std::uint64_t now_ms = 0);

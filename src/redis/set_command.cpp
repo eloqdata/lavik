@@ -464,7 +464,7 @@ Task<absl::Status> ReplaceDestination(SetMultiContext* context,
     const storage::Digest digest = storage::ComputeDigest(destination);
     auto deleted = co_await g_storage->DeleteLocked(
         request.db_id_, destination, digest, LocalWrites(*context), nullptr,
-        nullptr, request.latency_trace_, now_ms);
+        nullptr, now_ms, request.latency_trace_);
     if (!deleted.ok()) co_return deleted.status();
     if (context->output_.empty()) {
       context->changed_ = *deleted;
@@ -664,7 +664,7 @@ Task<CommandReply> ExecuteSetMultiKey(const CommandRequest& request,
     context.add_.values_.push_back({});
   }
 
-  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
   for (std::size_t i = key_view->first_; i <= key_view->last_;
        i += key_view->step_) {
     const tx::LockMode lock_mode = move || (store && i == 1)

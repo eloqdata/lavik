@@ -298,8 +298,8 @@ Task<absl::StatusOr<SetResult>> StorageEngine::Impl::SetWithLockState(
 Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpiration(
     std::uint8_t db_id, std::string_view key, std::uint64_t expire_at_ms,
     ExpirationCondition condition, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms,
+    OnlineLatencyTrace* diagnostics) {
   assert(db_id < kLogicalDatabaseCount);
   const Digest digest = ComputeDigest(key);
   TraceSpanScope key_wait(diagnostics, TraceStage::kKeyLock);
@@ -309,15 +309,15 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpiration(
   key_wait.End();
   co_return co_await UpdateExpirationLocked(
       db_id, key, digest, expire_at_ms, condition, nullptr, replication,
-      mutation_precondition, diagnostics, now_ms);
+      mutation_precondition, now_ms, diagnostics);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     std::uint64_t expire_at_ms, ExpirationCondition condition,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms,
+    OnlineLatencyTrace* diagnostics) {
   assert(db_id < kLogicalDatabaseCount);
   if (!diagnostics && tx) diagnostics = tx->diagnostics_;
   auto write_detail = MakeSetTrace(diagnostics);
@@ -436,14 +436,14 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::Delete(
       lavik::storage::RedisSlot(key));
   key_wait.End();
   co_return co_await DeleteLocked(db_id, key, digest, nullptr, replication,
-                                  mutation_precondition, diagnostics);
+                                  mutation_precondition, 0, diagnostics);
 }
 
 Task<absl::StatusOr<bool>> StorageEngine::Impl::DeleteLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
     TxShardWrites* tx, ReplicationCommandAppend* replication,
-    const MutationPrecondition* mutation_precondition,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    const MutationPrecondition* mutation_precondition, std::uint64_t now_ms,
+    OnlineLatencyTrace* diagnostics) {
   if (!diagnostics && tx) diagnostics = tx->diagnostics_;
   auto detail = MakeSetTrace(diagnostics);
   assert(db_id < kLogicalDatabaseCount);
@@ -531,9 +531,8 @@ StorageEngine::Impl::RestoreRawValueLocked(
   if (value.expire_at_ms_ != 0 && value.expire_at_ms_ <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
     if (replication) replication->args_ = {"DEL", std::string(key)};
-    auto deleted =
-        co_await DeleteLocked(db_id, key, digest, tx, replication,
-                              mutation_precondition, nullptr, now_ms);
+    auto deleted = co_await DeleteLocked(db_id, key, digest, tx, replication,
+                                         mutation_precondition, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     co_return RestoreRawResult{.changed_ = *deleted, .deleted_ = *deleted};
   }

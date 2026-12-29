@@ -737,7 +737,7 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
     }));
   }
 
-  tx::Transaction txn(request.latency_trace_, request.now_ms_);
+  tx::Transaction txn(request.now_ms_, request.latency_trace_);
   for (std::size_t arg : key_args) {
     txn.AddKey(ShardForKey(args[arg]), request.db_id_,
                storage::ComputeDigest(args[arg]),

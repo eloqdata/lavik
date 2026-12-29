@@ -909,7 +909,7 @@ Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
 
 Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
     std::uint8_t db_id, std::span<const BatchGetRequest> requests,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    std::uint64_t now_ms, OnlineLatencyTrace* diagnostics) {
   assert(db_id < kLogicalDatabaseCount);
   auto detail = MakeReadTrace(diagnostics);
   TraceSpanScope lookup_scope(diagnostics, TraceStage::kLookup);
@@ -1248,12 +1248,12 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLength(
       db_id, tx::FingerprintOf(digest), tx::LockMode::kShared,
       lavik::storage::RedisSlot(key));
   key_wait.End();
-  co_return co_await StringLengthLocked(db_id, key, digest, diagnostics);
+  co_return co_await StringLengthLocked(db_id, key, digest, 0, diagnostics);
 }
 
 Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLengthLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    std::uint64_t now_ms, OnlineLatencyTrace* diagnostics) {
   TraceSpanScope lookup(diagnostics, TraceStage::kLookup);
   assert(db_id < kLogicalDatabaseCount);
   WorkerStore& store = CurrentStore();
@@ -1292,8 +1292,8 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::ReadKeyMetadata(
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::ReadKeyMetadataLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
-  return impl_->ReadKeyMetadataLocked(db_id, key, digest, diagnostics, now_ms);
+    std::uint64_t now_ms, OnlineLatencyTrace* diagnostics) {
+  return impl_->ReadKeyMetadataLocked(db_id, key, digest, now_ms, diagnostics);
 }
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadata(
@@ -1306,12 +1306,12 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadata(
       db_id, tx::FingerprintOf(digest), tx::LockMode::kShared,
       lavik::storage::RedisSlot(key));
   key_wait.End();
-  co_return co_await ReadKeyMetadataLocked(db_id, key, digest, diagnostics);
+  co_return co_await ReadKeyMetadataLocked(db_id, key, digest, 0, diagnostics);
 }
 
 Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadataLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    std::uint64_t now_ms, OnlineLatencyTrace* diagnostics) {
   if (db_id >= options_.database_count_ || digest != ComputeDigest(key))
     co_return absl::InvalidArgumentError("invalid metadata key identity");
   auto& store = CurrentStore();
@@ -1391,7 +1391,7 @@ Task<ExpirationInfo> StorageEngine::Impl::GetExpirationLocked(
 
 Task<absl::StatusOr<RawValue>> StorageEngine::Impl::ReadRawValueLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    std::uint64_t now_ms, OnlineLatencyTrace* diagnostics) {
   assert(db_id < kLogicalDatabaseCount);
   auto detail = MakeReadTrace(diagnostics);
   WorkerStore& store = CurrentStore();

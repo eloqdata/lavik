@@ -667,7 +667,7 @@ Task<CommandReply> ExecuteZSetMultiPopAttempt(const CommandRequest& request,
                             absl::StrCat("ERR ", parsed.status().message())));
   }
   const MultiPopShape shape = std::move(*parsed);
-  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
   for (std::size_t argument : shape.key_args_) {
     transaction.AddKey(
         g_storage->OwnerForKey(request.args_[argument]), request.db_id_,
@@ -2337,8 +2337,8 @@ Task<absl::Status> ReplaceMultiDestination(
   auto encoded = Encode(context->output_);
   if (!encoded.ok()) co_return encoded.status();
   auto deleted = co_await g_storage->DeleteLocked(
-      request.db_id_, destination, digest, writes, nullptr, nullptr,
-      request.latency_trace_, now_ms);
+      request.db_id_, destination, digest, writes, nullptr, nullptr, now_ms,
+      request.latency_trace_);
   if (!deleted.ok()) co_return deleted.status();
   if (context->output_.empty()) co_return absl::OkStatus();
   auto callback = [&](std::optional<storage::CompactValueView> value)
@@ -2731,7 +2731,7 @@ Task<CommandReply> ExecuteZSetMultiKey(const CommandRequest& request,
     }
   }
 
-  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
   if (context.store_) {
     const std::size_t destination = context.store_shape_->destination_arg_;
     transaction.AddKey(

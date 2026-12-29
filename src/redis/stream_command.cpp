@@ -1324,8 +1324,8 @@ PrepareStreamRangeReply(std::uint8_t db, std::string_view key,
                         const storage::StreamRangeAccess& range,
                         RespVersion version,
                         const storage::CompactReadResult* compact = nullptr,
-                        OnlineLatencyTrace* diagnostics = nullptr,
-                        std::uint64_t now_ms = 0) {
+                        std::uint64_t now_ms = 0,
+                        OnlineLatencyTrace* diagnostics = nullptr) {
   tx::TxShard::Guard guard;
   absl::StatusOr<storage::TransferValue> source;
   std::optional<storage::CompactValueView> compact_view;
@@ -1343,7 +1343,7 @@ PrepareStreamRangeReply(std::uint8_t db, std::string_view key,
           lavik::storage::RedisSlot(key));
     }
     source = co_await g_storage->ReadValueForTransferLocked(
-        db, key, digest, range, diagnostics, now_ms);
+        db, key, digest, range, now_ms, diagnostics);
     if (!source.ok()) co_return source.status();
     if (source->metadata_.value_type_ != storage::ValueType::kStream)
       co_return WrongTypeError();
@@ -1416,7 +1416,7 @@ Task<CommandReply> ExecuteStreamRangeReply(
   }
   auto state = co_await PrepareStreamRangeReply(
       request.db_id_, a[1], digest, range, request.resp_version_, compact,
-      request.latency_trace_, request.now_ms_);
+      request.now_ms_, request.latency_trace_);
   if (!state.ok()) {
     if (absl::IsNotFound(state.status()))
       co_return Built(
@@ -1455,8 +1455,8 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
         storage::StreamRangeAccess{.first_ = {cursor.ms_, cursor.seq_},
                                    .count_ = count,
                                    .first_exclusive_ = true},
-        request ? request->resp_version_ : RespVersion::k2, nullptr,
-        request ? request->latency_trace_ : nullptr, now_ms);
+        request ? request->resp_version_ : RespVersion::k2, nullptr, now_ms,
+        request ? request->latency_trace_ : nullptr);
     if (!state.ok()) {
       if (absl::IsNotFound(state.status()))
         co_return ReadOneResult{.cursor_ = cursor};
@@ -1643,8 +1643,8 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
     }
     auto state = co_await PrepareStreamRangeReply(
         db_id, key, locked_digest, range,
-        request ? request->resp_version_ : RespVersion::k2, nullptr,
-        request ? request->latency_trace_ : nullptr, now_ms);
+        request ? request->resp_version_ : RespVersion::k2, nullptr, now_ms,
+        request ? request->latency_trace_ : nullptr);
     if (!state.ok()) co_return state.status();
     result.stream_ = std::move(*state);
     result.stream_->selection_charge_.Adopt(&*selection_charge,
@@ -2273,7 +2273,7 @@ Task<CommandReply> ExecuteImpl(
         request.db_id_, a[2], digest,
         storage::StreamRangeAccess{.count_ = xinfo_count == 0 ? UINT64_MAX
                                                               : xinfo_count},
-        request.resp_version_, compact, request.latency_trace_, now_ms);
+        request.resp_version_, compact, now_ms, request.latency_trace_);
     if (!prepared.ok())
       co_return Built(StorageError(builder, prepared.status()));
     info_entries = std::move(*prepared);

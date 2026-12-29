@@ -381,7 +381,7 @@ Task<absl::StatusOr<std::optional<std::string>>> ReadPatternReferenceLocked(
       co_return std::optional<std::string>{std::move(*result->values_.front())};
     }
     auto raw = co_await g_storage->ReadRawValueLocked(
-        db_id, key->name_, key->digest_, diagnostics, now_ms);
+        db_id, key->name_, key->digest_, now_ms, diagnostics);
     if (!raw.ok()) {
       if (raw.status().code() == absl::StatusCode::kNotFound) {
         co_return std::optional<std::string>{};
@@ -606,7 +606,7 @@ Task<absl::StatusOr<bool>> ReplaceDestinationLocked(
     if (!authority.ok()) co_return authority;
     auto deleted = co_await g_storage->DeleteLocked(
         request.db_id_, destination.name_, destination.digest_, writes, nullptr,
-        nullptr, nullptr, now_ms);
+        nullptr, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     if (values.empty()) co_return *deleted;
     storage::ListOperation push;
@@ -676,7 +676,7 @@ Task<CommandReply> ExecuteSortCommand(const CommandRequest& request,
   }
 
   for (;;) {
-    tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+    tx::Transaction transaction(request.now_ms_, request.latency_trace_);
     std::uint32_t index = 0;
     for (const LockedKey& key : keys) {
       transaction.AddKey(key.owner_, request.db_id_, key.digest_, index++,
@@ -881,8 +881,8 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
       [db = request.db_id_, name = destination->name_,
        digest = destination->digest_, diagnostics = request.latency_trace_,
        now_ms = request.now_ms_]() {
-        return g_storage->ReadRawValueLocked(db, name, digest, diagnostics,
-                                             now_ms);
+        return g_storage->ReadRawValueLocked(db, name, digest, now_ms,
+                                             diagnostics);
       });
   const bool prior_missing =
       !prior.ok() && prior.status().code() == absl::StatusCode::kNotFound;
@@ -906,7 +906,7 @@ Task<EncodedCommandReply> ExecuteSortCommandLocked(
            writes = &tx_writes[destination->owner_],
            bypass = &bypass_mutation_precondition, now_ms = request.now_ms_] {
             return g_storage->DeleteLocked(db, name, digest, writes, nullptr,
-                                           bypass, nullptr, now_ms);
+                                           bypass, now_ms);
           });
       restored = deleted.ok() ? absl::OkStatus() : deleted.status();
     } else {

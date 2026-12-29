@@ -4483,8 +4483,8 @@ PreparedDumpReply PrepareDumpReply(std::string payload) {
 // owns the command-position result after EXEC releases intents or deletes keys.
 Task<absl::StatusOr<PreparedDumpReply>> PrepareCollectionDump(
     std::uint8_t db, std::string_view key,
-    const storage::Digest* locked = nullptr,
-    OnlineLatencyTrace* diagnostics = nullptr, std::uint64_t now_ms = 0) {
+    const storage::Digest* locked = nullptr, std::uint64_t now_ms = 0,
+    OnlineLatencyTrace* diagnostics = nullptr) {
   const auto digest = locked ? *locked : storage::ComputeDigest(key);
   tx::TxShard::Guard guard;
   if (!locked) {
@@ -4494,7 +4494,7 @@ Task<absl::StatusOr<PreparedDumpReply>> PrepareCollectionDump(
         lavik::storage::RedisSlot(key));
   }
   auto value = co_await g_storage->ReadValueForTransferLocked(
-      db, key, digest, std::nullopt, diagnostics, now_ms);
+      db, key, digest, std::nullopt, now_ms, diagnostics);
   guard = {};
   if (!value.ok()) co_return value.status();
   if (!value->reader_) {
@@ -4748,7 +4748,7 @@ Task<CommandReply> ExecuteStorageCommand(
 
     case CommandKind::kDump: {
       auto prepared = co_await PrepareCollectionDump(
-          request.db_id_, args[1], nullptr, request.latency_trace_);
+          request.db_id_, args[1], nullptr, 0, request.latency_trace_);
       if (!prepared.ok()) {
         reply.encoded_ =
             absl::IsNotFound(prepared.status())
@@ -5100,7 +5100,7 @@ Task<CommandReply> ExecuteStorageCommand(
       auto updated = co_await g_storage->UpdateExpiration(
           request.db_id_, args[1], *expire_at_ms, *condition,
           replication ? &*replication : nullptr, &mutation_precondition,
-          request.latency_trace_, request.now_ms_);
+          request.now_ms_, request.latency_trace_);
       reply.encoded_ =
           updated.ok() ? IntegerReply(reply_builder, *updated ? 1 : 0)
                        : AppendStorageError(reply_builder, updated.status());
@@ -5121,7 +5121,7 @@ Task<CommandReply> ExecuteStorageCommand(
           request.db_id_, args[1], 0,
           storage::ExpirationCondition::kIfHasExpiration,
           replication ? &*replication : nullptr, &mutation_precondition,
-          request.latency_trace_, request.now_ms_);
+          request.now_ms_, request.latency_trace_);
       reply.encoded_ =
           updated.ok() ? IntegerReply(reply_builder, *updated ? 1 : 0)
                        : AppendStorageError(reply_builder, updated.status());
@@ -5775,7 +5775,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
           CommandErrorReason::kPermission);
     case CommandKind::kType: {
       auto metadata = co_await g_storage->ReadKeyMetadataLocked(
-          db_id, args[1], digest, request.latency_trace_, request.now_ms_);
+          db_id, args[1], digest, request.now_ms_, request.latency_trace_);
       if (!metadata.ok()) co_return EncodeStorageError(metadata.status());
       const auto& info = *metadata;
       co_return EncodeSimpleString(
@@ -5784,7 +5784,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
 
     case CommandKind::kDump: {
       auto prepared = co_await PrepareCollectionDump(
-          db_id, args[1], &digest, request.latency_trace_, request.now_ms_);
+          db_id, args[1], &digest, request.now_ms_, request.latency_trace_);
       if (!prepared.ok())
         co_return absl::IsNotFound(prepared.status())
             ? EncodeSemanticNull(request.resp_version_)
@@ -6035,7 +6035,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
 
     case CommandKind::kStrlen: {
       auto length = co_await g_storage->StringLengthLocked(
-          db_id, args[1], digest, request.latency_trace_, request.now_ms_);
+          db_id, args[1], digest, request.now_ms_, request.latency_trace_);
       if (!length.ok()) {
         co_return length.status().code() == absl::StatusCode::kNotFound
             ? EncodeInteger(0)
@@ -6057,7 +6057,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
       const bool absolute = request.kind_ == CommandKind::kExpireTime ||
                             request.kind_ == CommandKind::kPExpireTime;
       auto metadata = co_await g_storage->ReadKeyMetadataLocked(
-          db_id, args[1], digest, request.latency_trace_, request.now_ms_);
+          db_id, args[1], digest, request.now_ms_, request.latency_trace_);
       if (!metadata.ok()) co_return EncodeStorageError(metadata.status());
       const auto& info = *metadata;
       if (!info.exists_) {
@@ -6093,7 +6093,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
       }
       auto updated = co_await g_storage->UpdateExpirationLocked(
           db_id, args[1], digest, *expire_at_ms, *condition, tx, nullptr,
-          nullptr, request.latency_trace_, request.now_ms_);
+          nullptr, request.now_ms_, request.latency_trace_);
       if (updated.ok() && *updated && request.replication_capture_ != nullptr) {
         CaptureReplicationCommand(
             request, CanonicalExpirationCommand(request, *expire_at_ms));
@@ -6107,7 +6107,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
       auto updated = co_await g_storage->UpdateExpirationLocked(
           db_id, args[1], digest, 0,
           storage::ExpirationCondition::kIfHasExpiration, tx, nullptr, nullptr,
-          request.latency_trace_, request.now_ms_);
+          request.now_ms_, request.latency_trace_);
       if (updated.ok() && *updated && request.replication_capture_ != nullptr) {
         CaptureReplicationCommand(request, {"PERSIST", args[1]});
       }
@@ -6272,7 +6272,7 @@ Task<absl::Status> RenameReadCallback(void* opaque,
     if (key.arg_index_ == 1) {
       auto source = co_await g_storage->ReadValueForTransferLocked(
           context->request_->db_id_, name, key.digest_, std::nullopt,
-          context->request_->latency_trace_, slice.now_ms_);
+          slice.now_ms_, context->request_->latency_trace_);
       if (!source.ok()) co_return source.status();
       context->source_ = std::move(*source);
     } else if (key.arg_index_ == 2) {
@@ -6293,7 +6293,7 @@ Task<absl::Status> RenameWriteCallback(void* opaque,
     if (key.arg_index_ == 1) {
       auto deleted = co_await g_storage->DeleteLocked(
           context->request_->db_id_, name, key.digest_, writes, nullptr,
-          nullptr, context->request_->latency_trace_, slice.now_ms_);
+          nullptr, slice.now_ms_, context->request_->latency_trace_);
       if (!deleted.ok()) co_return deleted.status();
       if (!*deleted) co_return absl::NotFoundError("no such key");
     } else if (key.arg_index_ == 2) {
@@ -6321,7 +6321,7 @@ Task<absl::Status> RenameSingleShardCallback(void* opaque,
   const auto& args = context->request_->args_;
   auto source = co_await g_storage->ReadValueForTransferLocked(
       context->request_->db_id_, args[1], source_key->digest_, std::nullopt,
-      context->request_->latency_trace_, slice.now_ms_);
+      slice.now_ms_, context->request_->latency_trace_);
   if (!source.ok()) co_return source.status();
   context->source_ = std::move(*source);
   context->destination_exists_ =
@@ -6339,7 +6339,7 @@ Task<absl::Status> RenameSingleShardCallback(void* opaque,
   if (written.ok()) {
     auto deleted = co_await g_storage->DeleteLocked(
         context->request_->db_id_, args[1], source_key->digest_, &writes,
-        nullptr, nullptr, context->request_->latency_trace_, slice.now_ms_);
+        nullptr, nullptr, slice.now_ms_, context->request_->latency_trace_);
     if (!deleted.ok()) {
       written = deleted.status();
     } else if (!*deleted) {
@@ -6413,7 +6413,7 @@ Task<CommandReply> ExecuteRename(const CommandRequest& request,
                             : SimpleStringReply(reply_builder, "OK"));
   }
 
-  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
   for (std::size_t argument = 1; argument <= 2; ++argument) {
     transaction.AddKey(ShardForKey(args[argument]), request.db_id_,
                        storage::ComputeDigest(args[argument]),
@@ -6524,8 +6524,8 @@ Task<absl::Status> CopyReadCallback(void* opaque, const tx::ShardSlice& slice) {
     const std::string_view name = context->request_->args_[key.arg_index_];
     if (key.arg_index_ == 1) {
       auto source = co_await g_storage->ReadValueForTransferLocked(
-          key.db_, name, key.digest_, std::nullopt,
-          context->request_->latency_trace_, slice.now_ms_);
+          key.db_, name, key.digest_, std::nullopt, slice.now_ms_,
+          context->request_->latency_trace_);
       if (source.ok()) {
         context->source_.emplace(std::move(*source));
       } else if (source.status().code() != absl::StatusCode::kNotFound) {
@@ -6620,7 +6620,7 @@ Task<CommandReply> ExecuteCopy(const CommandRequest& request,
         CommandErrorReason::kAuthority, error));
   }
 
-  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
   transaction.AddKey(ShardForKey(args[1]), request.db_id_,
                      storage::ComputeDigest(args[1]), 1, tx::LockMode::kShared,
                      storage::RedisSlot(args[1]));
@@ -6740,7 +6740,7 @@ Task<CommandReply> ExecuteMSetNx(const CommandRequest& request,
         CommandErrorReason::kArity,
         "ERR wrong number of arguments for 'msetnx' command"));
   }
-  tx::Transaction transaction(request.latency_trace_, request.now_ms_);
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
   for (std::size_t argument = 1; argument < args.size(); argument += 2) {
     transaction.AddKey(ShardForKey(args[argument]), request.db_id_,
                        storage::ComputeDigest(args[argument]),
@@ -6808,8 +6808,8 @@ Task<absl::Status> MultiKeyShardCallback(void* context,
       });
     }
     auto values = co_await g_storage->BatchGetLocked(
-        ctx->request_->db_id_, reads, ctx->request_->latency_trace_,
-        slice.now_ms_);
+        ctx->request_->db_id_, reads, slice.now_ms_,
+        ctx->request_->latency_trace_);
     for (std::size_t i = 0; i < values.size(); ++i) {
       if (!values[i].ok()) co_return values[i].status();
       if (values[i]->has_value()) {
@@ -6863,7 +6863,7 @@ Task<absl::Status> MultiKeyShardCallback(void* context,
             ctx->tx_writes_.empty() ? nullptr
                                     : &ctx->tx_writes_[ThisWorker().id_],
             replication ? &*replication : nullptr, &ctx->mutation_precondition_,
-            ctx->request_->latency_trace_, slice.now_ms_);
+            slice.now_ms_, ctx->request_->latency_trace_);
         if (!deleted.ok()) {
           if (!ctx->tx_writes_.empty()) {
             (void)co_await g_storage->RollbackTxLocal(
@@ -6880,8 +6880,8 @@ Task<absl::Status> MultiKeyShardCallback(void* context,
       case CommandKind::kTouch:
       default: {
         auto metadata = co_await g_storage->ReadKeyMetadataLocked(
-            ctx->request_->db_id_, name, key.digest_,
-            ctx->request_->latency_trace_, slice.now_ms_);
+            ctx->request_->db_id_, name, key.digest_, slice.now_ms_,
+            ctx->request_->latency_trace_);
         if (!metadata.ok()) co_return metadata.status();
         if (metadata->exists_) {
           ctx->hits_.fetch_add(1, std::memory_order_relaxed);
@@ -6922,7 +6922,7 @@ Task<CommandReply> ExecuteMultiKey(
   }
 
   const bool write = (request.spec_->flags_ & kCmdWrite) != 0;
-  tx::Transaction txn(request.latency_trace_, request.now_ms_);
+  tx::Transaction txn(request.now_ms_, request.latency_trace_);
   for (std::size_t i = keys->first_; i <= keys->last_; i += keys->step_) {
     txn.AddKey(ShardForKey(args[i]), request.db_id_,
                storage::ComputeDigest(args[i]), static_cast<std::uint32_t>(i),
@@ -7335,8 +7335,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialRename(
         [db = command.db_id_, key = std::string(args[1]),
          digest = source->digest_, diagnostics = command.latency_trace_,
          now_ms = command.now_ms_]() {
-          return g_storage->ReadKeyMetadataLocked(db, key, digest, diagnostics,
-                                                  now_ms);
+          return g_storage->ReadKeyMetadataLocked(db, key, digest, now_ms,
+                                                  diagnostics);
         });
     if (!metadata.ok()) co_return EncodeStorageError(metadata.status());
     const auto& info = *metadata;
@@ -7353,7 +7353,7 @@ Task<EncodedCommandReply> ExecuteExecSequentialRename(
        digest = source->digest_, diagnostics = command.latency_trace_,
        now_ms = command.now_ms_]() {
         return g_storage->ReadValueForTransferLocked(
-            db, key, digest, std::nullopt, diagnostics, now_ms);
+            db, key, digest, std::nullopt, now_ms, diagnostics);
       });
   if (!raw.ok()) {
     if (raw.status().code() == absl::StatusCode::kNotFound)
@@ -7396,7 +7396,7 @@ Task<EncodedCommandReply> ExecuteExecSequentialRename(
        digest = source->digest_, writes = &tx_writes[source->owner_],
        now_ms = command.now_ms_] {
         return g_storage->DeleteLocked(db, key, digest, writes, nullptr,
-                                       nullptr, nullptr, now_ms);
+                                       nullptr, now_ms);
       });
   if (!deleted.ok() || !*deleted) {
     const absl::Status failure =
@@ -7445,7 +7445,7 @@ Task<EncodedCommandReply> ExecuteExecSequentialCopy(
       [db = source->db_, key = std::string(args[1]), digest = source->digest_,
        diagnostics = command.latency_trace_, now_ms = command.now_ms_]() {
         return g_storage->ReadValueForTransferLocked(
-            db, key, digest, std::nullopt, diagnostics, now_ms);
+            db, key, digest, std::nullopt, now_ms, diagnostics);
       });
   if (!raw.ok()) {
     if (raw.status().code() == absl::StatusCode::kNotFound) {
@@ -7807,8 +7807,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialSetMulti(
       auto remove_destination = [&]() {
         return g_storage->DeleteLocked(
             command.db_id_, args[1], destination->digest_,
-            &tx_writes[destination->owner_], nullptr, nullptr,
-            command.latency_trace_, command.now_ms_);
+            &tx_writes[destination->owner_], nullptr, nullptr, command.now_ms_,
+            command.latency_trace_);
       };
       absl::StatusOr<bool> deleted;
       if (destination->owner_ == ThisWorker().id_) {
@@ -8677,7 +8677,7 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
             command.kind_ == CommandKind::kUnlink) {
           auto deleted = co_await g_storage->DeleteLocked(
               command.db_id_, command.args_[key_index], digest, writes, nullptr,
-              nullptr, command.latency_trace_, command.now_ms_);
+              nullptr, command.now_ms_, command.latency_trace_);
           if (!deleted.ok()) {
             reply = EncodeStorageError(deleted.status());
           } else {
@@ -8688,8 +8688,8 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
         if (command.kind_ == CommandKind::kExists ||
             command.kind_ == CommandKind::kTouch) {
           auto metadata = co_await g_storage->ReadKeyMetadataLocked(
-              command.db_id_, command.args_[key_index], digest,
-              command.latency_trace_, command.now_ms_);
+              command.db_id_, command.args_[key_index], digest, command.now_ms_,
+              command.latency_trace_);
           reply = metadata.ok() ? EncodeInteger(metadata->exists_ ? 1 : 0)
                                 : EncodeStorageError(metadata.status());
           co_return absl::OkStatus();
@@ -9103,7 +9103,7 @@ Task<CommandReply> ExecuteEval(const CommandRequest& request,
   ClusterShardValidatorContext cluster_validator;
 
   if (key_count != 0) {
-    transaction.emplace(request.latency_trace_);
+    transaction.emplace(0, request.latency_trace_);
     for (std::size_t i = 0; i < key_count; ++i) {
       const std::string_view key = declared_keys[i];
       transaction->AddKey(
@@ -9794,8 +9794,8 @@ Task<absl::Status> ExecRunShardCallback(void* context, const tx::ShardSlice&) {
         }
       }
       if (!reads.empty()) {
-        auto values = co_await g_storage->BatchGetLocked(cmd.db_id_, reads,
-                                                         nullptr, cmd.now_ms_);
+        auto values =
+            co_await g_storage->BatchGetLocked(cmd.db_id_, reads, cmd.now_ms_);
         for (std::size_t read = 0; read < values.size(); ++read) {
           if (!values[read].ok()) {
             record_error(values[read].status());
@@ -9840,7 +9840,7 @@ Task<absl::Status> ExecRunShardCallback(void* context, const tx::ShardSlice&) {
               });
           auto deleted = co_await g_storage->DeleteLocked(
               cmd.db_id_, args[key.arg_], key.digest_, tx, nullptr, nullptr,
-              cmd.latency_trace_, cmd.now_ms_);
+              cmd.now_ms_, cmd.latency_trace_);
           if (!deleted.ok()) {
             record_error(deleted.status());
             command_failed = true;
@@ -9861,8 +9861,8 @@ Task<absl::Status> ExecRunShardCallback(void* context, const tx::ShardSlice&) {
         case CommandKind::kExists:
         case CommandKind::kTouch: {
           auto metadata = co_await g_storage->ReadKeyMetadataLocked(
-              cmd.db_id_, args[key.arg_], key.digest_, cmd.latency_trace_,
-              cmd.now_ms_);
+              cmd.db_id_, args[key.arg_], key.digest_, cmd.now_ms_,
+              cmd.latency_trace_);
           if (!metadata.ok()) {
             record_error(metadata.status());
             command_failed = true;
@@ -9998,8 +9998,8 @@ Task<CommandReply> ExecuteWatch(ConnectionContext& ctx,
 // key, not the shard entry, so keys sharing a fingerprint are each compared
 // against their own snapshot.
 Task<bool> CheckConnectionWatches(const ConnectionContext& ctx,
-                                  OnlineLatencyTrace* diagnostics = nullptr,
-                                  std::uint64_t now_ms = 0) {
+                                  std::uint64_t now_ms = 0,
+                                  OnlineLatencyTrace* diagnostics = nullptr) {
   TraceSpanScope check(diagnostics, TraceStage::kWatchCheck);
   for (const auto& watched : ctx.watched_) {
     if (watched.serving_generation_valid_ && g_replication != nullptr &&
@@ -10354,7 +10354,7 @@ Task<CommandReply> ExecuteExecBody(
   }
   if (queued.empty()) {
     const bool clean = ctx.watched_.empty() ||
-                       co_await CheckConnectionWatches(ctx, diagnostics);
+                       co_await CheckConnectionWatches(ctx, 0, diagnostics);
     co_await DropWatches(ctx);
     if (!clean) co_return BuiltReply(reply_builder.AppendNullArray());
     co_return BuiltReply(reply_builder.AppendArrayHeader(0));
@@ -11167,7 +11167,7 @@ Task<CommandReply> ExecuteExecBody(
             }
             const std::uint64_t now_ms = fix_command_time();
             if (!ctx.watched_.empty() &&
-                !co_await CheckConnectionWatches(ctx, diagnostics, now_ms)) {
+                !co_await CheckConnectionWatches(ctx, now_ms, diagnostics)) {
               watch_aborted = true;
               co_return absl::OkStatus();
             }
@@ -11273,7 +11273,7 @@ Task<CommandReply> ExecuteExecBody(
         }
       }
     } else {
-      tx::Transaction txn(diagnostics);
+      tx::Transaction txn(0, diagnostics);
       for (std::size_t command_index = 0; command_index < cmd_keys.size();
            ++command_index) {
         for (const ExecKey& key : cmd_keys[command_index]) {
@@ -11345,7 +11345,7 @@ Task<CommandReply> ExecuteExecBody(
       }
       const std::uint64_t now_ms = fix_command_time();
       if (!ctx.watched_.empty()) {
-        if (!co_await CheckConnectionWatches(ctx, diagnostics, now_ms)) {
+        if (!co_await CheckConnectionWatches(ctx, now_ms, diagnostics)) {
           (void)co_await txn.Release();
           co_await DropWatches(ctx);
           co_return finalize_exec_reply(
@@ -11495,7 +11495,7 @@ Task<CommandReply> ExecuteExecBody(
   } else {
     // Keyless-only transaction.
     if (!ctx.watched_.empty() &&
-        !co_await CheckConnectionWatches(ctx, diagnostics)) {
+        !co_await CheckConnectionWatches(ctx, 0, diagnostics)) {
       co_await DropWatches(ctx);
       co_return finalize_exec_reply(
           BuiltReply(reply_builder.AppendNullArray()));

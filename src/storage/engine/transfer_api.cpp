@@ -85,8 +85,8 @@ class StreamPageWindow {
 Task<absl::StatusOr<TransferValue>>
 StorageEngine::Impl::ReadValueForTransferLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    std::optional<StreamRangeAccess> stream_range,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    std::optional<StreamRangeAccess> stream_range, std::uint64_t now_ms,
+    OnlineLatencyTrace* diagnostics) {
   // Only the callback escapes this coroutine. Its shared owner pins the exact
   // source graph, so RENAME may delete the source on another shard while the
   // destination continues reading pages. It does not borrow an RDB session.
@@ -534,7 +534,7 @@ StorageEngine::Impl::ReadValueForTransferLocked(
         co_return absl::NotFoundError("key not found");
       unlock.Unlock();
       auto raw =
-          co_await ReadRawValueLocked(db_id, key, digest, diagnostics, now_ms);
+          co_await ReadRawValueLocked(db_id, key, digest, now_ms, diagnostics);
       if (!raw.ok()) co_return raw.status();
       co_return TransferValue{.metadata_ = std::move(*raw), .reader_ = {}};
     }
@@ -719,10 +719,10 @@ Task<absl::Status> StorageEngine::Impl::WriteValueForTransferLocked(
 
 Task<absl::StatusOr<TransferValue>> StorageEngine::ReadValueForTransferLocked(
     std::uint8_t db_id, std::string_view key, const Digest& digest,
-    std::optional<StreamRangeAccess> stream_range,
-    OnlineLatencyTrace* diagnostics, std::uint64_t now_ms) {
+    std::optional<StreamRangeAccess> stream_range, std::uint64_t now_ms,
+    OnlineLatencyTrace* diagnostics) {
   return impl_->ReadValueForTransferLocked(db_id, key, digest, stream_range,
-                                           diagnostics, now_ms);
+                                           now_ms, diagnostics);
 }
 
 Task<absl::Status> StorageEngine::WriteValueForTransferLocked(

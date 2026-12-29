@@ -123,16 +123,15 @@ StorageEngine::Impl::RestoreCollectionValueLocked(
     co_return absl::InvalidArgumentError("invalid collection restore input");
   if (now_ms == 0) now_ms = UnixTimeMillis();
   const auto metadata =
-      co_await ReadKeyMetadataLocked(db_id, key, digest, nullptr, now_ms);
+      co_await ReadKeyMetadataLocked(db_id, key, digest, now_ms);
   if (!metadata.ok()) co_return metadata.status();
   const bool exists = metadata->exists_;
   if (exists && !replace) co_return RestoreRawResult{.busy_ = true};
   if (expire_at_ms != 0 && expire_at_ms <= now_ms) {
     if (!exists) co_return RestoreRawResult{};
     if (replication) replication->args_ = {"DEL", std::string(key)};
-    auto deleted =
-        co_await DeleteLocked(db_id, key, digest, outer, replication,
-                              mutation_precondition, nullptr, now_ms);
+    auto deleted = co_await DeleteLocked(db_id, key, digest, outer, replication,
+                                         mutation_precondition, now_ms);
     if (!deleted.ok()) co_return deleted.status();
     co_return RestoreRawResult{.changed_ = *deleted, .deleted_ = *deleted};
   }
