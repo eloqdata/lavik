@@ -390,6 +390,24 @@ def exercise_live(primary, replica):
     primary.call("DEL", *keys)
 
 
+def exercise_function_flush(primary, replica):
+    """A FUNCTION subcommand cannot suppress the DEL for a key of the same name."""
+    primary.call("SADD", "FLUSH", "old")
+    synchronized(primary, replica, "before-function-flush")
+    assert replica.call("SMEMBERS", "FLUSH") == ["old"]
+    primary.call("PEXPIRE", "FLUSH", 100)
+    wait("FLUSH expired", lambda: primary.call("EXISTS", "FLUSH") == 0)
+    primary.call("MULTI")
+    primary.call("FUNCTION", "FLUSH")
+    primary.call("SADD", "FLUSH", "new")
+    result = primary.call("EXEC")
+    assert result == ["OK", 1], result
+    synchronized(primary, replica, "after-function-flush")
+    for client in (primary, replica):
+        actual = value(client, "FLUSH")
+        assert actual == ("set", ["new"], -1), actual
+
+
 def exercise_rollback(primary, replica):
     """A command fails in a transaction, and a later one writes its key."""
     for mode in ("multi", "script"):
@@ -533,6 +551,8 @@ def main():
                 expire_every(600000)
                 exercise_elapsed(primary, replica)
                 exercise_live(primary, replica)
+                if redis is None:
+                    exercise_function_flush(primary, replica)
                 exercise(primary, replica, log)
             print(f"PASS: {name}", flush=True)
         if with_faults:

@@ -371,6 +371,23 @@ TEST(ReplicationCommandTest, TransferInvalidatesPredecessorUntilExplicitReset) {
   EXPECT_EQ(args, expected);
 }
 
+TEST(ReplicationCommandTest, OnlyKeyArgumentsSuppressTheInitialDelete) {
+  for (const auto& earlier : std::vector<std::vector<std::string>>{
+           {"FUNCTION", "FLUSH"},
+           {"LMOVE", "source", "dest", "LEFT", "RIGHT"}}) {
+    const std::string& key = earlier.back();
+    const std::vector<std::string> add{"SADD", key, "new"};
+    std::array<lavik::storage::TxShardWrites, 1> shards;
+    shards.front().expiration_effects_.push_back(
+        {.key_ = key, .db_id_ = 0, .exists_ = true});
+    auto args =
+        lavik::EncodeReplicationCommandEffects({{0, earlier}, {0, add}});
+    lavik::AppendTransactionExpirationEffects(args, 0, shards);
+    EXPECT_EQ(args, lavik::EncodeReplicationCommandEffects(
+                        {{0, {"DEL", key}}, {0, earlier}, {0, add}}));
+  }
+}
+
 TEST(ReplicationCommandTest, TimedKeyMayExpireBetweenSourceAndReplay) {
   const auto original = lavik::EncodeReplicationCommandEffects(
       {{0, {"PEXPIREAT", "k", "123"}}, {0, {"HSET", "k", "field", "v"}}});

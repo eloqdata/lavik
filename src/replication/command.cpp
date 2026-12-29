@@ -25,6 +25,7 @@
 
 #include "../redis/copy_options.h"
 #include "absl/strings/match.h"
+#include "lavik/command_table.h"
 #include "lavik/memory.h"
 #include "lavik/replication_command.h"
 #include "lavik/retained_allocator.h"
@@ -707,18 +708,28 @@ void AppendTransactionExpirationEffects(
       return true;
     }
     if (!PreservesPersistence(child)) {
+      // A subcommand or option named like a key (e.g. FUNCTION FLUSH) must
+      // not suppress the DEL required by a later in-place creation.
+      const auto* spec = FindCommand(child);
+      if (spec == nullptr) return false;
+      const auto positions = DetermineKeys(*spec, child);
+      if (!positions.ok()) return false;
+      if (positions->empty()) return true;
       ++generation;
       auto visit = [&](std::uint8_t key_db, std::string_view key) {
         auto it = keys.find(Key{key_db, key});
         if (it != keys.end()) it->second.visited = true;
       };
-      // Marking a key that the child does not use would lose its DEL.
-      if (absl::EqualsIgnoreCase(child[0], "COPY") && child.size() >= 3) {
+      // COPY's destination can belong to a different logical database.
+      if (spec->kind_ == CommandKind::kCopy) {
         visit(db, child[1]);
         const auto options = ParseCopyOptions(db, child);
         visit(options.ok() ? options->destination_db_ : db, child[2]);
       } else {
-        for (const auto& argument : child.subspan(1)) visit(db, argument);
+        for (std::size_t i = positions->first_; i <= positions->last_;
+             i += positions->step_) {
+          visit(db, child[i]);
+        }
       }
       return true;
     }
