@@ -76,7 +76,7 @@ Task<absl::StatusOr<Result>> StorageEngine::Impl::LoadOrderedGroup(
           store, partition.indexes_[db_id], digest, key, original.root_);
       if (!resolved.ok()) co_return resolved.status();
       if (*resolved == nullptr || !(*resolved)->value_.grouped() ||
-          (*resolved)->value_.mutation_sequence_ !=
+          (*resolved)->value_.mutation_sequence() !=
               original.root_.mutation_sequence_) {
         co_return absl::NotFoundError("ordered root changed during read");
       }

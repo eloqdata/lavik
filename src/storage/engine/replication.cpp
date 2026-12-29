@@ -369,7 +369,7 @@ StorageEngine::Impl::ReadFullSyncOverrideRecord(
     const std::uint64_t sequence =
         current == nullptr ? requested.mutation_sequence_
                            : std::max(requested.mutation_sequence_,
-                                      current->value_.mutation_sequence_);
+                                      current->value_.mutation_sequence());
     key_lock.Reset();
     co_return SnapshotRecord{
         .kind_ = SnapshotRecord::Kind::kDelete,
@@ -1872,7 +1872,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::ReplicaCommandNeedsApply(
   // idempotent; an older HSET can fail against a newer List before reaching
   // the storage writer's version guard.
   co_return *found == nullptr ||
-      (*found)->value_.mutation_sequence_ < partition_sequence;
+      (*found)->value_.mutation_sequence() < partition_sequence;
 }
 
 Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecords(
@@ -2099,7 +2099,7 @@ Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecordsLocked(
     }
     auto* current = *resolved;
     if (current != nullptr &&
-        current->value_.mutation_sequence_ >= applied.mutation_sequence_) {
+        current->value_.mutation_sequence() >= applied.mutation_sequence_) {
       continue;
     }
     const RecordKind kind = applied.kind_ == SnapshotRecord::Kind::kValue

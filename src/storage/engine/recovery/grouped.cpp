@@ -64,7 +64,7 @@ absl::Status StorageEngine::Impl::ApplyRecoveredGroup(
   const auto* hash = std::get_if<GroupedHashRoot>(&state.root_);
   if (ordered) {
     const auto revision = ordered->revision_ == 0
-                              ? entry->value_.mutation_sequence_
+                              ? entry->value_.mutation_sequence()
                               : ordered->revision_;
     if (candidate.incarnation_ != ordered->incarnation_ ||
         candidate.sequence_ > revision)

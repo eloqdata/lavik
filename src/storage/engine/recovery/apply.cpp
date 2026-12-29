@@ -273,8 +273,8 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
     // value and its TTL effect with one sequence, ordered by LSN or revision.
     const auto sequence = recovered.location_.mutation_sequence_;
     bool candidate_newer =
-        found == nullptr || sequence > found->value_.mutation_sequence_;
-    if (found && sequence == found->value_.mutation_sequence_) {
+        found == nullptr || sequence > found->value_.mutation_sequence();
+    if (found && sequence == found->value_.mutation_sequence()) {
       // A validated checkpoint winner takes precedence over physical LSN
       // when fallback encounters a relocated copy of the same version.
       bool compare_lsn =
@@ -339,7 +339,7 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         winner.set_shielding(
             found->value_.shielding() ||
             (found->value_.kind() == RecordKind::kValue &&
-             found->value_.mutation_sequence_ <=
+             found->value_.mutation_sequence() <=
                  recovered.location_.mutation_sequence_ &&
              (ExpireAt(*found) == 0 ||
               ExpireAt(*found) > std::max(recovered.location_.expire_at_ms_,
@@ -408,7 +408,7 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       }
     } else if (recovered.location_.kind() == RecordKind::kValue &&
                recovered.location_.mutation_sequence_ <=
-                   found->value_.mutation_sequence_ &&
+                   found->value_.mutation_sequence() &&
                (recovered.location_.expire_at_ms_ == 0 ||
                 recovered.location_.expire_at_ms_ >
                     std::max(ExpireAt(*found), UnixTimeMillis()))) {

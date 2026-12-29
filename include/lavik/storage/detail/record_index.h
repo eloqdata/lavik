@@ -36,7 +36,8 @@ namespace lavik::storage {
 // follows the lifetime of every live entry even after its map is detached.
 struct IndexBlockLayout {
   std::uint8_t local_bits_ = kLocalBlockIdBits;
-  std::uint8_t extra_bytes_ = 3;
+  static constexpr unsigned kInlineBits = 18;
+  std::uint8_t extra_bytes_ = 4;
 
   // A dense device id and the largest labeled capacity bound every record,
   // including a future relocation to a different device in this engine.
@@ -47,19 +48,20 @@ struct IndexBlockLayout {
     const unsigned local = std::bit_width(largest_capacity - 1);
     const unsigned bits = local + std::bit_width(devices - 1);
     return {static_cast<std::uint8_t>(local),
-            static_cast<std::uint8_t>(bits <= 19 ? 0 : (bits - 19 + 7) / 8)};
+            static_cast<std::uint8_t>(
+                bits <= kInlineBits ? 0 : (bits - kInlineBits + 7) / 8)};
   }
-  // Bits 0..4 select the local width and bits 5..6 count extension bytes.
-  // A zero tag is the full-width fallback for standalone indexes. Mark
-  // explicit layouts so a single block on one device can use zero bits.
+  // Five bits hold the local width plus one. The upper three count
+  // 0..4 extension bytes. Tag zero selects full-width standalone IDs.
   constexpr std::uint8_t page_tag() const noexcept {
-    return 0x80 | (extra_bytes_ << 5) | local_bits_;
+    return (extra_bytes_ << 5) | (local_bits_ + 1);
   }
   static constexpr IndexBlockLayout FromPageTag(std::uint8_t tag) noexcept {
     if (tag == 0) return {};
-    assert((tag & 0x80) && (tag & 31) <= kLocalBlockIdBits);
-    return {static_cast<std::uint8_t>(tag & 31),
-            static_cast<std::uint8_t>((tag >> 5) & 3)};
+    assert((tag & 31) && (tag & 31) <= kLocalBlockIdBits + 1 &&
+           (tag >> 5) <= 4);
+    return {static_cast<std::uint8_t>((tag & 31) - 1),
+            static_cast<std::uint8_t>(tag >> 5)};
   }
 
   // Keep the 27-bit device-local numbering outside the primary index.
@@ -67,7 +69,7 @@ struct IndexBlockLayout {
     const auto packed =
         (DeviceIdForBlock(id) << local_bits_) | LocalBlockId(id);
     assert(LocalBlockId(id) < (1ULL << local_bits_) &&
-           packed >> (19 + 8 * extra_bytes_) == 0);
+           packed >> (kInlineBits + 8 * extra_bytes_) == 0);
     return packed;
   }
   std::uint64_t Decode(std::uint64_t packed) const noexcept {
@@ -80,9 +82,10 @@ struct IndexBlockLayout {
 // complete RecordLocation before carrying a location across suspension.
 // Only arena-backed primary entries use the storage set's block layout.
 // Independent auxiliary copies always use the full-width representation.
-// The 17-byte prefix holds 19 block bits. Additional high bytes follow
-// the optional expiry and precede the logical size. The arena still
-// aligns the entry start to eight bytes. No change to durable headers.
+// A primary entry starts with a 13-byte prefix. The optional expiry,
+// block extension, logical size, optional high sequence word and optional
+// pin follow in that order. Keeping the high word after the logical size
+// bounds its masked four-byte accesses even for a full 43-bit block ID.
 #pragma pack(push, 1)
 template <bool Primary>
 class BasicRecordIndexPrefix {
@@ -102,7 +105,7 @@ class BasicRecordIndexPrefix {
                 kPhysicalMask);
   static constexpr unsigned kExternalShift = 20;
   // key_indirect lives alongside the physical offset. Its former bit
-  // describes an optional Pin slot immediately after the logical size.
+  // describes an optional Pin slot at the end of the value tail.
   static constexpr unsigned kPinSlotShift = 21;
   static constexpr unsigned kShieldingShift = 22;
   static constexpr unsigned kUnclaimedShift = 23;
@@ -118,7 +121,22 @@ class BasicRecordIndexPrefix {
   static constexpr std::uint32_t kStateMask =
       ((1U << kWidthShift) - 1) & ~kPhysicalMask & ~(1U << kPinSlotShift);
 
-  std::uint64_t mutation_sequence_ = 0;
+  // The top bit of block_middle_ is private to primary entries. It marks
+  // allocated space, so rollback can restore a smaller sequence in place
+  // without moving the pin or key. Auxiliary entries retain all 64 bits.
+  static constexpr unsigned SequenceExtraFor(std::uint64_t sequence) noexcept {
+    return Primary && sequence > UINT32_MAX ? 4 : 0;
+  }
+  unsigned sequence_extra() const noexcept {
+    if constexpr (!Primary) return 0;
+    return (block_middle_ >> 7) * 4;
+  }
+  std::uint64_t mutation_sequence() const noexcept {
+    if (!sequence_extra()) return sequence_low_;
+    std::uint32_t high;
+    std::memcpy(&high, logical_data() + logical_bytes(), sizeof(high));
+    return (std::uint64_t{high} << 32) | sequence_low_;
+  }
 
   static unsigned LogicalBytesFor(std::uint32_t size) noexcept {
     return (std::bit_width(size | 1U) + 7) / 8;
@@ -130,10 +148,11 @@ class BasicRecordIndexPrefix {
     const auto layout = block_layout();
     std::uint64_t packed =
         (offset_and_block_ >> 21) | (std::uint64_t{block_middle_} << 11);
+    if constexpr (Primary) packed &= (1U << kInlineBits) - 1;
     if (layout.extra_bytes_ != 0) {
       std::uint32_t high = 0;
       std::memcpy(&high, extension(), layout.extra_bytes_);
-      packed |= std::uint64_t{high} << 19;
+      packed |= std::uint64_t{high} << kInlineBits;
     }
     return layout.Decode(packed);
   }
@@ -154,8 +173,7 @@ class BasicRecordIndexPrefix {
   bool has_pin_slot() const noexcept { return Bit(kPinSlotShift); }
   PinSlot pin() const noexcept {
     PinSlot slot;
-    if (has_pin_slot())
-      std::memcpy(&slot, logical_data() + logical_bytes(), sizeof(slot));
+    if (has_pin_slot()) std::memcpy(&slot, pin_data(), sizeof(slot));
     return slot;
   }
   // Requires exclusive stripe ownership. Keep an empty slot on unpin so
@@ -164,8 +182,7 @@ class BasicRecordIndexPrefix {
     assert(has_pin_slot());
     PinnedString::Ref old(pin());
     const auto slot = next.release();
-    std::memcpy(const_cast<std::byte*>(logical_data()) + logical_bytes(), &slot,
-                sizeof(slot));
+    std::memcpy(const_cast<std::byte*>(pin_data()), &slot, sizeof(slot));
     if (bool(old) == bool(slot)) return;
     if (slot)
       PinnedString::keys_.fetch_add(1, std::memory_order_relaxed);
@@ -216,14 +233,17 @@ class BasicRecordIndexPrefix {
     assert(value.has_expiry() == has_expiry());
     assert(LogicalBytesFor(value.logical_size_) <= logical_bytes());
     const auto layout = block_layout();
+    const auto extra = sequence_extra();
+    assert(SequenceExtraFor(value.mutation_sequence_) <= extra);
     logical_tail = StoreExtension(logical_tail, value.block_id(), layout);
     const std::uint32_t mask = logical_mask();
     std::uint32_t word;
     std::memcpy(&word, logical_tail, sizeof(word));
     word = (word & ~mask) | value.logical_size_;
     std::memcpy(logical_tail, &word, sizeof(word));
+    StoreSequenceHigh(logical_tail, value.mutation_sequence_);
     const bool slot = has_pin_slot();
-    *this = BasicRecordIndexPrefix(value, logical_bytes(), layout);
+    *this = BasicRecordIndexPrefix(value, logical_bytes(), layout, extra);
     SetBit(kPinSlotShift, slot);
   }
 
@@ -243,14 +263,26 @@ class BasicRecordIndexPrefix {
   BasicRecordIndexPrefix(const BasicRecordIndexPrefix&) = default;
   BasicRecordIndexPrefix& operator=(const BasicRecordIndexPrefix&) = default;
 
+  static constexpr unsigned kInlineBits =
+      Primary ? IndexBlockLayout::kInlineBits : 19;
+  using SequenceWord =
+      std::conditional_t<Primary, std::uint32_t, std::uint64_t>;
+  static std::uint64_t PackedBlock(std::uint64_t id,
+                                   IndexBlockLayout layout) noexcept {
+    if constexpr (Primary) return layout.Encode(id);
+    return id;
+  }
   BasicRecordIndexPrefix(const RecordLocation& value, unsigned logical_bytes,
-                         IndexBlockLayout layout) noexcept
-      : mutation_sequence_(value.mutation_sequence_) {
-    const auto packed = layout.Encode(value.block_id());
+                         IndexBlockLayout layout, unsigned extra) noexcept
+      : sequence_low_(static_cast<SequenceWord>(value.mutation_sequence_)) {
+    const auto packed = PackedBlock(value.block_id(), layout);
     offset_and_block_ = value.record_offset() / kRecordAlignment |
                         (std::uint32_t{value.key_indirect()} << 20) |
                         (static_cast<std::uint32_t>(packed) << 21);
     block_middle_ = static_cast<std::uint8_t>(packed >> 11);
+    if constexpr (Primary) {
+      block_middle_ = (block_middle_ & 0x7f) | (extra ? 0x80 : 0);
+    }
     assert(value.logical_size_ <= kLogicalSizeMask);
     assert(logical_bytes >= LogicalBytesFor(value.logical_size_) &&
            logical_bytes <= 4);
@@ -279,32 +311,44 @@ class BasicRecordIndexPrefix {
       return IndexBlockLayout::FromPageTag(
           ScanHashMapEntryArena::PageTagOf(this));
     }
-    return {};
+    return {kLocalBlockIdBits, 3};
   }
 
   static std::byte* StoreExtension(std::byte* tail, std::uint64_t id,
                                    IndexBlockLayout layout) noexcept {
     if (layout.extra_bytes_) {
-      const auto high = layout.Encode(id) >> 19;
+      const auto high = PackedBlock(id, layout) >> kInlineBits;
       std::memcpy(tail, &high, layout.extra_bytes_);
     }
     return tail + layout.extra_bytes_;
   }
+  void StoreSequenceHigh(std::byte* logical,
+                         std::uint64_t sequence) const noexcept {
+    if (sequence_extra()) {
+      const auto high = static_cast<std::uint32_t>(sequence >> 32);
+      std::memcpy(logical + logical_bytes(), &high, sizeof(high));
+    }
+  }
   const std::byte* logical_data() const noexcept {
     return extension() + block_layout().extra_bytes_;
+  }
+  const std::byte* pin_data() const noexcept {
+    return logical_data() + logical_bytes() + sequence_extra();
   }
   const std::byte* extension() const noexcept {
     return reinterpret_cast<const std::byte*>(this) + sizeof(*this) +
            static_cast<unsigned>(has_expiry()) * sizeof(std::uint64_t);
   }
+  SequenceWord sequence_low_ = 0;
   std::uint32_t metadata_ = 0;
   // From low to high, 20 bits for the aligned offset, one indirect-key bit,
-  // then the low 19 bits of the packed block id.
+  // then 18 block bits and the sequence flag. Auxiliary values use all 19 bits
+  // for the block id.
   std::uint32_t offset_and_block_ = 0;
   std::uint8_t block_middle_ = 0;
 };
 #pragma pack(pop)
-static_assert(sizeof(RecordIndexPrefix) == 17);
+static_assert(sizeof(RecordIndexPrefix) == 13);
 
 // Fixed-stride storage for auxiliary arrays and coordinate overrides. These
 // records have no independent expiry. The common prefix always advertises a
@@ -314,9 +358,10 @@ class alignas(4) RecordIndexValue final : public BasicRecordIndexPrefix<false> {
  public:
   RecordIndexValue() noexcept : RecordIndexValue(RecordLocation{}) {}
   explicit RecordIndexValue(const RecordLocation& value) noexcept
-      : BasicRecordIndexPrefix(value, 4, {}) {
+      : BasicRecordIndexPrefix(value, 4, {kLocalBlockIdBits, 3}, 0) {
     assert(!value.has_expiry());
-    auto* logical = StoreExtension(tail_.data(), value.block_id(), {});
+    auto* logical =
+        StoreExtension(tail_.data(), value.block_id(), block_layout());
     std::memcpy(logical, &value.logical_size_, 4);
   }
 
@@ -326,7 +371,7 @@ class alignas(4) RecordIndexValue final : public BasicRecordIndexPrefix<false> {
 static_assert(sizeof(RecordIndexValue) == 24);
 static_assert(std::is_trivially_copyable_v<RecordIndexValue>);
 
-// The expiry begins at byte 17. A byte-backed word preserves its full range
+// The expiry begins at byte 13. A byte-backed word preserves its full range
 // without padding the derived entry back up to an eight-byte boundary.
 struct RecordIndexExpiry {
   RecordIndexExpiry() noexcept = default;
@@ -359,7 +404,7 @@ struct RecordIndexEntryPolicy {
   // Match the record writer so a digest-only index entry can always resolve
   // its original bytes through the record's indirect key reference.
   static constexpr std::size_t kMaxInlineKeyBytes = kInlineKeyMaxBytes;
-  static constexpr std::size_t kMaxTailBytes = 3 + 4 + sizeof(PinSlot);
+  static constexpr std::size_t kMaxTailBytes = 4 + 4 + 4 + sizeof(PinSlot);
 
   static bool HasExtraValue(const RecordLocation& value) noexcept {
     return value.expire_at_ms_ != 0;
@@ -371,45 +416,51 @@ struct RecordIndexEntryPolicy {
   explicit RecordIndexEntryPolicy(const ScanHashMapEntryArena& arena) noexcept
       : layout_(IndexBlockLayout::FromPageTag(arena.page_tag())) {}
 
-  std::size_t TailBytesFor(unsigned logical_bytes,
+  std::size_t TailBytesFor(std::uint64_t sequence, unsigned logical_bytes,
                            bool pin_slot) const noexcept {
-    return layout_.extra_bytes_ + logical_bytes + pin_slot * sizeof(PinSlot);
+    return layout_.extra_bytes_ + StoredValue::SequenceExtraFor(sequence) +
+           logical_bytes + pin_slot * sizeof(PinSlot);
   }
   std::size_t TailBytesFor(const IndexUpdate& update) const noexcept {
     return TailBytesFor(
+        update.location_.mutation_sequence_,
         StoredValue::LogicalBytesFor(update.location_.logical_size_),
         update.pin_slot_);
   }
   static std::size_t TailBytes(const StoredValue& value) noexcept {
-    return value.block_layout().extra_bytes_ + value.logical_bytes() +
-           value.has_pin_slot() * sizeof(PinSlot);
+    return value.block_layout().extra_bytes_ + value.sequence_extra() +
+           value.logical_bytes() + value.has_pin_slot() * sizeof(PinSlot);
   }
   static bool CanAssign(const StoredValue& stored,
                         const IndexUpdate& update) noexcept {
     return (!update.pin_slot_ || stored.has_pin_slot()) &&
+           StoredValue::SequenceExtraFor(update.location_.mutation_sequence_) <=
+               stored.sequence_extra() &&
            StoredValue::LogicalBytesFor(update.location_.logical_size_) <=
                stored.logical_bytes();
   }
-  // Must precede writing the key tail. A four-byte load at offset 17 through 28
-  // stays within the arena's minimum 32-byte, eight-byte-rounded allocation.
-  // Initialize all four bytes, including any bytes later used by key metadata,
-  // so subsequent masked loads never read uninitialized padding.
+  // Initialize the logical-size word before the high sequence, pin and
+  // key can overlap its padding. Its last possible offset is 13 + 8 + 4,
+  // within the minimum 32-byte slot even for a one-byte logical size.
   void InitializeTail(StoredValue* stored, const IndexUpdate& update,
                       std::byte* tail) const noexcept {
     static_assert(std::endian::native == std::endian::little);
     const auto& value = update.location_;
     tail = StoredValue::StoreExtension(tail, value.block_id(), layout_);
     std::memcpy(tail, &value.logical_size_, sizeof(value.logical_size_));
+    stored->StoreSequenceHigh(tail, value.mutation_sequence_);
     if (update.pin_slot_) {
       stored->SetBit(StoredValue::kPinSlotShift, true);
       const PinSlot empty{};
-      std::memcpy(tail + stored->logical_bytes(), &empty, sizeof(empty));
+      std::memcpy(tail + stored->logical_bytes() + stored->sequence_extra(),
+                  &empty, sizeof(empty));
     }
   }
   static void Destroy(StoredValue& stored) noexcept { stored.DestroyPin(); }
   StoredValue Store(const RecordLocation& value) const noexcept {
     return StoredValue(value, StoredValue::LogicalBytesFor(value.logical_size_),
-                       layout_);
+                       layout_,
+                       StoredValue::SequenceExtraFor(value.mutation_sequence_));
   }
   static Extra StoreExtra(const RecordLocation& value) noexcept {
     return value.expire_at_ms_;
@@ -420,7 +471,7 @@ struct RecordIndexEntryPolicy {
                              std::uint16_t owner) noexcept {
     assert(value.has_expiry() == (extra != nullptr));
     return RecordLocation(
-        RecordLocationCore(value.block_id(), value.mutation_sequence_, epoch,
+        RecordLocationCore(value.block_id(), value.mutation_sequence(), epoch,
                            value.logical_size(),
                            value.MaterializeMetadata(owner)),
         extra == nullptr ? 0 : static_cast<std::uint64_t>(*extra));
@@ -447,7 +498,7 @@ static_assert(static_cast<std::uint8_t>(ValueType::kStream) < (1U << 3));
 static_assert(sizeof(RecordLocationCore) == 32);
 static_assert(sizeof(RecordLocation) == 40);
 static_assert(alignof(RecordLocation) == 8);
-static_assert(sizeof(RecordIndex::Entry) == 17);
-static_assert(sizeof(RecordIndex::ExtendedEntry) == 25);
+static_assert(sizeof(RecordIndex::Entry) == 13);
+static_assert(sizeof(RecordIndex::ExtendedEntry) == 21);
 
 }  // namespace lavik::storage

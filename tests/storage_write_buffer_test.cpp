@@ -296,7 +296,7 @@ class WriteBufferTestPeer {
       co_return absl::InternalError("incorrect sparse UUID accounting");
     for (const auto& [entry, id] : store.recovery_.external_keys_) {
       const auto expected = id[1] == 2 ? 5u : 4u;
-      if (entry->value_.mutation_sequence_ != expected)
+      if (entry->value_.mutation_sequence() != expected)
         co_return absl::InternalError("aliased winner crossed identities");
     }
     co_return absl::OkStatus();
@@ -361,7 +361,7 @@ class WriteBufferTestPeer {
     for (std::size_t i = 0; i < kKeys; ++i) {
       const auto key = "{rehash}" + std::to_string(i);
       auto* entry = index.Find(ComputeDigest(key), key);
-      if (!entry || entry->value_.mutation_sequence_ != i + 1)
+      if (!entry || entry->value_.mutation_sequence() != i + 1)
         co_return absl::InternalError("recovery lost a winner during rehash");
     }
     co_return absl::OkStatus();

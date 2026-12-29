@@ -756,7 +756,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
   if (!found || store.index_generations_[db_id] != snapshot.index_generation_ ||
       EffectiveRecordDbEpoch(partition, db_id) != snapshot.db_epoch_ ||
       partition.replication_epoch_ != snapshot.replication_epoch_ ||
-      found->value_.mutation_sequence_ != location.mutation_sequence_ ||
+      found->value_.mutation_sequence() != location.mutation_sequence_ ||
       found->value_.value_type() != ValueType::kString ||
       IsExpiredNow(*found) ||
       found->value_.logical_size() != location.logical_size_ ||
@@ -1685,7 +1685,7 @@ StorageEngine::Impl::LoadValueSlow(WorkerStore& key_store,
     }
     auto* current = *resolved;
     if (current == nullptr || current->value_.kind() != RecordKind::kValue ||
-        current->value_.mutation_sequence_ != location.mutation_sequence_) {
+        current->value_.mutation_sequence() != location.mutation_sequence_) {
       // Database-epoch invalidation is not serialized by an individual key
       // lock. If it removed or replaced this logical mutation while the read
       // was suspended, report ordinary absence; snapshot callers already

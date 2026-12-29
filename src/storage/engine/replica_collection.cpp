@@ -156,8 +156,9 @@ Task<absl::Status> StorageEngine::Impl::BeginReplicaCollection(
   auto current = co_await FindVerifiedEntry(
       store, partition.indexes_[stage.db_id_], digest, stage.key_);
   if (!current.ok()) co_return current.status();
-  state->skip_ = *current != nullptr && (*current)->value_.mutation_sequence_ >=
-                                            stage.mutation_sequence_;
+  state->skip_ =
+      *current != nullptr &&
+      (*current)->value_.mutation_sequence() >= stage.mutation_sequence_;
   // A superseded snapshot still passes full wire framing/count/length checks,
   // but never becomes a logical object. Do not build a global uniqueness
   // index or read the newer object's pages to validate discarded members;

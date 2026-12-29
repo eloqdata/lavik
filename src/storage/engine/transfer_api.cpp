@@ -649,7 +649,8 @@ StorageEngine::Impl::ReadValueForTransferLocked(
         co_return absl::CancelledError(
             "collection transfer population changed during boundary reads");
       if (*resolved == nullptr || !(*resolved)->value_.grouped() ||
-          (*resolved)->value_.mutation_sequence_ != location.mutation_sequence_)
+          (*resolved)->value_.mutation_sequence() !=
+              location.mutation_sequence_)
         co_return absl::NotFoundError(
             "Stream root changed during boundary reads");
       auto version = source->saved_.grouped_->version();

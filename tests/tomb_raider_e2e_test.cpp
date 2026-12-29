@@ -825,7 +825,7 @@ class TombRaiderTestPeer {
     if (!entry.ok()) co_return entry.status();
     if (*entry == nullptr ||
         (*entry)->value_.kind() != RecordKind::kTombstone ||
-        (*entry)->value_.mutation_sequence_ != sequence)
+        (*entry)->value_.mutation_sequence() != sequence)
       co_return absl::FailedPreconditionError(
           "fixture tombstone has another sequence");
     std::optional<std::uint64_t> block;
