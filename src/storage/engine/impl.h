@@ -399,6 +399,14 @@ struct alignas(32) BlockState {
                                          std::memory_order_acquire,
                                          std::memory_order_relaxed);
   }
+  // Whether the owner may take a pin in the same step. A record or key block
+  // whose release has begun is destroyed by its owner in the step that finds no
+  // pin left, so a snapshot that holds one can still read it.
+  // Extents never get there with a pin: they stay closed once freeing.
+  bool AcceptsLocalPin() const noexcept {
+    return allocated_ && (!freeing_ || (kind_ != BlockKind::kPayloadExtent &&
+                                        pin_count() != 0));
+  }
   void CloseRemotePins() noexcept {
     pins_.fetch_or(kRemoteClosed, std::memory_order_acq_rel);
   }
@@ -1244,6 +1252,14 @@ struct DeviceAllocator {
   std::uint64_t next_allocation_epoch_ = 1;
   std::vector<std::uint64_t> ready_blocks_;
   std::vector<std::uint64_t> cold_free_;
+  // One flag per block of the device: a read of it failed on the device. Any
+  // worker sets it, normally under its read pin; the owner tests it before the
+  // block can be allocated again. It describes the medium, not one allocation,
+  // so nothing clears it before a restart.
+  std::vector<std::atomic<bool>> read_failed_;
+  // Blocks kept out of the free pools because of that flag. Owner-written.
+  std::atomic<std::uint64_t> quarantined_blocks_{0};
+  bool quarantine_full_ = false;
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
   // Shared by archive dirty bits during writes and checkpoint discovery
@@ -2081,6 +2097,9 @@ class StorageEngine::Impl {
         if (++promotion_generation_ == 0) ++promotion_generation_;
         scanned_promotion_generation_ = 0;
       }
+      // Time of the last scan that could not read or decode this block; 0 if
+      // none. Cleaning leaves the block alone for one cooldown after it.
+      std::int64_t scan_failed_ms_ = 0;
       std::int64_t last_append_ms_ = 0;
       bool counted_backlog_ = false;
       std::uint32_t backlog_bytes_ = 0;
@@ -4033,6 +4052,44 @@ class StorageEngine::Impl {
   Task<absl::StatusOr<ReservedBlock>> AllocateFromDevice(
       std::size_t device_index, AllocationPurpose purpose);
 
+  // Remembers that a read of this block failed. Only errors of the device
+  // count; cancellation, exhausted resources and invalid requests have status
+  // codes of their own.
+  void NoteReadError(std::uint64_t block_id,
+                     const absl::Status& status) noexcept {
+    if (!absl::IsUnknown(status)) return;
+    device_allocators_[DeviceIndexForBlock(block_id)]
+        ->read_failed_[LocalBlockId(block_id)]
+        .store(true, std::memory_order_release);
+  }
+  void NoteReadErrno(std::uint64_t block_id, int error) noexcept {
+    switch (error) {
+      case EAGAIN:
+      case EBUSY:
+      case ECANCELED:
+      case EINVAL:
+      case EBADF:
+      case ENOSPC:
+      case EMFILE:
+      case ENFILE:
+      case ENOMEM:
+      case ENOENT:
+        return;
+      default:
+        device_allocators_[DeviceIndexForBlock(block_id)]
+            ->read_failed_[LocalBlockId(block_id)]
+            .store(true, std::memory_order_release);
+    }
+  }
+  std::uint64_t QuarantinedBlocks() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& allocator : device_allocators_)
+      total += allocator->quarantined_blocks_.load(std::memory_order_relaxed);
+    return total;
+  }
+  // Whether a free block must stay out of the free pools.
+  bool QuarantineLocal(std::size_t device_index, DeviceAllocator& allocator,
+                       std::uint64_t block_id);
   Task<absl::Status> ReturnColdBlocksLocal(std::size_t device_index,
                                            std::vector<ReservedBlock> blocks);
 
@@ -4948,6 +5005,8 @@ class StorageEngine::Impl {
 
   Task<absl::Status> PublishShutdownCheckpoint(std::uint64_t generation);
 
+  class CheckpointPrefetchSlot;
+
   Task<absl::Status> DiscoverCheckpoint(WorkerStore& store,
                                         CheckpointLoadResult* result);
 
@@ -4981,14 +5040,17 @@ class StorageEngine::Impl {
 
   // Tomb raider: a full-disk sweep that retires tombstones nothing on disk
   // needs any more, and re-validates stale shielding bits along the way.
-  // One dangerous older record for a claimed key, seen anywhere on any
-  // worker's blocks, exempts the entry for the round.
+  // Any surviving older value, even an expired one on another worker,
+  // exempts the entry for the round.
   struct TombClaim {
     std::uint64_t mutation_sequence_ = 0;
     std::uint64_t replication_epoch_ = 0;
+    std::uint64_t block_id_ = 0;
+    std::uint32_t record_offset_ = 0;
     Digest digest_{};
     std::string key_;
     std::uint8_t db_id_ = 0;
+    bool transaction_ = false;
   };
 
   // Captured before marking. No task outlives the round; cross-worker claims
@@ -5012,6 +5074,8 @@ class StorageEngine::Impl {
     kAfterStagingPin,
     kAfterStagingSweep,
     kAfterSweepRead,
+    kRecordBlockRead,
+    kTransactionBlockRead,
     kBeforeRetirementWait,
   };
   using TombRaiderTestHook =
@@ -5130,6 +5194,13 @@ class StorageEngine::Impl {
   Task<absl::Status> DefragOne(WorkerStore* store);
 
   Task<absl::Status> DefragRecordCheckpoint(WorkerStore& store);
+
+  // A relocation can publish on a different owner. The source cannot inspect
+  // that owner's write_failed_ flag when deciding whether to retry a read.
+  static constexpr absl::string_view kRelocationWriteFailure =
+      "type.googleapis.com/lavik.storage.RelocationWriteFailure";
+  static absl::Status RelocationWriteError(const WorkerStore& destination,
+                                           absl::Status failure);
 
   Task<absl::StatusOr<std::optional<RelocationDurabilityFence>>>
   RelocateIfCurrent(unsigned key_owner, std::string_view key,
@@ -5431,6 +5502,8 @@ class StorageEngine::Impl {
 #endif
   std::atomic<std::int64_t> tx_cleaner_next_run_ms_{0};
   std::atomic<bool> tx_cleaner_dirty_{true};
+  // The current round left a block in place because its records are unreadable.
+  std::atomic<bool> tx_cleaner_unreadable_{false};
   std::atomic<bool> tx_cleaner_running_{false};
   // Completion changes even if another physical round starts immediately;
   // allocator waiters must not mistake running false->true for the same round.

@@ -856,17 +856,20 @@ absl::StatusOr<CheckpointChunkHeader> ValidateCheckpointChunk(
   return chunk;
 }
 
+}  // namespace
+
 // A checkpoint reader alternates two of these slots. Each slot submits the
 // header immediately and chains the payload read from that completion, so the
 // next block remains in flight while the worker decodes the current block.
 // The buffer belongs to the worker's maintenance pool. If a decoder abandons
 // prefetch on corruption, completion reclaims State and drops its in-flight
 // count; startup drains that count before another phase reuses the buffer.
-class CheckpointPrefetchSlot {
+class StorageEngine::Impl::CheckpointPrefetchSlot {
   struct State;
 
  public:
   using Result = absl::StatusOr<std::optional<BlockHeader>>;
+  enum class ReadKind { kPrefix, kCapacity, kBody, kReferences };
 
   CheckpointPrefetchSlot() = default;
   CheckpointPrefetchSlot(const CheckpointPrefetchSlot&) = delete;
@@ -890,12 +893,10 @@ class CheckpointPrefetchSlot {
     return absl::OkStatus();
   }
 
-  void Start(Worker& worker, FixedFile file, std::uint64_t offset,
-             std::uint64_t generation, unsigned worker_count,
-             bool prefix_only = false) {
+  void Start(WorkerStore& reader, std::uint64_t block_id, ReadKind kind) {
     assert(state_ != nullptr);
     assert(!state_->active_);
-    state_->Start(worker, file, offset, generation, worker_count, prefix_only);
+    state_->Start(reader, block_id, kind);
   }
 
   struct Awaiter {
@@ -942,15 +943,16 @@ class CheckpointPrefetchSlot {
           registered_(registered && !bycorf::SpdkStorageEnabled()),
           in_flight_(&in_flight) {}
 
-    void Start(Worker& worker, FixedFile file, std::uint64_t offset,
-               std::uint64_t generation, unsigned worker_count,
-               bool prefix_only) {
-      worker_ = &worker;
-      file_ = file;
+    void Start(WorkerStore& reader, std::uint64_t block_id, ReadKind kind) {
+      engine_ = reader.engine_;
+      block_id_ = block_id;
+      const auto [file_id, offset] = engine_->FileOffset(block_id);
+      worker_ = reader.worker_;
+      file_ = reader.files_[file_id];
       offset_ = offset;
-      generation_ = generation;
-      worker_count_ = worker_count;
-      prefix_only_ = prefix_only;
+      generation_ = engine_->checkpoint_root_.generation_;
+      worker_count_ = engine_->worker_count_;
+      kind_ = kind;
       phase_ = Phase::kHeader;
       active_ = true;
       complete_ = false;
@@ -965,6 +967,13 @@ class CheckpointPrefetchSlot {
     void Complete(Worker& worker, int result, unsigned flags) override {
       (void)flags;
       assert(&worker == worker_);
+      LAVIK_FAULT_INJECT(
+          if (phase_ == Phase::kPayload &&
+              ((kind_ == ReadKind::kBody &&
+                LAVIK_FAULT_MATCHES("LAVIK_FAIL_CHECKPOINT_BODY_READ", "1")) ||
+               (kind_ == ReadKind::kPrefix &&
+                LAVIK_FAULT_MATCHES("LAVIK_FAIL_CHECKPOINT_PREFIX_READ", "1"))))
+              result = -EIO;);
       if (result < 0) {
         Finish(absl::ErrnoToStatus(-result, "checkpoint read failed"));
         return;
@@ -998,7 +1007,7 @@ class CheckpointPrefetchSlot {
       }
       header_ = header;
       payload_read_bytes_ =
-          prefix_only_
+          kind_ == ReadKind::kPrefix
               ? AlignDirect(kBlockHeaderBytes + sizeof(CheckpointChunkHeader))
               : AlignDirect(header.committed_bytes_);
       phase_ = Phase::kPayload;
@@ -1019,6 +1028,10 @@ class CheckpointPrefetchSlot {
     }
 
     void Finish(Result result) {
+      // A failed decoder can abandon this slot before or after completion.
+      // Record device errors before releasing the in-flight count so fallback
+      // cannot recycle a bad block after reading only its valid header.
+      if (!result.ok()) engine_->NoteReadError(block_id_, result.status());
       result_.emplace(std::move(result));
       complete_ = true;
       auto* in_flight = in_flight_;
@@ -1049,7 +1062,9 @@ class CheckpointPrefetchSlot {
     bool active_ = false;
     bool complete_ = false;
     bool orphaned_ = false;
-    bool prefix_only_ = false;
+    Impl* engine_ = nullptr;
+    std::uint64_t block_id_ = 0;
+    ReadKind kind_ = ReadKind::kPrefix;
     std::coroutine_handle<> waiter_{};
     std::optional<Result> result_;
   };
@@ -1069,8 +1084,6 @@ class CheckpointPrefetchSlot {
 
   State* state_ = nullptr;
 };
-
-}  // namespace
 
 Task<absl::Status> StorageEngine::Impl::DrainCheckpointReads(
     WorkerStore& store) {
@@ -2009,16 +2022,11 @@ Task<absl::Status> StorageEngine::Impl::DiscoverCheckpoint(
         store.checkpoint_reads_in_flight_);
     if (!initialized.ok()) co_return initialized;
   }
-  auto start_prefetch = [this, &store](CheckpointPrefetchSlot& slot,
-                                       std::uint64_t block_id,
-                                       bool prefix_only) {
-    const auto [file_id, offset] = FileOffset(block_id);
-    slot.Start(*store.worker_, store.files_[file_id], offset,
-               checkpoint_root_.generation_, worker_count_, prefix_only);
-  };
+  using ReadKind = CheckpointPrefetchSlot::ReadKind;
 
   std::vector<std::uint64_t> capacity_blocks;
-  if (!candidates.empty()) start_prefetch(prefetch[0], candidates[0], true);
+  if (!candidates.empty())
+    prefetch[0].Start(store, candidates[0], ReadKind::kPrefix);
   LAVIK_FAULT_INJECT(
       if (!candidates.empty() &&
           LAVIK_FAULT_MATCHES("LAVIK_FAIL_CHECKPOINT_PREFETCH_AFTER_SUBMIT",
@@ -2031,8 +2039,8 @@ Task<absl::Status> StorageEngine::Impl::DiscoverCheckpoint(
     auto candidate = co_await current.Wait();
     if (!candidate.ok()) co_return candidate.status();
     if (index + 1 < candidates.size()) {
-      start_prefetch(prefetch[(index + 1) % prefetch.size()],
-                     candidates[index + 1], true);
+      prefetch[(index + 1) % prefetch.size()].Start(
+          store, candidates[index + 1], ReadKind::kPrefix);
     }
     if (!candidate->has_value()) continue;
     auto chunk = ValidateCheckpointChunk(current.data(), **candidate,
@@ -2057,15 +2065,15 @@ Task<absl::Status> StorageEngine::Impl::DiscoverCheckpoint(
   }
 
   if (!capacity_blocks.empty()) {
-    start_prefetch(prefetch[0], capacity_blocks[0], false);
+    prefetch[0].Start(store, capacity_blocks[0], ReadKind::kCapacity);
   }
   for (std::size_t index = 0; index < capacity_blocks.size(); ++index) {
     CheckpointPrefetchSlot& current = prefetch[index % prefetch.size()];
     auto candidate = co_await current.Wait();
     if (!candidate.ok()) co_return candidate.status();
     if (index + 1 < capacity_blocks.size()) {
-      start_prefetch(prefetch[(index + 1) % prefetch.size()],
-                     capacity_blocks[index + 1], false);
+      prefetch[(index + 1) % prefetch.size()].Start(
+          store, capacity_blocks[index + 1], ReadKind::kCapacity);
     }
     if (!candidate->has_value()) {
       co_return absl::InternalError(
@@ -2661,7 +2669,9 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
     if (std::binary_search(owners.begin(), owners.end(), shard)) return shard;
     return owners[block_id % owners.size()];
   };
-  auto start_prefetch = [this, &store, &reader_for](
+  const auto kind = attach ? CheckpointPrefetchSlot::ReadKind::kReferences
+                           : CheckpointPrefetchSlot::ReadKind::kBody;
+  auto start_prefetch = [&store, &reader_for, kind](
                             CheckpointPrefetchSlot& slot,
                             std::uint64_t block_id) {
     // Preserve the local double-buffered path. A changed controller topology
@@ -2669,9 +2679,7 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
     // or reused. Only the I/O worker accesses its completion state until the
     // awaited handoff back to the shard.
     if (reader_for(block_id) != store.worker_->id()) return;
-    const auto [file_id, offset] = FileOffset(block_id);
-    slot.Start(*store.worker_, store.files_[file_id], offset,
-               checkpoint_root_.generation_, worker_count_);
+    slot.Start(store, block_id, kind);
   };
   if (block_count != 0) start_prefetch(prefetch[0], block_at(0));
   LAVIK_FAULT_INJECT(if (store.checkpoint_reads_in_flight_.load(
@@ -2699,12 +2707,9 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
       // cross workers and the durable checkpoint format is unchanged.
       candidate = co_await bycorf::SubmitTaskTo(
           reader,
-          [this, reader, block_id,
+          [this, reader, block_id, kind,
            &current]() -> Task<CheckpointPrefetchSlot::Result> {
-            auto& io_store = *stores_[reader];
-            const auto [file_id, offset] = FileOffset(block_id);
-            current.Start(*io_store.worker_, io_store.files_[file_id], offset,
-                          checkpoint_root_.generation_, worker_count_);
+            current.Start(*stores_[reader], block_id, kind);
             co_return co_await current.Wait();
           });
     }

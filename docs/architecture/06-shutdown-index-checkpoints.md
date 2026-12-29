@@ -261,6 +261,9 @@ entries without the multi-version arbitration used by the ordinary record
 scan. Each owner borrows two fixed maintenance read buffers.
 Startup drains all prefetch I/O, including abandoned and delegated reads, before
 another checkpoint phase, cold scan, or maintenance can reuse those images.
+Each completion records device errors before the drain can finish, even if
+the decoder has abandoned the result. This lets the allocator quarantine
+a failed block when fallback reads only its header.
 The writer streams each key and directory into a shared fragment buffer.
 It resumes traversal on the frozen view after each fragment write. The
 loader reserves one complete metadata frame at a time. Inline keys fit in

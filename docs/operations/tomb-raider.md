@@ -42,6 +42,17 @@ Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero
 starts in off mode.
 
+A key becomes invisible on deletion or expiry. Its tombstone can still
+occupy an index slot for as long as an older value survives in the same
+database epoch. Tomb Raider ignores the older value's TTL because a clock
+correction could make that value visible again during recovery.
+
+A successful sweep can remove the tombstone once defrag or transaction
+cleaning has reclaimed all such older values. There is no time limit on
+retention. For example, a mostly live block can stay above the defrag
+threshold indefinitely. Increasing the sweep frequency alone cannot free
+the corresponding index slots.
+
 ## Population availability
 
 Cleanup requires a complete, usable local population. A complete replica can
@@ -56,7 +67,9 @@ Cleanup resumes automatically only after that population change completes,
 including all native flow cuts or all sources in a Redis Cluster import.
 Failed or interrupted rebuilds remain blocked. These transitions never turn
 the user configuration OFF. Shutdown drains cleanup before freezing storage;
-a fatal storage error prevents further rounds.
+a fatal storage error prevents further rounds. A round that lacks memory, or
+whose read a busy device refuses (`EAGAIN`), ends early, and the next one starts
+as scheduled.
 
 `FLUSHDB` and `FLUSHALL` may overlap cleanup. Their epoch and index-generation
 changes invalidate the current round, which finishes any committed retirement
@@ -66,6 +79,10 @@ Concurrent defrag may temporarily delay a sweep while record-block retirement
 becomes durable. The sweep then skips that old allocation and continues the
 same round, preserving its progress and the configured schedule. A tombstone
 already claimed before its older block retired may remain until the next round.
+
+A round also ends early, without removing any tombstone, when it cannot read a
+transaction block or the separately stored long key of a value in one, or when
+it finds a damaged record in any block. The server log names the reason.
 
 ## Inspecting progress
 

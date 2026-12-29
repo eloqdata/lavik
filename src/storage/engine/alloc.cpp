@@ -279,7 +279,9 @@ Task<absl::Status> StorageEngine::Impl::RefillReadyBlocksLocal(
          !allocator.cold_free_.empty()) {
     const std::uint64_t block_id = allocator.cold_free_.back();
     allocator.cold_free_.pop_back();
-    activated.push_back(block_id);
+    // A reader that joined another one's I/O can report its error late.
+    if (!QuarantineLocal(device_index, allocator, block_id))
+      activated.push_back(block_id);
   }
   while (activated.size() < kActivationBatchBlocks &&
          allocator.next_pristine_ < device.capacity_blocks_) {
@@ -480,6 +482,35 @@ Task<absl::Status> StorageEngine::Impl::ReturnUnarchivedBlocks(
   co_return co_await ReturnColdBlocks(std::move(blocks));
 }
 
+bool StorageEngine::Impl::QuarantineLocal(std::size_t device_index,
+                                          DeviceAllocator& allocator,
+                                          std::uint64_t block_id) {
+  if (!allocator.read_failed_[LocalBlockId(block_id)].load(
+          std::memory_order_acquire))
+    return false;
+  // New values in such a block would be accepted and then be unreadable. Its
+  // allocation bit is already clear, so a restart neither reads nor remembers
+  // it. The bound keeps a failing device from losing its space unnoticed.
+  const std::uint64_t limit = std::max<std::uint64_t>(
+      1, devices_[device_index].data_block_count_ / 100);
+  const std::uint64_t count =
+      allocator.quarantined_blocks_.load(std::memory_order_relaxed);
+  if (count >= limit) {
+    if (!std::exchange(allocator.quarantine_full_, true))
+      spdlog::error(
+          "device {} has {} blocks with read errors in quarantine, which is "
+          "the limit; further ones are used again",
+          device_index, count);
+    return false;
+  }
+  allocator.quarantined_blocks_.store(count + 1, std::memory_order_relaxed);
+  spdlog::warn(
+      "device {} block {} had a read error and stays unused until a restart "
+      "({} of at most {})",
+      device_index, block_id, count + 1, limit);
+  return true;
+}
+
 Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     std::size_t device_index, std::vector<ReservedBlock> blocks) {
   DeviceAllocator& allocator = *device_allocators_[device_index];
@@ -556,8 +587,10 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     unlock.Adopt();
     if (allocator.failed_) co_return *allocator.failed_;
   }
-  for (const auto& block : blocks)
-    allocator.cold_free_.push_back(block.block_id_);
+  for (const auto& block : blocks) {
+    if (!QuarantineLocal(device_index, allocator, block.block_id_))
+      allocator.cold_free_.push_back(block.block_id_);
+  }
   co_return absl::OkStatus();
 }
 

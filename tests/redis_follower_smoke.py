@@ -669,6 +669,8 @@ def unavailable_startup(lavik, redis, root):
 
 
 def exercise(lavik, redis, root):
+    from gate_cluster_create import has_fault
+
     def tomb_stats(client):
         return dict(
             line.split(":", 1)
@@ -751,12 +753,17 @@ def exercise(lavik, redis, root):
                 lambda: target.call("GET", "reaped-delete") == "buried",
             )
             assert source.call("DEL", "reaped-delete") == 1
+            # Advance this slot's ordinary append stream by a block. Defrag
+            # can then retire the old value before the next successful sweep.
+            padding = "x" * 4096
+            for _ in range(8 * 1024 * 1024 // len(padding)):
+                assert source.call("SET", "{reaped-delete}roll", padding) == "OK"
+            assert target.call("DEFRAG", "RESUME") == "OK"
             H.wait_until(
                 "standalone replica physically reaps replicated delete",
                 20,
                 lambda: int(tomb_stats(target)["tomb_raider_reaped"]) > reaped_before,
             )
-            assert target.call("GET", "reaped-delete") is None
             assert source.call("MULTI") == "OK"
             assert source.call("SET", "tx-a", "a") == "QUEUED"
             assert source.call("SET", "tx-b", "b") == "QUEUED"
@@ -766,6 +773,8 @@ def exercise(lavik, redis, root):
                 10,
                 lambda: target.call("MGET", "tx-a", "tx-b") == ["a", "b"],
             )
+            # The transaction follows the DEL, so that one is applied as well.
+            assert target.call("GET", "reaped-delete") is None
             reject(target, ("REPLICAOF", "127.0.0.1", native_port), "ERR")
             reject(target, ("REPLICAOF", "127.0.0.1", H.free_port()), "ERR")
             assert target.call("GET", "baseline") == "db15"

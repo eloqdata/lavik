@@ -1025,8 +1025,10 @@ old live-byte accounting while the read finishes. Defrag closes remote pin
 admission before inspecting the count; the last pin on a pending block asks its
 owner to reconsider reclamation. Flush uses the same close-before-count order
 when retiring a sealed staging buffer: either it releases the buffer immediately
-or the last pin notifies the owner to finish the release. Local fallback reads
-retain their existing pin rules. Database/replication epoch and population-generation
+or the last pin notifies the owner to finish the release. A backup or full sync
+pins the blocks of its index snapshot and reads them later. The owner therefore
+admits new local pins on a record block whose release has begun for as long as
+another pin holds it, and refuses them once none is left. Database/replication epoch and population-generation
 changes invalidate an in-flight payload read. Worker shutdown drains I/O and
 destroys suspended frames on all workers before destroying any remotely
 referenced index, arena or block state. After that all-worker barrier, storage
@@ -1246,6 +1248,15 @@ cursor is derived from currently set bitmap bits, not a durable historical
 high-water mark; a retired tail can retain old records after restart. Unused
 ready-pool entries therefore have no recoverable header from an earlier life.
 
+A block with a failed device read is not placed in either free pool again while
+the process lives, because values written to it could be accepted and then be
+unreadable. A reader sets the mark before it releases its pin, so the owner sees
+it before it can free the block. The same holds for a checkpoint block that
+could not be read at startup before the fallback to the record scan. The mark is
+runtime state: the allocation bit is clear, so recovery neither reads nor
+remembers the block. At most 1% of the blocks of a device, and at least one, are
+held back; beyond that, blocks are reused and the limit is logged.
+
 A destructive replica reset makes the prior records logically obsolete by
 epoch; it does not make their blocks immediately allocatable. Partial-attempt
 blocks and retired-but-unreclaimed blocks remain excluded from reported
@@ -1343,25 +1354,34 @@ round. Complete, usable populations are eligible on standalone and Meta-managed
 nodes, including replicas disconnected from their source. Owner leases,
 physical roles, and transport connectivity do not grant or revoke this local
 maintenance capability. Tomb Raider marks tombstones and shielding values as
-initially unclaimed, sweeps all ordinary record blocks, claims candidates for
-which an older unexpired value still exists, and only then clears stale
-shielding or erases unclaimed tombstones. Each worker captures its blocks'
-durable and append boundaries, scans their unflushed staging tails, and then
-reads the corresponding disk prefixes. A staging scan pins one buffer across
-key lookups and claim batches, releasing it before disk-prefix scanning or
-retirement waits. A captured tail whose buffer was already returned is durable
-and is scanned from disk instead. The sweep neither forces a flush nor seals
-streams; its two ranges cover older values that could otherwise survive
-premature tombstone removal. Runtime block removal can precede durable
-allocation-bitmap retirement, so an absent runtime block alone never proves
-that its old values are unrecoverable. Before capturing its local block set, a sweep waits for
-pending record-block retirements to become durable. If a captured block is
-being retired, the sweep waits for that retirement, then skips the obsolete
-allocation and continues the same round. Claims already made from that block
-remain conservative: they can retain a tombstone for another round, but cannot
-permit premature deletion. The round state is process-local. A crash or shutdown
-can forfeit a round because recovery reconstructs the conservative tombstone
-and shielding state and the next round repeats the proof.
+initially unclaimed, sweeps all ordinary and transaction record blocks, claims
+candidates for which an older value survives in the current database epoch,
+and only then clears stale shielding or erases unclaimed tombstones. The
+sweep ignores TTLs for both explicit deletion and natural expiration. A
+clock correction can make an expired record visible during recovery, so
+its physical retirement must be durable before that record can be ignored.
+Each worker captures its blocks' durable and append boundaries, scans their
+unflushed staging tails, and then reads the corresponding disk prefixes. A
+staging scan pins one buffer across key lookups and claim batches, releasing it
+before disk-prefix scanning or retirement waits. A disk-prefix read pins its
+block only while the read runs. A captured tail whose buffer was already
+returned is durable and is scanned from disk instead. The sweep
+neither forces a flush nor seals streams; its two ranges cover older values
+that could otherwise survive premature tombstone removal. Runtime block removal
+can precede durable allocation-bitmap retirement, so an absent runtime block
+alone never proves that its old values are unrecoverable. Before capturing its
+local block set, a sweep waits for pending record-block retirements to become
+durable. If a captured block is being retired, the sweep waits for that
+retirement, then skips the obsolete allocation and continues the same round.
+Claims already made from that block remain conservative: they can retain a
+tombstone for another round, but cannot permit premature deletion. A
+transaction block that cannot be read ends the round without removing anything,
+because its values are unknown; tombstones stay until a later round reads or no
+longer needs that block. The same applies when the separately stored long key of
+a value in a transaction block cannot be read, and when any block contains a
+damaged record. The round state is process-local.
+A crash or shutdown can forfeit a round because recovery reconstructs the
+conservative tombstone and shielding state and the next round repeats the proof.
 
 Index capacity follows removal from the in-memory index: replacing a value with a
 tombstone retains its slot, while erasing the entry enables incremental bucket
@@ -1470,6 +1490,15 @@ state remains unchanged, checks retirement conditions in memory, and retains
 any outstanding destination durability obligations. Accounting or dependency
 progress permits another scan; rollback that restores earlier winners also
 invalidates remembered scans before those winners can be overlooked.
+
+A Tx block whose records, or the separately stored long keys they name, cannot
+be read or decoded stays allocated together with the commit decisions it needs.
+The cleaner logs the failure, counts it, leaves that block alone for one
+cooldown, and goes on with the other blocks, so damage to one block does not
+refuse later grouped writes. The shutdown drain reads the block once more
+without waiting for the cooldown. If that fails too, no shutdown checkpoint is
+published, and the next start scans every allocated block and refuses to serve
+until the block is readable again.
 
 Each worker keeps one transaction append stream. The active append block does
 not count toward the reported sealed Tx-record backlog. That backlog describes

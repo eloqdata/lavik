@@ -346,6 +346,12 @@ class RecordImage {
                         .expire_at_ms_ = expiry});
   }
 
+  void Tombstone(std::string_view key, std::uint64_t sequence) {
+    Append(key, {},
+           RecordHeader{.kind_ = RecordKind::kTombstone,
+                        .mutation_sequence_ = sequence});
+  }
+
   void IndirectValue(const IndirectKeyId& id, std::string_view key,
                      std::string_view value, std::uint64_t sequence,
                      std::uint64_t expiry = 0) {
@@ -2021,6 +2027,12 @@ TEST(GroupedRecoveryE2e, CheckpointRestoresGroupedGraphAndExternalPayload) {
 // next record scan prefers the tombstone and drops them.
 TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
   RecordImage image(64);
+  // Put the old value in its own block so defrag can retire it without
+  // moving the later tombstone out of the checkpoint fixture.
+  image.InlineValue("{k}", 1, 1);
+  image.FinishBlock(BlockKind::kRecords);
+  image.InlineValue("{k}neighbor", 2, 0);
+  image.Tombstone("{k}", 3);
   image.Finish();
   const auto info = [](ChildServer& server, std::string_view field) {
     const std::string text = server.Command({"INFO"});
@@ -2031,16 +2043,19 @@ TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
   };
   {
     ChildServer server(image, true);
-    // A live record of the same slot keeps the tombstone's block in use.
-    ASSERT_EQ(server.Command({"SET", "{k}neighbor", "kept"}), "+OK");
-    // The deadline leaves time for the DEL on a slow machine.
-    ASSERT_EQ(server.Command({"SET", "{k}", "old", "PX", "2000"}), "+OK");
-    ASSERT_EQ(server.Command({"DEL", "{k}"}), ":1");
+    // A cold scan sees an expired value and rebuilds an unshielded
+    // tombstone. The record still protects it until defrag resumes.
     ASSERT_EQ(
         server.Command({"CONFIG", "SET", "tomb-raider-interval-ms", "100"}),
         "+OK");
-    // The old value stops needing its tombstone when it expires.
     const auto until = std::chrono::steady_clock::now() + 20s;
+    while (info(server, "tomb_raider_rounds") == 0 &&
+           std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(20ms);
+    }
+    ASSERT_GT(info(server, "tomb_raider_rounds"), 0u);
+    ASSERT_EQ(info(server, "tomb_raider_reaped"), 0u);
+    ASSERT_EQ(server.Command({"DEFRAG", "RESUME"}), "+OK");
     while (info(server, "tomb_raider_reaped") == 0 &&
            std::chrono::steady_clock::now() < until) {
       std::this_thread::sleep_for(20ms);
@@ -2060,7 +2075,7 @@ TEST(GroupedRecoveryE2e, CheckpointKeepsSequencesAboveReclaimedTombstones) {
   }
   ChildServer scanned(image);
   EXPECT_EQ(scanned.Command({"GET", "{k}"}), "new");
-  EXPECT_EQ(scanned.Command({"GET", "{k}neighbor"}), "kept");
+  EXPECT_EQ(scanned.Command({"GET", "{k}neighbor"}), "v");
 }
 
 // Transaction ids also name object incarnations and revisions. The records of
@@ -2264,8 +2279,15 @@ TEST(GroupedRecoveryE2e, FailedCheckpointPrefetchDrainsBeforeRecoveryReuse) {
           << server.Log();
     }
     {
+      // Abandon the slot before its payload completes. A fallback scan sees
+      // a valid checkpoint header and cannot rediscover the payload error.
       grouped_e2e::ScopedEnvironment fail(
           "LAVIK_FAIL_CHECKPOINT_PREFETCH_AFTER_SUBMIT", phase);
+      grouped_e2e::ScopedEnvironment read_error(
+          std::string_view(phase) == "discovery"
+              ? "LAVIK_FAIL_CHECKPOINT_PREFIX_READ"
+              : "LAVIK_FAIL_CHECKPOINT_BODY_READ",
+          "1");
       ChildServer recovered(image, true);
       EXPECT_EQ(recovered.Command({"GET", "inline"}), "value");
       EXPECT_EQ(recovered.Command({"GET", key}), "key-extents");
@@ -2277,6 +2299,10 @@ TEST(GroupedRecoveryE2e, FailedCheckpointPrefetchDrainsBeforeRecoveryReuse) {
       EXPECT_NE(recovered.Log().find("falling back to record scan"),
                 std::string::npos)
           << recovered.Log();
+      EXPECT_NE(recovered.Command({"INFO", "stats"})
+                    .find("storage_quarantined_blocks:1\r\n"),
+                std::string::npos)
+          << recovered.Log();
       ASSERT_EQ(recovered.Wait(true), 0) << recovered.Log();
     }
     ChildServer restarted(image, true);
@@ -2285,6 +2311,38 @@ TEST(GroupedRecoveryE2e, FailedCheckpointPrefetchDrainsBeforeRecoveryReuse) {
               std::string::npos)
         << restarted.Log();
   }
+}
+
+// The record scan would hand a checkpoint block with a bad sector to new
+// values, because it reads only the header of the block.
+TEST(GroupedRecoveryE2e, UnreadableCheckpointBlockIsNotReused) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires checkpoint read failure injection";
+#endif
+  // The quarantine of a device this small holds one block.
+  RecordImage image(128);
+  image.Finish();
+  {
+    ChildServer server(image, true);
+    ASSERT_EQ(server.Command({"SET", "key", "value"}), "+OK");
+    ASSERT_EQ(server.Wait(true), 0) << server.Log();
+  }
+  {
+    grouped_e2e::ScopedEnvironment fail("LAVIK_FAIL_CHECKPOINT_BODY_READ", "1");
+    ChildServer recovered(image, true);
+    EXPECT_EQ(recovered.Command({"GET", "key"}), "value");
+    EXPECT_NE(recovered.Log().find("falling back to record scan"),
+              std::string::npos)
+        << recovered.Log();
+    EXPECT_NE(recovered.Command({"INFO", "stats"})
+                  .find("storage_quarantined_blocks:1\r\n"),
+              std::string::npos)
+        << recovered.Log();
+    EXPECT_EQ(recovered.Command({"SET", "key", "changed"}), "+OK");
+    ASSERT_EQ(recovered.Wait(true), 0) << recovered.Log();
+  }
+  ChildServer restarted(image, true);
+  EXPECT_EQ(restarted.Command({"GET", "key"}), "changed");
 }
 
 TEST(GroupedRecoveryE2e, FailedUuidReplayLeavesOrdinaryRecordsRecoverable) {

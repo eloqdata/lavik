@@ -245,9 +245,17 @@ def tomb_raider(root):
             assert writer.call("DEL", *keys) == len(keys)
             assert writer.call("WAIT", 1, 5000) == 1
             assert reader.call("EXISTS", *keys) == 0
+            # Roll the ordinary block on both owners of this slot. Repeated
+            # overwrites leave enough dead space for defrag to retire it.
+            padding = b"x" * 4096
+            for _ in range(8 * 1024 * 1024 // len(padding)):
+                assert writer.call("SET", "{native}roll", padding) == "OK"
+            assert writer.call("WAIT", 1, 5000) == 1
+            for client in (writer, reader):
+                assert client.call("DEFRAG", "RESUME") == "OK"
             assert writer.call("CONFIG", "SET", "tomb-raider-interval-ms", 20) == "OK"
             H.wait_until(
-                "managed Owner physically reaps expired buried values",
+                "managed Owner reaps tombstones after defrag",
                 20,
                 lambda: int(info(source)["tomb_raider_reaped"])
                 >= before_source + len(keys),
