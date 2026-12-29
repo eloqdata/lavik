@@ -1185,7 +1185,7 @@ absl::StatusOr<GroupedObject::Handle> GroupedObject::RelocateGroup(
   if (!current || current->block_id() != expected_location.block_id() ||
       current->record_offset() != expected_location.record_offset() ||
       current->total_disk_bytes() != expected_location.total_disk_bytes() ||
-      current->mutation_sequence_ != expected_location.mutation_sequence_ ||
+      current->mutation_sequence() != expected_location.mutation_sequence_ ||
       replacement.mutation_sequence_ != expected_location.mutation_sequence_ ||
       replacement.logical_size_ != expected_location.logical_size_) {
     return absl::AbortedError("group relocation source changed");

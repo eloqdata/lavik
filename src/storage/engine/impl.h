@@ -3261,7 +3261,7 @@ class StorageEngine::Impl {
         current->value_.kind() != RecordKind::kValue ||
         current->value_.value_type() != location.value_type() ||
         current->value_.grouped() ||
-        current->value_.mutation_sequence_ != location.mutation_sequence_ ||
+        current->value_.mutation_sequence() != location.mutation_sequence_ ||
         current->value_.logical_size() != location.logical_size_ ||
         ExpireAt(*current) != location.expire_at_ms_)
       return absl::AbortedError(

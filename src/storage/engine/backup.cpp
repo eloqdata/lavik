@@ -388,7 +388,7 @@ Task<absl::Status> StorageEngine::Impl::CaptureRdbSnapshotBeforeWriteLocked(
     }
     RecordIndex::Entry* current = *resolved;
     if (current == nullptr || current->value_.kind() != RecordKind::kValue ||
-        current->value_.mutation_sequence_ > capture->cut_sequence_ ||
+        current->value_.mutation_sequence() > capture->cut_sequence_ ||
         IsExpired(*current, capture->snapshot_time_ms_)) {
       auto reservation =
           ReserveSnapshotMapInsert(capture->dirty_keys_, map_digest, map_key);
@@ -614,7 +614,7 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
         reservation->Release();
         co_return std::optional<RdbSnapshotValue>{};
       }
-      if (current->value_.mutation_sequence_ > capture->cut_sequence_) {
+      if (current->value_.mutation_sequence() > capture->cut_sequence_) {
         store.rdb_snapshot_->invalidated_ = true;
         co_return absl::InternalError(
             "post-cut RDB key has no ABSENT/old-value capture");

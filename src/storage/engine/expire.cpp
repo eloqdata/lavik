@@ -288,7 +288,7 @@ void StorageEngine::Impl::QueueExpiredCandidate(WorkerStore& store,
       .db_id_ = db_id,
       .digest_ = entry.key_complete() ? ComputeDigest(key)
                                       : entry.external_key_digest(),
-      .mutation_sequence_ = entry.value_.mutation_sequence_,
+      .mutation_sequence_ = entry.value_.mutation_sequence(),
       .expire_at_ms_ = ExpireAt(entry),
       .key_ = std::string(key),
       .expiration_authority_ = std::move(expiration_authority),
@@ -352,7 +352,7 @@ Task<absl::Status> StorageEngine::Impl::ExpireCandidate(
   auto* current = *resolved;
   const auto matches_candidate = [&candidate](const RecordIndex::Entry* entry) {
     return entry != nullptr && entry->value_.kind() == RecordKind::kValue &&
-           entry->value_.mutation_sequence_ == candidate.mutation_sequence_ &&
+           entry->value_.mutation_sequence() == candidate.mutation_sequence_ &&
            ExpireAt(*entry) == candidate.expire_at_ms_ && IsExpiredNow(*entry);
   };
   if (!matches_candidate(current)) {

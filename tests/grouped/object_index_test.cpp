@@ -201,7 +201,8 @@ TEST(GroupedObjectIndexTest, CompressedPathsRetainAllHashPrefixLengthBits) {
     EXPECT_EQ(entry->block_id(), location.id_ == GroupedRecordId(0, 7)
                                      ? 200
                                      : location.location_.block_id());
-    EXPECT_EQ(entry->mutation_sequence_, location.location_.mutation_sequence_);
+    EXPECT_EQ(entry->mutation_sequence(),
+              location.location_.mutation_sequence_);
     EXPECT_EQ(entry->logical_size(), location.location_.logical_size_);
   }
   (*moved)->ForEachRecord(
@@ -526,7 +527,7 @@ TEST(GroupedObjectIndexTest, StoresOneCompactPhysicalIndexEntryPerGroup) {
     const auto* location = (*object)->FindGroup(field);
     ASSERT_NE(location, nullptr);
     EXPECT_EQ(location->block_id(), route->record_token_);
-    EXPECT_EQ(location->mutation_sequence_, route->sequence_);
+    EXPECT_EQ(location->mutation_sequence(), route->sequence_);
     EXPECT_EQ(location->logical_size(), route->field_count_);
     EXPECT_FALSE(location->has_expiry());
     EXPECT_EQ(location, (*object)->FindGroup(route->id_));
@@ -905,8 +906,8 @@ TEST(GroupedObjectIndexTest,
     shared_entries += before == after;
     EXPECT_EQ(after->block_id(),
               location.id_ == changed_id ? 500000 : before->block_id());
-    EXPECT_EQ(after->mutation_sequence_,
-              location.id_ == changed_id ? 6 : before->mutation_sequence_);
+    EXPECT_EQ(after->mutation_sequence(),
+              location.id_ == changed_id ? 6 : before->mutation_sequence());
     EXPECT_EQ(after->logical_size(), before->logical_size());
     EXPECT_EQ(after->record_offset(), before->record_offset());
     shared_routes += &(*old)->directory().groups().at(location.id_.prefix_) ==
@@ -914,8 +915,8 @@ TEST(GroupedObjectIndexTest,
   }
   EXPECT_GE(shared_entries, input.locations_.size() - 64);
   EXPECT_GE(shared_routes, input.locations_.size() - 32);
-  EXPECT_EQ((*old)->FindRecord(changed_id)->mutation_sequence_, 5);
-  EXPECT_EQ((*next)->FindRecord(changed_id)->mutation_sequence_, 6);
+  EXPECT_EQ((*old)->FindRecord(changed_id)->mutation_sequence(), 5);
+  EXPECT_EQ((*next)->FindRecord(changed_id)->mutation_sequence(), 6);
   version.root_ = GroupLocation(600000, 6, version.root_.logical_size_, true);
   EXPECT_TRUE(GroupedObject::FinalizeRoot(*next, version).ok());
   EXPECT_EQ((*next)->version().root_.block_id(), 600000);
@@ -1075,7 +1076,7 @@ TEST(GroupedObjectIndexTest,
   EXPECT_EQ(rejected.status().code(), absl::StatusCode::kResourceExhausted);
   EXPECT_TRUE(rejected.status().message().starts_with("OOM "));
   EXPECT_EQ(WorkerMemoryAccountingBytes(0), before);
-  EXPECT_EQ((*old)->FindRecord(change.id_)->mutation_sequence_, 5);
+  EXPECT_EQ((*old)->FindRecord(change.id_)->mutation_sequence(), 5);
   auto rejected_route = Apply(input.directory_, input.directory_.root(), 6,
                               std::span(&change, 1));
   EXPECT_EQ(rejected_route.status().code(),

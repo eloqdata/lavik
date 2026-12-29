@@ -50,7 +50,7 @@ absl::StatusOr<GroupedObject::Handle> StorageEngine::Impl::RefreshLockedGroup(
   const auto* after =
       current.get() == source.get() ? before : current->FindGroup(id);
   if (!before || !after ||
-      before->mutation_sequence_ != after->mutation_sequence_)
+      before->mutation_sequence() != after->mutation_sequence())
     return absl::AbortedError("locked group logical version changed");
   const auto readable = current->ReadStatus();
   if (!readable.ok()) return readable;
@@ -108,7 +108,7 @@ Task<absl::StatusOr<Result>> StorageEngine::Impl::LoadHashGroup(
           store, partition.indexes_[db_id], digest, key, original.root_);
       if (!resolved.ok()) co_return resolved.status();
       if (*resolved == nullptr || !(*resolved)->value_.grouped() ||
-          (*resolved)->value_.mutation_sequence_ !=
+          (*resolved)->value_.mutation_sequence() !=
               original.root_.mutation_sequence_) {
         co_return absl::NotFoundError("grouped root changed during read");
       }
@@ -229,7 +229,7 @@ Task<absl::StatusOr<Result>> StorageEngine::Impl::LoadHashGroup(
                                                digest, key);
     if (!resolved.ok()) co_return resolved.status();
     if (*resolved == nullptr || !(*resolved)->value_.grouped() ||
-        (*resolved)->value_.mutation_sequence_ !=
+        (*resolved)->value_.mutation_sequence() !=
             original.root_.mutation_sequence_) {
       co_return absl::NotFoundError("grouped root changed during read");
     }

@@ -530,8 +530,8 @@ Task<absl::Status> StorageEngine::Impl::TombClaimLocal(
           claim.record_offset_ == entry->value_.record_offset();
       const bool older =
           entry != nullptr &&
-          (claim.mutation_sequence_ < entry->value_.mutation_sequence_ ||
-           (claim.mutation_sequence_ == entry->value_.mutation_sequence_ &&
+          (claim.mutation_sequence_ < entry->value_.mutation_sequence() ||
+           (claim.mutation_sequence_ == entry->value_.mutation_sequence() &&
             (entry->value_.kind() == RecordKind::kTombstone || !same_record)));
       if (older && entry->value_.unclaimed()) {
         entry->value_.set_unclaimed(false);

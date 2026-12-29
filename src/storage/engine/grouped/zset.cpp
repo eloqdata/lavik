@@ -1999,7 +1999,7 @@ StorageEngine::Impl::TryConcurrentSortedSetPoint(
     auto& cached = prefetched[id == *source_id ? 0 : 1];
     const bool reusable =
         cached && cached->page_.snapshot_.id_ == id &&
-        cached->page_.sequence_ == current_page->mutation_sequence_;
+        cached->page_.sequence_ == current_page->mutation_sequence();
     if (reusable) {
       // Other page loads may have suspended since the common routing check.
       // Preserve the ordinary loader's population and failed-decision checks.

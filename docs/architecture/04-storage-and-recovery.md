@@ -708,14 +708,18 @@ At startup the primary index sizes block IDs for the device count and the
 largest labeled block capacity. The shared arena preserves an opaque page tag
 for the lifetime of its entries, including detached entries. Only the primary
 index interprets the tag to restore the standard device and local block
-coordinates. Primary entries store logical sizes in a variable-width tail.
-Auxiliary arrays own fixed-width values with full block IDs and logical
-sizes independent of the arena. An update keeps its entry identity while
-its existing representation has room. Width growth or an expiry subtype
-change replaces the entry. The append path admits
-replacement memory and handle capacity before publishing the write;
-pointer-keyed side state follows the replacement. A primary entry can also
-reserve a slot after the logical size for a resident String. The slot holds
+coordinates. Each primary entry independently encodes its mutation
+sequence and logical size at variable width. A flag beside the block ID
+indicates whether the entry retains the high sequence word in its tail.
+Both representations preserve the sequence value for 64-bit comparisons.
+Auxiliary arrays own fixed-width values independent of the arena.
+
+An update keeps its entry identity while the existing representation has
+room. Growth of the sequence or logical size beyond its allocated width,
+or an expiry subtype change, requires replacement. The append path admits
+replacement memory and handle capacity before publishing the write.
+Pointer-keyed side state follows the replacement. A primary entry can also
+reserve a slot at the end of its value tail for a resident String. It holds
 inline bytes or a reference to a separate allocation. Its presence bit is
 private to the index. Checkpoint fallback uses the inactive Tomb Raider
 round mark to break ties and clears it before serving.
