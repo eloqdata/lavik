@@ -3978,11 +3978,10 @@ acquire_active_stream:
     const bool has_index_extra = request.expire_at_ms_ != 0;
     const unsigned index_logical_bytes = RecordIndexPrefix::LogicalBytesFor(
         static_cast<std::uint32_t>(logical_size));
-    const auto index_tail_bytes =
-        index_logical_bytes +
-        (previous_entry && previous_entry->value_.has_pin_slot()
-             ? sizeof(PinSlot)
-             : 0);
+    const RecordIndexEntryPolicy policy(*store.record_index_entry_arena_);
+    const auto index_tail_bytes = policy.TailBytesFor(
+        index_logical_bytes,
+        previous_entry && previous_entry->value_.has_pin_slot());
     const bool needs_index_allocation =
         index_ptr != nullptr &&
         (previous_entry == nullptr ||

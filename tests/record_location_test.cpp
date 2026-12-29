@@ -505,9 +505,9 @@ static_assert(RecordLocation::PackedMetadata::kReservedBits == 4);
 static_assert(sizeof(RecordLocationCore) == 32);
 static_assert(sizeof(RecordLocation) == 40);
 static_assert(sizeof(RecordIndexValue) == 24);
-static_assert(sizeof(RecordIndexPrefix) == 20);
-static_assert(sizeof(RecordIndex::Entry) == 20);
-static_assert(sizeof(RecordIndex::ExtendedEntry) == 28);
+static_assert(sizeof(RecordIndexPrefix) == 17);
+static_assert(sizeof(RecordIndex::Entry) == 17);
+static_assert(sizeof(RecordIndex::ExtendedEntry) == 25);
 
 RecordLocation MaterializeForTest(const RecordIndex::Entry& entry,
                                   std::uint64_t allocation_epoch,
@@ -802,6 +802,116 @@ TEST(RecordLocationTest, VariableLogicalSizePreservesMetadataAndKeyTail) {
   }
 }
 
+TEST(RecordIndexTest, BlockWidthTracksDeviceCountAndLargestCapacity) {
+  const auto metadata = RecordLocation::PackedMetadata::Encode(
+      kBlockHeaderBytes, 128, 0, false, false, false, false, false,
+      RecordKind::kValue, ValueType::kString);
+  const auto digest = ComputeDigest("key");
+  for (unsigned local = 0; local <= kLocalBlockIdBits; ++local) {
+    for (unsigned device = 0; device <= 16; ++device) {
+      const auto layout = IndexBlockLayout::For(1ULL << device, 1ULL << local);
+      const auto bits = local + device;
+      ASSERT_EQ(layout.extra_bytes_, (bits > 19) + (bits > 27) + (bits > 35));
+      const auto last = MakeBlockId((1ULL << device) - 1, (1U << local) - 1);
+      for (const auto expiry : {0ULL, 4102444800123ULL}) {
+        auto arena = std::make_shared<ScanHashMapEntryArena>(
+            1, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+        RecordIndex index(arena);
+        RecordLocation location(last, UINT64_MAX, 9, expiry, 1024, metadata);
+        auto* entry =
+            index.InsertNew(digest, "key", IndexUpdate(location, true));
+        ASSERT_NE(entry, nullptr);
+        ASSERT_EQ(entry->value_.block_id(), last);
+        for (const auto block : std::array<std::uint64_t, 2>{0, last}) {
+          entry->assign(
+              RecordLocation(block, UINT64_MAX, 9, expiry, 1024, metadata));
+          ASSERT_EQ(MaterializeForTest(*entry, 9).block_id(), block);
+          EXPECT_EQ(entry->value_.mutation_sequence_, UINT64_MAX);
+          EXPECT_EQ(entry->value_.record_offset(), kBlockHeaderBytes);
+          EXPECT_EQ(entry->value_.logical_size(), 1024);
+          EXPECT_EQ(MaterializeForTest(*entry, 9).expire_at_ms_, expiry);
+          EXPECT_TRUE(entry->value_.has_pin_slot());
+          EXPECT_FALSE(entry->value_.pin());
+          EXPECT_EQ(index.Find(digest, "key"), entry);
+        }
+      }
+    }
+  }
+}
+
+TEST(RecordIndexTest, DetachedEntriesRetainTheirOwnDeviceSplit) {
+  // The same packed number represents two different physical addresses.
+  const auto split = IndexBlockLayout::For(3, 171648);
+  const auto single = IndexBlockLayout::For(1, 800000);
+  const auto multi_id = MakeBlockId(2, 171647);
+  const auto single_id = (2U << 18) | 171647U;
+  ASSERT_EQ(split.Encode(multi_id), single.Encode(single_id));
+  const auto digest = ComputeDigest("key");
+  RecordIndex first(std::make_shared<ScanHashMapEntryArena>(
+      1, false, false, CurrentMemoryAccountingShard(), split.page_tag()));
+  const RecordLocation location(multi_id, 1, 2, 0, 32,
+                                RecordLocation{}.metadata_);
+  ASSERT_NE(first.InsertNew(digest, "key", location), nullptr);
+  auto detached = first.Detach();
+  RecordIndex second(std::make_shared<ScanHashMapEntryArena>(
+      1, false, false, CurrentMemoryAccountingShard(), single.page_tag()));
+  auto* current = second.InsertNew(
+      digest, "key",
+      RecordLocation(single_id, 1, 2, 0, 32, RecordLocation{}.metadata_));
+  ASSERT_NE(current, nullptr);
+  auto* old = detached.Find(digest, "key");
+  ASSERT_NE(old, nullptr);
+  EXPECT_EQ(old->value_.block_id(), multi_id);
+  EXPECT_EQ(current->value_.block_id(), single_id);
+  const RecordIndexValue copy(MaterializeForTest(*old, 2));
+  EXPECT_EQ(copy.block_id(), multi_id);
+  EXPECT_EQ(copy.logical_size(), 32);
+}
+
+TEST(RecordIndexTest, InlineAndPrimaryEntriesShareOneTaggedPage) {
+  const auto layout = IndexBlockLayout::For(2, 171648);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  ScanHashMap<std::uint64_t> ids(arena);
+  RecordIndex index(arena);
+  const auto digest = ComputeDigest("user:1234567");
+  // An unrelated inline map allocates the only page first. Its value and
+  // key must remain independent of the primary index's storage encoding.
+  auto* id = ids.InsertNew(digest, "user:1234567", UINT64_MAX);
+  ASSERT_NE(id, nullptr);
+  const RecordLocation location(MakeBlockId(1, 171647), 1, 2, 0, 1024,
+                                RecordLocation{}.metadata_);
+  auto* entry = index.InsertNew(digest, "user:1234567", location);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(arena->allocated_pages(), 1);
+  EXPECT_EQ(entry->value_.block_id(), location.block_id());
+  EXPECT_EQ(entry->key(), "user:1234567");
+  EXPECT_EQ(ids.Find(digest, "user:1234567"), id);
+  EXPECT_EQ(id->value(), UINT64_MAX);
+  ASSERT_TRUE(ids.Erase(id));
+  EXPECT_EQ(MaterializeForTest(*entry, 2).logical_size_, 1024);
+}
+
+TEST(RecordIndexTest, ShortBlockIdMovesTwelveByteKeyIntoSmallestClass) {
+  const std::string key(12, 'k');
+  const RecordLocation location(1, 2, 3, 0, 1024, RecordLocation{}.metadata_);
+  for (auto layout : {IndexBlockLayout{}, IndexBlockLayout::For(1, 171648)}) {
+    auto arena = std::make_shared<ScanHashMapEntryArena>(
+        1, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+    RecordIndex index(arena);
+    // The live nine-byte key fixes the only page at the 32-byte class.
+    ASSERT_NE(
+        index.InsertNew(ComputeDigest("123456789"), "123456789", location),
+        nullptr);
+    const auto tail = RecordIndexEntryPolicy(*arena).TailBytesFor(location);
+    const bool fits = layout.extra_bytes_ == 0;
+    EXPECT_EQ(index.CanAllocateEntry(key, false, tail), fits);
+    EXPECT_EQ(index.InsertNew(ComputeDigest(key), key, location) != nullptr,
+              fits);
+    EXPECT_FALSE(index.CanAllocateEntry(key + "x", false, tail));
+  }
+}
+
 TEST(RecordLocationTest, FixedIndexCopiesOwnTheirLogicalSize) {
   constexpr std::array<std::uint32_t, 8> sizes = {
       0,     255,      256,      65535,
@@ -813,7 +923,7 @@ TEST(RecordLocationTest, FixedIndexCopiesOwnTheirLogicalSize) {
     original.emplace_back(value);
   }
   // Exercise both ordinary copy forms, then release the source allocation.
-  // Reads through the common prefix must find the destination's own tail.
+  // Reads from the copies must find the destination's own tail.
   auto copies = original;
   RecordIndexValue assigned;
   EXPECT_EQ(assigned.logical_size(), 0);
@@ -822,7 +932,7 @@ TEST(RecordLocationTest, FixedIndexCopiesOwnTheirLogicalSize) {
   std::vector<RecordIndexValue>().swap(original);
   EXPECT_EQ(assigned.logical_size(), sizes.back());
   for (std::size_t i = 0; i < copies.size(); ++i) {
-    const RecordIndexPrefix& prefix = copies[i];
+    const auto& prefix = copies[i];
     EXPECT_EQ(prefix.logical_bytes(), 4);
     EXPECT_FALSE(prefix.has_expiry());
     EXPECT_EQ(prefix.logical_size(), sizes[i]);
@@ -932,8 +1042,9 @@ TEST(RecordIndexTest, AdmissionUsesLengthVarintAndDigestPayload) {
     ASSERT_NE(index.InsertNew(ComputeDigest(seed), seed, location), nullptr);
     const std::string key(length, 'b');
     const auto digest = ComputeDigest(key);
-    EXPECT_TRUE(index.CanAllocateEntry(key, false, 1));
-    EXPECT_EQ(index.RequiredAllocationBytes(digest, key, false, true, 1), 0);
+    const auto tail = RecordIndexEntryPolicy(*arena).TailBytesFor(location);
+    EXPECT_TRUE(index.CanAllocateEntry(key, false, tail));
+    EXPECT_EQ(index.RequiredAllocationBytes(digest, key, false, true, tail), 0);
     auto* entry = index.InsertNew(digest, key, location);
     ASSERT_NE(entry, nullptr);
     EXPECT_EQ(index.Find(digest, key), entry);
@@ -954,8 +1065,11 @@ TEST(RecordLocationTest, LogicalWidthAdmissionFailureLeavesOldEntryUsable) {
   auto* entry =
       index.InsertNew(digest, key, RecordLocation(1, 2, 3, 0, 255, metadata));
   ASSERT_NE(entry, nullptr);
-  EXPECT_TRUE(index.CanAllocateEntry(key, false, 1));
-  EXPECT_FALSE(index.CanAllocateEntry(key, false, 2));
+  const RecordIndexEntryPolicy policy(*arena);
+  EXPECT_TRUE(
+      index.CanAllocateEntry(key, false, policy.TailBytesFor(1, false)));
+  EXPECT_FALSE(
+      index.CanAllocateEntry(key, false, policy.TailBytesFor(2, false)));
 
   RecordIndex::Entry* replaced = nullptr;
   EXPECT_EQ(index.ReplaceValue(entry, RecordLocation(1, 4, 3, 0, 256, metadata),

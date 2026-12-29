@@ -130,7 +130,8 @@ class PinnedString final {
 
    private:
     friend class PinnedString;
-    friend class RecordIndexPrefix;
+    template <bool>
+    friend class BasicRecordIndexPrefix;
     friend class ReadResultBuffer;
     explicit Ref(PinSlot slot) noexcept : slot_(slot) {}
     PinSlot release() noexcept { return std::exchange(slot_, {}); }
@@ -195,7 +196,8 @@ class PinnedString final {
   }
 
  private:
-  friend class RecordIndexPrefix;
+  template <bool>
+  friend class BasicRecordIndexPrefix;
   PinnedString(std::uint32_t size, bool grouped) noexcept
       : size_(size), grouped_(grouped) {}
   ~PinnedString() = default;

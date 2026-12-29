@@ -24,7 +24,9 @@
 
 namespace lavik::storage {
 
-class RecordIndexPrefix;
+template <bool Primary>
+class BasicRecordIndexPrefix;
+using RecordIndexPrefix = BasicRecordIndexPrefix<true>;
 
 struct RecordLocationCore {
   // Runtime block identities need only the 27-bit local block id plus the
@@ -165,7 +167,8 @@ struct RecordLocationCore {
     }
 
    private:
-    friend class RecordIndexPrefix;
+    template <bool>
+    friend class BasicRecordIndexPrefix;
 
     explicit constexpr PackedMetadata(std::uint64_t bits) noexcept
         : bits_(bits) {}

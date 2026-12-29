@@ -92,7 +92,8 @@ class ScanHashMapEntryArena {
   explicit ScanHashMapEntryArena(
       std::uint32_t maximum_page_id = kMaximumPageId,
       bool externally_admitted = false, bool externally_accounted = false,
-      unsigned owner_shard = CurrentMemoryAccountingShard());
+      unsigned owner_shard = CurrentMemoryAccountingShard(),
+      std::uint8_t page_tag = 0);
   ScanHashMapEntryArena(const ScanHashMapEntryArena&) = delete;
   ScanHashMapEntryArena& operator=(const ScanHashMapEntryArena&) = delete;
   ~ScanHashMapEntryArena();
@@ -134,6 +135,18 @@ class ScanHashMapEntryArena {
   // unsafe.
   Handle HandleOf(const void* pointer) const noexcept;
 
+  // An optional, opaque tag for entry policies. All maps sharing an arena
+  // see the same immutable tag, including after a map is detached.
+  std::uint8_t page_tag() const noexcept { return page_tag_; }
+
+  // Only for an entry protected by the same lifetime rules as HandleOf.
+  // The owner copies the tag before publishing the page descriptor.
+  static std::uint8_t PageTagOf(const void* entry) noexcept {
+    const auto address = reinterpret_cast<std::uintptr_t>(entry);
+    return reinterpret_cast<const PageHeader*>(address & ~(kPageBytes - 1))
+        ->page_tag_;
+  }
+
   std::size_t allocated_pages() const noexcept { return allocated_pages_; }
   std::size_t allocated_spans() const noexcept { return allocated_spans_; }
   std::uint32_t maximum_page_id() const noexcept { return maximum_page_id_; }
@@ -170,7 +183,8 @@ class ScanHashMapEntryArena {
     std::uint8_t class_index_ = 0;
     std::uint8_t span_slot_ = 0;
     bool listed_available_ = false;
-    std::array<std::byte, 21> padding_{};
+    std::uint8_t page_tag_ = 0;
+    std::array<std::byte, 20> padding_{};
   };
 
   static_assert(sizeof(PageHeader) == kPageHeaderBytes);
@@ -221,6 +235,7 @@ class ScanHashMapEntryArena {
   PageHeader* PageFor(Handle handle) const noexcept;
 
   std::uint32_t maximum_page_id_ = kMaximumPageId;
+  const std::uint8_t page_tag_;
   bool externally_admitted_ = false;
   RetainedAllocationDomain allocation_domain_;
   std::size_t allocated_pages_ = 0;
@@ -297,8 +312,9 @@ inline constexpr std::array<std::uint8_t, 513>
 
 inline ScanHashMapEntryArena::ScanHashMapEntryArena(
     std::uint32_t maximum_page_id, bool externally_admitted,
-    bool externally_accounted, unsigned owner_shard)
+    bool externally_accounted, unsigned owner_shard, std::uint8_t page_tag)
     : maximum_page_id_(std::min(maximum_page_id, kMaximumPageId)),
+      page_tag_(page_tag),
       externally_admitted_(externally_admitted),
       allocation_domain_{.owner_shard_ = owner_shard,
                          .externally_admitted_ = externally_admitted,
@@ -627,6 +643,7 @@ inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::AllocatePage(
     return nullptr;
   }
   auto* page = new (storage) PageHeader();
+  page->page_tag_ = page_tag_;
   page->page_id_ = page_id;
   page->allocation_bytes_ = static_cast<std::uint32_t>(allocation_bytes);
   page->block_size_ = static_cast<std::uint32_t>(block_size);
@@ -830,8 +847,9 @@ inline ScanHashMapEntryArena::Handle ScanHashMapEntryArena::HandleOf(
 
 // The default policy stores every value directly in Entry. Specialized maps
 // may split a value into a common hot-path prefix and an optional derived
-// payload and a variable byte tail before the key metadata. TailBytesFor
-// sizes a new allocation; TailBytes describes the retained representation.
+// payload and a variable byte tail before the key metadata. A policy can
+// bind immutable arena context for sizing and constructing new entries.
+// TailBytes describes the retained representation using only the live entry.
 // CanAssign must reject a value that needs a wider representation.
 // InitializeTail runs before the key tail is populated.
 // Maps that can verify digest candidates externally may bound the inline key
@@ -839,6 +857,10 @@ inline ScanHashMapEntryArena::Handle ScanHashMapEntryArena::HandleOf(
 template <typename Value, std::size_t MaxInlineKeyBytes =
                               std::numeric_limits<std::size_t>::max()>
 struct ScanHashMapInlineEntryPolicy {
+  ScanHashMapInlineEntryPolicy() = default;
+  explicit ScanHashMapInlineEntryPolicy(const ScanHashMapEntryArena&) noexcept {
+  }
+
   static constexpr std::size_t kMaxInlineKeyBytes = MaxInlineKeyBytes;
   using StoredValue = Value;
   struct Extra {};
@@ -1462,7 +1484,7 @@ class ScanHashMap {
 
   // After the caller validates key length, a false result is the explicit
   // 32-bit page-ID capacity boundary. value_tail_bytes defaults to the policy
-  // maximum; pass TailBytesFor(value) for exact variable-tail admission.
+  // maximum; pass the policy tail size for exact variable-tail admission.
   // Callers that publish other state before
   // insertion must check this while mutation remains owner-serialized and
   // report ResourceExhausted instead of allowing the handle namespace to wrap.
@@ -3295,9 +3317,10 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   const std::size_t payload_bytes = KeyPayloadBytesFor(logical_size);
   const std::size_t tail_bytes = metadata_bytes + payload_bytes;
   const bool extended = EntryPolicy::HasExtraValue(value);
+  const EntryPolicy policy(arena);
   const std::size_t header_bytes =
       (extended ? sizeof(ExtendedEntry) : sizeof(Entry)) +
-      EntryPolicy::TailBytesFor(value);
+      policy.TailBytesFor(value);
   if (tail_bytes > std::numeric_limits<std::size_t>::max() - header_bytes) {
     return {};
   }
@@ -3310,16 +3333,16 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   Entry* entry = nullptr;
   try {
     if (extended) {
-      entry = new (storage) ExtendedEntry(EntryPolicy::Store(value),
-                                          EntryPolicy::StoreExtra(value));
+      entry = new (storage)
+          ExtendedEntry(policy.Store(value), EntryPolicy::StoreExtra(value));
     } else {
-      entry = new (storage) Entry(EntryPolicy::Store(value));
+      entry = new (storage) Entry(policy.Store(value));
     }
   } catch (...) {
     arena.Deallocate(allocation.handle_);
     throw;
   }
-  EntryPolicy::InitializeTail(&entry->value_, value, entry->value_tail());
+  policy.InitializeTail(&entry->value_, value, entry->value_tail());
   const std::uint8_t written_metadata =
       EncodeKeyMetadata(entry->tail(), logical_size);
   assert(written_metadata == metadata_bytes);
@@ -3341,9 +3364,10 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy, ReadStripeCount>::Entry::
                       const Value& value) {
   const std::size_t tail_bytes = source.tail_bytes();
   const bool extended = EntryPolicy::HasExtraValue(value);
+  const EntryPolicy policy(arena);
   const std::size_t header_bytes =
       (extended ? sizeof(ExtendedEntry) : sizeof(Entry)) +
-      EntryPolicy::TailBytesFor(value);
+      policy.TailBytesFor(value);
   if (tail_bytes > std::numeric_limits<std::size_t>::max() - header_bytes) {
     return {};
   }
@@ -3354,16 +3378,16 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy, ReadStripeCount>::Entry::
   Entry* entry = nullptr;
   try {
     if (extended) {
-      entry = new (storage) ExtendedEntry(EntryPolicy::Store(value),
-                                          EntryPolicy::StoreExtra(value));
+      entry = new (storage)
+          ExtendedEntry(policy.Store(value), EntryPolicy::StoreExtra(value));
     } else {
-      entry = new (storage) Entry(EntryPolicy::Store(value));
+      entry = new (storage) Entry(policy.Store(value));
     }
   } catch (...) {
     arena.Deallocate(allocation.handle_);
     throw;
   }
-  EntryPolicy::InitializeTail(&entry->value_, value, entry->value_tail());
+  policy.InitializeTail(&entry->value_, value, entry->value_tail());
   if (tail_bytes != 0) {
     std::memcpy(entry->tail(), source.tail(), tail_bytes);
   }
