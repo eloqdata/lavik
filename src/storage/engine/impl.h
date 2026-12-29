@@ -5005,6 +5005,8 @@ class StorageEngine::Impl {
 
   Task<absl::Status> PublishShutdownCheckpoint(std::uint64_t generation);
 
+  class CheckpointPrefetchSlot;
+
   Task<absl::Status> DiscoverCheckpoint(WorkerStore& store,
                                         CheckpointLoadResult* result);
 

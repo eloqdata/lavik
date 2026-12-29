@@ -2270,8 +2270,15 @@ TEST(GroupedRecoveryE2e, FailedCheckpointPrefetchDrainsBeforeRecoveryReuse) {
           << server.Log();
     }
     {
+      // Abandon the slot before its payload completes. A fallback scan sees
+      // a valid checkpoint header and cannot rediscover the payload error.
       grouped_e2e::ScopedEnvironment fail(
           "LAVIK_FAIL_CHECKPOINT_PREFETCH_AFTER_SUBMIT", phase);
+      grouped_e2e::ScopedEnvironment read_error(
+          std::string_view(phase) == "discovery"
+              ? "LAVIK_FAIL_CHECKPOINT_PREFIX_READ"
+              : "LAVIK_FAIL_CHECKPOINT_BODY_READ",
+          "1");
       ChildServer recovered(image, true);
       EXPECT_EQ(recovered.Command({"GET", "inline"}), "value");
       EXPECT_EQ(recovered.Command({"GET", key}), "key-extents");
@@ -2281,6 +2288,10 @@ TEST(GroupedRecoveryE2e, FailedCheckpointPrefetchDrainsBeforeRecoveryReuse) {
                 std::string::npos)
           << recovered.Log();
       EXPECT_NE(recovered.Log().find("falling back to record scan"),
+                std::string::npos)
+          << recovered.Log();
+      EXPECT_NE(recovered.Command({"INFO", "stats"})
+                    .find("storage_quarantined_blocks:1\r\n"),
                 std::string::npos)
           << recovered.Log();
       ASSERT_EQ(recovered.Wait(true), 0) << recovered.Log();
