@@ -685,7 +685,7 @@ Task<absl::StatusOr<ListResult>> StorageEngine::Impl::ExecuteListLocked(
       !read_only && operation.prepare_unlocked_ && exists &&
       CanPrepareCompactWriteUnlocked(store, partition, found, location, tx);
   const bool unlocked_create =
-      !exists && operation.prepare_unlocked_ &&
+      !exists && !operation.replace_existing_ && operation.prepare_unlocked_ &&
       (operation.kind_ == ListOperationKind::kPushLeft ||
        operation.kind_ == ListOperationKind::kPushRight) &&
       CanPrepareCollectionCreateUnlocked(partition, tx);
