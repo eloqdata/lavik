@@ -1091,7 +1091,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         ScanHashMapEntryArena::kMaximumPageId,
         /*externally_admitted=*/true,
         /*externally_accounted=*/false,
-        /*owner_shard=*/i + 1, layout);
+        /*owner_shard=*/i + 1, layout.page_tag());
     // Charge the fixed directory to its worker before recovery/admission. Its
     // address must never change once protected handles can be resolved
     // remotely.

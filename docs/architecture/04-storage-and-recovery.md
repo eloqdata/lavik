@@ -705,13 +705,14 @@ are runtime-only; durable block and record headers retain the fields needed for
 restart validation.
 
 At startup the primary index sizes block IDs for the device count and the
-largest labeled block capacity. Each arena page retains that layout for the
-lifetime of its entries, including detached entries. Materialization restores
-the standard device and local block coordinates. Primary entries store logical
-sizes in a variable-width tail. Auxiliary arrays own fixed-width values with
-full block IDs and logical sizes independent of the arena. An update keeps
-its entry identity while its existing representation has room. Width growth
-or an expiry subtype change replaces the entry. The append path admits
+largest labeled block capacity. The shared arena preserves an opaque page tag
+for the lifetime of its entries, including detached entries. Only the primary
+index interprets the tag to restore the standard device and local block
+coordinates. Primary entries store logical sizes in a variable-width tail.
+Auxiliary arrays own fixed-width values with full block IDs and logical
+sizes independent of the arena. An update keeps its entry identity while
+its existing representation has room. Width growth or an expiry subtype
+change replaces the entry. The append path admits
 replacement memory and handle capacity before publishing the write;
 pointer-keyed side state follows the replacement. A primary entry can also
 reserve a slot after the logical size for a resident String. The slot holds

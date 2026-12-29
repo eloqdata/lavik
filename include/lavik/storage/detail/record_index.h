@@ -32,6 +32,50 @@
 
 namespace lavik::storage {
 
+// Only the primary index interprets the arena's opaque page tag. The tag
+// follows the lifetime of every live entry even after its map is detached.
+struct IndexBlockLayout {
+  std::uint8_t local_bits_ = kLocalBlockIdBits;
+  std::uint8_t extra_bytes_ = 3;
+
+  // A dense device id and the largest labeled capacity bound every record,
+  // including a future relocation to a different device in this engine.
+  static constexpr IndexBlockLayout For(
+      std::uint64_t devices, std::uint64_t largest_capacity) noexcept {
+    assert(devices && devices <= 65536 && largest_capacity &&
+           largest_capacity <= kLocalBlockIdLimit);
+    const unsigned local = std::bit_width(largest_capacity - 1);
+    const unsigned bits = local + std::bit_width(devices - 1);
+    return {static_cast<std::uint8_t>(local),
+            static_cast<std::uint8_t>(bits <= 19 ? 0 : (bits - 19 + 7) / 8)};
+  }
+  // Bits 0..4 select the local width and bits 5..6 count extension bytes.
+  // A zero tag is the full-width fallback for standalone indexes. Mark
+  // explicit layouts so a single block on one device can use zero bits.
+  constexpr std::uint8_t page_tag() const noexcept {
+    return 0x80 | (extra_bytes_ << 5) | local_bits_;
+  }
+  static constexpr IndexBlockLayout FromPageTag(std::uint8_t tag) noexcept {
+    if (tag == 0) return {};
+    assert((tag & 0x80) && (tag & 31) <= kLocalBlockIdBits);
+    return {static_cast<std::uint8_t>(tag & 31),
+            static_cast<std::uint8_t>((tag >> 5) & 3)};
+  }
+
+  // Keep the 27-bit device-local numbering outside the primary index.
+  std::uint64_t Encode(std::uint64_t id) const noexcept {
+    const auto packed =
+        (DeviceIdForBlock(id) << local_bits_) | LocalBlockId(id);
+    assert(LocalBlockId(id) < (1ULL << local_bits_) &&
+           packed >> (19 + 8 * extra_bytes_) == 0);
+    return packed;
+  }
+  std::uint64_t Decode(std::uint64_t packed) const noexcept {
+    return MakeBlockId(packed >> local_bits_,
+                       packed & ((1ULL << local_bits_) - 1));
+  }
+};
+
 // Block owner and allocation epoch stay in BlockState. Materialize a
 // complete RecordLocation before carrying a location across suspension.
 // Only arena-backed primary entries use the storage set's block layout.
@@ -232,7 +276,8 @@ class BasicRecordIndexPrefix {
   }
   IndexBlockLayout block_layout() const noexcept {
     if constexpr (Primary) {
-      return ScanHashMapEntryArena::BlockLayoutOf(this);
+      return IndexBlockLayout::FromPageTag(
+          ScanHashMapEntryArena::PageTagOf(this));
     }
     return {};
   }
@@ -322,11 +367,18 @@ struct RecordIndexEntryPolicy {
   static bool HasExtraStored(const StoredValue& value) noexcept {
     return value.has_expiry();
   }
-  static std::size_t TailBytesFor(const IndexUpdate& update,
-                                  IndexBlockLayout layout) noexcept {
-    return layout.extra_bytes_ +
-           StoredValue::LogicalBytesFor(update.location_.logical_size_) +
-           update.pin_slot_ * sizeof(PinSlot);
+  // Admission and construction must use the same arena as the target map.
+  explicit RecordIndexEntryPolicy(const ScanHashMapEntryArena& arena) noexcept
+      : layout_(IndexBlockLayout::FromPageTag(arena.page_tag())) {}
+
+  std::size_t TailBytesFor(unsigned logical_bytes,
+                           bool pin_slot) const noexcept {
+    return layout_.extra_bytes_ + logical_bytes + pin_slot * sizeof(PinSlot);
+  }
+  std::size_t TailBytesFor(const IndexUpdate& update) const noexcept {
+    return TailBytesFor(
+        StoredValue::LogicalBytesFor(update.location_.logical_size_),
+        update.pin_slot_);
   }
   static std::size_t TailBytes(const StoredValue& value) noexcept {
     return value.block_layout().extra_bytes_ + value.logical_bytes() +
@@ -342,12 +394,11 @@ struct RecordIndexEntryPolicy {
   // stays within the arena's minimum 32-byte, eight-byte-rounded allocation.
   // Initialize all four bytes, including any bytes later used by key metadata,
   // so subsequent masked loads never read uninitialized padding.
-  static void InitializeTail(StoredValue* stored, const IndexUpdate& update,
-                             std::byte* tail) noexcept {
+  void InitializeTail(StoredValue* stored, const IndexUpdate& update,
+                      std::byte* tail) const noexcept {
     static_assert(std::endian::native == std::endian::little);
     const auto& value = update.location_;
-    tail = StoredValue::StoreExtension(tail, value.block_id(),
-                                       stored->block_layout());
+    tail = StoredValue::StoreExtension(tail, value.block_id(), layout_);
     std::memcpy(tail, &value.logical_size_, sizeof(value.logical_size_));
     if (update.pin_slot_) {
       stored->SetBit(StoredValue::kPinSlotShift, true);
@@ -356,10 +407,9 @@ struct RecordIndexEntryPolicy {
     }
   }
   static void Destroy(StoredValue& stored) noexcept { stored.DestroyPin(); }
-  static StoredValue Store(const RecordLocation& value,
-                           IndexBlockLayout layout) noexcept {
+  StoredValue Store(const RecordLocation& value) const noexcept {
     return StoredValue(value, StoredValue::LogicalBytesFor(value.logical_size_),
-                       layout);
+                       layout_);
   }
   static Extra StoreExtra(const RecordLocation& value) noexcept {
     return value.expire_at_ms_;
@@ -381,6 +431,9 @@ struct RecordIndexEntryPolicy {
     assert(stored->has_expiry() == (extra != nullptr));
     if (extra != nullptr) *extra = value.expire_at_ms_;
   }
+
+ private:
+  const IndexBlockLayout layout_;
 };
 
 // Only the primary key index reserves read stripes. Keeping every allocated
