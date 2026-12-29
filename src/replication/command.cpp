@@ -23,6 +23,7 @@
 #include <new>
 #include <optional>
 
+#include "../redis/copy_options.h"
 #include "absl/strings/match.h"
 #include "lavik/memory.h"
 #include "lavik/replication_command.h"
@@ -596,21 +597,6 @@ bool PreservesPersistence(std::span<const std::string> args) {
          });
 }
 
-// COPY source destination [DB index] [REPLACE], in any order of the options.
-std::uint8_t CopyDestinationDb(std::uint8_t db,
-                               std::span<const std::string> args) {
-  std::uint64_t destination = db;
-  for (std::size_t i = 3; i < args.size(); ++i) {
-    if (!absl::EqualsIgnoreCase(args[i], "DB") || i + 1 >= args.size())
-      continue;
-    // As in execution, the last index counts.
-    if (!ParseUnsigned(args[++i], destination) ||
-        destination >= storage::kLogicalDatabaseCount)
-      return db;
-  }
-  return static_cast<std::uint8_t>(destination);
-}
-
 }  // namespace
 
 bool IsPublishOnlyReplicationCommand(
@@ -729,7 +715,8 @@ void AppendTransactionExpirationEffects(
       // Marking a key that the child does not use would lose its DEL.
       if (absl::EqualsIgnoreCase(child[0], "COPY") && child.size() >= 3) {
         visit(db, child[1]);
-        visit(CopyDestinationDb(db, child), child[2]);
+        const auto options = ParseCopyOptions(db, child);
+        visit(options.ok() ? options->destination_db_ : db, child[2]);
       } else {
         for (const auto& argument : child.subspan(1)) visit(db, argument);
       }

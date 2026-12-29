@@ -60,6 +60,7 @@
 #include "client_limit.h"
 #include "cluster_command.h"
 #include "cluster_gate.h"
+#include "copy_options.h"
 #include "exec_key.h"
 #include "function_catalog.h"
 #include "hash_command.h"
@@ -6467,38 +6468,10 @@ Task<CommandReply> ExecuteRename(const CommandRequest& request,
                           : SimpleStringReply(reply_builder, "OK"));
 }
 
-struct CopyOptions {
-  std::uint8_t destination_db_ = 0;
-  bool replace_ = false;
-};
-
-absl::StatusOr<CopyOptions> ParseCopyOptions(const CommandRequest& request) {
-  CopyOptions options{.destination_db_ = request.db_id_};
-  const auto& args = request.args_;
-  for (std::size_t i = 3; i < args.size();) {
-    if (CmpCaseInsensitive(args[i], "replace")) {
-      options.replace_ = true;
-      ++i;
-      continue;
-    }
-    if (CmpCaseInsensitive(args[i], "db") && i + 1 < args.size()) {
-      std::int64_t db = 0;
-      if (!ParseRedisInt64(args[i + 1], &db) ||
-          db < std::numeric_limits<int>::min() ||
-          db > std::numeric_limits<int>::max()) {
-        return absl::InvalidArgumentError(
-            "value is not an integer or out of range");
-      }
-      if (db < 0 || db >= storage::kLogicalDatabaseCount) {
-        return absl::InvalidArgumentError("DB index is out of range");
-      }
-      options.destination_db_ = static_cast<std::uint8_t>(db);
-      i += 2;
-      continue;
-    }
-    return SyntaxError("syntax error");
-  }
-  if (cluster::IsClusterClientMode() && options.destination_db_ != 0) {
+absl::StatusOr<CopyOptions> ParseCopyRequest(const CommandRequest& request) {
+  auto options = ParseCopyOptions(request.db_id_, request.args_);
+  if (!options.ok()) return options.status();
+  if (cluster::IsClusterClientMode() && options->destination_db_ != 0) {
     // Cluster mode has no cross-database COPY (Redis db.c copyCommand). This
     // single choke point covers ExecuteCopy, the EXEC precompute, and the EXEC
     // sequential fallback.
@@ -6577,7 +6550,7 @@ Task<absl::Status> CopySingleShardCallback(void* opaque,
 template <class Builder>
 Task<CommandReply> ExecuteCopy(const CommandRequest& request,
                                Builder& reply_builder) {
-  auto options = ParseCopyOptions(request);
+  auto options = ParseCopyRequest(request);
   if (!options.ok()) {
     co_return BuiltReply(reply_builder.AppendError(
         CommandErrorReasonForStatus(options.status()),
@@ -7419,7 +7392,7 @@ Task<EncodedCommandReply> ExecuteExecSequentialCopy(
     const CommandRequest& command, const std::vector<ExecKey>& keys,
     std::vector<storage::TxShardWrites>& tx_writes) {
   MarkReplicationCommandHandled(command);
-  auto options = ParseCopyOptions(command);
+  auto options = ParseCopyRequest(command);
   if (!options.ok()) {
     co_return EncodeCommandError(
         absl::StrCat("ERR ", options.status().message()),
@@ -10480,7 +10453,7 @@ Task<CommandReply> ExecuteExecBody(
     const bool write = ExecCommandMayWrite(cmd);
     std::uint32_t slot = 0;
     if (cmd.kind_ == CommandKind::kCopy) {
-      auto options = ParseCopyOptions(cmd);
+      auto options = ParseCopyRequest(cmd);
       if (!options.ok()) {
         key_errors[i] =
             EncodeCommandError(absl::StrCat("ERR ", options.status().message()),

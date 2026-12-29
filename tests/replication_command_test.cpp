@@ -334,6 +334,11 @@ TEST(ReplicationCommandTest, TransactionDeletesOnlyKeysThatItCreatesInPlace) {
   EXPECT_EQ(publish({{3, {"COPY", "source", "k", "DB", "2"}}, {2, write}},
                     {absent, absent})[4],
             "COPY");
+  EXPECT_EQ(
+      publish({{3, {"COPY", "source", "k", "DB", "3", "REPLACE", "db", "2"}},
+               {2, write}},
+              {absent, absent})[4],
+      "COPY");
   // Neither the options of COPY nor a key of another database are this key.
   for (const lavik::CapturedReplicationCommand& earlier :
        lavik::CapturedReplicationCommands{

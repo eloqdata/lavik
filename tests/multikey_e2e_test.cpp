@@ -653,6 +653,12 @@ int main(int argc, char** argv) {
     Expect(client.Command({"LLEN", "copy-list-destination"}), ":2",
            "COPY preserves collection type");
 
+    Expect(client.Command({"COPY", "copy-list", "copy-destination", "DB", "3",
+                           "replace", "db", "0"}),
+           ":1", "COPY accepts REPLACE between DB options");
+    Expect(client.Command({"LLEN", "copy-destination"}), ":2",
+           "COPY replaces the destination in the last DB");
+
     Expect(client.Command({"COPY", "copy-source", "copy-db", "DB", "2"}), ":1",
            "COPY cross database");
     Expect(client.Command({"SELECT", "2"}), "+OK", "COPY select destination");
