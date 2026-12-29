@@ -1075,6 +1075,12 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
                              .count();
   recovery_next_log_ms_.store(recovery_started_ms_ + 5000,
                               std::memory_order_relaxed);
+  std::uint64_t largest_capacity = 0;
+  for (const auto& device : devices_) {
+    largest_capacity =
+        std::max<std::uint64_t>(largest_capacity, device.capacity_blocks_);
+  }
+  const auto layout = IndexBlockLayout::For(devices_.size(), largest_capacity);
   for (unsigned i = 0; i < worker_count; ++i) {
     if (i != 0) stores_.push_back(std::make_unique<WorkerStore>());
     WorkerStore& store = *stores_[i];
@@ -1085,7 +1091,7 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
         ScanHashMapEntryArena::kMaximumPageId,
         /*externally_admitted=*/true,
         /*externally_accounted=*/false,
-        /*owner_shard=*/i + 1);
+        /*owner_shard=*/i + 1, layout);
     // Charge the fixed directory to its worker before recovery/admission. Its
     // address must never change once protected handles can be resolved
     // remotely.

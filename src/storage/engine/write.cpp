@@ -3965,6 +3965,7 @@ acquire_active_stream:
     const unsigned index_logical_bytes = RecordIndexPrefix::LogicalBytesFor(
         static_cast<std::uint32_t>(logical_size));
     const auto index_tail_bytes =
+        store.record_index_entry_arena_->block_layout().extra_bytes_ +
         index_logical_bytes +
         (previous_entry && previous_entry->value_.has_pin_slot()
              ? sizeof(PinSlot)
