@@ -688,15 +688,18 @@ enum class SetCondition : std::uint8_t {
 };
 
 struct SetOptions {
+  // Group the flags before the timestamps to keep this object compact in
+  // the storage command coroutine shared by SET and GET.
   SetCondition condition_ = SetCondition::kNone;
+  bool keep_ttl_ = false;
+  bool return_old_value_ = false;
   // Absolute Unix time in milliseconds. Zero clears the TTL unless
-  // keep_ttl is set.
+  // keep_ttl_ is set.
   std::uint64_t expire_at_ms_ = 0;
   // Time at which the old value must be live. Zero uses the current clock.
   std::uint64_t now_ms_ = 0;
-  bool keep_ttl_ = false;
-  bool return_old_value_ = false;
 };
+static_assert(sizeof(SetOptions) <= 24);
 
 struct SetResult {
   bool applied_ = false;

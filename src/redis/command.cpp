@@ -4301,6 +4301,14 @@ std::vector<std::string> CanonicalExpirationCommand(
           std::to_string(expire_at_ms)};
 }
 
+// Keep the temporary argument vector out of ExecuteStorageCommand's
+// coroutine frame. Even GET allocates that frame on the local read path.
+std::optional<storage::ReplicationCommandAppend> PrepareExpirationReplication(
+    const CommandRequest& request, std::uint64_t expire_at_ms) {
+  return PrepareReplicationCommand(
+      request, CanonicalExpirationCommand(request, expire_at_ms));
+}
+
 long long ExpirationReplySeconds(std::uint64_t milliseconds) {
   const std::uint64_t rounded =
       milliseconds / 1000 + (milliseconds % 1000 >= 500 ? 1 : 0);
@@ -5094,8 +5102,7 @@ Task<CommandReply> ExecuteStorageCommand(
             absl::StrCat("ERR ", expire_at_ms.status().message()));
         co_return reply;
       }
-      auto replication = PrepareReplicationCommand(
-          request, CanonicalExpirationCommand(request, *expire_at_ms));
+      auto replication = PrepareExpirationReplication(request, *expire_at_ms);
       const storage::MutationPrecondition mutation_precondition =
           ClusterMutationPrecondition(request);
       auto updated = co_await g_storage->UpdateExpiration(
