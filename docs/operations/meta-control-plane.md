@@ -810,12 +810,12 @@ is definitely replaced, Meta records the controlled request as aborted, fences
 the old authority, and continues the same Group transition in uncontrolled
 mode. An uncontrolled candidate failure selects a fresh action instead of
 waiting for that process to restart when an eligible replacement exists;
-otherwise Meta clears the failed action and waits with no candidate. In this
-mode late heartbeats do not end the action of a candidate that already prepares.
-Meta waits until its session ends, which a silent candidate reaches ten seconds
-after the observation TTL. A Meta leader change temporarily waits for fresh
-boot-scoped observations, then
-resumes from the committed Group transition. The warmup covers the configured
+otherwise Meta clears the failed action and waits with no candidate. Heartbeat
+expiry also applies during authorized preparation. If the same Data process
+resumes with its replica data intact, it can report its progress again and
+Meta can select it under a new action. A Meta leader change temporarily waits
+for fresh boot-scoped observations, then resumes from the committed Group
+transition. The warmup covers the configured
 election upper bound plus a ten-second reconnect allowance for older Data
 binaries (and is never shorter than the observation TTL). Current Data retries
 every 80–120 ms; the compatibility allowance remains for rolling upgrades. Do

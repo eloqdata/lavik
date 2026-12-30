@@ -1677,6 +1677,8 @@ if (BUILD_TESTING)
         owner-pause
         owner-stall
         owner-stall-alone
+        candidate-retry
+        candidate-replace
         one-way-partition
         two-way-partition
         leader-threshold

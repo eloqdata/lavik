@@ -2788,13 +2788,15 @@ class FailoverActionReconcileService final : public bycorf::Service {
             "in-flight action cleanup left an obsolete replication log");
       }
       if (disposition_ ==
-              PreparedActionDisposition::
-                  kRemoveAfterDurabilityBoundaryWithPublicationFailure &&
-          !(co_await replication_->Observe()).failed_stopped_) {
-        co_return TestFailure(
-            "injected post-durability failure did not fail-stop the node");
-      }
-      if (remove_after_durability) {
+          PreparedActionDisposition::
+              kRemoveAfterDurabilityBoundaryWithPublicationFailure) {
+        if (!(co_await replication_->Observe()).failed_stopped_) {
+          co_return TestFailure(
+              "injected post-durability failure did not fail-stop the node");
+        }
+        if ((co_await CheckedPopulation(*replication_)).applied_next_lsns_) {
+          co_return TestFailure("failed prepare restored candidate progress");
+        }
         co_return absl::OkStatus();
       }
 
@@ -2923,10 +2925,8 @@ class FailoverActionReconcileService final : public bycorf::Service {
         co_return absl::OkStatus();
       }
 
-      // Before durability mutation, supersession is a local cancellation
-      // boundary rather than a request to finish obsolete preparation. Reuse
-      // the same Ready population to prove that cleanup preserved the
-      // candidate and released promotion admission for the next action.
+      // The successor must be able to prepare on both sides of the durability
+      // boundary, even if cancellation raced the first result publication.
       lavik::DesiredClusterFailoverAction successor = action;
       successor.action_id_ = replacement_action_id;
       ++successor.transition_revision_;
@@ -3148,6 +3148,19 @@ class FailoverActionReconcileService final : public bycorf::Service {
       if (retired.local_history_id_ == prepared.promotion_.child_history_id_) {
         co_return TestFailure(
             "removed or replaced action retained its child history identity");
+      }
+      const auto restored = co_await CheckedPopulation(*replication_);
+      const auto replica = co_await replication_->Observe();
+      if (restored.applied_next_lsns_ !=
+              prepared.promotion_.frozen_applied_next_lsns_ ||
+          replica.upstream_history_id_ !=
+              prepared.promotion_.parent_history_id_ ||
+          replica.upstream_node_id_ != action.domain_.source_node_id_ ||
+          !replication_->is_loading() ||
+          (co_await replication_->FindClusterFailoverPreparedContext(
+              action.action_id_))) {
+        co_return TestFailure(
+            "retiring the child must restore only the fenced replica progress");
       }
       co_return absl::OkStatus();
     }

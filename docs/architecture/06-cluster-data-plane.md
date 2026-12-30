@@ -482,9 +482,10 @@ FDS under the same observation-store lock as that heartbeat. A missing or
 different role is terminal only when this marker matches the current
 unauthorized action; a heartbeat based on an older projection remains warmup
 evidence and cannot erase a candidate selected atomically with an uncontrolled
-term fence. After authorization, Data legitimately suppresses its ordinary
-role while rotating history, so Meta waits for Prepared, typed ActionFailed,
-the action watchdog, or disconnect instead of interpreting that gap as loss.
+term fence. After authorization, Data suppresses its ordinary role while
+rotating history. A fresh heartbeat may therefore omit the role during
+preparation. Heartbeat expiry still makes the candidate unavailable once
+leadership warmup ends.
 
 An independent optional failover observation accompanies that role payload.
 `SourcePaused` reports the controlled source's exact history and stable

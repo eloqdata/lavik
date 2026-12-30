@@ -282,6 +282,100 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
         fixture.force_kill()
 
 
+def run_candidate_timeout(meta, data, ctl, workdir, *, spare):
+    """Stop the prepared process before cutover, leaving its socket open."""
+    fixture = F.FailoverFixture(
+        meta,
+        data,
+        ctl,
+        os.path.join(workdir, "candidate"),
+        True,
+        pause_after_begin_ms=None,
+        # Let the 3 s observation TTL expire before planning resumes, while
+        # the transport still has time left on its session deadline.
+        pause_after_prepared_ms=6_000,
+    )
+    if not spare:
+        fixture.data_nodes = fixture.data_nodes[:2]
+    replicas = [node.node_id for node in fixture.data_nodes[1:]]
+    try:
+        fixture.start_created(automatic_uncontrolled_failover_suspect_after_ms=1000)
+        key = "{candidate-timeout}key"
+        fixture.seed_and_wait_for_replicas(key, "before", replicas)
+        for node_id in replicas:
+            F.wait_candidate_source(fixture, F.OWNER, 1, [node_id])
+        fixture.by_id[F.OWNER].force_kill()
+        fixture.wait_post_prepared_pause()
+        first = F.require_unique_failover_event(
+            fixture.metas, "candidate-selected", "uncontrolled"
+        )
+        stalled = fixture.by_id[first["candidate"]]
+        stalled.pause()
+        event = "candidate-replaced" if spare else "candidate-cleared"
+        H.wait_until(
+            f"Meta commits {event} for the silent candidate",
+            30,
+            lambda: any(
+                record["event"] == event
+                for record in F.failover_log_records(fixture.metas)[1]
+            ),
+        )
+
+        def still_connected():
+            status = fixture.cluster_status(time.monotonic() + 5)
+            return next(
+                node["current_session"]
+                for node in status["data_nodes"]
+                if node["node_id"] == stalled.node_id
+            )
+
+        if spare:
+            # Service must resume while the first candidate is still stopped.
+            successor = next(node for node in replicas if node != stalled.node_id)
+            F.wait_serving_owner(fixture, successor, [fixture.by_id[successor]])
+        else:
+            # Exercise reconnection with a new session and the same Data boot.
+            H.wait_until(
+                "candidate loses its control session", 30, lambda: not still_connected()
+            )
+            successor = stalled.node_id
+        stalled.resume()
+        F.wait_serving_owner(fixture, successor, fixture.data_nodes[1:])
+        cutover = F.require_unique_failover_event(
+            fixture.metas, "cutover", "uncontrolled"
+        )
+        if (
+            first["transition"] != cutover["transition"]
+            or first["action"] == cutover["action"]
+            or cutover["candidate"] != successor
+        ):
+            raise H.Failure(
+                f"expected a new action in the same failover: {first} {cutover}"
+            )
+        owner = fixture.by_id[successor]
+        if F.redis_call(owner, ["GET", key]) != "before":
+            raise H.Failure("successor lost the replicated value")
+        if F.redis_call(owner, ["SET", key, "after"]) != "OK":
+            raise H.Failure("successor rejected the post-cutover write")
+        if spare:
+            H.wait_until(
+                "cancelled candidate follows the new Owner",
+                30,
+                lambda: F.readonly_get(stalled, key) == "after",
+            )
+            F.wait_candidate_source(fixture, successor, 2, [stalled.node_id])
+            rejection = F.redis_error(stalled, ["SET", key, "stale"])
+            if not rejection.startswith(("MOVED", "READONLY")):
+                raise H.Failure(f"old candidate was not fenced: {rejection}")
+        fixture.require_expected_processes_alive(dead_data_ids=(F.OWNER,))
+        fixture.clean_shutdown()
+    except Exception:
+        fixture.dump_logs()
+        raise
+    finally:
+        fixture.force_kill()
+
+
 def run_stall_without_replicas(meta_binary, data_binary, ctl, workdir):
     """Nobody can take over, so the Owner must keep its role past the limit."""
     meta_dir = os.path.join(workdir, "meta")
@@ -774,6 +868,8 @@ def parse_args():
             "owner-pause",
             "owner-stall",
             "owner-stall-alone",
+            "candidate-retry",
+            "candidate-replace",
             "one-way-partition",
             "two-way-partition",
             "leader-threshold",
@@ -803,6 +899,8 @@ def main():
             run_multi_group(*common)
         elif args.case in ("owner-kill", "owner-pause", "owner-stall"):
             run_owner_loss(*common, args.case, args.require_fault_hook)
+        elif args.case in ("candidate-retry", "candidate-replace"):
+            run_candidate_timeout(*common, spare=args.case == "candidate-replace")
         elif args.case == "owner-stall-alone":
             run_stall_without_replicas(*common)
         elif args.case == "one-way-partition":

@@ -208,28 +208,23 @@ SourceAvailability SourceState(const MetaFailoverCandidateAction& action,
 struct CandidateState {
   CandidateAvailability availability_ = CandidateAvailability::kWarmup;
   bool explicit_failure_ = false;
-  bool session_active_ = false;
   std::optional<MetaCandidateProgressObs> progress_;
 };
 
-CandidateState UnavailableCandidate(bool explicit_failure = false,
-                                    bool session_active = false) {
+CandidateState UnavailableCandidate(bool explicit_failure = false) {
   return {.availability_ = CandidateAvailability::kUnavailable,
           .explicit_failure_ = explicit_failure,
-          .session_active_ = session_active,
           .progress_ = std::nullopt};
 }
 
-CandidateState WarmupCandidate(bool session_active = false) {
+CandidateState WarmupCandidate() {
   return {.availability_ = CandidateAvailability::kWarmup,
-          .session_active_ = session_active,
           .progress_ = std::nullopt};
 }
 
 CandidateState HealthyCandidate(
     std::optional<MetaCandidateProgressObs> progress = std::nullopt) {
   return {.availability_ = CandidateAvailability::kHealthy,
-          .session_active_ = true,
           .progress_ = std::move(progress)};
 }
 
@@ -304,7 +299,7 @@ CandidateState CurrentCandidateState(
       // uncontrolled term fence, and authorized preparation has its own
       // typed failure/watchdog outcome.
       return omission_is_terminal ? UnavailableCandidate(true)
-                                  : WarmupCandidate(true);
+                                  : WarmupCandidate();
     }
     return HealthyCandidate(*same_node);
   }
@@ -319,23 +314,12 @@ CandidateState CurrentCandidateState(
     // the ambiguity.
     // Once authorization starts, Data may rotate to its child history and
     // intentionally suppress the ordinary role while prepare is in flight.
-    // At that point only disconnect or typed ActionFailed is terminal; the
-    // action watchdog supplies the bounded failure outcome.
+    // A fresh heartbeat without a role is still evidence of liveness.
+    // Silence past the observation TTL falls through to replacement below.
     return omission_is_terminal ? UnavailableCandidate(true)
-                                : WarmupCandidate(true);
+                                : WarmupCandidate();
   }
-  // The session is still connected, so its heartbeats are only late. Without an
-  // Owner that does not end an authorized action either: the candidate has
-  // given up its replica history and cannot be selected again. The session
-  // deadline turns a node that stays silent into a disconnect. A controlled
-  // transition does not wait for that, since its Owner refuses writes until the
-  // transition ends.
-  if (transition.mode_ == MetaFailoverMode::kUncontrolled &&
-      action.authorization_.has_value()) {
-    return WarmupCandidate(true);
-  }
-  return WarmupComplete(context) ? UnavailableCandidate(false, true)
-                                 : WarmupCandidate(true);
+  return WarmupComplete(context) ? UnavailableCandidate() : WarmupCandidate();
 }
 
 MetaFailoverTransitionRef TransitionRef(
@@ -498,14 +482,11 @@ absl::StatusOr<std::optional<MetaCommand>> PlanControlledTransition(
       group.group_id_, transition, facts, observations, context);
   if (source == SourceAvailability::kUnavailable ||
       source == SourceAvailability::kReplaced) {
-    // An authorized candidate has given up its replica history and cannot be
-    // selected again. While it prepares it reports no role, and its heartbeats
-    // can be late, so only a failure or the end of its session drops it.
-    const auto& action = *transition.candidate_action_;
     const bool retain =
-        !candidate.explicit_failure_ && candidate.session_active_ &&
-        action.authorization_.has_value() &&
-        action.authorization_->loss_if_cutover_ == MetaFailoverLoss::kNone;
+        candidate.availability_ == CandidateAvailability::kHealthy &&
+        transition.candidate_action_->authorization_.has_value() &&
+        transition.candidate_action_->authorization_->loss_if_cutover_ ==
+            MetaFailoverLoss::kNone;
     auto request_id = NextId(context);
     if (!request_id.ok()) return request_id.status();
     DegradeControlledFailover command;
@@ -1186,9 +1167,7 @@ bycorf::Task<absl::Status> MetaFailoverReconciler::Run(
       const auto paused_group =
           std::ranges::find_if(groups, [&](const auto& group) {
             if (delay == std::chrono::milliseconds::zero() ||
-                group.mode_ != MetaFailoverMode::kControlled ||
-                !group.operation_id_ || !group.action_id_ ||
-                !group.authorized_loss_)
+                !group.action_id_ || !group.authorized_loss_)
               return false;
             const auto view = context->FailoverPlanningView(discovery.cursor_,
                                                             group.group_id_);

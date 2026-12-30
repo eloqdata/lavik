@@ -1180,7 +1180,8 @@ TEST(MetaFailoverReconcilerPlannerTest,
 // Leadership warmup is over in every call.
 absl::StatusOr<std::optional<meta::MetaCommand>> PlanAt(
     const Fixture& fixture, std::int64_t now_unix_ms, std::uint8_t id) {
-  IdSequence ids{id};
+  // Candidate selection allocates both a request and an action id.
+  IdSequence ids{id, static_cast<std::uint8_t>(id + 1)};
   return lavik::test::PlanFailoverFixture(
       fixture.stores, fixture.next_index - 1, fixture.observations,
       {.now_unix_ms_ = now_unix_ms,
@@ -1228,10 +1229,11 @@ TEST(MetaFailoverReconcilerPlannerTest,
 }
 
 TEST(MetaFailoverReconcilerPlannerTest,
-     AuthorizedActionSurvivesLateHeartbeatsUntilDisconnect) {
+     SilentAuthorizedCandidateCanReturnWithANewAction) {
   Fixture fixture;
   ASSERT_NO_FATAL_FAILURE(AuthorizeControlled(fixture));
   const auto authorized = fixture.Transition().candidate_action_;
+  ASSERT_TRUE(authorized.has_value());
 
   // The Owner is lost after the authorization. Its candidate goes on.
   fixture.observations.InvalidateCandidateOnDisconnect(
@@ -1247,30 +1249,40 @@ TEST(MetaFailoverReconcilerPlannerTest,
   ASSERT_EQ(fixture.Transition().mode_, meta::MetaFailoverMode::kUncontrolled);
   ASSERT_EQ(fixture.Transition().candidate_action_, authorized);
 
-  // The session of the candidate is still connected.
+  // The heartbeat alone has expired. The session can still send a late
+  // result for the old action, so re-election needs a new authorization.
+  const auto session = fixture.observations.SessionStateFor(fixture.candidate);
+  ASSERT_TRUE(session.has_value() && session->connected_);
   planned = PlanAt(fixture, kLateUnixMs, 0xbb);
-  ASSERT_TRUE(planned.ok()) << planned.status();
-  EXPECT_FALSE(planned->has_value());
-
-  fixture.observations.InvalidateCandidateOnDisconnect(
-      {fixture.candidate, fixture.candidate_boot, 1}, kLateUnixMs + 1);
-  planned = PlanAt(fixture, kLateUnixMs + 2, 0xbc);
   ASSERT_TRUE(planned.ok()) << planned.status();
   ASSERT_TRUE(planned->has_value());
   const auto* replacement =
       std::get_if<meta::SetUncontrolledCandidate>(&**planned);
   ASSERT_NE(replacement, nullptr);
   EXPECT_FALSE(replacement->candidate_action_.has_value());
+  fixture.Accept(**planned);
+  ASSERT_FALSE(fixture.Transition().candidate_action_.has_value());
+
+  fixture.ReportCandidate(kLateUnixMs + 1);
+  planned = PlanAt(fixture, kLateUnixMs + 2, 0xbc);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  ASSERT_TRUE(planned->has_value());
+  const auto* selected =
+      std::get_if<meta::SetUncontrolledCandidate>(&**planned);
+  ASSERT_NE(selected, nullptr);
+  ASSERT_TRUE(selected->candidate_action_.has_value());
+  EXPECT_EQ(selected->candidate_action_->candidate_, authorized->candidate_);
+  EXPECT_NE(selected->candidate_action_->action_id_, authorized->action_id_);
+  EXPECT_FALSE(selected->candidate_action_->authorization_.has_value());
 }
 
 TEST(MetaFailoverReconcilerPlannerTest,
-     DegradeRetainsAuthorizedCandidateThatReportsNoRole) {
+     DegradeDropsAuthorizedCandidateWithoutProgressOrPrepared) {
   // While the candidate prepares, its heartbeats carry no role or are late.
   for (const bool late : {false, true}) {
     SCOPED_TRACE(late);
     Fixture fixture;
     ASSERT_NO_FATAL_FAILURE(AuthorizeControlled(fixture));
-    const auto authorized = fixture.Transition().candidate_action_;
     const std::int64_t now = late ? kLateUnixMs : 1'013;
     if (!late) {
       const auto preparing = fixture.observations.ReplaceHeartbeat(
@@ -1292,7 +1304,7 @@ TEST(MetaFailoverReconcilerPlannerTest,
     const auto* degrade =
         std::get_if<meta::DegradeControlledFailover>(&**planned);
     ASSERT_NE(degrade, nullptr);
-    EXPECT_TRUE(degrade->retain_candidate_action_);
+    EXPECT_FALSE(degrade->retain_candidate_action_);
     const auto valid = meta::ValidateFailoverProposal(
         **planned,
         meta::MetaProposalView::FromStores(
@@ -1301,7 +1313,7 @@ TEST(MetaFailoverReconcilerPlannerTest,
         fixture.observations, now);
     EXPECT_TRUE(valid.ok()) << valid;
     fixture.Accept(**planned);
-    EXPECT_EQ(fixture.Transition().candidate_action_, authorized);
+    EXPECT_FALSE(fixture.Transition().candidate_action_.has_value());
 
     planned = PlanAt(fixture, now, 0xbb);
     ASSERT_TRUE(planned.ok()) << planned.status();
