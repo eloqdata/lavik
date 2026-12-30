@@ -1638,16 +1638,20 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
   auto http = FindFreePort();
   while (http == redis) http = FindFreePort();
   const std::string value(65536, 'v');
-  // An idle observation is not a barrier: the periodic flusher can start
-  // between scrapes. Compare the actual idle samples from both interfaces.
+  // Background device writes can outlive pending durability work. Require
+  // both snapshots to be idle before comparing gauges across RESETSTAT.
   std::string metrics, info;
   auto sample_idle = [&](RespClient& client) {
     return WaitUntil([&] {
       metrics = HttpGet(http, "/metrics");
-      if (MetricValue(metrics, "lavik_storage_durability_pending") != 0)
+      if (MetricValue(metrics, "lavik_storage_durability_pending") != 0 ||
+          MetricValue(metrics, "lavik_storage_tx_cleaner_running") != 0 ||
+          MetricValue(metrics, "lavik_storage_oldest_device_write_ms") != 0)
         return false;
       info = client.Command({"INFO", "STATS"});
-      return info.find("\r\nstorage_durability_pending:0\r\n") != info.npos;
+      return info.contains("\r\nstorage_durability_pending:0\r\n") &&
+             info.contains("\r\ntx_cleaner_running:0\r\n") &&
+             info.contains("\r\nstorage_oldest_device_write_ms:0\r\n");
     });
   };
   {

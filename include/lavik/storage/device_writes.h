@@ -30,8 +30,8 @@ inline constexpr std::uint64_t kDeviceStallMs = 2000;
 // age of a request shows it.
 class PendingDeviceWrites {
  public:
-  // One request, from submission to completion. It lives in the coroutine frame
-  // that awaits the request. Owner worker only.
+  // One request, from submission to completion. The awaiting coroutine or
+  // I/O completion state owns the scope on the submitting worker.
   class Scope {
    public:
     explicit Scope(PendingDeviceWrites& pending) noexcept;

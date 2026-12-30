@@ -457,6 +457,9 @@ class WriteBufferTestPeer {
       if (store.buffers_.available_write_buffers() != 1)
         co_return absl::InternalError(
             "abandoned checkpoint returned a slot before I/O completed");
+      if (PendingDeviceWrites::Local().oldest_start_ns() == 0)
+        co_return absl::InternalError(
+            "abandoned checkpoint lost its pending device write");
     } else if (!status.ok()) {
       co_return status;
     }
@@ -468,6 +471,9 @@ class WriteBufferTestPeer {
     if (store.buffers_.available_write_buffers() != 2)
       co_return absl::DeadlineExceededError(
           "checkpoint completion did not return its write slot");
+    if (PendingDeviceWrites::Local().oldest_start_ns() != 0)
+      co_return absl::InternalError(
+          "completed checkpoint retained a pending device write");
     co_return absl::OkStatus();
   }
 
