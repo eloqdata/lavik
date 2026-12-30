@@ -160,14 +160,31 @@ std::string_view detail::ClusterCreateMissingSessionBlocker(
 
 void detail::ApplyClusterRuntimeObservation(
     ClusterDataNodeWireV1& node, const MetaDataControlRuntimeNode& runtime_node,
-    const MetaCommittedStatusView& view, const ClusterCaptureWireV1& capture,
+    const MetaCommittedStatusView& view, ClusterStatusWireV1& status,
     std::int64_t now_unix_ms, std::uint32_t observation_ttl_ms) {
+  // A clock rollback can put the receipt in the future. Such a heartbeat
+  // cannot establish either readiness or a current storage stall.
+  const bool recent_health =
+      runtime_node.health_.has_value() &&
+      runtime_node.health_received_unix_ms_ <= now_unix_ms &&
+      now_unix_ms - runtime_node.health_received_unix_ms_ <= observation_ttl_ms;
+  // The node still answers, so nothing else in this status shows that its
+  // writes do not finish.
+  if (recent_health && runtime_node.health_->summary.starts_with(
+                           cluster::control::kStorageStalledSummary)) {
+    const std::string& summary = runtime_node.health_->summary;
+    const std::size_t age = cluster::control::kStorageStalledSummary.size();
+    status.blockers_.push_back(
+        {.code_ = "node_storage_stalled",
+         .scope_ = "node:" + node.node_id_,
+         .detail_ =
+             "oldest_device_write_ms=" +
+             summary.substr(
+                 age, summary.find_first_not_of("0123456789", age) - age)});
+  }
+  const auto& capture = status.capture_;
   node.lease_status_ = ClusterLeaseStatus::kUnknown;
-  node.health_fresh_ = runtime_node.health_.has_value() &&
-                       runtime_node.health_received_unix_ms_ <= now_unix_ms &&
-                       now_unix_ms - runtime_node.health_received_unix_ms_ <=
-                           observation_ttl_ms &&
-                       runtime_node.health_->storage_ready &&
+  node.health_fresh_ = recent_health && runtime_node.health_->storage_ready &&
                        !runtime_node.health_->draining;
   node.population_current_ = node.projection_current_ && node.health_fresh_ &&
                              runtime_node.health_->population_ready;
@@ -659,26 +676,8 @@ std::string BuildClusterStatusReply(
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::system_clock::now().time_since_epoch())
               .count();
-      detail::ApplyClusterRuntimeObservation(node, *runtime_node, view,
-                                             status.capture_, now_unix_ms,
-                                             observation_ttl_ms);
-      // The node still answers, so nothing else in this status shows that its
-      // writes do not finish.
-      if (runtime_node->health_.has_value() &&
-          now_unix_ms - runtime_node->health_received_unix_ms_ <=
-              observation_ttl_ms &&
-          runtime_node->health_->summary.starts_with(
-              cluster::control::kStorageStalledSummary)) {
-        const std::string& summary = runtime_node->health_->summary;
-        const std::size_t age = cluster::control::kStorageStalledSummary.size();
-        status.blockers_.push_back(
-            {.code_ = "node_storage_stalled",
-             .scope_ = "node:" + node.node_id_,
-             .detail_ =
-                 "oldest_device_write_ms=" +
-                 summary.substr(
-                     age, summary.find_first_not_of("0123456789", age) - age)});
-      }
+      detail::ApplyClusterRuntimeObservation(node, *runtime_node, view, status,
+                                             now_unix_ms, observation_ttl_ms);
     }
     status.data_nodes_.push_back(std::move(node));
   }

@@ -307,10 +307,11 @@ std::string_view ClusterCreateMissingSessionBlocker(bool retry_observed,
 // Projects the captured heartbeat and last written lease onto a node whose
 // session/projection fields already describe this committed cut. Health can
 // arrive before its Ack is written; only a healthy, current population may
-// expose a recent grant. All freshness checks use the supplied capture time.
+// expose a recent grant. Append a storage stall blocker for a recent report,
+// even when the node is unready. Use the same capture time for both checks.
 void ApplyClusterRuntimeObservation(
     ClusterDataNodeWireV1& node, const MetaDataControlRuntimeNode& runtime_node,
-    const MetaCommittedStatusView& view, const ClusterCaptureWireV1& capture,
+    const MetaCommittedStatusView& view, ClusterStatusWireV1& status,
     std::int64_t now_unix_ms, std::uint32_t observation_ttl_ms);
 
 }  // namespace detail

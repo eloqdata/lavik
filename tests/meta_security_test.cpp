@@ -276,7 +276,9 @@ TEST(MetaClusterStatusRuntimeTest, HealthLossBeforeAckRemainsEncodable) {
                                .group_id_ = "group-a",
                                .current_session_ = true,
                                .projection_current_ = true};
-    detail::ApplyClusterRuntimeObservation(node, runtime, view, capture,
+    ClusterStatusWireV1 status;
+    status.capture_ = capture;
+    detail::ApplyClusterRuntimeObservation(node, runtime, view, status,
                                            now_unix_ms, /*ttl_ms=*/500);
     return node;
   };
@@ -320,6 +322,30 @@ TEST(MetaClusterStatusRuntimeTest, HealthLossBeforeAckRemainsEncodable) {
       control::HeartbeatHealth{.storage_ready = true, .population_ready = true};
   runtime.health_received_unix_ms_ = 1000;
   expect_not_ready(observe(1501));
+}
+
+TEST(MetaClusterStatusRuntimeTest, StorageStallRequiresRecentHeartbeat) {
+  namespace control = lavik::cluster::control;
+  using namespace lavik::meta;
+  MetaDataControlRuntimeNode runtime;
+  runtime.health_ = control::HeartbeatHealth{
+      .storage_ready = false,
+      .summary = std::string(control::kStorageStalledSummary) + "2300"};
+  runtime.health_received_unix_ms_ = 1000;
+  auto observe = [&](std::int64_t now_unix_ms) {
+    ClusterStatusWireV1 status;
+    ClusterDataNodeWireV1 node{.node_id_ = std::string(kNodeId)};
+    detail::ApplyClusterRuntimeObservation(node, runtime, {}, status,
+                                           now_unix_ms, /*ttl_ms=*/500);
+    EXPECT_FALSE(node.health_fresh_);
+    return status;
+  };
+  EXPECT_TRUE(observe(999).blockers_.empty());
+  const auto current = observe(1500);
+  ASSERT_EQ(current.blockers_.size(), 1u);
+  EXPECT_EQ(current.blockers_.front().code_, "node_storage_stalled");
+  EXPECT_EQ(current.blockers_.front().detail_, "oldest_device_write_ms=2300");
+  EXPECT_TRUE(observe(1501).blockers_.empty());
 }
 
 TEST(MetaClusterStatusBracketTest, RejectsEveryMixedAuthorityCut) {
