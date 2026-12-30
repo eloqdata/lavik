@@ -133,9 +133,7 @@ class BasicRecordIndexPrefix {
   }
   std::uint64_t mutation_sequence() const noexcept {
     if (!sequence_extra()) return sequence_low_;
-    std::uint32_t high;
-    std::memcpy(&high, logical_data() + logical_bytes(), sizeof(high));
-    return (std::uint64_t{high} << 32) | sequence_low_;
+    return SequenceWithHigh(logical_data());
   }
 
   static unsigned LogicalBytesFor(std::uint32_t size) noexcept {
@@ -144,23 +142,11 @@ class BasicRecordIndexPrefix {
   unsigned logical_bytes() const noexcept {
     return (metadata_ >> kWidthShift) + 1;
   }
-  std::uint64_t block_id() const noexcept {
-    const auto layout = block_layout();
-    std::uint64_t packed =
-        (offset_and_block_ >> 21) | (std::uint64_t{block_middle_} << 11);
-    if constexpr (Primary) packed &= (1U << kInlineBits) - 1;
-    if (layout.extra_bytes_ != 0) {
-      std::uint32_t high = 0;
-      std::memcpy(&high, extension(), layout.extra_bytes_);
-      packed |= std::uint64_t{high} << kInlineBits;
-    }
-    return layout.Decode(packed);
-  }
+  std::uint64_t block_id() const noexcept { return BlockId(block_layout()); }
   std::uint32_t logical_size() const noexcept {
-    std::uint32_t word;
-    std::memcpy(&word, logical_data(), sizeof(word));
-    return word & logical_mask();
+    return LogicalSize(logical_data());
   }
+
   std::uint32_t record_offset() const noexcept {
     return (offset_and_block_ & kPhysicalMask) * kRecordAlignment;
   }
@@ -226,13 +212,37 @@ class BasicRecordIndexPrefix {
   void set_unclaimed(bool value) noexcept { SetBit(kUnclaimedShift, value); }
   void set_tx_tagged(bool value) noexcept { SetBit(kTxTaggedShift, value); }
 
+ private:
+  std::uint64_t SequenceWithHigh(const std::byte* logical) const noexcept {
+    std::uint32_t high;
+    std::memcpy(&high, logical + logical_bytes(), sizeof(high));
+    return (std::uint64_t{high} << 32) | sequence_low_;
+  }
+
+  std::uint64_t BlockId(IndexBlockLayout layout) const noexcept {
+    std::uint64_t packed =
+        (offset_and_block_ >> 21) | (std::uint64_t{block_middle_} << 11);
+    if constexpr (Primary) packed &= (1U << kInlineBits) - 1;
+    if (layout.extra_bytes_ != 0) {
+      std::uint32_t high = 0;
+      std::memcpy(&high, extension(), layout.extra_bytes_);
+      packed |= std::uint64_t{high} << kInlineBits;
+    }
+    return layout.Decode(packed);
+  }
+  std::uint32_t LogicalSize(const std::byte* logical) const noexcept {
+    std::uint32_t word;
+    std::memcpy(&word, logical, sizeof(word));
+    return word & logical_mask();
+  }
+
   // Shrinking retains the allocated width: neither the key address nor the
   // entry identity changes. Growth and expiry changes require replacement and
   // must be admitted before the append becomes visible.
-  void Assign(const RecordLocation& value, std::byte* logical_tail) noexcept {
+  void Assign(const RecordLocation& value, std::byte* logical_tail,
+              IndexBlockLayout layout) noexcept {
     assert(value.has_expiry() == has_expiry());
     assert(LogicalBytesFor(value.logical_size_) <= logical_bytes());
-    const auto layout = block_layout();
     const auto extra = sequence_extra();
     assert(SequenceExtraFor(value.mutation_sequence_) <= extra);
     logical_tail = StoreExtension(logical_tail, value.block_id(), layout);
@@ -247,7 +257,6 @@ class BasicRecordIndexPrefix {
     SetBit(kPinSlotShift, slot);
   }
 
- private:
   template <typename, unsigned, typename, std::size_t>
   friend class ScanHashMap;
   friend struct RecordIndexEntryPolicy;
@@ -412,7 +421,8 @@ struct RecordIndexEntryPolicy {
   static bool HasExtraStored(const StoredValue& value) noexcept {
     return value.has_expiry();
   }
-  // Admission and construction must use the same arena as the target map.
+  // Bind to the target map's arena for the lifetime of an operation.
+  // The same tag governs admission, key offsets and location decoding.
   explicit RecordIndexEntryPolicy(const ScanHashMapEntryArena& arena) noexcept
       : layout_(IndexBlockLayout::FromPageTag(arena.page_tag())) {}
 
@@ -427,8 +437,17 @@ struct RecordIndexEntryPolicy {
         StoredValue::LogicalBytesFor(update.location_.logical_size_),
         update.pin_slot_);
   }
+  // An entry may outlive its map. The page retains the same immutable tag.
+  static RecordIndexEntryPolicy ForStored(const StoredValue& value) noexcept {
+    return RecordIndexEntryPolicy(value.block_layout());
+  }
   static std::size_t TailBytes(const StoredValue& value) noexcept {
-    return value.block_layout().extra_bytes_ + value.sequence_extra() +
+    return ForStored(value).TailBytesFor(value);
+  }
+  // The retained tail may be wider than an equivalent new allocation after
+  // an in-place shrink or rollback. Always follow the stored width flags.
+  std::size_t TailBytesFor(const StoredValue& value) const noexcept {
+    return layout_.extra_bytes_ + value.sequence_extra() +
            value.logical_bytes() + value.has_pin_slot() * sizeof(PinSlot);
   }
   static bool CanAssign(const StoredValue& stored,
@@ -465,25 +484,56 @@ struct RecordIndexEntryPolicy {
   static Extra StoreExtra(const RecordLocation& value) noexcept {
     return value.expire_at_ms_;
   }
+  // Reuse the same block number for the BlockState lookup and the
+  // resulting location. The epoch and owner still come from the live block.
+  struct Decoded {
+    std::uint64_t block_id_;
+    std::uint64_t sequence_;
+    std::uint32_t logical_size_;
+  };
+  // Only use this on a live entry in the arena bound to this policy.
+  Decoded Decode(const StoredValue& value) const noexcept {
+    const auto* logical = value.extension() + layout_.extra_bytes_;
+    return {value.BlockId(layout_),
+            value.sequence_extra() ? value.SequenceWithHigh(logical)
+                                   : value.sequence_low_,
+            value.LogicalSize(logical)};
+  }
+  // Independent auxiliary values have a fixed-width layout and no page tag.
+  template <bool Primary>
+  static Decoded DecodeStored(
+      const BasicRecordIndexPrefix<Primary>& value) noexcept {
+    if constexpr (Primary) return ForStored(value).Decode(value);
+    return {value.block_id(), value.mutation_sequence(), value.logical_size()};
+  }
   template <bool Primary>
   static RecordLocation Load(const BasicRecordIndexPrefix<Primary>& value,
                              const Extra* extra, std::uint64_t epoch,
                              std::uint16_t owner) noexcept {
+    return Load(value, extra, epoch, owner, DecodeStored(value));
+  }
+  // The caller must keep the same entry protected from Decode through Load.
+  template <bool Primary>
+  static RecordLocation Load(const BasicRecordIndexPrefix<Primary>& value,
+                             const Extra* extra, std::uint64_t epoch,
+                             std::uint16_t owner, Decoded decoded) noexcept {
     assert(value.has_expiry() == (extra != nullptr));
     return RecordLocation(
-        RecordLocationCore(value.block_id(), value.mutation_sequence(), epoch,
-                           value.logical_size(),
+        RecordLocationCore(decoded.block_id_, decoded.sequence_, epoch,
+                           decoded.logical_size_,
                            value.MaterializeMetadata(owner)),
         extra == nullptr ? 0 : static_cast<std::uint64_t>(*extra));
   }
-  static void Assign(StoredValue* stored, Extra* extra,
-                     const RecordLocation& value, std::byte* tail) noexcept {
-    stored->Assign(value, tail);
+  void Assign(StoredValue* stored, Extra* extra, const RecordLocation& value,
+              std::byte* tail) const noexcept {
+    stored->Assign(value, tail, layout_);
     assert(stored->has_expiry() == (extra != nullptr));
     if (extra != nullptr) *extra = value.expire_at_ms_;
   }
 
  private:
+  explicit RecordIndexEntryPolicy(IndexBlockLayout layout) noexcept
+      : layout_(layout) {}
   const IndexBlockLayout layout_;
 };
 

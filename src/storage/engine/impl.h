@@ -492,14 +492,24 @@ static_assert(alignof(BlockState) == 32);
 template <bool Primary>
 inline RecordLocation MaterializePublishedIndexLocation(
     const BasicRecordIndexPrefix<Primary>& value, const BlockState& state,
-    const RecordIndexExpiry* expiry = nullptr) noexcept {
+    const RecordIndexExpiry* expiry,
+    RecordIndexEntryPolicy::Decoded decoded) noexcept {
   const std::uint16_t owner = state.owner_.load(std::memory_order_acquire);
   const std::uint64_t allocation_epoch = state.allocation_epoch_;
   assert(owner < kMaxMemoryWorkers);
   assert(allocation_epoch != 0);
-  assert(RecordLocation::CanEncodeBlockIdentity(value.block_id(),
+  assert(RecordLocation::CanEncodeBlockIdentity(decoded.block_id_,
                                                 allocation_epoch));
-  return RecordIndexEntryPolicy::Load(value, expiry, allocation_epoch, owner);
+  return RecordIndexEntryPolicy::Load(value, expiry, allocation_epoch, owner,
+                                      decoded);
+}
+
+template <bool Primary>
+inline RecordLocation MaterializePublishedIndexLocation(
+    const BasicRecordIndexPrefix<Primary>& value, const BlockState& state,
+    const RecordIndexExpiry* expiry = nullptr) noexcept {
+  return MaterializePublishedIndexLocation(
+      value, state, expiry, RecordIndexEntryPolicy::DecodeStored(value));
 }
 
 // Top-level keys may carry an expiry word; grouped auxiliary values never do.
@@ -4290,10 +4300,19 @@ class StorageEngine::Impl {
   RecordLocation MaterializeIndexLocation(
       const BasicRecordIndexPrefix<Primary>& value,
       const RecordIndexExpiry* expiry = nullptr) const noexcept {
-    const std::uint64_t block_id = value.block_id();
-    const BlockState& state = const_cast<Impl*>(this)->BlockStateAt(block_id);
+    return MaterializeIndexLocation(
+        value, expiry, RecordIndexEntryPolicy::DecodeStored(value));
+  }
+
+  template <bool Primary>
+  RecordLocation MaterializeIndexLocation(
+      const BasicRecordIndexPrefix<Primary>& value,
+      const RecordIndexExpiry* expiry,
+      RecordIndexEntryPolicy::Decoded decoded) const noexcept {
+    const BlockState& state =
+        const_cast<Impl*>(this)->BlockStateAt(decoded.block_id_);
     RecordLocation location =
-        MaterializePublishedIndexLocation(value, state, expiry);
+        MaterializePublishedIndexLocation(value, state, expiry, decoded);
     assert(location.block_owner() < worker_count_);
     return location;
   }

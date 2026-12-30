@@ -848,8 +848,9 @@ inline ScanHashMapEntryArena::Handle ScanHashMapEntryArena::HandleOf(
 // The default policy stores every value directly in Entry. Specialized maps
 // may split a value into a common hot-path prefix and an optional derived
 // payload and a variable byte tail before the key metadata. A policy can
-// bind immutable arena context for sizing and constructing new entries.
-// TailBytes describes the retained representation using only the live entry.
+// bind immutable arena context for allocation, lookup and in-place updates.
+// TailBytesFor on a stored value follows its retained widths. ForStored and
+// TailBytes must also work on a live entry after its map has been detached.
 // CanAssign must reject a value that needs a wider representation.
 // InitializeTail runs before the key tail is populated.
 // Maps that can verify digest candidates externally may bound the inline key
@@ -868,6 +869,10 @@ struct ScanHashMapInlineEntryPolicy {
   static constexpr std::size_t TailBytesFor(const Value&) noexcept { return 0; }
   static constexpr std::size_t TailBytes(const StoredValue&) noexcept {
     return 0;
+  }
+  // Inline values have no layout state to recover from their arena.
+  static ScanHashMapInlineEntryPolicy ForStored(const StoredValue&) noexcept {
+    return {};
   }
   static constexpr bool CanAssign(const StoredValue&, const Value&) noexcept {
     return true;
@@ -1195,9 +1200,10 @@ class ScanHashMap {
              EntryPolicy::CanAssign(value_, value);
     }
 
+    // Standalone entries may outlive their map. Recover the policy from
+    // the entry only when the owning map is unavailable.
     void assign(const Value& value) {
-      assert(can_assign(value));
-      EntryPolicy::Assign(&value_, optional_extra(), value, value_tail());
+      AssignWith(value, EntryPolicy::ForStored(value_));
     }
 
     // A digest-only match requires the caller to verify the original bytes.
@@ -1247,13 +1253,25 @@ class ScanHashMap {
       return digest;
     }
 
+    // Match using the entry alone, including when no map is available.
     bool MatchesKey(const Digest& digest, std::string_view key) const noexcept {
+      return MatchesKeyAt(tail(), digest, key);
+    }
+
+   private:
+    void AssignWith(const Value& value, const EntryPolicy& policy) {
+      assert(can_assign(value));
+      policy.Assign(&value_, optional_extra(), value, value_tail());
+    }
+
+    static bool MatchesKeyAt(const std::byte* bytes, const Digest& digest,
+                             std::string_view key) noexcept {
       // A lookup used to decode this varint once for key_complete() and again
       // for key(). At billion-key scale the random entry load is already a
       // cache miss; decode its metadata only once after that load arrives.
-      const KeyMetadata metadata = DecodeKeyMetadata(tail());
+      const KeyMetadata metadata = DecodeKeyMetadata(bytes);
       if (metadata.logical_size_ != key.size()) return false;
-      const std::byte* payload = tail() + metadata.encoded_bytes_;
+      const std::byte* payload = bytes + metadata.encoded_bytes_;
       if (KeyCompleteFor(metadata.logical_size_)) {
         // Decimal benchmark and application identifiers commonly occupy
         // 8--16 bytes. Two overlapping 8-byte comparisons cover that whole
@@ -1282,6 +1300,7 @@ class ScanHashMap {
       return stored == digest;
     }
 
+   public:
     struct Allocation {
       Entry* entry_ = nullptr;
       EntryHandle handle_ = 0;
@@ -1746,7 +1765,7 @@ class ScanHashMap {
     RequireDrained(write);
     *replaced = nullptr;
     if (existing->can_assign(value)) {
-      existing->assign(value);
+      existing->AssignWith(value, EntryPolicy(*arena_));
       return existing;
     }
 
@@ -1786,7 +1805,7 @@ class ScanHashMap {
       // The inline policy never changes representation. Specialized policies
       // use ReplaceValue when a new value needs a different representation.
       assert(existing->can_assign(value));
-      existing->assign(value);
+      existing->AssignWith(value, EntryPolicy(*arena_));
       return {existing, false, false};
     }
 
@@ -2808,7 +2827,13 @@ class ScanHashMap {
       const std::size_t slot = std::countr_zero(matches);
       if (Occupied(bucket, slot)) {
         Entry* entry = Resolve(bucket.entries_[slot]);
-        if (KeyEquals(*entry, digest, key)) return entry;
+        // The mutable lookup can reuse the arena's policy for both key
+        // comparison and the ensuing update. Standalone readers can still
+        // recover it from the entry.
+        const EntryPolicy policy(*arena_);
+        const auto* bytes =
+            entry->value_tail() + policy.TailBytesFor(entry->value_);
+        if (Entry::MatchesKeyAt(bytes, digest, key)) return entry;
       }
     }
     return nullptr;
