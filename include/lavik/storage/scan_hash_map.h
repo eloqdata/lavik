@@ -1350,13 +1350,21 @@ class ScanHashMap {
       return storage;
     }
 
+    // Keep inline bytes valid across entry replacement. Reuse the caller's
+    // capacity for raw keys too. Indirect entries have no inline key to copy.
+    void CopyKeyTo(std::string& storage) const
+      requires(kEncodeKeys)
+    {
+      const auto view = key(storage);
+      if (view.data() != storage.data()) storage.assign(view);
+    }
+
     // Produce an owning copy when the key must outlive the entry.
     std::string CopyKey() const
       requires(kEncodeKeys)
     {
       std::string storage;
-      const auto view = key(storage);
-      if (view.data() != storage.data()) storage.assign(view);
+      CopyKeyTo(storage);
       return storage;
     }
 

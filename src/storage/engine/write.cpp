@@ -1524,6 +1524,9 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
   // Compensation must restore the pre-command state even when the authority
   // precondition that admitted the failed transaction is now stale.
   const MutationPrecondition bypass_mutation_precondition;
+  // Reuse inline storage across both undo passes. A loaded indirect key
+  // can be much larger, so keep its allocation local to one iteration.
+  std::string inline_key;
   // Reverse order: a key written twice in one transaction unwinds through
   // its intermediate version back to the original.
   for (auto it = undo.entries_.rbegin(); it != undo.entries_.rend(); ++it) {
@@ -1531,19 +1534,24 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     RecordIndex::Entry* current = undo.Current(entry.entry_handle_);
     const RecordLocation applied = MaterializeIndexLocation(*current);
     std::string loaded_key;
+    std::string_view undo_key;
     if (!current->key_complete()) [[unlikely]] {
-      auto key =
-          co_await LoadOutOfIndexKey(store, MaterializeIndexLocation(*current),
-                                     current->logical_key_size());
+      auto key = co_await LoadOutOfIndexKey(store, applied,
+                                            current->logical_key_size());
       if (!key.ok()) {
         LatchRuntimeFailure(store);
         co_return key.status();
       }
       loaded_key = std::move(*key);
+      undo_key = loaded_key;
+    } else if (applied.grouped() || entry.previous_grouped_) {
+      // A grouped publication or slot clear can still need the key after
+      // ReplaceIndexLocation destroys the entry that owned its raw bytes.
+      current->CopyKeyTo(inline_key);
+      undo_key = inline_key;
+    } else {
+      undo_key = current->key(inline_key);
     }
-    const std::string_view undo_key = current->key_complete()
-                                          ? current->key(loaded_key)
-                                          : std::string_view(loaded_key);
     const Digest undo_digest = ComputeDigest(undo_key);
     auto& partition = PartitionForKey(store, undo_key);
     GroupedObject::Handle applied_grouped;
@@ -1836,7 +1844,7 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       if (!loaded.ok()) co_return loaded.status();
       external_key = std::move(*loaded);
     }
-    const auto key = current->key_complete() ? current->key(external_key)
+    const auto key = current->key_complete() ? current->key(inline_key)
                                              : std::string_view(external_key);
     auto& partition = PartitionForKey(store, key);
     auto root_retirement = RetiredRecordOf(applied, nullptr);

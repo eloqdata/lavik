@@ -1009,6 +1009,39 @@ TEST(RecordIndexTest, CodecBoundariesAndBinaryProbes) {
   }
 }
 
+TEST(RecordIndexTest, ReusedKeyStorageSurvivesEntryRemoval) {
+  const auto layout = IndexBlockLayout::For(1, 131069);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1024, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  const RecordLocation value(1, 1, 3, 0, 10, RecordLocation{}.metadata_);
+  std::string storage;
+  // Mix compressed and raw keys in one loop as grouped undo does. The
+  // copied bytes must remain valid after their index slot is released.
+  for (const auto& key :
+       {std::string(2048, '0'), std::string(80, '\xff'),
+        std::string("session:00000000000000001"), std::string("k\0y", 3)}) {
+    const auto digest = ComputeDigest(key);
+    auto* entry = index.InsertNew(digest, key, value);
+    ASSERT_NE(entry, nullptr);
+    const auto view = entry->key(storage);
+    EXPECT_EQ(view, key);
+    EXPECT_EQ(view.data() == storage.data(),
+              entry->encoding() != index_key::kRaw);
+    entry->CopyKeyTo(storage);
+    ASSERT_TRUE(index.Erase(digest, key));
+    EXPECT_EQ(storage, key);
+  }
+  const std::string indirect(2049, '0');
+  auto* entry = index.InsertNew(ComputeDigest(indirect), indirect, value);
+  ASSERT_NE(entry, nullptr);
+  ASSERT_FALSE(entry->key_complete());
+  EXPECT_TRUE(entry->key(storage).empty());
+  EXPECT_EQ(storage, std::string("k\0y", 3));
+  entry->CopyKeyTo(storage);
+  EXPECT_TRUE(storage.empty());
+}
+
 TEST(RecordIndexTest, PrefixBcdPreservesBinaryPrefixesAndLongSuffixes) {
   const auto layout = IndexBlockLayout::For(1, 131069);
   auto arena = std::make_shared<ScanHashMapEntryArena>(

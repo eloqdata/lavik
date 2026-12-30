@@ -318,6 +318,9 @@ Task<absl::Status> StorageEngine::Impl::ReleaseGroupedRetirementPins(
 
 Task<absl::Status> StorageEngine::Impl::ClearGroupedUndoSlots(
     WorkerStore& store, const TxUndoLog& undo) {
+  // EraseNullSlot consumes the view before the next decode. Only retain
+  // capacity for inline keys across iterations.
+  std::string inline_key;
   for (const auto& item : undo.entries_) {
     // A compact-to-grouped promotion also leaves a reserved null slot when
     // rollback restores the compact value. Its new-graph discard batch is
@@ -335,7 +338,7 @@ Task<absl::Status> StorageEngine::Impl::ClearGroupedUndoSlots(
       if (!key.ok()) co_return key.status();
       external_key = std::move(*key);
     }
-    const auto key = current->key_complete() ? current->key(external_key)
+    const auto key = current->key_complete() ? current->key(inline_key)
                                              : std::string_view(external_key);
     PartitionForKey(store, key)
         .grouped_objects_[item.db_id_]
