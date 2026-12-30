@@ -482,6 +482,20 @@ int luaD_pcall (lua_State *L, Pfunc func, void *u,
 /*
 ** Execute a protected parser.
 */
+struct ParserBuffer {
+  Mbuffer buff;
+  struct ParserBuffer *previous;
+};
+
+void luaD_freeparserbuffers (lua_State *L, struct ParserBuffer *stop) {
+  while (L->parserbuffers != stop) {
+    struct ParserBuffer *b = L->parserbuffers;
+    L->parserbuffers = b->previous;
+    luaZ_freebuffer(L, &b->buff);
+    luaM_free(L, b);
+  }
+}
+
 struct SParser {  /* data to `f_parser' */
   ZIO *z;
   Mbuffer buff;  /* buffer to be used by the scanner */
@@ -494,10 +508,23 @@ static void f_parser (lua_State *L, void *ud) {
   Proto *tf;
   Closure *cl;
   struct SParser *p = cast(struct SParser *, ud);
+  Mbuffer *buff = &p->buff;
+  /* A Lua load(reader) can suspend inside the reader. Lavik can drop that
+     C stack without returning to protectedparser, so the thread must retain
+     each nested buffer independently of the stack. Allocate under luaD_pcall
+     so an allocation failure preserves the enclosing parser. Host compilation
+     and bytecode loading use non-suspending readers and need no extra node. */
+  if (L->ci != L->base_ci && !p->binary) {
+    struct ParserBuffer *b = luaM_new(L, struct ParserBuffer);
+    luaZ_initbuffer(L, &b->buff);
+    b->previous = L->parserbuffers;
+    L->parserbuffers = b;
+    buff = &b->buff;
+  }
   luaZ_lookahead(p->z);
   luaC_checkGC(L);
-  tf = p->binary ? luaU_undump(L, p->z, &p->buff, p->name)
-                 : (luaY_parser)(L, p->z, &p->buff, p->name);
+  tf = p->binary ? luaU_undump(L, p->z, buff, p->name)
+                 : (luaY_parser)(L, p->z, buff, p->name);
   cl = luaF_newLclosure(L, tf->nups, hvalue(gt(L)));
   cl->l.p = tf;
   for (i = 0; i < tf->nups; i++)  /* initialize eventual upvalues */
@@ -510,11 +537,15 @@ static void f_parser (lua_State *L, void *ud) {
 static int protectedparser (lua_State *L, ZIO *z, const char *name,
                             int binary) {
   struct SParser p;
+  struct ParserBuffer *previous = L->parserbuffers;
   int status;
   p.z = z; p.name = name; p.binary = binary;
   luaZ_initbuffer(L, &p.buff);
   status = luaD_pcall(L, f_parser, &p, savestack(L, L->top), L->errfunc);
-  luaZ_freebuffer(L, &p.buff);
+  if (L->parserbuffers != previous)
+    luaD_freeparserbuffers(L, previous);
+  else
+    luaZ_freebuffer(L, &p.buff);
   return status;
 }
 

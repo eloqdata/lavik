@@ -572,6 +572,52 @@ TEST(LuaEvalTest, SuspendedScriptSurvivesGarbageCollection) {
   }
 }
 
+TEST(LuaEvalTest, NestedLoadReclaimsScannerBuffersOnResumeAndDrop) {
+  LuaCatalogReset reset;
+  // Each reader has consumed a large token when its next call suspends.
+  // Exercise nested parsers on one thread and on a child coroutine.
+  constexpr std::string_view script = R"lua(
+    local function parse(depth)
+      local first = true
+      local chunk = assert(load(function()
+        if first then
+          first = false
+          return "return #'" .. string.rep("x", 262144) .. "'"
+        end
+        if depth > 0 then
+          assert(parse(depth - 1) == 262144)
+        else
+          redis.call("ECHO", "x")
+        end
+        return nil
+      end))
+      return chunk()
+    end
+    return coroutine.wrap(parse)(1)
+  )lua";
+  auto memory_kib = [] {
+    const auto reply = RunScript(
+        "collectgarbage() collectgarbage() return collectgarbage('count')");
+    EXPECT_TRUE(reply.starts_with(':')) << reply;
+    return std::stoll(reply.substr(1));
+  };
+  const auto baseline = memory_kib();
+  const std::vector<std::string> no_args;
+  for (bool resume : {true, false, false}) {
+    auto execution = lavik::LuaExecution::Create(script, no_args, no_args);
+    ASSERT_TRUE(execution.ok()) << execution.status();
+    auto step = (*execution)->Start(false);
+    ASSERT_TRUE(step.call_) << step.reply_;
+    lavik::ClearLocalLuaScriptCache();  // full GC while the readers are live
+    if (resume) {
+      EXPECT_EQ((*execution)->Resume("$1\r\nx\r\n").reply_, ":262144\r\n");
+    }
+    execution->reset();
+    // Leave room for interned strings and stack growth, well below one token.
+    EXPECT_LT(memory_kib(), baseline + 64) << "resume=" << resume;
+  }
+}
+
 // A worker that stops destroys its suspended invocations.
 TEST(LuaEvalTest, SuspendedScriptCanBeDropped) {
   BusyThreshold threshold(1);

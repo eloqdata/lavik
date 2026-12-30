@@ -59,6 +59,7 @@ static void stack_init (lua_State *L1, lua_State *L) {
 
 
 static void freestack (lua_State *L, lua_State *L1) {
+  luaD_freeparserbuffers(L1, NULL);
   luaM_freearray(L, L1->base_ci, L1->size_ci, CallInfo);
   luaM_freearray(L, L1->stack, L1->stacksize, TValue);
 }
@@ -85,6 +86,7 @@ static void preinit_state (lua_State *L, global_State *g) {
   G(L) = g;
   L->stack = NULL;
   L->stacksize = 0;
+  L->parserbuffers = NULL;
   L->errorJmp = NULL;
   L->hook = NULL;
   L->hookmask = 0;
