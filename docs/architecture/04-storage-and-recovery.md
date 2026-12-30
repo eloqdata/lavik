@@ -714,6 +714,13 @@ indicates whether the entry retains the high sequence word in its tail.
 Both representations preserve the sequence value for 64-bit comparisons.
 Auxiliary arrays own fixed-width values independent of the arena.
 
+A primary index page has one immutable key representation, published with its
+address in the arena directory. Complete keys can be stored verbatim or packed
+as decimal digits or seven-bit bytes. Lengths, hashes and equality refer to the
+original bytes. Scans and checkpoint writers keep caller-owned decode buffers
+alive while borrowing unpacked views. Neither records nor checkpoints depend on
+the in-memory encoding.
+
 An update keeps its entry identity while the existing representation has
 room. Growth of the sequence or logical size beyond its allocated width,
 or an expiry subtype change, requires replacement. The append path admits

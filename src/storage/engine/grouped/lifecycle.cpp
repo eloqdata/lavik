@@ -335,7 +335,8 @@ Task<absl::Status> StorageEngine::Impl::ClearGroupedUndoSlots(
       if (!key.ok()) co_return key.status();
       external_key = std::move(*key);
     }
-    const auto key = current->key_complete() ? current->key()
+    RecordIndex::KeyScratch scratch;
+    const auto key = current->key_complete() ? current->key(scratch)
                                              : std::string_view(external_key);
     PartitionForKey(store, key)
         .grouped_objects_[item.db_id_]

@@ -408,6 +408,7 @@ struct IndexUpdate {
 };
 
 struct RecordIndexEntryPolicy {
+  static constexpr bool kEncodeKeys = true;
   using StoredValue = RecordIndexPrefix;
   using Extra = RecordIndexExpiry;
   // Match the record writer so a digest-only index entry can always resolve

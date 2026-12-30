@@ -279,7 +279,9 @@ void StorageEngine::Impl::QueueExpiredCandidate(WorkerStore& store,
       entry.value_.kind() != RecordKind::kValue || ExpireAt(entry) == 0) {
     return;
   }
-  const std::string_view key = entry.key_complete() ? entry.key() : known_key;
+  RecordIndex::KeyScratch scratch;
+  const std::string_view key =
+      entry.key_complete() ? entry.key(scratch) : known_key;
   if (key.empty() && entry.logical_key_size() != 0) {
     return;
   }

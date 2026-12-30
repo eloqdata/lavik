@@ -595,7 +595,10 @@ TEST(RecordLocationTest, RecordIndexAllocatesExpirySubtypeOnlyWhenNeeded) {
       index.InsertNew(digest, "key", RecordLocation(1, 2, 3, 0, 4, metadata));
   ASSERT_FALSE(ordinary->has_extra());
   EXPECT_EQ(MaterializeForTest(*ordinary, 3).expire_at_ms_, 0);
-  EXPECT_EQ(ordinary->key(), "key");
+  {
+    RecordIndex::KeyScratch test_scratch;
+    EXPECT_EQ(ordinary->key(test_scratch), "key");
+  }
 
   RecordIndex::Entry* replaced = nullptr;
   RecordIndex::Entry* expiring = index.ReplaceValue(
@@ -604,7 +607,10 @@ TEST(RecordLocationTest, RecordIndexAllocatesExpirySubtypeOnlyWhenNeeded) {
   EXPECT_NE(expiring, ordinary);
   ASSERT_TRUE(expiring->has_extra());
   EXPECT_EQ(MaterializeForTest(*expiring, 7).expire_at_ms_, 1234);
-  EXPECT_EQ(expiring->key(), "key");
+  {
+    RecordIndex::KeyScratch test_scratch;
+    EXPECT_EQ(expiring->key(test_scratch), "key");
+  }
   const std::uint32_t ordinary_hash = RecordIndex::AddressHash(*replaced);
   const std::uintptr_t ordinary_address =
       reinterpret_cast<std::uintptr_t>(replaced);
@@ -624,7 +630,10 @@ TEST(RecordLocationTest, RecordIndexAllocatesExpirySubtypeOnlyWhenNeeded) {
   EXPECT_NE(ordinary, expiring);
   EXPECT_FALSE(ordinary->has_extra());
   EXPECT_EQ(MaterializeForTest(*ordinary, 11).expire_at_ms_, 0);
-  EXPECT_EQ(ordinary->key(), "key");
+  {
+    RecordIndex::KeyScratch test_scratch;
+    EXPECT_EQ(ordinary->key(test_scratch), "key");
+  }
   const std::uint32_t expiring_hash = RecordIndex::AddressHash(*replaced);
   const std::uintptr_t expiring_address =
       reinterpret_cast<std::uintptr_t>(replaced);
@@ -794,7 +803,10 @@ TEST(RecordLocationTest, VariableLogicalSizePreservesMetadataAndKeyTail) {
         if (indirect) {
           EXPECT_EQ(entry->external_key_digest(), digest);
         } else {
-          EXPECT_EQ(entry->key(), key);
+          {
+            RecordIndex::KeyScratch test_scratch;
+            EXPECT_EQ(entry->key(test_scratch), key);
+          }
         }
         EXPECT_TRUE(entry->MatchesKey(digest, key));
       }
@@ -867,7 +879,10 @@ TEST(RecordIndexTest, BlockWidthTracksDeviceCountAndLargestCapacity) {
         entry->assign(location);
         EXPECT_EQ(entry->value_.sequence_extra(), 4);
         EXPECT_EQ(entry->value_.mutation_sequence(), 7);
-        EXPECT_EQ(entry->key(), "key");
+        {
+          RecordIndex::KeyScratch test_scratch;
+          EXPECT_EQ(entry->key(test_scratch), "key");
+        }
         EXPECT_EQ(entry->value_.logical_size(), 1024);
         EXPECT_EQ(MaterializeForTest(*entry, 9).expire_at_ms_, expiry);
       }
@@ -904,6 +919,127 @@ TEST(RecordIndexTest, DetachedEntriesRetainTheirOwnDeviceSplit) {
   EXPECT_EQ(copy.logical_size(), 32);
 }
 
+TEST(RecordIndexTest, PackedPagesPreserveBytesAfterRehashAndReplacement) {
+  const auto layout = IndexBlockLayout::For(6, 228864);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1024, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  ASSERT_TRUE(arena->PreallocateDirectory());
+  RecordIndex index(arena);
+  RecordLocation value(1, 1, 3, 0, 1024, RecordLocation{}.metadata_);
+  RecordIndex::KeyScratch scratch;
+  const std::string raw(17, '\x91');
+  const std::string odd = "00000000000000001";
+  const std::string ascii = std::string("user\0", 5) + "000012345678";
+  const auto add = [&](const std::string& k) {
+    return index.InsertNew(ComputeDigest(k), k, value);
+  };
+  auto* a = add(odd);
+  auto* b = add(ascii);
+  auto* c = add(raw);
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  ASSERT_NE(c, nullptr);
+  EXPECT_EQ(a->encoding(), index_key::kBcd);
+  EXPECT_EQ(b->encoding(), index_key::kAscii);
+  EXPECT_EQ(c->encoding(), index_key::kRaw);
+  EXPECT_EQ(arena->allocated_pages(), 3);
+  EXPECT_EQ(arena->ResolveWithVariant(arena->HandleOf(b)).variant_,
+            index_key::kAscii);
+  for (int i = 0; i < 6000; ++i) {
+    const auto k = "00000000000000000000" + std::to_string(i);
+    ASSERT_NE(add(k), nullptr);
+  }
+  for (const auto& k : {odd, ascii, raw}) {
+    const auto digest = ComputeDigest(k);
+    const auto* entry = std::as_const(index).Find(digest, k);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->key(scratch), k);
+    auto changed = k;
+    for (size_t i = 0; i < k.size(); ++i) {
+      changed[i] ^= 0x80;
+      EXPECT_EQ(std::as_const(index).Find(digest, changed), nullptr);
+      changed[i] ^= 0x80;
+    }
+  }
+  // Widening the sequence changes which slot savings are possible.
+  value.mutation_sequence_ = UINT64_MAX;
+  RecordIndex::Entry* old = nullptr;
+  auto* newer = index.ReplaceValue(b, value, ComputeDigest(ascii), &old);
+  ASSERT_NE(newer, nullptr);
+  ASSERT_EQ(old, b);
+  EXPECT_EQ(newer->encoding(), index_key::kRaw);
+  EXPECT_EQ(newer->key(scratch), ascii);
+  EXPECT_EQ(old->key(scratch), ascii);
+  index.DestroyDetached(old);
+  ASSERT_TRUE(index.Erase(ComputeDigest(odd), odd));
+  ASSERT_EQ(index.Find(ComputeDigest(odd), odd), nullptr);
+}
+
+TEST(RecordIndexTest, CodecBoundariesAndBinaryProbes) {
+  const auto layout = IndexBlockLayout::For(6, 228864);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1024, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  const RecordLocation v(1, 1, 3, 0, 1024, RecordLocation{}.metadata_);
+  RecordIndex::KeyScratch scratch;
+  for (std::size_t n = 0; n <= 132; ++n) {
+    for (char ch : {'0', 'a', char(0xff)}) {
+      if (n == 0 && ch != '0') continue;
+      std::string k(n, ch);
+      // Exercise all seven ASCII bit planes and both BCD nibbles.
+      for (std::size_t i = 1; i < n; ++i) {
+        if (ch == '0') k[i] = '0' + (i * 7) % 10;
+        if (ch == 'a') k[i] = (i * 59 + n) % 128;
+      }
+      auto digest = ComputeDigest(k);
+      auto* e = index.InsertNew(digest, k, v);
+      ASSERT_NE(e, nullptr);
+      ASSERT_EQ(e->key(scratch), k);
+      ASSERT_EQ(index.Find(digest, k), e);
+      ASSERT_EQ(e->logical_key_size(), n);
+      ASSERT_EQ(e->key_metadata_bytes(), n < 128 ? 1 : 2);
+      if (ch == char(0xff) || n > 128 || n <= 15)
+        EXPECT_EQ(e->encoding(), index_key::kRaw);
+      if (n) {
+        k.back() ^= 1;
+        EXPECT_FALSE(e->MatchesKey(digest, k));
+      }
+    }
+  }
+}
+
+TEST(RecordIndexTest, AdmissionAndPageReuseRespectKeyRepresentation) {
+  const auto layout = IndexBlockLayout::For(6, 228864);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  ASSERT_TRUE(arena->PreallocateDirectory());
+  RecordIndex index(arena);
+  const RecordLocation value(1, 1, 3, 0, 1024, RecordLocation{}.metadata_);
+  const auto tail =
+      RecordIndexEntryPolicy(*arena).TailBytesFor(IndexUpdate(value, false));
+  // All three keys fit a 32-byte slot. With one page ID, the next encoding
+  // must wait for the old page to drain, even with free slots on that page.
+  const std::string keys[] = {"0000000000123456", "user:000100000000", "raw"};
+  for (unsigned i = 0; i < 3; ++i) {
+    const auto& key = keys[i];
+    const auto& other = keys[(i + 1) % 3];
+    const auto digest = ComputeDigest(key);
+    ASSERT_TRUE(index.CanAllocateEntry(key, false, tail));
+    auto* inserted = index.InsertNew(digest, key, value);
+    ASSERT_NE(inserted, nullptr);
+    EXPECT_EQ(index.Find(digest, key), inserted);
+    EXPECT_TRUE(index.CanAllocateEntry(key, false, tail));
+    EXPECT_FALSE(index.CanAllocateEntry(other, false, tail));
+    EXPECT_EQ(index.RequiredAllocationBytes(digest, key, false, false, tail),
+              0);
+    // The shared span still has space, but a distinct page ID is required.
+    EXPECT_EQ(index.InsertNew(ComputeDigest(other), other, value), nullptr);
+    EXPECT_EQ(index.Find(digest, key), inserted);
+    ASSERT_TRUE(index.Erase(digest, key));
+    EXPECT_EQ(arena->allocated_pages(), 0);
+  }
+}
+
 TEST(RecordIndexTest, InlineAndPrimaryEntriesShareOneTaggedPage) {
   const auto layout = IndexBlockLayout::For(2, 171648);
   auto arena = std::make_shared<ScanHashMapEntryArena>(
@@ -921,7 +1057,10 @@ TEST(RecordIndexTest, InlineAndPrimaryEntriesShareOneTaggedPage) {
   ASSERT_NE(entry, nullptr);
   EXPECT_EQ(arena->allocated_pages(), 1);
   EXPECT_EQ(entry->value_.block_id(), location.block_id());
-  EXPECT_EQ(entry->key(), "user:1234567");
+  {
+    RecordIndex::KeyScratch test_scratch;
+    EXPECT_EQ(entry->key(test_scratch), "user:1234567");
+  }
   EXPECT_EQ(ids.Find(digest, "user:1234567"), id);
   EXPECT_EQ(id->value(), UINT64_MAX);
   ASSERT_TRUE(ids.Erase(id));
@@ -982,7 +1121,10 @@ TEST(RecordIndexTest, SequenceAndPinSurviveBlockExtensionUpdates) {
     EXPECT_EQ(entry->value_.logical_size(), 3);
     const auto stored = entry->value_.pin();
     EXPECT_EQ(stored.view(), "abc");
-    EXPECT_EQ(entry->key(), key);
+    {
+      RecordIndex::KeyScratch test_scratch;
+      EXPECT_EQ(entry->key(test_scratch), key);
+    }
   }
 }
 
@@ -1069,7 +1211,10 @@ TEST(RecordLocationTest, VariableLogicalSizeGrowthAndShrinkPreserveKey) {
       }
       entry = next;
       EXPECT_EQ(MaterializeForTest(*entry, 3).logical_size_, size);
-      EXPECT_EQ(entry->key(), key);
+      {
+        RecordIndex::KeyScratch test_scratch;
+        EXPECT_EQ(entry->key(test_scratch), key);
+      }
       EXPECT_EQ(index.Find(digest, key), entry);
     }
   }
@@ -1116,7 +1261,10 @@ TEST(RecordIndexTest,
       ASSERT_TRUE(stored.is_inline());
       EXPECT_EQ(stored.view(), value);
       EXPECT_FALSE(entry->value_.MaterializeMetadata(0).key_indirect());
-      EXPECT_EQ(entry->key(), key);
+      {
+        RecordIndex::KeyScratch test_scratch;
+        EXPECT_EQ(entry->key(test_scratch), key);
+      }
       EXPECT_EQ(index.Find(digest, key), entry);
     }
   }
@@ -1178,7 +1326,10 @@ TEST(RecordLocationTest, LogicalWidthAdmissionFailureLeavesOldEntryUsable) {
   EXPECT_EQ(index.ReplaceValue(entry, RecordLocation(1, 4, 3, 0, 254, metadata),
                                digest, &replaced),
             entry);
-  EXPECT_EQ(entry->key(), key);
+  {
+    RecordIndex::KeyScratch test_scratch;
+    EXPECT_EQ(entry->key(test_scratch), key);
+  }
   EXPECT_EQ(entry->value_.logical_size(), 254);
 }
 

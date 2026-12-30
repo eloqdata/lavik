@@ -1031,11 +1031,12 @@ Task<absl::Status> StorageEngine::Impl::TombReapLocal(WorkerStore& store,
               ++refreshed;
             }
           } else if (entry.value_.kind() == RecordKind::kTombstone) {
+            RecordIndex::KeyScratch scratch;
+            const auto key = entry.key(scratch);
             tombs.push_back(Candidate{
-                .digest_ = entry.key_complete() ? ComputeDigest(entry.key())
+                .digest_ = entry.key_complete() ? ComputeDigest(key)
                                                 : entry.external_key_digest(),
-                .key_ = entry.key_complete() ? std::string(entry.key())
-                                             : std::string{},
+                .key_ = entry.key_complete() ? std::string(key) : std::string{},
                 .location_ = MaterializeIndexLocation(entry),
                 .key_bytes_ = entry.logical_key_size(),
                 .db_id_ = db_id,

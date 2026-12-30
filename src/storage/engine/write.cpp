@@ -223,7 +223,8 @@ Task<absl::StatusOr<SetResult>> StorageEngine::Impl::SetWithLockState(
       partition.indexes_.Get(db_id)) {
     auto& index = partition.indexes_[db_id];
     found = index.Find(digest, key);
-    if (found != nullptr && !found->key_complete()) [[unlikely]] {
+    if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+        [[unlikely]] {
       auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
       if (!resolved.ok()) {
         co_return resolved.status();
@@ -333,7 +334,8 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
     co_return false;
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) {
       co_return resolved.status();
@@ -459,7 +461,8 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::DeleteLocked(
     co_return false;
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) {
       co_return resolved.status();
@@ -1538,8 +1541,10 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       }
       loaded_key = std::move(*key);
     }
-    const std::string_view undo_key =
-        current->key_complete() ? current->key() : std::string_view(loaded_key);
+    RecordIndex::KeyScratch undo_scratch;
+    const std::string_view undo_key = current->key_complete()
+                                          ? current->key(undo_scratch)
+                                          : std::string_view(loaded_key);
     const Digest undo_digest = ComputeDigest(undo_key);
     auto& partition = PartitionForKey(store, undo_key);
     GroupedObject::Handle applied_grouped;
@@ -1832,7 +1837,8 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       if (!loaded.ok()) co_return loaded.status();
       external_key = std::move(*loaded);
     }
-    const auto key = current->key_complete() ? current->key()
+    RecordIndex::KeyScratch scratch;
+    const auto key = current->key_complete() ? current->key(scratch)
                                              : std::string_view(external_key);
     auto& partition = PartitionForKey(store, key);
     auto root_retirement = RetiredRecordOf(applied, nullptr);
