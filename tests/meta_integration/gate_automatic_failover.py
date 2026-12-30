@@ -284,6 +284,7 @@ def run_owner_loss(meta, data, ctl, workdir, mode, require_fault_hook):
 
 def run_candidate_timeout(meta, data, ctl, workdir, *, spare):
     """Stop the prepared process before cutover, leaving its socket open."""
+    hold = os.path.join(workdir, "prepared.hold")
     fixture = F.FailoverFixture(
         meta,
         data,
@@ -291,9 +292,7 @@ def run_candidate_timeout(meta, data, ctl, workdir, *, spare):
         os.path.join(workdir, "candidate"),
         True,
         pause_after_begin_ms=None,
-        # Let the 3 s observation TTL expire before planning resumes, while
-        # the transport still has time left on its session deadline.
-        pause_after_prepared_ms=6_000,
+        hold_after_prepared_file=hold,
     )
     if not spare:
         fixture.data_nodes = fixture.data_nodes[:2]
@@ -304,13 +303,44 @@ def run_candidate_timeout(meta, data, ctl, workdir, *, spare):
         fixture.seed_and_wait_for_replicas(key, "before", replicas)
         for node_id in replicas:
             F.wait_candidate_source(fixture, F.OWNER, 1, [node_id])
+        open(hold, "x").close()
         fixture.by_id[F.OWNER].force_kill()
-        fixture.wait_post_prepared_pause()
+        H.wait_until(
+            "planner holds the prepared action before cutover",
+            30,
+            lambda: any(
+                f"fault pause reached: {F.HOLD_PREPARED_HOOK.decode()}"
+                in meta.log_tail(lines=500)
+                for meta in fixture.metas
+            ),
+        )
         first = F.require_unique_failover_event(
             fixture.metas, "candidate-selected", "uncontrolled"
         )
         stalled = fixture.by_id[first["candidate"]]
+
+        def candidate_status():
+            status = fixture.cluster_status(time.monotonic() + 5)
+            return next(
+                node
+                for node in status["data_nodes"]
+                if node["node_id"] == stalled.node_id
+            )
+
         stalled.pause()
+        H.wait_until(
+            "kernel reports the candidate stopped",
+            5,
+            lambda: os.waitid(os.P_PID, stalled.proc.pid, os.WSTOPPED | os.WNOHANG),
+        )
+        # Observe the actual expiry on Meta. The test runner may have been
+        # descheduled for longer than the TTL before it sent SIGSTOP.
+        H.wait_until(
+            "prepared candidate heartbeat expires",
+            15,
+            lambda: not candidate_status()["health_fresh"],
+        )
+        os.unlink(hold)
         event = "candidate-replaced" if spare else "candidate-cleared"
         H.wait_until(
             f"Meta commits {event} for the silent candidate",
@@ -321,14 +351,6 @@ def run_candidate_timeout(meta, data, ctl, workdir, *, spare):
             ),
         )
 
-        def still_connected():
-            status = fixture.cluster_status(time.monotonic() + 5)
-            return next(
-                node["current_session"]
-                for node in status["data_nodes"]
-                if node["node_id"] == stalled.node_id
-            )
-
         if spare:
             # Service must resume while the first candidate is still stopped.
             successor = next(node for node in replicas if node != stalled.node_id)
@@ -336,7 +358,9 @@ def run_candidate_timeout(meta, data, ctl, workdir, *, spare):
         else:
             # Exercise reconnection with a new session and the same Data boot.
             H.wait_until(
-                "candidate loses its control session", 30, lambda: not still_connected()
+                "candidate loses its control session",
+                30,
+                lambda: not candidate_status()["current_session"],
             )
             successor = stalled.node_id
         stalled.resume()
@@ -760,9 +784,8 @@ def run_leader_freeze(meta, data, ctl, workdir, require_fault_hook):
         frozen = fixture.leader
         started = time.monotonic()
         frozen.pause()
-        fixture.leader = H.find_leader(
-            [node for node in fixture.metas if node.id != frozen.id], timeout=20
-        )
+        # Discovering the new leader can block through the entire reconnect.
+        # Measure the first successful write before waiting for discovery.
         owner.wait_metric(
             reconnects_metric,
             lambda value: value > reconnects_before,
@@ -779,6 +802,9 @@ def run_leader_freeze(meta, data, ctl, workdir, require_fault_hook):
         # One handshake deadline (10s) spent on the frozen member exceeds this.
         if gap > 8:
             raise H.Failure(f"Owner needed {gap:.1f}s to find the new Meta leader")
+        fixture.leader = H.find_leader(
+            [node for node in fixture.metas if node.id != frozen.id], timeout=20
+        )
         time.sleep(8)
         group = group_status(fixture, time.monotonic() + 5)
         if group.get("term") != "1" or group.get("owner_node_id") != F.OWNER:
