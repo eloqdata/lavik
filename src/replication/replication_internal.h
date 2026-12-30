@@ -1000,6 +1000,12 @@ struct ClusterPromotionPrepareContext {
   // pretending that the physical outcome is known.
   bool cancellation_requested_ = false;
   bool durability_mutation_started_ = false;
+
+  // Keep the frozen parent private while the child could still be activated.
+  // A replaced population must never inherit the old replica's cursor.
+  std::weak_ptr<ClusterRebuildContext> parent_population_;
+  std::shared_ptr<detail::ReplicaAppliedFrontier> parent_frontier_;
+  bool parent_recovered_ = false;
 };
 
 struct ClusterSourcePauseContext {
@@ -2192,6 +2198,8 @@ class ReplicationManager::ReplicationGroup {
       const ReadyToken& population, const ClusterPromotionPrepared& prepared);
 
   absl::Status AdoptLocalOwnerHistory();
+
+  void RestoreCancelledReplica(ClusterPromotionPrepareContext& prepare);
 
   Task<absl::Status> RunClusterPromotionPrepare(
       std::shared_ptr<ClusterPromotionPrepareContext> context,

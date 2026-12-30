@@ -270,6 +270,7 @@ func lavik_raft_status(handle C.uint64_t, out *C.LavikRaftBytes) C.int {
 	put(s.RPCFailures)
 	put(s.VoteRejections)
 	put(s.VoteGrants)
+	put(s.BeyondLog)
 	put(s.SnapshotFailures)
 	put(s.ConfigIndex)
 	put(uint64(len(s.Genesis)))

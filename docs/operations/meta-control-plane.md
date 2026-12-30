@@ -463,6 +463,24 @@ and a blocker code when blocked. The `triggering` state records that a Begin is
 being submitted. These fields are leader-local diagnostics: they contain no
 Policy document, identity, or version and do not independently make the
 cluster unready.
+
+The blocker `node_storage_stalled` with detail `oldest_device_write_ms=N` names
+a Data node on which a device write or sync has not completed for at least two
+seconds. Such a node still answers and renews its lease, so its Group stays
+READY and keeps its Owner, but writes stop once their buffers are full. By
+default Meta takes no action. Start the Data nodes with
+`--storage-stall-unready-ms N` to let a node report `storage_unready` while a
+write is older than N milliseconds. It then loses its lease, and automatic
+failover replaces it after the usual suspicion interval, with the usual possible
+loss of recent writes. The suspicion begins with the reason `storage_unready`;
+once the last lease is over, `heartbeat_expired` replaces it, which also stands
+for a lease that was not renewed. Reads on the node stop too. The option has no
+effect in a Group without another member. If the Group has replicas but none is
+eligible, it stays without an Owner even after the device answers, until a
+Candidate becomes eligible; a clean restart of the former Owner makes it one.
+Choose N well above the longest pause of a healthy device, for example 10000.
+The node reports ready again as soon as the device answers. A read that hangs
+while no write is pending is not detected.
 Supplying `--tls-ca`, `--tls-cert`, and `--tls-key` together enables mTLS for
 every TCP connection, with the address verified against the server
 certificate's IP SAN. These credentials can accompany a Unix seed and secure
@@ -783,15 +801,21 @@ reads alone do not prove that its updated progress has reached Meta.
 
 If the candidate is confirmed unavailable while the old owner is still usable,
 Meta aborts the controlled operation immediately and service remains on the old
-owner. The absolute deadline also aborts the controlled operation. If the
-source remains unavailable beyond the observation grace, or its boot/history
+owner. A disconnect, a reported failure, or no heartbeat for the observation TTL
+(600 ms with the default Raft timing) counts as unavailable, also while the
+candidate prepares. The old owner refuses writes with `TRYAGAIN` until the
+operation ends. The absolute deadline also aborts the controlled operation. If
+the source remains unavailable beyond the observation grace, or its boot/history
 is definitely replaced, Meta records the controlled request as aborted, fences
 the old authority, and continues the same Group transition in uncontrolled
 mode. An uncontrolled candidate failure selects a fresh action instead of
 waiting for that process to restart when an eligible replacement exists;
-otherwise Meta clears the failed action and waits with no candidate. A Meta
-leader change temporarily waits for fresh boot-scoped observations, then
-resumes from the committed Group transition. The warmup covers the configured
+otherwise Meta clears the failed action and waits with no candidate. Heartbeat
+expiry also applies during authorized preparation. If the same Data process
+resumes with its replica data intact, it can report its progress again and
+Meta can select it under a new action. A Meta leader change temporarily waits
+for fresh boot-scoped observations, then resumes from the committed Group
+transition. The warmup covers the configured
 election upper bound plus a ten-second reconnect allowance for older Data
 binaries (and is never shorter than the observation TTL). Current Data retries
 every 80–120 ms; the compatibility allowance remains for rolling upgrades. Do

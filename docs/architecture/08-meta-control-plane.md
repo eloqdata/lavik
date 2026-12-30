@@ -350,17 +350,17 @@ Nine typed commands are the complete durable transition language:
 `AbortControlledFailover`, `DegradeControlledFailover`,
 `CommitControlledFailover`, and `CommitUncontrolledFailover`. Controlled Begin
 preserves the current owner, term, and grant while installing a candidate;
-uncontrolled Begin atomically advances to the target term, fences authority,
-and a manual Begin may install a candidate. An automatic Begin is always
+uncontrolled Begin atomically advances to the target term, fences authority, and
+a manual Begin may install a candidate. An automatic Begin is always
 candidate-less, leaving selection and any replacement entirely to the durable
 uncontrolled executor. Degrade performs that same fence, terminates the
-controlled operation, and retains only an already lossless-authorized healthy
-candidate. Data treats this retained controlled-to-uncontrolled projection as
-the same attempt only when its transition/action, candidate, source lineage,
-and population anchors are exact; it updates the fenced term context in place
-so an already prepared child history survives. Candidate replacement is legal
-only while uncontrolled and always starts unauthorized. Authorization is
-action-scoped and monotonic.
+controlled operation, and retains only an already lossless-authorized candidate
+with fresh matching progress or Prepared evidence. Data treats this retained
+controlled-to-uncontrolled projection as the same attempt only when its
+transition/action, candidate, source lineage, and population anchors are exact;
+it updates the fenced term context in place so an already prepared child history
+survives. Candidate replacement is legal only while uncontrolled and always
+starts unauthorized. Authorization is action-scoped and monotonic.
 
 Manual and automatic entry share `BeginUncontrolledFailover`; there is no
 parallel automatic transition format. A manual Begin records `manual` and zero
@@ -602,17 +602,20 @@ A controlled request selects a candidate in the exact current-source domain,
 then preserves the owner while waiting for its paused stable frontier and the
 candidate to cover it. Only then does it authorize lossless preparation and
 commit a matching prepared action. Deadline expiry aborts the controlled
-operation. An explicit Candidate failure while the Source is healthy or still
-inside its bounded recovery grace also aborts immediately; it neither waits
-for that Candidate to restart nor waits to reinterpret the failure as a Source
-failure. Source absence or disconnect beyond the observation grace, or definite
-source boot/history replacement, instead degrades the transition to
-uncontrolled, fences the old authority, and records the controlled operation
-as failed. An uncontrolled
-transition never aborts: a missing candidate waits. A failed, disconnected, or
-replaced action is removed immediately; Meta installs the best eligible
-replacement when one exists, or clears the candidate and waits without relying
-on the failed process to restart.
+operation. An explicit Candidate failure aborts immediately while the Source
+is healthy or still inside its bounded recovery grace. While the Source is
+healthy, heartbeat expiry also aborts the operation, even after authorization,
+so the paused Source can resume writes. Source absence or disconnect beyond
+the observation grace, or definite source boot/history replacement, degrades
+the transition to uncontrolled, fences the old authority, and records the
+controlled operation as failed.
+
+An uncontrolled transition remains open until Cutover. Failure or disconnect
+invalidates the action immediately. After leadership warmup, heartbeat expiry
+also invalidates an authorized Candidate even if its session is still open.
+Meta selects an eligible replacement or clears the action and waits for fresh
+progress. A returning replica may win a new action in the same transition.
+The prior authorization and Prepared report cannot transfer to that action.
 
 Before an unauthorized uncontrolled action with a comparable source domain can
 prepare, Meta first excludes any old finite write lease using its
@@ -642,12 +645,13 @@ belong to [Replication](05-replication.md).
 The loss contract matches Redis Cluster's asynchronous replication tier.
 Controlled cutover reaches the old owner's drained frontier and records
 `loss=none`. A newly selected or replacement uncontrolled action records
-`loss=unknown`; an exact healthy action already authorized lossless may retain
-`none` when controlled failover degrades. Unknown-loss cutover proceeds from
-the best eligible observable replica, so writes acknowledged only by the
-unavailable owner may be lost. Controlled failover can still degrade after its
-source fails; independently, the Automatic Failover Detector can begin an
-uncontrolled transition for an exactly unserviceable Owner.
+`loss=unknown`. Only a retained lossless action keeps `none` when controlled
+failover degrades.
+Unknown-loss cutover proceeds from the best eligible observable candidate, so
+writes acknowledged only by the unavailable owner may be lost. Controlled
+failover can still degrade after its source fails; independently, the Automatic
+Failover Detector can begin an uncontrolled transition for an exactly
+unserviceable Owner.
 
 Owner Serviceability is one pure classification over a self-contained cut: the
 committed Owner, assignment, and Group Term; the current
@@ -943,9 +947,9 @@ different candidate as terminal only when that basis matches the current
 unauthorized action. A heartbeat from an older or unknown projection remains
 warmup evidence, so `BeginUncontrolledFailover` cannot invalidate its
 preselected candidate merely by advancing the committed term before the new
-local control update arrives. Authorization may temporarily suppress the ordinary role during
-Data history rotation; thereafter only Prepared, typed ActionFailed, the
-action watchdog, or disconnect resolves the attempt.
+local control update arrives. During authorized history rotation a fresh
+heartbeat may omit the ordinary role until Data reports Prepared or
+ActionFailed. The observation TTL still applies to the heartbeat itself.
 Challenges name the exact projection and complete group authority anchor.
 Meta grants only while it remains the caught-up leader, and caps duration at
 both the current Authority Lease Policy and the configured leadership-validity
@@ -1316,9 +1320,10 @@ commit index, and any creating phase or terminal failure summary. While
 `Creating`, the server locates that exact root id and retains only the declared
 Data ids needed for diagnostics; it does not scan operation kinds. The
 `cluster_create_active` blocker means that durable workflow remains
-non-terminal. The server also exposes specific `meta_catching_up`,
-`data_unregistered`, `data_unregistered_retrying`, `data_unobserved`, and
-`data_session_missing` blockers. The public command remains `clusterstatus 1`;
+non-terminal. `topology_converged`, and with it `cluster_ready`, stay false until
+the workflow ends, even when every Group already serves. The server also exposes
+specific `meta_catching_up`, `data_unregistered`, `data_unregistered_retrying`,
+`data_unobserved`, and `data_session_missing` blockers. The public command remains `clusterstatus 1`;
 its strict inner payload and JSON rendering both use schema v1. Every Group
 includes `automatic_failover_state`, optional
 `current_reason`, `suspect_elapsed_ms`, `effective_threshold_ms`, and optional

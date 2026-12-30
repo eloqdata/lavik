@@ -2212,6 +2212,17 @@ def run_recovery_case(workdir, phase, snapshot=False, wire=None, crash=False):
                 == "+OK",
             )
             sentinel = True
+            # Check the exact response that first advertised a serving Owner.
+            status = None
+
+            def serving_status():
+                nonlocal status
+                status = cluster_status(meta)
+                return status["serving_ready"]
+
+            H.wait_until(f"{name}: status reports a serving Owner", 10, serving_status)
+            if status["cluster_state"] != "creating" or status["cluster_ready"]:
+                raise H.Failure(f"{name}: READY during creation: {status}")
         if snapshot:
             H.manual_snapshot(meta)
         started = time.monotonic()

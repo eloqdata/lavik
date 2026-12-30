@@ -304,18 +304,26 @@ func (c *core) updateMember(id uint64, kind pb.ConfChangeType, data []byte) erro
 		}
 		return nil
 	}
-	var m Member
-	if err := json.Unmarshal(data, &m); err != nil {
+	m, err := decodeMember(id, data)
+	if err != nil {
 		return err
-	}
-	if err := m.validate(); err != nil {
-		return err
-	}
-	if m.ID != id {
-		return errors.New("configuration descriptor ID mismatch")
 	}
 	c.members[id] = m
 	return nil
+}
+
+func decodeMember(id uint64, data []byte) (Member, error) {
+	var m Member
+	if err := json.Unmarshal(data, &m); err != nil {
+		return m, err
+	}
+	if err := m.validate(); err != nil {
+		return m, err
+	}
+	if m.ID != id {
+		return m, errors.New("configuration descriptor ID mismatch")
+	}
+	return m, nil
 }
 
 func encodeSnapshot(members []Member, app []byte) ([]byte, error) {

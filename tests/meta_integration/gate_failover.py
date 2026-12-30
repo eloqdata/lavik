@@ -51,6 +51,7 @@ SECOND_DONOR = "4444444444444444444444444444444444444444"
 PAUSE_BEGIN_HOOK = b"LAVIK_TEST_PAUSE_FAILOVER_AFTER_BEGIN_MS"
 PAUSE_AUTHORIZE_HOOK = b"LAVIK_TEST_PAUSE_FAILOVER_AFTER_AUTHORIZE_MS"
 PAUSE_PREPARED_HOOK = b"LAVIK_TEST_PAUSE_FAILOVER_AFTER_PREPARED_MS"
+HOLD_PREPARED_HOOK = b"LAVIK_TEST_HOLD_FAILOVER_AFTER_PREPARED_FILE"
 
 
 class FailoverMetaNode(H.Node):
@@ -60,12 +61,14 @@ class FailoverMetaNode(H.Node):
     pause_after_automatic_begin_ms = None
     pause_after_authorize_ms = None
     pause_after_prepared_ms = None
+    hold_after_prepared_file = None
 
     def start(self, *args, **kwargs):
         variables = {
             PAUSE_BEGIN_HOOK.decode(): self.pause_after_begin_ms,
             PAUSE_AUTHORIZE_HOOK.decode(): self.pause_after_authorize_ms,
             PAUSE_PREPARED_HOOK.decode(): self.pause_after_prepared_ms,
+            HOLD_PREPARED_HOOK.decode(): self.hold_after_prepared_file,
         }
         if self.pause_after_automatic_begin_ms is not None:
             # The automatic-failover gate also supplies this hook through its
@@ -993,6 +996,7 @@ class FailoverFixture:
         data_workers=1,
         client_mode=None,
         four_data=False,
+        hold_after_prepared_file=None,
     ):
         self.client_mode = client_mode or CLIENT_MODE
         self.ctl = ctl
@@ -1018,6 +1022,7 @@ class FailoverFixture:
             (PAUSE_BEGIN_HOOK, pause_after_begin_ms),
             (PAUSE_AUTHORIZE_HOOK, pause_after_authorize_ms),
             (PAUSE_PREPARED_HOOK, pause_after_prepared_ms),
+            (HOLD_PREPARED_HOOK, hold_after_prepared_file),
         ]
         configured_pauses = [item for item in configured_pauses if item[1] is not None]
         if len(configured_pauses) != 1:
@@ -1054,6 +1059,7 @@ class FailoverFixture:
                 meta.pause_after_begin_ms = pause_after_begin_ms
                 meta.pause_after_authorize_ms = pause_after_authorize_ms
                 meta.pause_after_prepared_ms = pause_after_prepared_ms
+                meta.hold_after_prepared_file = hold_after_prepared_file
         self.control_proxies = []
         if proxy_data_control:
             for meta in self.metas:

@@ -160,14 +160,31 @@ std::string_view detail::ClusterCreateMissingSessionBlocker(
 
 void detail::ApplyClusterRuntimeObservation(
     ClusterDataNodeWireV1& node, const MetaDataControlRuntimeNode& runtime_node,
-    const MetaCommittedStatusView& view, const ClusterCaptureWireV1& capture,
+    const MetaCommittedStatusView& view, ClusterStatusWireV1& status,
     std::int64_t now_unix_ms, std::uint32_t observation_ttl_ms) {
+  // A clock rollback can put the receipt in the future. Such a heartbeat
+  // cannot establish either readiness or a current storage stall.
+  const bool recent_health =
+      runtime_node.health_.has_value() &&
+      runtime_node.health_received_unix_ms_ <= now_unix_ms &&
+      now_unix_ms - runtime_node.health_received_unix_ms_ <= observation_ttl_ms;
+  // The node still answers, so nothing else in this status shows that its
+  // writes do not finish.
+  if (recent_health && runtime_node.health_->summary.starts_with(
+                           cluster::control::kStorageStalledSummary)) {
+    const std::string& summary = runtime_node.health_->summary;
+    const std::size_t age = cluster::control::kStorageStalledSummary.size();
+    status.blockers_.push_back(
+        {.code_ = "node_storage_stalled",
+         .scope_ = "node:" + node.node_id_,
+         .detail_ =
+             "oldest_device_write_ms=" +
+             summary.substr(
+                 age, summary.find_first_not_of("0123456789", age) - age)});
+  }
+  const auto& capture = status.capture_;
   node.lease_status_ = ClusterLeaseStatus::kUnknown;
-  node.health_fresh_ = runtime_node.health_.has_value() &&
-                       runtime_node.health_received_unix_ms_ <= now_unix_ms &&
-                       now_unix_ms - runtime_node.health_received_unix_ms_ <=
-                           observation_ttl_ms &&
-                       runtime_node.health_->storage_ready &&
+  node.health_fresh_ = recent_health && runtime_node.health_->storage_ready &&
                        !runtime_node.health_->draining;
   node.population_current_ = node.projection_current_ && node.health_fresh_ &&
                              runtime_node.health_->population_ready;
@@ -655,17 +672,20 @@ std::string BuildClusterStatusReply(
                 committed_group->topology_.record_.partition_replication_epoch_;
         node.projection_current_ = node.projection_current_ && anchors_match;
       }
-      detail::ApplyClusterRuntimeObservation(
-          node, *runtime_node, view, status.capture_,
+      const std::int64_t now_unix_ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::system_clock::now().time_since_epoch())
-              .count(),
-          observation_ttl_ms);
+              .count();
+      detail::ApplyClusterRuntimeObservation(node, *runtime_node, view, status,
+                                             now_unix_ms, observation_ttl_ms);
     }
     status.data_nodes_.push_back(std::move(node));
   }
 
-  status.topology_converged_ = true;
+  // A Group can serve before its creation has finished. A Node that is
+  // registered in between is not part of the creation intent, and creation
+  // stops for good.
+  status.topology_converged_ = !view.active_cluster_create_operation_;
   for (const MetaCommittedStatusGroup& source : view.groups_) {
     ClusterGroupWireV1 group;
     group.group_id_ = source.topology_.group_id_;
@@ -1655,10 +1675,21 @@ bycorf::Task<std::string> HandleTransitionOp(
     std::shared_ptr<MetaStateMachine> state_machine,
     AuthenticatedPrincipal principal, const MetaOperationId& id,
     const std::string& phase, const MetaReplicationHistoryId& history) {
+  const auto lifecycle = state_machine->ClusterLifecycle();
+  if (lifecycle.state_ != MetaClusterLifecycle::kUninitialized &&
+      lifecycle.root_operation_id_ == id) {
+    co_return "ERR workflow-owned";
+  }
   const std::optional<MetaOperationRecord> record =
       state_machine->FindOperation(id);
   if (!record.has_value()) {
     co_return "ERR not-found";
+  }
+  if (record->kind_ == kMetaMembershipOperationKind ||
+      record->kind_ == kMetaClusterCreateOperationKind ||
+      record->kind_ == kMetaClusterCreateV1GroupOperationKind ||
+      record->kind_ == kFailoverOperationKind) {
+    co_return "ERR workflow-owned";
   }
   if (IsTerminal(record->lifecycle_)) {
     co_return "ERR terminal";

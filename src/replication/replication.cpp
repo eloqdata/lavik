@@ -1991,6 +1991,14 @@ auto ReplicationManager::ReplicationGroup::RunClusterPromotionPrepare(
           context->directive_, *population->ready_token_, *prepared);
       if (!installed.ok())
         co_return fail_stop(installed, "parent descriptor installation");
+      // A prepared child suppresses ordinary candidate progress. Keep the
+      // joined replica cursor for cancellation only. Operator recovery builds
+      // a synthetic base that must never enter automatic candidate selection.
+      if (!native_population && !operator_recovery_active_) {
+        context->parent_population_ = population;
+        context->parent_frontier_ = std::move(frontier);
+        context->parent_recovered_ = recovered_population_fenced_;
+      }
       applied_frontier_.reset();
       upstream_node_id_.reset();
       upstream_history_id_.reset();
@@ -4000,6 +4008,44 @@ auto ReplicationManager::ReplicationGroup::ValidateClusterFailoverAction(
   return absl::OkStatus();
 }
 
+auto ReplicationManager::ReplicationGroup::RestoreCancelledReplica(
+    ClusterPromotionPrepareContext& prepare) -> void {
+  AssertStateOwner();
+  // Retiring the child suspended this worker. Only the same live, fenced
+  // replica can reuse its parent after that join, even for a new Group term.
+  if (!prepare.parent_frontier_ || cluster_control_stopping_ ||
+      failed_stopped_.load(std::memory_order_acquire) ||
+      storage_->ReplicaRecoveryFenced() || replica_reconfiguration_running_ ||
+      cluster_promotion_prepare_ || cluster_failover_action_ ||
+      active_replica_session_ || applied_frontier_ ||
+      role_.load(std::memory_order_acquire) != ReplicationRole::kSyncing ||
+      !cluster_rebuild_ ||
+      cluster_rebuild_ != prepare.parent_population_.lock() ||
+      cluster_rebuild_->state_.load(std::memory_order_acquire) !=
+          ReplicationGroupState::kReady ||
+      !cluster_rebuild_->ready_token_) {
+    return;
+  }
+  const auto& source = cluster_rebuild_->ready_token_->identity();
+  const auto result = prepare.completion_->result();
+  const auto cursor = prepare.parent_frontier_->TrySnapshot();
+  if (!result || !result->ok() || !cursor.ok() ||
+      *cursor != (**result).frozen_applied_next_lsns_ ||
+      source.source_history_id_ != (**result).parent_history_id_) {
+    return;
+  }
+
+  applied_frontier_ = std::move(prepare.parent_frontier_);
+  upstream_node_id_ = source.source_node_id_;
+  upstream_history_id_ = source.source_history_id_;
+  source_worker_count_ = applied_frontier_->size();
+  recovered_population_fenced_ = prepare.parent_recovered_;
+  // CONTINUE and donor replay apply to the live root. The connecting role
+  // still fences clients until a new FollowOwner or promotion completes.
+  StoreRole(ReplicationRole::kConnecting, std::memory_order_release);
+  storage_->SetReplicaLoading(false);
+}
+
 auto ReplicationManager::ReplicationGroup::ReconcileClusterFailoverAction(
     std::optional<DesiredClusterFailoverAction> desired,
     std::optional<ClusterFailoverActionId> pending_activation_action_id)
@@ -4081,6 +4127,7 @@ auto ReplicationManager::ReplicationGroup::ReconcileClusterFailoverAction(
     co_return absl::OkStatus();
   }
 
+  std::shared_ptr<ClusterPromotionPrepareContext> cancelled_prepare;
   bool retire_abandoned_prepared_history = false;
   if (cluster_failover_action_ != nullptr) {
     // Status is withdrawn before any join. A stale task may still finish its
@@ -4105,6 +4152,9 @@ auto ReplicationManager::ReplicationGroup::ReconcileClusterFailoverAction(
         previous->state_ == ClusterFailoverActionState::kPrepared &&
         previous->prepared_.has_value();
     if (retain_for_activation) {
+      // Committed cutover consumes the parent, even if the lease arrives late.
+      if (cluster_promotion_prepare_)
+        cluster_promotion_prepare_->parent_frontier_.reset();
       retained_failover_activation_action_id_ = previous->desired_.action_id_;
       retained_failover_prepared_context_ = previous->prepared_;
       retained_failover_desired_action_ = previous->desired_;
@@ -4124,7 +4174,11 @@ auto ReplicationManager::ReplicationGroup::ReconcileClusterFailoverAction(
           (exact_prepare_retained &&
            cluster_promotion_prepare_->durability_mutation_started_);
       if (exact_prepare_retained) {
-        cluster_promotion_prepare_.reset();
+        if (!previous->failure_published_ && !pending_activation_action_id) {
+          cancelled_prepare = std::move(cluster_promotion_prepare_);
+        } else {
+          cluster_promotion_prepare_.reset();
+        }
       }
       retained_failover_activation_action_id_.reset();
       retained_failover_prepared_context_.reset();
@@ -4167,6 +4221,7 @@ auto ReplicationManager::ReplicationGroup::ReconcileClusterFailoverAction(
       LatchReplicationFailure(failure);
       co_return absl::InternalError(failure);
     }
+    if (cancelled_prepare) RestoreCancelledReplica(*cancelled_prepare);
   }
   if (desired.has_value()) {
     cluster_failover_action_ =

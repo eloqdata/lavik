@@ -597,7 +597,10 @@ func (n *Network) receive(raw net.Conn) {
 			if !current {
 				return false
 			}
-			_ = n.receiver.Load().step(&m)
+			if errors.Is(n.receiver.Load().step(&m), errInvalidFrame) {
+				peer.metrics[lane].readErrors.Inc()
+				return false
+			}
 			return true
 		}()
 		if !ok {

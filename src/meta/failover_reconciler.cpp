@@ -43,6 +43,7 @@
 #include "lavik/cluster/control_protocol.h"
 #include "lavik/cluster/lease_clock.h"
 #include "lavik/fault_injection.h"
+#include "lavik/fault_pause.h"
 #include "lavik/meta/candidate_plan.h"
 #include "lavik/meta/failover.h"
 #include "spdlog/spdlog.h"
@@ -314,8 +315,8 @@ CandidateState CurrentCandidateState(
     // the ambiguity.
     // Once authorization starts, Data may rotate to its child history and
     // intentionally suppress the ordinary role while prepare is in flight.
-    // At that point only disconnect or typed ActionFailed is terminal; the
-    // action watchdog supplies the bounded failure outcome.
+    // A fresh heartbeat without a role is still evidence of liveness.
+    // Silence past the observation TTL falls through to replacement below.
     return omission_is_terminal ? UnavailableCandidate(true)
                                 : WarmupCandidate();
   }
@@ -1162,14 +1163,14 @@ bycorf::Task<absl::Status> MetaFailoverReconciler::Run(
     if (!core->test_pause_after_prepared_observed_) {
       const auto delay =
           TestPauseDelay("LAVIK_TEST_PAUSE_FAILOVER_AFTER_PREPARED_MS");
+      constexpr auto kHold = "LAVIK_TEST_HOLD_FAILOVER_AFTER_PREPARED_FILE";
+      const bool hold = std::getenv(kHold) != nullptr;
       const std::int64_t observed_at = core->options_.now_unix_ms_();
       const auto& groups = discovery.work_;
       const auto paused_group =
           std::ranges::find_if(groups, [&](const auto& group) {
-            if (delay == std::chrono::milliseconds::zero() ||
-                group.mode_ != MetaFailoverMode::kControlled ||
-                !group.operation_id_ || !group.action_id_ ||
-                !group.authorized_loss_)
+            if ((!hold && delay == std::chrono::milliseconds::zero()) ||
+                !group.action_id_ || !group.authorized_loss_)
               return false;
             const auto view = context->FailoverPlanningView(discovery.cursor_,
                                                             group.group_id_);
@@ -1180,9 +1181,21 @@ bycorf::Task<absl::Status> MetaFailoverReconciler::Run(
                                       observed_at)
                 .has_value();
           });
-      if (delay != std::chrono::milliseconds::zero() &&
-          paused_group != groups.end()) {
+      if (paused_group != groups.end()) {
         core->test_pause_after_prepared_observed_ = true;
+        if (hold) {
+          // The fixture waits for the pause acknowledgement before stopping
+          // Data. Replan from fresh observations only after it releases us.
+          const auto held =
+              co_await fault_injection::PauseWhileFileExists(kHold);
+          if (!held.ok()) {
+            spdlog::error("prepared failover barrier failed: {}",
+                          held.message());
+            break;
+          }
+          changed->store(true, std::memory_order_release);
+          continue;
+        }
         spdlog::info(
             "failover reconciliation paused after exact CandidatePrepared "
             "observation group={} delay_ms={}",

@@ -423,7 +423,7 @@ struct DiagnosticMetric {
   double divisor = 1;
 };
 
-constexpr std::array<DiagnosticMetric, 21> kDiagnostics{{
+constexpr std::array<DiagnosticMetric, 22> kDiagnostics{{
     {"tx_backlog_bytes", "tx_backlog_bytes_total"},
     {"tx_backlog_max_bytes", "tx_backlog_bytes_max"},
     {"tx_cleaner_rounds_total", "tx_cleaner_rounds", true},
@@ -444,6 +444,7 @@ constexpr std::array<DiagnosticMetric, 21> kDiagnostics{{
     {"dirty_staging_bytes", "storage_dirty_staging_bytes"},
     {"flushes_pending", "storage_flushes_pending"},
     {"tx_commits_pending", "storage_tx_commits_pending"},
+    {"oldest_device_write_ms", "storage_oldest_device_write_ms"},
     {"durability_failed", "storage_durability_failed"},
     {"durability_pending", "storage_durability_pending"},
     {"expiration_pause_count", "storage_expiration_pause_count"},
@@ -1637,16 +1638,20 @@ TEST(MetricsE2eTest, StorageDiagnosticsMatchInfoDrainAndResetOnRestart) {
   auto http = FindFreePort();
   while (http == redis) http = FindFreePort();
   const std::string value(65536, 'v');
-  // An idle observation is not a barrier: the periodic flusher can start
-  // between scrapes. Compare the actual idle samples from both interfaces.
+  // Background device writes can outlive pending durability work. Require
+  // both snapshots to be idle before comparing gauges across RESETSTAT.
   std::string metrics, info;
   auto sample_idle = [&](RespClient& client) {
     return WaitUntil([&] {
       metrics = HttpGet(http, "/metrics");
-      if (MetricValue(metrics, "lavik_storage_durability_pending") != 0)
+      if (MetricValue(metrics, "lavik_storage_durability_pending") != 0 ||
+          MetricValue(metrics, "lavik_storage_tx_cleaner_running") != 0 ||
+          MetricValue(metrics, "lavik_storage_oldest_device_write_ms") != 0)
         return false;
       info = client.Command({"INFO", "STATS"});
-      return info.find("\r\nstorage_durability_pending:0\r\n") != info.npos;
+      return info.contains("\r\nstorage_durability_pending:0\r\n") &&
+             info.contains("\r\ntx_cleaner_running:0\r\n") &&
+             info.contains("\r\nstorage_oldest_device_write_ms:0\r\n");
     });
   };
   {

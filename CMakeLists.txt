@@ -487,6 +487,7 @@ add_library(lavik_module
   src/storage/engine/list_api.cpp
   src/storage/engine/list_tree.cpp
   src/storage/engine/metrics.cpp
+  src/storage/device_writes.cpp
   src/storage/engine/read.cpp
   src/storage/engine/read_flight.cpp
   src/storage/engine/recovery/accounting.cpp
@@ -1364,6 +1365,15 @@ if (BUILD_TESTING)
       set_tests_properties(meta_integration.gate_directive_results PROPERTIES
         LABELS meta-integration TIMEOUT 180 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
       add_test(
+        NAME meta_integration.gate_directive_admission
+        COMMAND ${LAVIK_PYTHON3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/meta_integration/gate_directive_admission.py
+                $<TARGET_FILE:lavik-meta> $<TARGET_FILE:lavik>
+                $<TARGET_FILE:lavik-ctl> ${LAVIK_CLUSTER_CREATE_REDIS_CLI}
+      )
+      set_tests_properties(meta_integration.gate_directive_admission PROPERTIES
+        LABELS meta-integration TIMEOUT 180 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+      add_test(
         NAME meta_integration.gate_native_replication
         COMMAND ${LAVIK_PYTHON3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/meta_integration/gate_native_replication.py
@@ -1665,9 +1675,14 @@ if (BUILD_TESTING)
         multi-group
         owner-kill
         owner-pause
+        owner-stall
+        owner-stall-alone
+        candidate-retry
+        candidate-replace
         one-way-partition
         two-way-partition
         leader-threshold
+        leader-freeze
         leader-proposal
         leader-commit
       )
@@ -1999,8 +2014,10 @@ if (BUILD_TESTING)
     tests/cluster_command_test.cpp
     tests/cluster_topology_test.cpp
     tests/config_test.cpp
+    tests/device_writes_test.cpp
     tests/control_protocol_test.cpp
     tests/control_transport_test.cpp
+    tests/data_bootstrap_test.cpp
     tests/cross_core_active_sender_test.cpp
     tests/cross_worker_mutex_test.cpp
     tests/data_file_lock_test.cpp

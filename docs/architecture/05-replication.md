@@ -426,14 +426,22 @@ supersession or shutdown cancels the exact preparation after joining its
 detached target flows and releases admission. Ordinary supersession preserves
 the Ready population and frontier for a successor action; a self-origin
 candidate also returns to its fenced primary role. Shutdown keeps that role
-closed and retires the population. Once durability mutation begins,
-supersession instead joins the known terminal outcome and retires any
-non-cutover child history before acknowledging the FDS. Because history
-rotation precedes publication of the prepared
-observation, the existing authenticated Meta session may bridge only that exact
-installed, authorized action: a prepared status must name the resulting child
-history. Boot, action, child-history, or desired-state mismatch closes the
-session normally. Cutover or cancellation removes the action and therefore
+closed and retires the population.
+
+After durability mutation begins, supersession joins preparation and retires
+any uncommitted child history before acknowledging the FDS. A successful
+replica preparation keeps its parent cursor private until Cutover consumes it
+or cancellation finishes retiring the child. On cancellation, only the same
+live Ready population with the matching parent history and frozen cursor may
+report progress again. It stays fenced and can follow another Owner or compete
+for a fresh action. Failed attempts and synthetic operator recovery bases
+cannot restore candidacy this way. This state is local to one Data boot.
+
+History rotation precedes publication of the prepared observation. The
+existing authenticated Meta session may bridge only the exact installed,
+authorized action. A prepared status must name the resulting child history.
+Boot, action, child-history, or desired-state mismatch closes the session
+normally. Cutover or cancellation removes the action and therefore
 forces reauthentication under the current history; the bridge never rewrites
 the session identity used by ordinary progress evidence.
 

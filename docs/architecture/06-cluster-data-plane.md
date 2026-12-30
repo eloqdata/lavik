@@ -323,7 +323,10 @@ remain eligible for retry, with dial capacity reserved for them so blackholed
 addresses cannot occupy every slot while a responsive peer becomes leader.
 The directory is refreshed after each handshake. Only the selected transport
 may authenticate and install a session, after every losing dial has retired.
-Discovery state is discarded after an established session ends. Retries wait
+Discovery state is discarded after an established session ends. A peer that
+missed a protocol deadline goes behind the other members, even if it is the last
+known leader: the kernel of a frozen Meta process still accepts connections, so
+it would win the next race and cost a whole handshake deadline. Retries wait
 100 ms with bounded jitter from 80 to 120 ms; a just-tried peer is not eligible
 again for 120 ms. Failures do not accumulate backoff: control loss closes
 serving admission, so an available Meta leader must remain promptly discoverable.
@@ -479,9 +482,10 @@ FDS under the same observation-store lock as that heartbeat. A missing or
 different role is terminal only when this marker matches the current
 unauthorized action; a heartbeat based on an older projection remains warmup
 evidence and cannot erase a candidate selected atomically with an uncontrolled
-term fence. After authorization, Data legitimately suppresses its ordinary
-role while rotating history, so Meta waits for Prepared, typed ActionFailed,
-the action watchdog, or disconnect instead of interpreting that gap as loss.
+term fence. After authorization, Data suppresses its ordinary role while
+rotating history. A fresh heartbeat may therefore omit the role during
+preparation. Heartbeat expiry still makes the candidate unavailable once
+leadership warmup ends.
 
 An independent optional failover observation accompanies that role payload.
 `SourcePaused` reports the controlled source's exact history and stable
