@@ -32,6 +32,10 @@
 
 #include "absl/strings/str_cat.h"
 
+extern "C" {
+#include "fpconv_dtoa.h"
+}
+
 namespace lavik {
 
 namespace {
@@ -733,121 +737,28 @@ std::string_view FormatDoubleTo(
     double value, std::span<char, kMaximumFormattedDoubleBytes> output) {
   if (value == 0) return std::signbit(value) ? "-0" : "0";
   if (std::isnan(value)) return "nan";
-  if (std::isinf(value)) return value < 0 ? "-inf" : "inf";
-  char buffer[128];
+  return FormatLuaNumberTo(value, output);
+}
+
+std::string_view FormatLuaNumberTo(
+    double value, std::span<char, kMaximumFormattedDoubleBytes> output) {
+  // Match Redis double2ll's cutoff. Above it even integral doubles take
+  // fpconv's path, which can emit fewer significant digits or an exponent.
   constexpr double kSafeIntegerLimit =
       static_cast<double>(std::numeric_limits<std::int64_t>::max() / 2);
-  if (std::isfinite(value) && value >= -kSafeIntegerLimit &&
-      value <= kSafeIntegerLimit && std::trunc(value) == value) {
+  if (value >= -kSafeIntegerLimit && value <= kSafeIntegerLimit &&
+      std::trunc(value) == value) {
     const auto formatted =
         std::to_chars(output.data(), output.data() + output.size(),
                       static_cast<std::int64_t>(value));
-    return formatted.ec == std::errc{}
-               ? std::string_view(output.data(), formatted.ptr)
-               : std::string_view("0");
+    assert(formatted.ec == std::errc{});
+    return std::string_view(output.data(), formatted.ptr);
   }
-
-  // Redis 7.2's fpconv_dtoa and std::to_chars agree on the shortest
-  // significant digits, but not on when to select fixed notation or how to
-  // spell the exponent. Normalize the shortest representation through
-  // fpconv's emit_digits rules so replies are byte-for-byte compatible. Ask
-  // for scientific notation: in fixed notation std::to_chars writes all digits
-  // of a large whole number, not only the shortest ones.
-  const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), value,
-                                       std::chars_format::scientific);
-  if (formatted.ec != std::errc{}) return "0";
-  std::string_view shortest(buffer, formatted.ptr);
-  const bool negative = shortest.starts_with('-');
-  if (negative) shortest.remove_prefix(1);
-
-  const std::size_t exponent_at = shortest.find_first_of("eE");
-  const std::string_view mantissa = shortest.substr(0, exponent_at);
-  int explicit_exponent = 0;
-  if (exponent_at != std::string_view::npos) {
-    std::string_view exponent = shortest.substr(exponent_at + 1);
-    bool exponent_negative = false;
-    if (!exponent.empty() &&
-        (exponent.front() == '+' || exponent.front() == '-')) {
-      exponent_negative = exponent.front() == '-';
-      exponent.remove_prefix(1);
-    }
-    const auto parsed = std::from_chars(
-        exponent.data(), exponent.data() + exponent.size(), explicit_exponent);
-    if (parsed.ec != std::errc{} ||
-        parsed.ptr != exponent.data() + exponent.size()) {
-      return "0";
-    }
-    if (exponent_negative) explicit_exponent = -explicit_exponent;
-  }
-
-  const std::size_t decimal_at = mantissa.find('.');
-  const std::size_t decimal_position =
-      decimal_at == std::string_view::npos ? mantissa.size() : decimal_at;
-  char significant[128];
-  auto* significant_end = significant;
-  for (char digit : mantissa) {
-    if (digit != '.') *significant_end++ = digit;
-  }
-  std::string_view digits(significant, significant_end);
-  const std::size_t leading = digits.find_first_not_of('0');
-  if (leading == std::string_view::npos) return negative ? "-0" : "0";
-  digits.remove_prefix(leading);
-  const std::int64_t significant_decimal_position =
-      static_cast<std::int64_t>(decimal_position) -
-      static_cast<std::int64_t>(leading);
-  int k = explicit_exponent + static_cast<int>(significant_decimal_position) -
-          static_cast<int>(digits.size());
-  while (digits.size() > 1 && digits.back() == '0') {
-    digits.remove_suffix(1);
-    ++k;
-  }
-
-  const int ndigits = static_cast<int>(digits.size());
-  const int scientific_exponent = k + ndigits - 1;
-  const int exponent_magnitude = std::abs(scientific_exponent);
-  auto* end = output.data();
-  auto append = [&](std::string_view text) {
-    assert(text.size() <=
-           static_cast<std::size_t>(output.data() + output.size() - end));
-    if (!text.empty()) std::memcpy(end, text.data(), text.size());
-    end += text.size();
-  };
-  auto zeroes = [&](std::size_t count) {
-    assert(count <=
-           static_cast<std::size_t>(output.data() + output.size() - end));
-    std::memset(end, '0', count);
-    end += count;
-  };
-  if (negative) *end++ = '-';
-  if (k >= 0 && exponent_magnitude < ndigits + 7) {
-    append(digits);
-    zeroes(static_cast<std::size_t>(k));
-    return std::string_view(output.data(), end);
-  }
-  if (k < 0 && (k > -7 || exponent_magnitude < 4)) {
-    const int offset = ndigits - std::abs(k);
-    if (offset <= 0) {
-      append("0.");
-      zeroes(static_cast<std::size_t>(-offset));
-      append(digits);
-    } else {
-      append(digits.substr(0, static_cast<std::size_t>(offset)));
-      *end++ = '.';
-      append(digits.substr(static_cast<std::size_t>(offset)));
-    }
-    return std::string_view(output.data(), end);
-  }
-  *end++ = digits.front();
-  if (digits.size() > 1) {
-    *end++ = '.';
-    append(digits.substr(1));
-  }
-  *end++ = 'e';
-  *end++ = scientific_exponent < 0 ? '-' : '+';
-  const auto exponent =
-      std::to_chars(end, output.data() + output.size(), exponent_magnitude);
-  assert(exponent.ec == std::errc{});
-  return std::string_view(output.data(), exponent.ptr);
+  // Matching notation alone misses ties between shortest decimals. Lua can
+  // use these bytes as a key or member, so the last digit matters too.
+  static_assert(kMaximumFormattedDoubleBytes >= 24);
+  const int size = fpconv_dtoa(value, output.data());
+  return std::string_view(output.data(), static_cast<std::size_t>(size));
 }
 
 std::string_view ReplyBuilder::AppendDouble(double value) {

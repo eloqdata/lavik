@@ -104,6 +104,9 @@ name, or reply-version state is changed. The selected version follows every
 subsequent `CommandRequest` and `ReplyBuilder`. RESP3 handlers can therefore
 emit native nulls, booleans, doubles, maps, sets, and push frames, while the same
 logical replies retain their RESP2-compatible encodings on RESP2 connections.
+Double replies and Lua command arguments use Redis 7.2 decimal conversion.
+Replies preserve signed zero and normalize NaNs. Lua arguments use integer
+zero for either sign of zero and preserve the NaN sign.
 An `EXEC` retains its entry version for the outer aggregate header; a queued
 `HELLO` changes later child replies and the connection version that remains
 after `EXEC`.
@@ -497,7 +500,9 @@ its own (`src/redis/script_stack.h`), which the worker reuses for the next one.
 therefore work at any depth of `pcall`, coroutines, library callbacks and
 metamethods, and all coroutines of an invocation share its instruction hook. An
 invocation that is destroyed while suspended drops its stack without unwinding
-it, so nothing on that stack may own memory.
+it, so nothing on that stack may own memory. A nested `load(reader)` keeps
+its scanner buffer on the Lua thread until parsing finishes or the thread
+is collected.
 
 The global `pcall` follows Redis 7: a caught error table with an `err` field,
 such as an error of `redis.call`, is returned as that text.

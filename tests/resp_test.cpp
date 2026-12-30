@@ -982,6 +982,9 @@ TEST(FormatDoubleTest, MatchesRedisSpelling) {
       {0.00001, "0.00001"},
       {1.5e-9, "1.5e-9"},
       {-1234567.891, "-1234567.891"},
+      // Both .2 and .3 round back to the exact .25 double. Redis emits .3.
+      {1238149735313913.25, "1238149735313913.3"},
+      {-1238149735313913.25, "-1238149735313913.3"},
       {4611686018427387904.0, "4611686018427387904"},
       {9223372036854775808.0, "9223372036854776000"},
       {-1180591620717411303424.0, "-1180591620717411300000"},
@@ -996,6 +999,15 @@ TEST(FormatDoubleTest, MatchesRedisSpelling) {
     std::array<char, kMaximumFormattedDoubleBytes> buffer;
     EXPECT_EQ(FormatDoubleTo(number, buffer), text);
   }
+}
+
+TEST(FormatDoubleTest, LuaAndReplySpecialValuesFollowRedis) {
+  std::array<char, kMaximumFormattedDoubleBytes> buffer;
+  const double negative_nan = -std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(FormatLuaNumberTo(negative_nan, buffer), "-nan");
+  EXPECT_EQ(FormatDoubleTo(negative_nan, buffer), "nan");
+  EXPECT_EQ(FormatLuaNumberTo(-0.0, buffer), "0");
+  EXPECT_EQ(FormatDoubleTo(-0.0, buffer), "-0");
 }
 
 TEST(ReplyBuilderTest, EncodesScalarAndCompositeReplies) {

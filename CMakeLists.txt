@@ -208,11 +208,13 @@ add_subdirectory(third_party/mimalloc)
 # RESP and default-user authentication are shared by Data and Meta Sentinel.
 # This target deliberately has no storage, command dispatch or Raft dependency.
 add_library(lavik_resp_protocol STATIC
+  third_party/fpconv/fpconv_dtoa.c
   src/redis/resp.cpp
   src/redis/password_authenticator.cpp
 )
-target_include_directories(lavik_resp_protocol PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/include
+target_include_directories(lavik_resp_protocol
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fpconv
 )
 target_link_libraries(lavik_resp_protocol PUBLIC
   absl::inlined_vector absl::status absl::statusor absl::strings OpenSSL::Crypto

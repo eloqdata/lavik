@@ -1423,12 +1423,9 @@ int RedisCall(lua_State* state) {
     for (int i = 2; i <= count; ++i) {
       if (lua_type(state, i) == LUA_TNUMBER) {
         // Lua 5.1's lua_tolstring uses a precision-losing format, and
-        // commands that take integers do not accept an exponent. Use
-        // Redis's spelling. Adding zero turns -0 into 0, as Redis does for
-        // arguments but not for replies.
+        // commands that take integers do not accept an exponent.
         std::array<char, kMaximumFormattedDoubleBytes> buffer;
-        call.args_.push_back(
-            FormatDoubleTo(lua_tonumber(state, i) + 0.0, buffer));
+        call.args_.push_back(FormatLuaNumberTo(lua_tonumber(state, i), buffer));
       } else {
         std::size_t size = 0;
         const char* value = lua_tolstring(state, i, &size);
