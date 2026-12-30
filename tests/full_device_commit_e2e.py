@@ -363,7 +363,9 @@ def reuse_full_device(port):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("--faults", action="store_true")
+    parser.add_argument(
+        "--faults", action=argparse.BooleanOptionalAction, default=False
+    )
     args = parser.parse_args()
     binary = args.binary
     with tempfile.TemporaryDirectory(prefix="lavik-full-commit-") as directory:

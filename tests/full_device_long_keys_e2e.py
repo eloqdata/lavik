@@ -163,7 +163,9 @@ def verify_relocation(binary):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("server")
-    parser.add_argument("--faults", action="store_true")
+    parser.add_argument(
+        "--faults", action=argparse.BooleanOptionalAction, default=False
+    )
     args = parser.parse_args()
     verify_refusal(args.server)
     if args.faults:
