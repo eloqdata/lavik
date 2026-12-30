@@ -272,6 +272,28 @@ TEST(LuaEvalTest, RemovedApisDisableOnlyTheStoredLibraryThatFailsToLoad) {
   }
 }
 
+TEST(LuaEvalTest, RecoveryPreservesPriorInitializersAcrossWrappedErrors) {
+  LuaCatalogReset reset;
+  const std::vector<std::string> catalog{
+      "#!lua name=first\n"
+      "cjson.encode_number_precision(2)\n"
+      "redis.register_function('first', function() return 1 end)",
+      "#!lua name=legacy\n"
+      "cjson.encode_number_precision(5)\n"
+      "coroutine.wrap(function() return getfenv(0) end)()",
+      "#!lua name=last\n"
+      "assert(cjson.encode_number_precision() == 2)\n"
+      "redis.register_function('last', function() return 3 end)"};
+  auto staged = StageCatalog(catalog, std::nullopt);
+  ASSERT_TRUE(staged.ok()) << staged.status();
+  ASSERT_EQ(staged->size(), 3);
+  EXPECT_EQ((*staged)[1].disabled_api_, "getfenv");
+  lavik::CommitStagedLuaFunctionCatalogLocally();
+  const std::vector<std::string> args;
+  EXPECT_TRUE(lavik::LuaExecution::CreateFunction("first", args, args).ok());
+  EXPECT_TRUE(lavik::LuaExecution::CreateFunction("last", args, args).ok());
+}
+
 TEST(LuaEvalTest, DisabledLibraryDoesNotExemptClientLoadFromDeadline) {
   LuaCatalogReset reset;
   const std::vector<std::string> catalog{
@@ -294,6 +316,10 @@ TEST(LuaEvalTest, RefusedStoredLibraryIsNamed) {
       const std::string_view body :
       {"local broken = ", "getmetatable('').__mod = string.format",
        "return other_missing_api",
+       "local f,e = load(function() return getfenv(0) end); error('unrelated')",
+       "local f = coroutine.wrap(function() return getfenv(0) end); pcall(f); "
+       "f()",
+       "local ok,e = pcall(function() return getfenv(0) end); error(e,0)",
        "pcall(function() return getfenv end); error('unrelated')",
        R"(error("Script attempted to access nonexistent global variable 'getfenv'", 0))"}) {
     const std::vector<std::string> catalog{

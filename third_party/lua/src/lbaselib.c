@@ -532,7 +532,8 @@ static void movehook (lua_State *from, lua_State *to) {
 }
 
 
-static int auxresume (lua_State *L, lua_State *co, int narg) {
+static int auxresume (lua_State *L, lua_State *co, int narg,
+                      const char **tag) {
   int status = costatus(L, co);
   if (!lua_checkstack(co, narg))
     luaL_error(L, "too many arguments to resume");
@@ -553,6 +554,8 @@ static int auxresume (lua_State *L, lua_State *co, int narg) {
     return nres;
   }
   else {
+    /* wrap propagates the failure, resume returns the message as data. */
+    if (tag && status == LUA_ERRRUN) *tag = lua_errortag(co);
     lua_xmove(co, L, 1);  /* move error message */
     return -1;  /* error flag */
   }
@@ -563,7 +566,7 @@ static int luaB_coresume (lua_State *L) {
   lua_State *co = lua_tothread(L, 1);
   int r;
   luaL_argcheck(L, co, 1, "coroutine expected");
-  r = auxresume(L, co, lua_gettop(L) - 1);
+  r = auxresume(L, co, lua_gettop(L) - 1, NULL);
   if (r < 0) {
     lua_pushboolean(L, 0);
     lua_insert(L, -2);
@@ -579,14 +582,15 @@ static int luaB_coresume (lua_State *L) {
 
 static int luaB_auxwrap (lua_State *L) {
   lua_State *co = lua_tothread(L, lua_upvalueindex(1));
-  int r = auxresume(L, co, lua_gettop(L));
+  const char *tag = NULL;
+  int r = auxresume(L, co, lua_gettop(L), &tag);
   if (r < 0) {
     if (lua_isstring(L, -1)) {  /* error object is a string? */
       luaL_where(L, 1);  /* add extra info */
       lua_insert(L, -2);
       lua_concat(L, 2);
     }
-    lua_error(L);  /* propagate error */
+    lua_errorwithtag(L, tag);  /* propagate error */
   }
   return r;
 }

@@ -981,9 +981,19 @@ LUA_API int lua_gc (lua_State *L, int what, int data) {
 
 
 LUA_API int lua_error (lua_State *L) {
+  return lua_errorwithtag(L, NULL);
+}
+
+
+LUA_API const char *lua_errortag (lua_State *L) {
+  return L->errortag;
+}
+
+
+LUA_API int lua_errorwithtag (lua_State *L, const char *tag) {
   lua_lock(L);
   api_checknelems(L, 1);
-  luaG_errormsg(L);
+  luaG_errormsg(L, tag);
   lua_unlock(L);
   return 0;  /* to avoid warnings */
 }

@@ -153,7 +153,6 @@ struct FunctionLoadContext {
   StagedLuaLibrary* library_ = nullptr;
   std::chrono::steady_clock::time_point deadline_;
   bool limit_exceeded_ = false;
-  std::string_view disabled_api_ = {};
 };
 
 void RawGetField(lua_State* state, int table, const char* field);
@@ -631,6 +630,8 @@ void ProtectTableRecursively(lua_State* state, int index) {
   }
 }
 
+constexpr std::array kRemovedLuaApis{"newproxy", "getfenv", "setfenv"};
+
 int ProtectedGlobalIndex(lua_State* state) {
   if (lua_gettop(state) != 2) {
     return luaL_error(state,
@@ -649,31 +650,14 @@ int ProtectedGlobalIndex(lua_State* state) {
   lua_pushlstring(state, name, size);
   lua_pushliteral(state, "'");
   lua_concat(state, 3);
-  return lua_error(state);
-}
-
-constexpr std::array kRemovedLuaApis{"newproxy", "getfenv", "setfenv"};
-
-// The outer pcall invokes this handler before unwinding. Inspect the actual
-// failing lookup and its key, never the error text a library can manufacture.
-// A probe caught by the library's own pcall does not reach this handler.
-int StoredLibraryError(lua_State* state) {
-  lua_Debug frame{};
-  if (lua_getstack(state, 1, &frame) && lua_getinfo(state, "f", &frame) &&
-      lua_tocfunction(state, -1) == ProtectedGlobalIndex &&
-      lua_getlocal(state, &frame, 2) != nullptr &&
-      lua_type(state, -1) == LUA_TSTRING) {
-    std::size_t size = 0;
-    const char* key = lua_tolstring(state, -1, &size);
-    for (const char* api : kRemovedLuaApis) {
-      if (std::string_view(key, size) == api) {
-        CurrentFunctionLoad(state)->disabled_api_ = api;
-        break;
-      }
+  // Tag the failing lookup itself. A script can copy the error string or
+  // catch it in a reader, and coroutine.wrap can unwind the lookup frame.
+  for (const char* api : kRemovedLuaApis) {
+    if (std::string_view(name, size) == api) {
+      return lua_errorwithtag(state, api);
     }
   }
-  lua_settop(state, 1);
-  return 1;
+  return lua_error(state);
 }
 
 // Values of a basic type share one metatable per VM. Strings have one, and no
@@ -986,12 +970,11 @@ class LuaWorkerRuntime {
     const std::string chunk_name = absl::StrCat("@", library_name);
     const std::size_t body_offset = code.find('\n');
     const std::string_view body = code.substr(body_offset);
-    if (recovering) lua_pushcfunction(root_, StoredLibraryError);
     const int loaded =
         luaL_loadbuffer(root_, body.data(), body.size(), chunk_name.c_str());
-    const int executed = loaded == 0
-                             ? lua_pcall(root_, 0, 0, recovering ? base + 1 : 0)
-                             : loaded;
+    const int executed = loaded == 0 ? lua_pcall(root_, 0, 0, 0) : loaded;
+    const char* disabled_api =
+        recovering && executed == LUA_ERRRUN ? lua_errortag(root_) : nullptr;
     lua_sethook(root_, nullptr, 0, 0);
     lua_pushlightuserdata(root_, &g_function_load_registry_key);
     lua_pushnil(root_);
@@ -1001,11 +984,11 @@ class LuaWorkerRuntime {
           executed != 0 ? LuaError(root_) : std::string(kFunctionLoadError);
       lua_settop(root_, base);
       ReleaseStaged(staged.get());
-      if (executed == LUA_ERRRUN && !context.disabled_api_.empty()) {
+      if (disabled_api != nullptr && !context.limit_exceeded_) {
         // Registration is dynamic. Even callbacks registered before this
         // failure belong to an incomplete library and must never be exposed.
         staged->info_.functions_.clear();
-        staged->info_.disabled_api_ = context.disabled_api_;
+        staged->info_.disabled_api_ = disabled_api;
         return std::move(staged->info_);
       }
       return absl::InvalidArgumentError(error);
@@ -2058,32 +2041,28 @@ StageCompleteLuaFunctionCatalogLocally(
 
   std::vector<LuaFunctionLibrary> libraries;
   libraries.reserve(target.size());
-  bool rebuild = false;
   for (const LuaFunctionLibrary& entry : target) {
     auto library = stage(entry, !load_limit);
     if (!library.ok()) return library.status();
-    if (entry.disabled_api_.empty() && !library->disabled_api_.empty()) {
-      // A failed initializer may already have changed VM state (e.g. cjson
-      // settings). Discard it before inspecting another library. Rebuild the
-      // surviving set only once, even if several libraries are disabled.
-      staged = LuaWorkerRuntime::Create();
-      if (!staged.ok()) return staged.status();
-      g_lua_random_state = random_state;
-      rebuild = true;
-    } else {
-      (*staged)->CommitStagedFunctionLibrary();
-    }
     libraries.push_back(std::move(*library));
-  }
-  if (rebuild) {
+    if (!entry.disabled_api_.empty() ||
+        libraries.back().disabled_api_.empty()) {
+      (*staged)->CommitStagedFunctionLibrary();
+      continue;
+    }
+
+    // The failed initializer may have changed shared state such as cjson
+    // precision. Restore the accepted prefix before running the next library,
+    // which may rely on earlier initializers. Disabled entries stage only
+    // their metadata and never run again.
     staged = LuaWorkerRuntime::Create();
     if (!staged.ok()) return staged.status();
     g_lua_random_state = random_state;
-    for (auto& entry : libraries) {
-      auto library = stage(entry, false);
-      if (!library.ok()) return library.status();
+    for (auto& accepted : libraries) {
+      auto replayed = stage(accepted, false);
+      if (!replayed.ok()) return replayed.status();
       (*staged)->CommitStagedFunctionLibrary();
-      entry = std::move(*library);
+      accepted = std::move(*replayed);
     }
   }
   absl::Status scripts = (*current)->CopyScriptsTo(staged->get());

@@ -237,6 +237,11 @@ LUA_API int (lua_gc) (lua_State *L, int what, int data);
 */
 
 LUA_API int   (lua_error) (lua_State *L);
+/* Lavik: raise a runtime error with a static tag invisible to Lua code. */
+LUA_API int (lua_errorwithtag) (lua_State *L, const char *tag);
+/* Read immediately after LUA_ERRRUN from lua_pcall or lua_resume.
+** Ordinary errors have a NULL tag, even when reusing a caught message. */
+LUA_API const char *(lua_errortag) (lua_State *L);
 
 LUA_API int   (lua_next) (lua_State *L, int idx);
 
