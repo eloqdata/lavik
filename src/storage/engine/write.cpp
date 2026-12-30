@@ -32,12 +32,12 @@ namespace lavik::storage {
 absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
     WorkerStore& store, RecordIndex& index, RecordIndex::Entry* entry,
     const Digest& digest, const RecordLocation& location, TxUndoLog* tx_undo,
-    bool add_pin_slot) {
+    bool add_pin_slot, const RecordIndex::EntryPlan* plan) {
   RecordIndex::Entry* replaced = nullptr;
   RecordIndex::Entry* current = index.ReplaceValue(
       entry,
       IndexUpdate(location, add_pin_slot || entry->value_.has_pin_slot()),
-      digest, &replaced);
+      digest, &replaced, plan);
   if (current == nullptr) {
     return absl::ResourceExhaustedError(
         "record index entry capacity exhausted");
@@ -3995,9 +3995,14 @@ acquire_active_stream:
          previous_entry->value_.logical_bytes() < index_logical_bytes ||
          RecordIndexPrefix::SequenceExtraFor(mutation_sequence) >
              previous_entry->value_.sequence_extra());
-    if (needs_index_allocation &&
-        !index_ptr->CanAllocateEntry(request.key_, has_index_extra,
-                                     index_tail_bytes)) {
+    // Keep the borrowed plan inside this non-suspending publication attempt.
+    // In-place overwrites do not inspect the key for packing.
+    const auto index_plan =
+        needs_index_allocation
+            ? index_ptr->PrepareEntry(request.key_, has_index_extra,
+                                      index_tail_bytes)
+            : std::nullopt;
+    if (needs_index_allocation && !index_plan) {
       // The handle's 21-bit page ID is a hard per-worker capacity boundary.
       // Check it after every suspension and before mutating the staging buffer,
       // so exhaustion is reported without leaving a durable record whose index
@@ -4018,10 +4023,9 @@ acquire_active_stream:
       }
     }
     std::optional<MemoryReservation> index_memory_reservation;
-    if (needs_index_allocation) {
+    if (index_plan) {
       const std::size_t allocation_bytes = index_ptr->RequiredAllocationBytes(
-          request.digest_, request.key_, has_index_extra,
-          previous_entry == nullptr, index_tail_bytes);
+          request.digest_, *index_plan, previous_entry == nullptr);
       if (allocation_bytes != 0) {
         index_memory_reservation = TryReserveMemory(allocation_bytes);
         if (!index_memory_reservation.has_value()) {
@@ -4608,9 +4612,9 @@ acquire_active_stream:
             current_tx_undo = &found->second;
           }
         }
-        auto replaced =
-            ReplaceIndexLocation(store, *index_ptr, previous_entry,
-                                 request.digest_, location, current_tx_undo);
+        auto replaced = ReplaceIndexLocation(
+            store, *index_ptr, previous_entry, request.digest_, location,
+            current_tx_undo, false, index_plan ? &*index_plan : nullptr);
         if (!replaced.ok()) {
           LatchRuntimeFailure(store);
           return replaced.status();
@@ -4643,7 +4647,7 @@ acquire_active_stream:
         }
       } else {
         inserted_entry =
-            index_ptr->InsertNew(request.digest_, request.key_, location);
+            index_ptr->InsertPlanned(request.digest_, *index_plan, location);
         if (inserted_entry == nullptr) {
           LatchRuntimeFailure(store);
           return absl::ResourceExhaustedError(

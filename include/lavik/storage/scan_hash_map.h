@@ -35,6 +35,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -1231,6 +1232,26 @@ class ScanHashMap {
   }();
   using KeyScratch =
       std::conditional_t<kEncodeKeys, index_key::Scratch, std::array<char, 0>>;
+
+ private:
+  struct Layout {
+    std::size_t bytes;
+    std::uint8_t variant;
+    std::uint16_t prefix = 0;
+  };
+
+ public:
+  // A plan borrows immutable key bytes for one synchronous mutation. It
+  // reserves neither capacity nor memory. Discard it on a retry or yield.
+  class EntryPlan {
+    friend class ScanHashMap;
+    EntryPlan(std::string_view key, Layout layout, std::size_t value_bytes)
+        : key_(key), layout_(layout), value_bytes_(value_bytes) {}
+    std::string_view key_;
+    Layout layout_;
+    std::size_t value_bytes_;
+  };
+
   struct ExtendedEntry;
 
   struct Entry {
@@ -1617,6 +1638,17 @@ class ScanHashMap {
     arena_ = std::move(arena);
   }
 
+  // Check page capacity and retain the selected representation for admission
+  // and publication. The value tail must describe the exact pending update.
+  std::optional<EntryPlan> PrepareEntry(std::string_view key, bool has_extra,
+                                        std::size_t tail) const noexcept {
+    if (key.size() > Entry::kMaxLogicalKeySize) return std::nullopt;
+    const auto layout = PlanEntry(key, has_extra, tail);
+    if (arena_ && !arena_->CanAllocate(layout.bytes, layout.variant))
+      return std::nullopt;
+    return EntryPlan(key, layout, ValueBytes(has_extra, tail));
+  }
+
   // After the caller validates key length, a false result is the explicit
   // page-ID capacity boundary. Pass the exact tail for variable-width
   // entries because it determines both the size class and the variant.
@@ -1626,9 +1658,7 @@ class ScanHashMap {
   bool CanAllocateEntry(std::string_view key, bool has_extra,
                         std::size_t value_tail_bytes =
                             EntryPolicy::kMaxTailBytes) const noexcept {
-    if (key.size() > Entry::kMaxLogicalKeySize) return false;
-    auto plan = PlanEntry(key, has_extra, value_tail_bytes);
-    return arena_ == nullptr || arena_->CanAllocate(plan.bytes, plan.variant);
+    return PrepareEntry(key, has_extra, value_tail_bytes).has_value();
   }
 
   // Conservative physical allocation required before an entry replacement or
@@ -1641,13 +1671,26 @@ class ScanHashMap {
       const Digest& digest, std::string_view key, bool has_extra,
       bool inserting, std::size_t value_tail_bytes = EntryPolicy::kMaxTailBytes)
       const noexcept {
+    return AllocationBytes(digest, PlanEntry(key, has_extra, value_tail_bytes),
+                           inserting);
+  }
+
+  // Reuse the key layout, but check current page and bucket availability.
+  std::size_t RequiredAllocationBytes(const Digest& digest,
+                                      const EntryPlan& plan,
+                                      bool inserting) const noexcept {
+    return AllocationBytes(digest, plan.layout_, inserting);
+  }
+
+ private:
+  std::size_t AllocationBytes(const Digest& digest, const Layout& plan,
+                              bool inserting) const noexcept {
     auto add = [](std::size_t left, std::size_t right) noexcept {
       return right > std::numeric_limits<std::size_t>::max() - left
                  ? std::numeric_limits<std::size_t>::max()
                  : left + right;
     };
 
-    const auto plan = PlanEntry(key, has_extra, value_tail_bytes);
     std::size_t required = arena_ == nullptr ? ScanHashMapEntryArena::kPageBytes
                                              : arena_->AllocationBytesIfNewPage(
                                                    plan.bytes, plan.variant);
@@ -1687,6 +1730,7 @@ class ScanHashMap {
     return add(required, OverflowChildAllocationBytes(target, 1));
   }
 
+ public:
   // Releases an old representation returned by ReplaceValue after its
   // external pointer-keyed state has been migrated.
   void DestroyDetached(Entry* entry) noexcept {
@@ -1872,8 +1916,9 @@ class ScanHashMap {
   // through `replaced`. Before destroying it, the caller must migrate caches
   // that assume a live object; asynchronous address-only caches can instead
   // use FindAddress to validate membership before dereferencing.
+  // A supplied plan must refer to the verified key of the existing entry.
   Entry* ReplaceValue(Entry* existing, const Value& value, const Digest& digest,
-                      Entry** replaced) {
+                      Entry** replaced, const EntryPlan* plan = nullptr) {
     assert(existing != nullptr);
     assert(replaced != nullptr);
     auto write = read_states_.Write(Hash(digest));
@@ -1884,8 +1929,12 @@ class ScanHashMap {
       return existing;
     }
 
+    // Online writes already have the key. Recovery and rollback can still
+    // reconstruct it from the old entry when no caller-owned key is handy.
+    assert(!plan || existing->MatchesKey(digest, plan->key_));
     typename Entry::Allocation replacement =
-        Entry::CreateReplacement(EnsureArena(), *existing, value);
+        plan ? Entry::CreateImpl(EnsureArena(), digest, plan, value)
+             : Entry::CreateReplacement(EnsureArena(), *existing, value);
     if (replacement.entry_ == nullptr) return nullptr;
     const std::uint64_t hash = Hash(digest);
     const int tables = Rehashing() ? 2 : 1;
@@ -1946,6 +1995,12 @@ class ScanHashMap {
   Entry* InsertNew(const Digest& digest, std::string_view key,
                    const Value& value) {
     return InsertNewImpl(digest, key, value);
+  }
+
+  // Publish the exact key and representation selected during admission.
+  Entry* InsertPlanned(const Digest& digest, const EntryPlan& plan,
+                       const Value& value) {
+    return InsertNewImpl(digest, &plan, value);
   }
 
   // Insert a previously verified indirect identity without materializing
@@ -2558,18 +2613,17 @@ class ScanHashMap {
     return static_cast<const Entry*>(arena_->Resolve(handle));
   }
 
-  struct Layout {
-    std::size_t bytes;
-    std::uint8_t variant;
-    std::uint16_t prefix = 0;
-  };
+  static std::size_t ValueBytes(bool has_extra, std::size_t tail) noexcept {
+    return (has_extra ? sizeof(ExtendedEntry) : sizeof(Entry)) + tail;
+  }
+
   // Choose the same page family for admission, creation and replacement.
   // A shorter payload only saves memory when the complete slot gets smaller.
   static Layout PlanEntry(std::string_view key, bool has_extra,
                           std::size_t tail) noexcept {
     const auto n = static_cast<std::uint32_t>(key.size());
-    auto fixed = (has_extra ? sizeof(ExtendedEntry) : sizeof(Entry)) + tail +
-                 Entry::KeyMetadataBytesFor(n);
+    const auto fixed =
+        ValueBytes(has_extra, tail) + Entry::KeyMetadataBytesFor(n);
     auto bytes = fixed + Entry::KeyPayloadBytesFor(n);
     if constexpr (kEncodeKeys) {
       static_assert(EntryPolicy::kMaxInlineKeyBytes == kInlineKeyMaxBytes);
@@ -3502,6 +3556,9 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   if constexpr (std::is_same_v<Key, std::string_view>) {
     key = input;
     key_bytes = key.size();
+  } else if constexpr (std::is_same_v<Key, const EntryPlan*>) {
+    key = input->key_;
+    key_bytes = key.size();
   } else {
     static_assert(std::is_same_v<Key, std::size_t>);
     key_bytes = input;
@@ -3513,6 +3570,12 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   Layout plan;
   if constexpr (std::is_same_v<Key, std::string_view>) {
     plan = PlanEntry(key, extended, policy.TailBytesFor(value));
+  } else if constexpr (std::is_same_v<Key, const EntryPlan*>) {
+    // A changed value footprint could overrun the admitted slot or select
+    // a different page family. Fail before allocating in release builds too.
+    if (input->value_bytes_ != ValueBytes(extended, policy.TailBytesFor(value)))
+      return {};
+    plan = input->layout_;
   } else {
     assert(!KeyCompleteFor(logical_size));
     plan = {(extended ? sizeof(ExtendedEntry) : sizeof(Entry)) +

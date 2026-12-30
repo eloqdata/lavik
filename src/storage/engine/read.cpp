@@ -780,16 +780,17 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
     const auto current = MaterializeIndexLocation(*found);
     const RecordIndexEntryPolicy policy(*store.record_index_entry_arena_);
     const auto tail = policy.TailBytesFor(IndexUpdate(current, true));
-    if (!index->CanAllocateEntry(key, current.has_expiry(), tail))
+    const auto plan = index->PrepareEntry(key, current.has_expiry(), tail);
+    if (!plan)
       co_return absl::ResourceExhaustedError("record index capacity exhausted");
-    auto reservation = TryReserveMemory(index->RequiredAllocationBytes(
-        digest, key, current.has_expiry(), false, tail));
+    auto reservation =
+        TryReserveMemory(index->RequiredAllocationBytes(digest, *plan, false));
     if (!reservation) {
       RecordMemoryRejection();
       co_return MemoryLimitError("OOM pinned index entry exceeds maxmemory");
     }
     auto replaced = ReplaceIndexLocation(store, *index, found, digest, current,
-                                         nullptr, true);
+                                         nullptr, true, &*plan);
     if (!replaced.ok()) co_return replaced.status();
     found = *replaced;
   }

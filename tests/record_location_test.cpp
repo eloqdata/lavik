@@ -1085,6 +1085,42 @@ TEST(RecordIndexTest, SuffixPackingChoosesSmallestSlotAcrossReplacement) {
   index.DestroyDetached(old);
 }
 
+TEST(RecordIndexTest, PreparedLayoutMatchesAdmissionAndGuardsReplacement) {
+  const auto layout = IndexBlockLayout::For(1, 131069);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1024, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  const RecordIndexEntryPolicy policy(*arena);
+  RecordLocation value(1, 1, 3, 0, 10, RecordLocation{}.metadata_);
+  const std::string key = "session:00000000000000001";
+  const auto digest = ComputeDigest(key);
+  const auto tail = policy.TailBytesFor(value);
+  const auto plan = index.PrepareEntry(key, false, tail);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(index.RequiredAllocationBytes(digest, *plan, true),
+            index.RequiredAllocationBytes(digest, key, false, true, tail));
+  auto* entry = index.InsertPlanned(digest, *plan, value);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->encoding(), index_key::kAsciiPrefixBcd);
+  EXPECT_EQ(entry->CopyKey(), key);
+
+  // A wider sequence invalidates the admitted footprint. Reject it without
+  // modifying the original entry, then retry with the actual value width.
+  value.mutation_sequence_ = UINT64_MAX;
+  RecordIndex::Entry* old = nullptr;
+  EXPECT_EQ(index.ReplaceValue(entry, value, digest, &old, &*plan), nullptr);
+  EXPECT_EQ(old, nullptr);
+  EXPECT_EQ(index.Find(digest, key), entry);
+  const auto wider = index.PrepareEntry(key, false, policy.TailBytesFor(value));
+  ASSERT_TRUE(wider);
+  auto* next = index.ReplaceValue(entry, value, digest, &old, &*wider);
+  ASSERT_NE(next, nullptr);
+  ASSERT_EQ(old, entry);
+  index.DestroyDetached(old);
+  EXPECT_EQ(index.Find(digest, key), next);
+  EXPECT_EQ(next->CopyKey(), key);
+}
+
 TEST(RecordIndexTest, PackedAsciiPrefixRequiresAnAdditionalSlotSaving) {
   const auto layout = IndexBlockLayout::For(1, 131069);
   auto arena = std::make_shared<ScanHashMapEntryArena>(
