@@ -716,8 +716,8 @@ Auxiliary arrays own fixed-width values independent of the arena.
 
 A primary index page has one immutable key representation, published with its
 address in the arena directory. Complete keys can be stored verbatim or packed
-as decimal digits, seven-bit bytes, or a verbatim prefix followed by packed
-decimal digits. Both parts of a mixed key stay in the same entry. Lengths,
+as decimal digits or seven-bit bytes. A mixed key keeps its prefix (verbatim
+or seven-bit packed) and its packed decimal suffix in the same entry. Lengths,
 hashes and equality refer to the original bytes. Scans and checkpoint writers
 keep caller-owned decode buffers alive while borrowing unpacked views. Neither
 records nor checkpoints depend on the in-memory encoding.

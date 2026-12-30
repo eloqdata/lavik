@@ -37,7 +37,13 @@ static_assert(std::endian::native == std::endian::little);
 // Page variants are private to the runtime index. A length always counts
 // original bytes. This preserves leading zeros, odd final digits and arbitrary
 // binary keys without changing varints or the digest input.
-enum Encoding : std::uint8_t { kRaw, kBcd, kAscii, kPrefixBcd };
+enum Encoding : std::uint8_t {
+  kRaw,
+  kBcd,
+  kAscii,
+  kPrefixBcd,
+  kAsciiPrefixBcd
+};
 using Scratch = std::array<char, kInlineKeyMaxBytes>;
 
 // The last partial ASCII group stays verbatim. BCD rounds an odd suffix up.
@@ -89,40 +95,54 @@ inline std::size_t ReadPrefix(const unsigned char*& p) noexcept {
   return (first & 127) | (static_cast<unsigned>(*p++) << 7);
 }
 
-// The planner has already validated the suffix. The caller writes the
-// prefix-length varint using the same encoder as the logical key length.
+// A partial ASCII group ends at the prefix boundary. Its bytes stay
+// verbatim even when a packed digit immediately follows.
+inline unsigned char* WriteAscii(unsigned char* p, const char* s,
+                                 std::size_t n) noexcept {
+  while (n >= 8) {
+    Word x = Load(s);
+    x |= ((x >> 56) * kScatter) & kHigh;
+    std::memcpy(p, &x, 7);
+    p += 7;
+    s += 8;
+    n -= 8;
+  }
+  if (n) std::memcpy(p, s, n);
+  return p + n;
+}
+
+// The planner has validated the selected representation. The caller writes
+// any prefix-length varint before we write directly into the final slot.
 inline void Write(std::byte* dst, std::string_view key, std::uint8_t enc,
                   std::size_t prefix) noexcept {
   auto* p = reinterpret_cast<unsigned char*>(dst);
   auto* s = key.data();
   auto n = key.size();
-  if (enc == kPrefixBcd) {
-    assert(prefix && prefix < n);
-    std::memcpy(p, s, prefix);
-    p += prefix;
-    s += prefix;
-    n -= prefix;
-    enc = kBcd;
-  }
-  if (enc == kBcd) {
-    while (n >= 2) {
-      *p++ = (s[0] - '0') | ((s[1] - '0') << 4);
-      s += 2;
-      n -= 2;
-    }
-    if (n) *p = *s - '0';
+  if (enc == kRaw) {
+    if (n) std::memcpy(p, s, n);
     return;
   }
-  if (enc == kAscii)
-    while (n >= 8) {
-      Word x = Load(s);
-      x |= ((x >> 56) * kScatter) & kHigh;
-      std::memcpy(p, &x, 7);
-      p += 7;
-      s += 8;
-      n -= 8;
+  if (enc == kAscii) {
+    WriteAscii(p, s, n);
+    return;
+  }
+  if (enc == kPrefixBcd || enc == kAsciiPrefixBcd) {
+    assert(prefix && prefix < n);
+    if (enc == kAsciiPrefixBcd) {
+      p = WriteAscii(p, s, prefix);
+    } else {
+      std::memcpy(p, s, prefix);
+      p += prefix;
     }
-  if (n) std::memcpy(p, s, n);
+    s += prefix;
+    n -= prefix;
+  }
+  while (n >= 2) {
+    *p++ = (s[0] - '0') | ((s[1] - '0') << 4);
+    s += 2;
+    n -= 2;
+  }
+  if (n) *p = *s - '0';
 }
 
 // Read the preceding varint or packed byte instead of overreading the slot.
@@ -141,36 +161,73 @@ inline Word UnpackBcd(const unsigned char* p) noexcept {
   return x | 0x3030303030303030ULL;
 }
 
+inline const unsigned char* DecodeAscii(const unsigned char* p, char* out,
+                                        std::size_t n) noexcept {
+  while (n >= 8) {
+    const Word x = UnpackAscii(p);
+    std::memcpy(out, &x, 8);
+    out += 8;
+    p += 7;
+    n -= 8;
+  }
+  if (n) std::memcpy(out, p, n);
+  return p + n;
+}
+
 // Raw views borrow the entry. Packed views use the caller's scratch buffer.
 inline std::string_view Decode(const std::byte* data, std::size_t n,
                                std::uint8_t enc, char* buffer) noexcept {
   if (!enc) return {reinterpret_cast<const char*>(data), n};
   assert(n <= kInlineKeyMaxBytes);
   auto* p = reinterpret_cast<const unsigned char*>(data);
+  if (enc == kAscii) {
+    DecodeAscii(p, buffer, n);
+    return {buffer, n};
+  }
   auto* out = buffer;
   const auto length = n;
-  if (enc == kPrefixBcd) {
+  if (enc == kPrefixBcd || enc == kAsciiPrefixBcd) {
     const auto prefix = ReadPrefix(p);
     assert(prefix && prefix < n);
-    std::memcpy(out, p, prefix);
-    p += prefix;
+    if (enc == kAsciiPrefixBcd) {
+      p = DecodeAscii(p, out, prefix);
+    } else {
+      std::memcpy(out, p, prefix);
+      p += prefix;
+    }
     out += prefix;
     n -= prefix;
-    enc = kBcd;
   }
   while (n >= 8) {
-    const Word x = enc == kBcd ? UnpackBcd(p) : UnpackAscii(p);
+    const Word x = UnpackBcd(p);
     std::memcpy(out, &x, 8);
     out += 8;
     n -= 8;
-    p += enc == kBcd ? 4 : 7;
+    p += 4;
   }
-  if (enc == kBcd) {
-    for (unsigned i = 0; i < n; ++i)
-      out[i] = '0' + ((p[i / 2] >> (4 * (i % 2))) & 15);
-  } else if (n)
-    std::memcpy(out, p, n);
+  for (unsigned i = 0; i < n; ++i)
+    out[i] = '0' + ((p[i / 2] >> (4 * (i % 2))) & 15);
   return {buffer, length};
+}
+
+inline bool EqualAscii(const unsigned char* p, const char* s,
+                       std::size_t n) noexcept {
+  while (n >= 16) {
+    if (((Load(s) ^ UnpackAscii(p)) | (Load(s + 8) ^ UnpackAscii(p + 7))) != 0)
+      return false;
+    n -= 16;
+    p += 14;
+    s += 16;
+  }
+  if (n >= 8) {
+    if (Load(s) != UnpackAscii(p)) return false;
+    p += 7;
+    s += 8;
+    n -= 8;
+  }
+  for (unsigned i = 0; i < n; i++)
+    if (static_cast<unsigned char>(s[i]) != p[i]) return false;
+  return true;
 }
 
 // Keep packed comparison separate from raw lookup. Expand into registers
@@ -180,18 +237,23 @@ inline std::string_view Decode(const std::byte* data, std::size_t n,
   auto* p = reinterpret_cast<const unsigned char*>(data);
   auto* s = key.data();
   auto n = key.size();
-  if (enc == kPrefixBcd) {
+  if (enc == kPrefixBcd || enc == kAsciiPrefixBcd) {
     const auto prefix = ReadPrefix(p);
     assert(prefix && prefix < n);
-    // Four-byte prefixes are common on short decimal IDs. A fixed width
-    // lets the compiler compare one unaligned word without a libc call.
-    if (prefix == 4) {
-      if (std::memcmp(s, p, 4) != 0) return false;
-    } else if (std::memcmp(s, p, prefix) != 0) {
-      return false;
+    if (enc == kAsciiPrefixBcd) {
+      if (!EqualAscii(p, s, prefix)) return false;
+      p += AsciiBytes(prefix);
+    } else {
+      // Four-byte prefixes are common on short decimal IDs. A fixed width
+      // lets the compiler compare one unaligned word without a libc call.
+      if (prefix == 4) {
+        if (std::memcmp(s, p, 4) != 0) return false;
+      } else if (std::memcmp(s, p, prefix) != 0) {
+        return false;
+      }
+      p += prefix;
     }
     s += prefix;
-    p += prefix;
     n -= prefix;
     enc = kBcd;
   }
@@ -234,21 +296,7 @@ inline std::string_view Decode(const std::byte* data, std::size_t n,
         return false;
     return true;
   }
-  while (n >= 16) {
-    if (((Load(s) ^ UnpackAscii(p)) | (Load(s + 8) ^ UnpackAscii(p + 7))) != 0)
-      return false;
-    n -= 16;
-    p += 14;
-    s += 16;
-  }
-  if (n >= 8) {
-    if (Load(s) != UnpackAscii(p)) return false;
-    p += 7;
-    s += 8;
-    n -= 8;
-  }
-  for (unsigned i = 0; i < n; i++)
-    if (static_cast<unsigned char>(s[i]) != p[i]) return false;
-  return true;
+  assert(enc == kAscii);
+  return EqualAscii(p, s, n);
 }
 }  // namespace lavik::storage::index_key

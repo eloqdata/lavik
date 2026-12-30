@@ -1085,6 +1085,96 @@ TEST(RecordIndexTest, SuffixPackingChoosesSmallestSlotAcrossReplacement) {
   index.DestroyDetached(old);
 }
 
+TEST(RecordIndexTest, PackedAsciiPrefixRequiresAnAdditionalSlotSaving) {
+  const auto layout = IndexBlockLayout::For(1, 131069);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1024, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  RecordLocation value(1, 1, 3, 0, 10, RecordLocation{}.metadata_);
+  const std::string prefix = "session:";
+  const auto add = [&](const std::string& k) {
+    return index.InsertNew(ComputeDigest(k), k, value);
+  };
+  // With 15 fixed bytes, a raw prefix and 17 digits use 33 bytes.
+  // Packing the prefix saves one byte and crosses the 40 -> 32 boundary.
+  const std::string key = prefix + "00000000000000001";
+  const auto digest = ComputeDigest(key);
+  auto* entry = add(key);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->encoding(), index_key::kAsciiPrefixBcd);
+  const auto resolved = arena->ResolveWithVariant(arena->HandleOf(entry));
+  EXPECT_EQ(resolved.pointer_, entry);
+  EXPECT_EQ(resolved.variant_, index_key::kAsciiPrefixBcd);
+
+  // Prefer the simpler codecs when the extra packing saves no slot.
+  for (auto [digits, expected] : {std::pair{10, index_key::kAscii},
+                                  std::pair{15, index_key::kPrefixBcd}}) {
+    auto* other = add(prefix + std::string(digits, '0'));
+    ASSERT_NE(other, nullptr);
+    EXPECT_EQ(other->encoding(), expected);
+  }
+  auto binary = key;
+  binary[0] |= 0x80;
+  auto* raw = add(binary);
+  ASSERT_NE(raw, nullptr);
+  EXPECT_EQ(raw->encoding(), index_key::kRaw);
+  EXPECT_EQ(raw->CopyKey(), binary);
+
+  // Rehashing must hash the original bytes. Widening the sequence makes
+  // both mixed layouts fit the same class, so replacement can skip ASCII.
+  for (int i = 2; i < 3000; ++i)
+    ASSERT_NE(add(prefix + "0000000000000000" + std::to_string(i)), nullptr);
+  while (index.Maintain()) {
+  }
+  ASSERT_EQ(std::as_const(index).Find(digest, key), entry);
+  value.mutation_sequence_ = UINT64_MAX;
+  RecordIndex::Entry* old = nullptr;
+  auto* newer = index.ReplaceValue(entry, value, digest, &old);
+  ASSERT_NE(newer, nullptr);
+  ASSERT_EQ(old, entry);
+  EXPECT_EQ(newer->encoding(), index_key::kPrefixBcd);
+  EXPECT_EQ(newer->CopyKey(), key);
+  EXPECT_EQ(old->CopyKey(), key);
+  EXPECT_EQ(index.Find(digest, key), newer);
+  index.DestroyDetached(old);
+}
+
+TEST(RecordIndexTest, PackedAsciiPrefixPreservesBoundariesAndBinaryProbes) {
+  const auto layout = IndexBlockLayout::For(1, 131069);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  const RecordLocation value(1, 1, 3, 0, 10, RecordLocation{}.metadata_);
+  RecordIndex::KeyScratch scratch;
+  // Exercise partial ASCII groups, both varint widths and both BCD tails.
+  for (auto [prefix, digits] :
+       {std::pair{9u, 15u}, std::pair{16u, 18u}, std::pair{127u, 41u},
+        std::pair{128u, 42u}, std::pair{1536u, 512u}}) {
+    SCOPED_TRACE(prefix);
+    std::string key(prefix, '\0');
+    for (unsigned i = 1; i < prefix; ++i) key[i] = (i * 59) % 128;
+    key.back() = ':';
+    for (unsigned i = 0; i < digits; ++i) key += '0' + i % 10;
+    const auto digest = ComputeDigest(key);
+    ASSERT_TRUE(index.CanAllocateEntry(key, false, 1));
+    auto* entry = index.InsertNew(digest, key, value);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->encoding(), index_key::kAsciiPrefixBcd);
+    EXPECT_EQ(entry->key(scratch), key);
+    EXPECT_EQ(entry->CopyKey(), key);
+    EXPECT_EQ(index.Find(digest, key), entry);
+    EXPECT_FALSE(index.CanAllocateEntry("user6284781860667377211", false, 1));
+    // Hold the digest constant to force comparison across the split.
+    for (unsigned i : {0u, 7u, prefix - 1, prefix, prefix + digits - 1}) {
+      key[i] ^= 0x80;
+      EXPECT_EQ(index.Find(digest, key), nullptr);
+      key[i] ^= 0x80;
+    }
+    ASSERT_TRUE(index.Erase(digest, key));
+    EXPECT_EQ(arena->allocated_pages(), 0);
+  }
+}
+
 TEST(RecordIndexTest, AdmissionAndPageReuseRespectKeyRepresentation) {
   const auto layout = IndexBlockLayout::For(6, 228864);
   auto arena = std::make_shared<ScanHashMapEntryArena>(

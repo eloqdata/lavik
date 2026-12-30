@@ -114,7 +114,7 @@ class ScanHashMapEntryArena {
 
   // Returns false only when this allocation would need a new page and every
   // encodable page ID is already live. Physical allocator failure is fatal.
-  // A variant is an opaque, immutable two-bit layout ID. Admission and
+  // A variant is an opaque, immutable three-bit layout ID. Admission and
   // allocation must use the same variant, even if the slot sizes coincide.
   bool CanAllocate(std::size_t bytes, std::uint8_t variant = 0) const noexcept;
   // Returns conservative allocator headroom when bytes cannot reuse a live
@@ -266,7 +266,7 @@ class ScanHashMapEntryArena {
   std::size_t allocated_spans_ = 0;
   // Directory slot zero stays empty so handle zero is the null reference.
   // A normal descriptor packs the 64 KiB-aligned page address with its small
-  // block size in bits 0..12 and layout variant in bits 13..14; the large
+  // block size in bits 0..12 and layout variant in bits 13..15; the large
   // marker reads its variable size from the page header. PreallocateDirectory
   // fixes this array before remote readers are admitted; private arenas can
   // instead grow on their owner. Descriptors use atomic_ref for release/acquire
@@ -283,9 +283,20 @@ class ScanHashMapEntryArena {
   std::uint32_t free_page_id_head_ = 0;
   static constexpr unsigned kVariantShift = 13;
   static constexpr unsigned kSizeMask = (1u << kVariantShift) - 1;
+  static constexpr unsigned kVariantMask = (kPageBytes - 1) >> kVariantShift;
+  // Only allocate free-list heads for the five active layouts.
+  static constexpr unsigned kVariantCount = 5;
+  static_assert(kVariantCount <= kVariantMask + 1);
   static_assert(kSizeMask >= 4096);
-  // Variants cannot reuse each other's free slots, but still share spans.
-  std::array<std::array<std::uint32_t, kSmallClassCount>, 4>
+  // Only the owner touches these heads. Packing each 21-bit page ID into
+  // three bytes keeps all five sets of free lists in a sub-KiB arena.
+  // Readers still use the aligned, atomically published directory.
+  struct [[gnu::packed]] AvailableHead {
+    std::uint32_t page_id_ : 24 = 0;
+  };
+  static_assert(kMaximumPageId < (1u << 24));
+  static_assert(sizeof(AvailableHead) == 3);
+  std::array<std::array<AvailableHead, kSmallClassCount>, kVariantCount>
       available_page_heads_{};
   SmallSpan* small_spans_head_ = nullptr;
   SmallSpan* available_spans_head_ = nullptr;
@@ -516,26 +527,24 @@ inline void ScanHashMapEntryArena::ReleasePageId(
 inline void ScanHashMapEntryArena::AddAvailable(PageHeader* page) {
   assert(page != nullptr && page->class_index_ < kSmallClassCount &&
          !page->listed_available_);
-  std::uint32_t& head =
-      available_page_heads_[page->variant_][page->class_index_];
+  auto& head = available_page_heads_[page->variant_][page->class_index_];
   page->available_previous_ = 0;
-  page->available_next_ = head;
-  if (head != 0) {
-    PageHeader* next = PageFor(head << kSlotBits);
+  page->available_next_ = head.page_id_;
+  if (page->available_next_ != 0) {
+    PageHeader* next = PageFor(page->available_next_ << kSlotBits);
     assert(next != nullptr);
     next->available_previous_ = page->page_id_;
   }
-  head = page->page_id_;
+  head.page_id_ = page->page_id_;
   page->listed_available_ = true;
 }
 
 inline void ScanHashMapEntryArena::RemoveAvailable(PageHeader* page) noexcept {
   if (!page->listed_available_) return;
   if (page->available_previous_ == 0) {
-    std::uint32_t& head =
-        available_page_heads_[page->variant_][page->class_index_];
-    assert(head == page->page_id_);
-    head = page->available_next_;
+    auto& head = available_page_heads_[page->variant_][page->class_index_];
+    assert(head.page_id_ == page->page_id_);
+    head.page_id_ = page->available_next_;
   } else {
     PageHeader* previous = PageFor(page->available_previous_ << kSlotBits);
     assert(previous != nullptr);
@@ -713,10 +722,10 @@ inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::PageFor(
 
 inline bool ScanHashMapEntryArena::CanAllocate(
     std::size_t bytes, std::uint8_t variant) const noexcept {
-  assert(variant < 4);
+  assert(variant < kVariantCount);
   const std::uint8_t class_index = ClassFor(bytes);
   if (class_index != kLargeClassMarker &&
-      available_page_heads_[variant][class_index] != 0) {
+      available_page_heads_[variant][class_index].page_id_ != 0) {
     return true;
   }
   return free_page_id_head_ != 0 || next_page_id_ <= maximum_page_id_;
@@ -724,10 +733,10 @@ inline bool ScanHashMapEntryArena::CanAllocate(
 
 inline std::size_t ScanHashMapEntryArena::AllocationBytesIfNewPage(
     std::size_t bytes, std::uint8_t variant) const noexcept {
-  assert(variant < 4);
+  assert(variant < kVariantCount);
   const std::uint8_t class_index = ClassFor(bytes);
   if (class_index != kLargeClassMarker &&
-      available_page_heads_[variant][class_index] != 0) {
+      available_page_heads_[variant][class_index].page_id_ != 0) {
     return 0;
   }
   const std::size_t directory_bytes = DirectoryGrowthBytesForNextPage();
@@ -763,12 +772,15 @@ inline std::size_t ScanHashMapEntryArena::AllocationBytesIfNewPage(
 
 inline ScanHashMapEntryArena::Allocation ScanHashMapEntryArena::Allocate(
     std::size_t bytes, std::uint8_t variant) {
-  assert(variant < 4);
+  assert(variant < kVariantCount);
   const std::uint8_t class_index = ClassFor(bytes);
   PageHeader* page = nullptr;
-  if (class_index != kLargeClassMarker &&
-      available_page_heads_[variant][class_index] != 0) {
-    page = PageFor(available_page_heads_[variant][class_index] << kSlotBits);
+  const std::uint32_t head =
+      class_index == kLargeClassMarker
+          ? 0
+          : available_page_heads_[variant][class_index].page_id_;
+  if (head != 0) {
+    page = PageFor(head << kSlotBits);
     assert(page != nullptr);
   } else {
     page = AllocatePage(class_index, bytes, variant);
@@ -843,7 +855,7 @@ ScanHashMapEntryArena::ResolveWithVariant(Handle handle) const noexcept {
   const std::uint64_t descriptor = DirectoryDescriptor(page_id);
   const std::uint64_t marker = descriptor & kSizeMask;
   const auto variant =
-      static_cast<std::uint8_t>((descriptor >> kVariantShift) & 3);
+      static_cast<std::uint8_t>((descriptor >> kVariantShift) & kVariantMask);
   assert(descriptor != 0 && marker != kFreePageMarker);
 
   const auto* page =
@@ -2572,20 +2584,33 @@ class ScanHashMap {
         if (!prefix) return {bcd, index_key::kBcd};
         const auto ascii = fixed + index_key::AsciiBytes(n);
         const auto ascii_slot = Arena::SlotBytes(ascii);
-        // Keep the existing ASCII page family on a tie. A binary prefix
-        // can still benefit from BCD when ASCII is unavailable.
+        // The suffix is known to be decimal. Compare slot costs first so
+        // we only validate the remaining prefix when ASCII could win.
+        Layout fallback{bytes, index_key::kRaw};
+        auto fallback_slot = raw;
         if (prefix < n) {
           const auto mixed = fixed + Entry::KeyMetadataBytesFor(prefix) +
                              prefix + index_key::BcdBytes(n - prefix);
           const auto mixed_slot = Arena::SlotBytes(mixed);
           if (mixed_slot < raw) {
-            if (ascii_slot <= mixed_slot && index_key::Ascii(key))
-              return {ascii, index_key::kAscii};
-            return {mixed, index_key::kPrefixBcd, prefix};
+            fallback = {mixed, index_key::kPrefixBcd, prefix};
+            fallback_slot = mixed_slot;
+          }
+          // Keep either simpler encoding on ties. The varint always
+          // counts the original prefix, even when that prefix is packed.
+          if (prefix >= 8 && fallback_slot > 32) {
+            const auto packed = mixed - prefix + index_key::AsciiBytes(prefix);
+            const auto packed_slot = Arena::SlotBytes(packed);
+            if (packed_slot < fallback_slot && packed_slot < ascii_slot) {
+              if (!index_key::Ascii(key.substr(0, prefix))) return fallback;
+              return {packed, index_key::kAsciiPrefixBcd, prefix};
+            }
           }
         }
-        if (ascii_slot < raw && index_key::Ascii(key))
+        if (ascii_slot < raw && ascii_slot <= fallback_slot &&
+            index_key::Ascii(key.substr(0, prefix)))
           return {ascii, index_key::kAscii};
+        return fallback;
       }
     }
     return {bytes, 0};
