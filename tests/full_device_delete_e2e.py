@@ -7,6 +7,7 @@ device that is almost empty accepts every write."""
 
 import argparse
 import contextlib
+import os
 from pathlib import Path
 import random
 import re
@@ -34,7 +35,7 @@ class CountingClient(Client):
 
 
 @contextlib.contextmanager
-def server(binary, path, workers):
+def server(binary, path, workers, **environment):
     port, metrics = free_ports()
     with (path / "server.log").open("a") as log:
         process = subprocess.Popen(
@@ -51,6 +52,7 @@ def server(binary, path, workers):
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
+            env={**os.environ, **environment},
         )
     client = None
     try:
@@ -68,7 +70,8 @@ def server(binary, path, workers):
             client.close()
         process.send_signal(signal.SIGTERM)
         try:
-            process.wait(timeout=60)
+            status = process.wait(timeout=60)
+            assert status == 0, (status, (path / "server.log").read_text())
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()

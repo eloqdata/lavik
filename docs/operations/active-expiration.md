@@ -54,9 +54,10 @@ A worker that uses up its deletion budget has a backlog. It then doubles its
 scan and deletion budgets for the next cycle, up to
 `active-expiration-max-backlog-factor` times the configured values, and halves
 them again after a cycle that needed less than half. The interval and the
-index-maintenance budget do not change. A worker without a backlog always uses
-the configured budgets, so the factor costs nothing on an idle server. Set the
-factor to 1 if the configured budgets must never be exceeded.
+index-maintenance budget do not change. After the backlog clears, the budgets
+can remain elevated for several cycles. For example, successive idle cycles
+reduce a factor of 16 to 8, 4, 2, and finally 1. Set the maximum factor to 1
+to keep the budgets fixed.
 
 These parameters only control pacing. Existing expiration authority and
 pause/drain rules still apply. They do not stop the coroutine when TTL counts

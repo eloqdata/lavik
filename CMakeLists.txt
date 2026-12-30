@@ -2416,6 +2416,7 @@ endforeach()
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_commit_e2e.py
               $<TARGET_FILE:lavik>
+              $<${lavik_data_test_faults}:--faults>
     )
     set_tests_properties(lavik_full_device_commit_e2e PROPERTIES TIMEOUT 600)
 
@@ -2583,7 +2584,8 @@ endforeach()
     add_test(NAME lavik_full_device_long_keys_e2e
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_long_keys_e2e.py
-              $<TARGET_FILE:lavik>)
+              $<TARGET_FILE:lavik>
+              $<${lavik_data_test_faults}:--faults>)
     set_tests_properties(lavik_full_device_long_keys_e2e
       PROPERTIES TIMEOUT 300)
 

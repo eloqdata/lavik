@@ -12,7 +12,6 @@ Defrag must also end on a device that is full of live long keys.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-import os
 from pathlib import Path
 import random
 import tempfile
@@ -116,8 +115,12 @@ def verify_relocation(binary):
             assert run(port, [[b"DEL", key(n)] for n in deleted]) == {b"1"}
             client.batch(FILLER * 3)
             live.difference_update(deleted)
-        os.environ["LAVIK_TX_ACTIVE_BLOCK_PAUSE_MS"] = str(PAUSE_SECONDS * 1000)
-        with server(binary, path, workers=1) as client:
+        with server(
+            binary,
+            path,
+            workers=1,
+            LAVIK_TX_ACTIVE_BLOCK_PAUSE_MS=str(PAUSE_SECONDS * 1000),
+        ) as client:
             started = time.monotonic()
             port = client.socket.getpeername()[1]
             with contextlib.closing(CountingClient(port)) as writer:
@@ -126,6 +129,11 @@ def verify_relocation(binary):
                     b"*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n"
                     % (len(key(KEYS)), key(KEYS), len(value), value)
                 )
+                log = path / "server.log"
+                marker = "LAVIK_TX_ACTIVE_BLOCK_PAUSE_MS pausing foreground allocation"
+                while marker not in log.read_text():
+                    assert time.monotonic() < started + 10, log.read_text()
+                    time.sleep(0.05)
                 # The record of a long key is garbage once its tombstone is gone
                 # and no block with older records of the key is left.
                 for setting in ([b"INTERVAL", b"200"], [b"BLOCK-SLEEP", b"0"]):
@@ -148,7 +156,6 @@ def verify_relocation(binary):
                 assert writer.response() == b"OK"
             live.add(KEYS)
             verify(client, live)
-        del os.environ["LAVIK_TX_ACTIVE_BLOCK_PAUSE_MS"]
         with server(binary, path, workers=1) as client:
             verify(client, live)
 
@@ -156,9 +163,13 @@ def verify_relocation(binary):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("server")
-    binary = parser.parse_args().server
-    verify_refusal(binary)
-    verify_relocation(binary)
+    parser.add_argument("--faults", action="store_true")
+    args = parser.parse_args()
+    verify_refusal(args.server)
+    if args.faults:
+        verify_relocation(args.server)
+    else:
+        print("skipped concurrent relocation because allocation pauses are disabled")
 
 
 if __name__ == "__main__":

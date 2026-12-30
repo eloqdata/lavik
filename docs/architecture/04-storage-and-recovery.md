@@ -1387,7 +1387,8 @@ budgets are process-wide runtime settings exposed through `CONFIG SET/GET`.
 Workers sample budgets after waking and retain them for that cycle; changing
 the interval affects the next sleep without interrupting an existing one. While
 expired keys wait, a worker may use a bounded multiple of the scan and deletion
-budgets; without a backlog it returns to the configured values.
+budgets. As the backlog clears, the budgets gradually return to their configured
+values.
 These settings neither grant expiration authority nor bypass pause/drain
 boundaries. Defaults, ranges, and commands are documented in
 [Active expiration tuning](../operations/active-expiration.md).

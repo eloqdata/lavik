@@ -153,7 +153,10 @@ def deletions_during_a_round(binary):
                 time.sleep(0.05)
             # The pause would take nine times as long as the round.
             ended = time.monotonic()
-            while client.accepted(b"new", 0) < BATCH:
+            while (
+                stat(client, "tomb_raider_memory_rounds") < 2
+                or client.accepted(b"new", 0) < BATCH
+            ):
                 waited = time.monotonic() - ended
                 assert waited < 5 * (ended - started), "no second round"
                 time.sleep(0.2)

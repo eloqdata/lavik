@@ -493,13 +493,20 @@ void VerifyExpirationBacklog(RespClient& client) {
   configure("active-expiration-map-steps-per-cycle", "262144");
   configure("active-expiration-deletes-per-cycle", "4");
   configure(kFactor, "1");
+  const auto started = std::chrono::steady_clock::now();
   for (int i = 0; i < kKeys; ++i) {
     Expect(
         client.Command({"SET", "backlog:" + std::to_string(i), "v", "PX", "1"}),
         "+OK", "backlog key");
   }
   std::this_thread::sleep_for(3s);
-  if (IntegerReply(client.Command({"DBSIZE"}), "backlog size") < kKeys / 2)
+  const auto remaining =
+      IntegerReply(client.Command({"DBSIZE"}), "backlog size");
+  // Keys can expire while the rest are loading. The single worker may begin
+  // its first cycle immediately, then sleeps at least 100 ms between cycles.
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  const auto max_deleted = 4 * (1 + elapsed / 100ms);
+  if (kKeys - remaining > max_deleted)
     Fail("factor 1 exceeded the configured expiration budget");
   configure(kFactor, "64");
   const auto deadline = std::chrono::steady_clock::now() + 20s;

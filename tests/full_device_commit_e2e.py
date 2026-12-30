@@ -289,27 +289,25 @@ def refuse_segmented_writes(port, metrics):
     return available[0]
 
 
-def refuse_list_rotations(port, metrics):
-    """A refused LMOVE gives back the pages that it has already stored.
-
-    Returns whether this binary can inject the refusals.
-    """
+def check_list_rotations(port, metrics, faults):
+    """Check page reclamation after refused or successful rotations."""
     client = ReplyClient(port)
     free = metric(metrics, "lavik_storage_available_bytes")
+    expected = ROTATED_ELEMENTS.copy()
     for _ in range(80):
         reply = client.command(b"LMOVE", ROTATED, ROTATED, b"LEFT", b"RIGHT")
-        if reply[:1] != b"-":
-            client.close()
-            return False
-        assert reply.startswith(b"-OOM injected"), reply
-    assert client.command(b"LRANGE", ROTATED, b"0", b"-1") == ROTATED_ELEMENTS
-    # The refused pages take up more than nine blocks.
+        if faults:
+            assert reply.startswith(b"-OOM injected"), reply[:80]
+        else:
+            assert reply == expected[0], reply[:80]
+            expected.append(expected.pop(0))
+    assert client.command(b"LRANGE", ROTATED, b"0", b"-1") == expected
+    # The obsolete pages take up more than nine blocks.
     deadline = time.monotonic() + 60
     while metric(metrics, "lavik_storage_available_bytes") < free - 3 * BLOCK:
-        assert time.monotonic() < deadline, "refused pages keep their space"
+        assert time.monotonic() < deadline, "obsolete pages keep their space"
         time.sleep(0.1)
     client.close()
-    return True
 
 
 def reuse_full_device(port):
@@ -365,7 +363,9 @@ def reuse_full_device(port):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    binary = parser.parse_args().binary
+    parser.add_argument("--faults", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary
     with tempfile.TemporaryDirectory(prefix="lavik-full-commit-") as directory:
         path = Path(directory)
         with (path / "data").open("wb") as data:
@@ -430,12 +430,9 @@ def main():
             "LAVIK_FAIL_GROUP_AUX_KEY": ROTATED.decode(),
             "LAVIK_FAIL_GROUP_AUX_NTH": "2",
         }
-        with server(binary, path, **faults) as (port, metrics):
-            checked = refuse_list_rotations(port, metrics)
-        if checked:
-            print("refused LMOVE commands gave back their pages")
-        else:
-            print("skipped the refused LMOVE commands: no fault injection")
+        with server(binary, path, **(faults if args.faults else {})) as (port, metrics):
+            check_list_rotations(port, metrics, args.faults)
+        print("LMOVE commands gave back their obsolete pages")
     with tempfile.TemporaryDirectory(prefix="lavik-full-reuse-") as directory:
         path = Path(directory)
         with (path / "data").open("wb") as data:

@@ -547,7 +547,7 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
   // Fixed budgets let expired keys pile up without bound when more of them
   // arrive than the budgets allow. A cycle that uses up its deletions doubles
   // the budgets of the next one, and a cycle that needs less than half of them
-  // goes back, so a worker without a backlog does no extra work.
+  // halves them until the configured budgets are restored.
   std::size_t backlog_factor = 1;
   while (!store->worker_->stop_requested()) {
     const auto interval = std::chrono::milliseconds(
@@ -641,7 +641,10 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
       const std::uint8_t db_id = store->expiry_db_cursor_;
       if (partition.expiring_key_count_[db_id] == 0) {
         AdvanceExpiryMap(*store);
-        if ((step + 1) % empty_map_batch == 0) {
+        // Only extended scans need intermediate yields. The end of the scan
+        // already yields before processing candidates.
+        if (backlog_factor > 1 && step + 1 < map_steps &&
+            (step + 1) % empty_map_batch == 0) {
           co_await bycorf::Yield(*store->worker_);
         }
       } else {

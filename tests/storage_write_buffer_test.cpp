@@ -91,6 +91,8 @@ class WriteBufferTestPeer {
     kRecoveryUuidRehash,
     kRecoveryRehash,
     kDeviceMetadata,
+    kRelocationReserve,
+    kFinalDefragLimit,
     kStartupCatalog,
     kResumeActiveStreams,
     kRetirementSnapshots,
@@ -129,6 +131,52 @@ class WriteBufferTestPeer {
     // storage and survive its subsequent reuse.
     std::fill_n(read.data_, read.size_, std::byte{0});
     EXPECT_EQ(*impl.recovered_catalog_dump_, expected);
+  }
+
+  static Task<absl::Status> RunRelocationReserve(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    while (store.standby_prefetch_pending_)
+      co_await bycorf::Yield(*store.worker_);
+    auto& allocator = *impl.device_allocators_[0];
+    const auto reserve = impl.DefragReserveForDevice(0);
+    // One more block than the static reserve would normally be available.
+    // With that many relocations in flight, the next one needs it instead.
+    while (impl.FreeBlocks(0) > reserve + 1) {
+      auto block = co_await impl.AllocateFromDeviceLocal(
+          0, AllocationPurpose::kForeground);
+      if (!block.ok()) co_return block.status();
+      EXPECT_EQ(block->tier_, ReserveTier::kForeground);
+    }
+    EXPECT_EQ(impl.FreeBlocks(0), reserve + 1);
+    allocator.active_relocations_.store(reserve);
+    absl::Cleanup reset = [&] { allocator.active_relocations_.store(0); };
+    auto ordinary = co_await impl.AllocateFromDeviceLocal(
+        0, AllocationPurpose::kForeground);
+    EXPECT_TRUE(absl::IsResourceExhausted(ordinary.status()));
+    auto relocated =
+        co_await impl.AllocateFromDeviceLocal(0, AllocationPurpose::kDefrag);
+    if (!relocated.ok()) co_return relocated.status();
+    EXPECT_EQ(relocated->tier_, ReserveTier::kDefrag);
+    co_return absl::OkStatus();
+  }
+
+  static Task<absl::Status> RunFinalDefragLimit(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    const auto ceiling = impl.kDefragLiveLimits.back();
+    // Model the window after publication and before the final worker queues
+    // its candidates. A waiter must retry without clearing the raiser's flag.
+    impl.defrag_live_limit_.store(ceiling);
+    impl.defrag_limit_raising_.store(true);
+    auto retry = co_await impl.RaiseDefragLiveLimit(ceiling, nullptr);
+    EXPECT_TRUE(impl.defrag_limit_raising_.exchange(false));
+    if (!retry.ok()) co_return retry.status();
+    EXPECT_TRUE(*retry);
+    auto exhausted = co_await impl.RaiseDefragLiveLimit(ceiling, nullptr);
+    if (!exhausted.ok()) co_return exhausted.status();
+    EXPECT_FALSE(*exhausted);
+    EXPECT_FALSE(impl.defrag_limit_raising_.load());
+    co_return absl::OkStatus();
   }
 
   static Task<absl::Status> RunDeviceMetadata(StorageEngine& storage) {
@@ -1518,6 +1566,10 @@ class WriteBufferTestPeer {
     }
     if (scenario == Scenario::kDeviceMetadata)
       co_return co_await RunDeviceMetadata(storage);
+    if (scenario == Scenario::kRelocationReserve)
+      co_return co_await RunRelocationReserve(storage);
+    if (scenario == Scenario::kFinalDefragLimit)
+      co_return co_await RunFinalDefragLimit(storage);
     if (scenario == Scenario::kRecoveryIdentities)
       co_return co_await RunRecoveryIdentities(storage);
     if (scenario == Scenario::kRecoveryUuidRehash)
@@ -1962,6 +2014,14 @@ TEST(StorageRecoveryBufferTest, ScansWithoutOrdinarySlotsOrOverflow) {
   GTEST_SKIP() << "requires allocation failure injection";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecoveryRead);
+}
+
+TEST(StorageAllocationTest, SharedStreamRespectsActiveRelocationReserve) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRelocationReserve);
+}
+
+TEST(StorageAllocationTest, RetriesWhileFinalDefragCandidatesAreQueued) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFinalDefragLimit);
 }
 
 TEST(DeviceMetadataBufferTest, ReusesBuffersWithOrdinaryPoolsExhausted) {

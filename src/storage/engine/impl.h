@@ -4197,10 +4197,8 @@ class StorageEngine::Impl {
   Task<absl::Status> RefillReadyBlocksLocal(std::size_t device_index,
                                             DeviceAllocator& allocator);
 
-  // Ready blocks that an allocation for `purpose` has to leave on the device.
-  // It is the whole reserve if the device has no more free blocks than that, so
-  // the result can be compared with FreeBlocks as well. For the allocator's
-  // owner only.
+  // Minimum total free blocks after allocation, including blocks that have
+  // not been activated yet. Compare with FreeBlocks on the allocator owner.
   std::size_t ReservedBlocks(std::size_t device_index,
                              AllocationPurpose purpose) const noexcept;
   // For the allocator's owner only.
@@ -5458,7 +5456,7 @@ class StorageEngine::Impl {
   // for each byte written, so it is for callers that need the garbage gone.
   Task<absl::Status> QueueDefragUpTo(std::uint64_t max_live_permille);
   // Lets defrag take fuller blocks and queues those that now qualify. Returns
-  // false when `limit`, the value the caller saw, is already the highest one.
+  // false only at the highest limit with no candidate discovery in progress.
   Task<absl::StatusOr<bool>> RaiseDefragLiveLimit(std::uint32_t limit,
                                                   std::uint32_t* raised_to);
 

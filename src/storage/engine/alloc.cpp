@@ -378,13 +378,7 @@ std::size_t StorageEngine::Impl::ReservedBlocks(
     default:
       break;
   }
-  // The reserve of a large device is bigger than one activation batch, so the
-  // blocks that are not activated yet cover it first.
-  const std::size_t free_blocks = FreeBlocks(device_index);
-  if (free_blocks <= reserve) return reserve;
-  const std::size_t inactive =
-      free_blocks - device_allocators_[device_index]->ready_blocks_.size();
-  return reserve - std::min(reserve, inactive);
+  return reserve;
 }
 
 std::size_t StorageEngine::Impl::FreeBlocks(
@@ -438,16 +432,20 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     co_return *allocator.failed_;
   }
   const std::size_t protected_blocks = DefragReserveForDevice(device_index);
-  std::size_t reserve = ReservedBlocks(device_index, purpose);
-  if (allocator.ready_blocks_.size() <= reserve) {
+  // Activation changes which blocks are ready, not the total free space.
+  // Recheck both after each suspension as relocation demand can change.
+  const auto can_allocate = [&] {
+    return !allocator.ready_blocks_.empty() &&
+           FreeBlocks(device_index) > ReservedBlocks(device_index, purpose);
+  };
+  if (allocator.ready_blocks_.empty()) {
     absl::Status refill =
         co_await RefillReadyBlocksLocal(device_index, allocator);
     if (!refill.ok()) {
       co_return refill;
     }
-    reserve = ReservedBlocks(device_index, purpose);
   }
-  if (allocator.ready_blocks_.size() <= reserve) {
+  if (!can_allocate()) {
     allocator.comfortable_.store(false, std::memory_order_release);
     co_return absl::Status(absl::StatusCode::kResourceExhausted,
                            "device has no allocatable blocks");
@@ -463,8 +461,7 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     }
     allocator.next_allocation_epoch_ = range->first;
     allocator.reserved_epoch_end_ = range->second;
-    reserve = ReservedBlocks(device_index, purpose);
-    if (allocator.ready_blocks_.size() <= reserve) {
+    if (!can_allocate()) {
       allocator.comfortable_.store(false, std::memory_order_release);
       co_return absl::Status(absl::StatusCode::kResourceExhausted,
                              "device has no allocatable blocks");
@@ -501,11 +498,14 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     defrag_live_limit_.store(kDefragLiveLimits.front(),
                              std::memory_order_relaxed);
   }
+  // The block has already been removed. A shared stream can accept ordinary
+  // writes only if their full reserve, including active relocations, remains.
   co_return ReservedBlock{
       .block_id_ = block_id,
       .allocation_epoch_ = allocator.next_allocation_epoch_++,
       .tier_ =
-          left >= protected_blocks ? ReserveTier::kForeground
+          left >= ReservedBlocks(device_index, AllocationPurpose::kForeground)
+              ? ReserveTier::kForeground
           : left >= ReservedBlocks(device_index, AllocationPurpose::kDelete)
               ? ReserveTier::kDelete
               : ReserveTier::kDefrag,

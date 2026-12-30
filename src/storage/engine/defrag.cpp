@@ -246,9 +246,13 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::RaiseDefragLiveLimit(
     std::uint32_t limit, std::uint32_t* raised_to) {
   const auto next = std::upper_bound(kDefragLiveLimits.begin(),
                                      kDefragLiveLimits.end(), limit);
-  if (next == kDefragLiveLimits.end()) co_return false;
-  if (defrag_limit_raising_.exchange(true, std::memory_order_acq_rel)) {
-    // Another allocator is queueing candidates. Let the caller look again.
+  // The last limit is visible before its candidates have all been queued.
+  // At the ceiling only observe the flag, so exhausted writers cannot keep
+  // each other retrying by claiming a raise that none of them can perform.
+  const bool at_limit = next == kDefragLiveLimits.end();
+  if (at_limit
+          ? defrag_limit_raising_.load(std::memory_order_acquire)
+          : defrag_limit_raising_.exchange(true, std::memory_order_acq_rel)) {
     absl::Status waited = co_await bycorf::SleepFor(
         *bycorf::ThisWorker().self_, std::chrono::milliseconds(1));
     if (!waited.ok()) co_return waited;
@@ -258,6 +262,7 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::RaiseDefragLiveLimit(
     }
     co_return true;
   }
+  if (at_limit) co_return false;
   std::uint32_t current = defrag_live_limit_.load(std::memory_order_acquire);
   bool advanced = false;
   while (current < *next) {

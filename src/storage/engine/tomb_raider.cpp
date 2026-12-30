@@ -298,10 +298,19 @@ absl::Status StorageEngine::Impl::ApplyTombRaiderConfig(
 Task<std::size_t> StorageEngine::Impl::TombstonesUnderMemoryPressure() {
   std::size_t total = 0;
   for (unsigned target = 0; target < worker_count_; ++target) {
+    // Sample the published counters before sending work to another worker.
+    // A stale low reading only postpones the check until the next poll. The
+    // owner confirms pressure before walking its partition indexes.
+    const auto stats = GetWorkerMemoryStats(target);
+    const auto limit = stats.retained_limit_bytes_;
+    const auto threshold = limit - limit / 20;
+    if (stats.retained_bytes_ <= threshold &&
+        stats.admission_pending_bytes_ <= threshold - stats.retained_bytes_ &&
+        stats.fullsync_reserved_bytes_ <=
+            threshold - stats.retained_bytes_ - stats.admission_pending_bytes_)
+      continue;
     total += co_await bycorf::SubmitTaskTo(
-        target, [this, target]() -> Task<std::size_t> {
-          const std::uint64_t limit =
-              GetWorkerMemoryStats(target).retained_limit_bytes_;
+        target, [this, target, limit]() -> Task<std::size_t> {
           if (!WouldExceedMemoryLimit(limit / 20)) co_return 0;
           WorkerStore& store = *stores_[target];
           std::size_t tombstones = 0;
