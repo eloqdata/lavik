@@ -102,6 +102,8 @@ def fill(port):
     clients = [ReplyClient(port) for _ in range(CLIENTS)]
     committed = []
     active = list(range(CLIENTS))
+    queued = [b"OK"] + [b"QUEUED"] * KEYS_PER_TRANSACTION
+    accepted = [b"OK"] * KEYS_PER_TRANSACTION
     number = 0
     while active:
         for index in active:
@@ -116,13 +118,18 @@ def fill(port):
             replies = [
                 clients[index].response() for _ in range(KEYS_PER_TRANSACTION + 2)
             ]
+            assert replies[:-1] == queued, replies
             result = replies[-1]
-            if isinstance(result, list) and all(r == b"OK" for r in result):
+            assert isinstance(result, list) and len(result) == len(accepted), result
+            if result == accepted:
                 committed.append(clients[index].pending)
             else:
+                # EXEC can run out of space after some SETs succeeded.
+                assert set(result) <= {b"OK", b"-ERR out of disk space"}, result
                 active.remove(index)
     for client in clients:
         client.close()
+    assert committed, "no acknowledged transaction to verify after restart"
     return committed
 
 
