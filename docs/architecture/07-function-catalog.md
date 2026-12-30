@@ -61,12 +61,12 @@ it only after its last suspended or running execution releases the thread.
 `FUNCTION LOAD`, `DELETE`, `FLUSH`, and `RESTORE` compute the complete target
 catalog while holding the Function guard. Every worker receives a new hidden
 runtime containing the ordinary script cache plus all target Function
-libraries. Compilation, registration, flags, descriptions, and resulting
-metadata must agree on every worker. Any failure destroys all hidden runtimes
-and leaves the visible and durable catalog unchanged. A library that a client
-submits must finish its top-level code within a wall-clock limit. The limit
-does not apply to libraries that were accepted before: those already installed,
-and catalogs from startup recovery, replication or RDB.
+libraries. Registration, flags, descriptions and any disabled status must
+agree on every worker. A staging failure destroys all hidden runtimes and
+leaves the visible and durable catalog unchanged. For new client submissions
+Lua periodically checks a wall-clock deadline during initialization. Native
+calls and the final instructions between checks can run past the deadline.
+Installed libraries, startup recovery, replication and RDB import are exempt.
 
 A successful primary mutation follows one commit order:
 
@@ -138,15 +138,21 @@ present. Before Redis becomes ready, the Function module decodes the selected
 dump, stages it on every worker, verifies consistent metadata, and swaps it
 into service; corruption or compilation divergence fails startup.
 
-The dump holds sources, so recovery runs the top-level code of every library
-again. A Lavik version with a stricter Lua sandbox can refuse a library that an
-earlier version stored. This concerns code that does one of the following while
-the library loads: it uses `getfenv`, `setfenv` or `newproxy`, changes the
-metatable of strings, reads the error value of `pcall` as a table, or calls
-`redis.call` in a coroutine. Startup then fails with an error that names the
-library, instead of dropping it. The stored catalog stays as it is: replace or
-delete the library with the earlier version before the upgrade. Replication and
-RDB import refuse such a library too.
+The dump stores library sources. Startup, replication and RDB import run each
+initializer to discover its callbacks. If an uncaught lookup of `getfenv`,
+`setfenv` or `newproxy` stops initialization, the catalog retains the library
+and disables all its callbacks, including any registered before the error.
+Other libraries remain callable. Other initialization errors still fail
+recovery. A lookup inside a callback affects only that invocation.
+
+Disabled status is derived locally and does not change the dump or durable
+token. `FUNCTION LIST` includes a `disabled_reason` and an empty function list
+for a disabled library. `WITHCODE` and `FUNCTION DUMP` preserve its source.
+Since function names are registered dynamically, unpublished functions use
+the usual `Function not found` reply. Unrelated edits retain disabled entries.
+Clients can delete the library or replace it with corrected code. Client
+`FUNCTION LOAD` and `FUNCTION RESTORE` reject incompatible initializers even
+when resubmitting the original source.
 
 ## RDB and full synchronization
 

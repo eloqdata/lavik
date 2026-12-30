@@ -9696,7 +9696,8 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
       if (pattern.has_value() && !RedisGlobMatch(*pattern, library.name_)) {
         continue;
       }
-      reply_builder.AppendMapHeader(with_code ? 4 : 3);
+      const bool disabled = !library.disabled_api_.empty();
+      reply_builder.AppendMapHeader(3 + with_code + disabled);
       reply_builder.AppendBulkString("library_name");
       reply_builder.AppendBulkString(library.name_);
       reply_builder.AppendBulkString("engine");
@@ -9715,6 +9716,12 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
         }
         reply_builder.AppendBulkString("flags");
         AppendLuaFunctionFlags(reply_builder, function.flags_);
+      }
+      if (disabled) {
+        reply_builder.AppendBulkString("disabled_reason");
+        reply_builder.AppendBulkString(
+            absl::StrCat("Library initialization requires disabled Lua API '",
+                         library.disabled_api_, "'"));
       }
       if (with_code) {
         reply_builder.AppendBulkString("library_code");

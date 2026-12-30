@@ -17,6 +17,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
@@ -68,6 +69,9 @@ class FunctionCatalog {
   // AbortStagedCatalog while retaining the Function operation guard.
   struct StagedCatalog {
     std::vector<LuaFunctionLibrary> libraries_;
+    // Emit warnings once on installation, never during validation or unrelated
+    // edits.
+    std::vector<std::size_t> newly_disabled_;
     std::string dump_;
     bool active_ = false;
   };

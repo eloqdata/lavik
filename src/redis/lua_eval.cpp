@@ -153,6 +153,7 @@ struct FunctionLoadContext {
   StagedLuaLibrary* library_ = nullptr;
   std::chrono::steady_clock::time_point deadline_;
   bool limit_exceeded_ = false;
+  std::string_view disabled_api_ = {};
 };
 
 void RawGetField(lua_State* state, int table, const char* field);
@@ -191,11 +192,16 @@ void RawGetFieldCaseInsensitive(lua_State* state, int table,
   lua_pushnil(state);
 }
 
-int RedisRegisterFunction(lua_State* state) {
+FunctionLoadContext* CurrentFunctionLoad(lua_State* state) {
   lua_pushlightuserdata(state, &g_function_load_registry_key);
   lua_rawget(state, LUA_REGISTRYINDEX);
   auto* context = static_cast<FunctionLoadContext*>(lua_touserdata(state, -1));
   lua_pop(state, 1);
+  return context;
+}
+
+int RedisRegisterFunction(lua_State* state) {
+  auto* context = CurrentFunctionLoad(state);
   if (context == nullptr || context->library_ == nullptr) {
     return luaL_error(
         state, "redis.register_function can only be called on FUNCTION LOAD");
@@ -646,6 +652,30 @@ int ProtectedGlobalIndex(lua_State* state) {
   return lua_error(state);
 }
 
+constexpr std::array kRemovedLuaApis{"newproxy", "getfenv", "setfenv"};
+
+// The outer pcall invokes this handler before unwinding. Inspect the actual
+// failing lookup and its key, never the error text a library can manufacture.
+// A probe caught by the library's own pcall does not reach this handler.
+int StoredLibraryError(lua_State* state) {
+  lua_Debug frame{};
+  if (lua_getstack(state, 1, &frame) && lua_getinfo(state, "f", &frame) &&
+      lua_tocfunction(state, -1) == ProtectedGlobalIndex &&
+      lua_getlocal(state, &frame, 2) != nullptr &&
+      lua_type(state, -1) == LUA_TSTRING) {
+    std::size_t size = 0;
+    const char* key = lua_tolstring(state, -1, &size);
+    for (const char* api : kRemovedLuaApis) {
+      if (std::string_view(key, size) == api) {
+        CurrentFunctionLoad(state)->disabled_api_ = api;
+        break;
+      }
+    }
+  }
+  lua_settop(state, 1);
+  return 1;
+}
+
 // Values of a basic type share one metatable per VM. Strings have one, and no
 // table reachable from the globals leads to it, so protect these separately.
 void ProtectBasicTypeMetatables(lua_State* state) {
@@ -750,10 +780,7 @@ constexpr char kFunctionLoadError[] =
     "FUNCTION LOAD exceeded the maximum execution time";
 
 void FunctionLoadInstructionHook(lua_State* state, lua_Debug*) {
-  lua_pushlightuserdata(state, &g_function_load_registry_key);
-  lua_rawget(state, LUA_REGISTRYINDEX);
-  auto* context = static_cast<FunctionLoadContext*>(lua_touserdata(state, -1));
-  lua_pop(state, 1);
+  auto* context = CurrentFunctionLoad(state);
   if (context != nullptr && context->library_ != nullptr &&
       std::chrono::steady_clock::now() >= context->deadline_) {
     // As for a kill: pcall can catch this error, so raise it again at every
@@ -788,8 +815,11 @@ class LuaWorkerRuntime {
     // reach the environments of any function on the call stack and of the
     // current thread, which later scripts share even though the global table
     // itself is read-only.
-    for (const char* unsafe :
-         {"dofile", "loadfile", "print", "newproxy", "getfenv", "setfenv"}) {
+    for (const char* unsafe : {"dofile", "loadfile", "print"}) {
+      lua_pushnil(state);
+      lua_setglobal(state, unsafe);
+    }
+    for (const char* unsafe : kRemovedLuaApis) {
       lua_pushnil(state);
       lua_setglobal(state, unsafe);
     }
@@ -910,8 +940,9 @@ class LuaWorkerRuntime {
   }
 
   absl::StatusOr<LuaFunctionLibrary> StageFunctionLibrary(
-      std::string_view code,
-      std::optional<std::chrono::milliseconds> load_limit) {
+      const LuaFunctionLibrary& entry,
+      std::optional<std::chrono::milliseconds> load_limit, bool recovering) {
+    const std::string_view code = entry.code_;
     if (staged_library_ != nullptr) {
       return absl::FailedPreconditionError(
           "another function library is already staged");
@@ -929,6 +960,11 @@ class LuaWorkerRuntime {
     staged->info_.name_ = library_name;
     staged->info_.engine_ = metadata->second;
     staged->info_.code_.assign(code);
+    if (!entry.disabled_api_.empty()) {
+      staged->info_.disabled_api_ = entry.disabled_api_;
+      staged_library_ = std::move(staged);
+      return staged_library_->info_;
+    }
 
     // Functions receive keys and arguments only through their two callback
     // parameters. Do not leak globals left by an earlier EVAL invocation into
@@ -950,9 +986,12 @@ class LuaWorkerRuntime {
     const std::string chunk_name = absl::StrCat("@", library_name);
     const std::size_t body_offset = code.find('\n');
     const std::string_view body = code.substr(body_offset);
+    if (recovering) lua_pushcfunction(root_, StoredLibraryError);
     const int loaded =
         luaL_loadbuffer(root_, body.data(), body.size(), chunk_name.c_str());
-    const int executed = loaded == 0 ? lua_pcall(root_, 0, 0, 0) : loaded;
+    const int executed = loaded == 0
+                             ? lua_pcall(root_, 0, 0, recovering ? base + 1 : 0)
+                             : loaded;
     lua_sethook(root_, nullptr, 0, 0);
     lua_pushlightuserdata(root_, &g_function_load_registry_key);
     lua_pushnil(root_);
@@ -962,6 +1001,13 @@ class LuaWorkerRuntime {
           executed != 0 ? LuaError(root_) : std::string(kFunctionLoadError);
       lua_settop(root_, base);
       ReleaseStaged(staged.get());
+      if (executed == LUA_ERRRUN && !context.disabled_api_.empty()) {
+        // Registration is dynamic. Even callbacks registered before this
+        // failure belong to an incomplete library and must never be exposed.
+        staged->info_.functions_.clear();
+        staged->info_.disabled_api_ = context.disabled_api_;
+        return std::move(staged->info_);
+      }
       return absl::InvalidArgumentError(error);
     }
     lua_settop(root_, base);
@@ -987,7 +1033,11 @@ class LuaWorkerRuntime {
 
     auto library = std::make_unique<LocalLuaLibrary>();
     library->name_ = name;
-    library->code_ = staged_library_->info_.code_;
+    // Reserve a disabled library's name, but keep its source only in the
+    // catalog. Resubmitting it must not qualify for the load-time exemption.
+    if (staged_library_->info_.disabled_api_.empty()) {
+      library->code_ = std::move(staged_library_->info_.code_);
+    }
     for (StagedLuaFunction& staged : staged_library_->functions_) {
       const std::string folded = FoldFunctionName(staged.info_.name_);
       library->functions_.emplace(
@@ -1981,7 +2031,7 @@ std::size_t StoredLuaScriptCount() {
 
 absl::StatusOr<std::vector<LuaFunctionLibrary>>
 StageCompleteLuaFunctionCatalogLocally(
-    std::span<const std::string> library_codes,
+    std::span<const LuaFunctionLibrary> target,
     std::optional<std::chrono::milliseconds> load_limit) {
   if (g_staged_lua_runtime != nullptr) {
     return absl::FailedPreconditionError(
@@ -1989,37 +2039,58 @@ StageCompleteLuaFunctionCatalogLocally(
   }
   auto current = WorkerLuaRuntime();
   if (!current.ok()) return current.status();
+  const auto random_state = g_lua_random_state;
   auto staged = LuaWorkerRuntime::Create();
   if (!staged.ok()) return staged.status();
-  absl::Status scripts = (*current)->CopyScriptsTo(staged->get());
-  if (!scripts.ok()) return scripts;
+  auto stage = [&](const LuaFunctionLibrary& entry,
+                   bool recovering) -> absl::StatusOr<LuaFunctionLibrary> {
+    // An existing library keeps its exemption from the load deadline. This
+    // does not give a byte-identical client submission recovery privileges.
+    auto limit = load_limit;
+    if (limit && (*current)->HasLibrary(entry.name_, entry.code_)) {
+      limit = std::nullopt;
+    }
+    auto library = (*staged)->StageFunctionLibrary(entry, limit, recovering);
+    if (!library.ok() && !load_limit) {
+      return absl::Status(library.status().code(),
+                          absl::StrCat("Function library '", entry.name_,
+                                       "': ", library.status().message()));
+    }
+    return library;
+  };
 
   std::vector<LuaFunctionLibrary> libraries;
-  libraries.reserve(library_codes.size());
-  for (const std::string& code : library_codes) {
-    // A mutation stages the whole catalog again. Do not let it fail because of
-    // an installed library that happens to load slowly this time.
-    std::optional<std::chrono::milliseconds> limit = load_limit;
-    if (limit.has_value()) {
-      const auto name = LuaFunctionLibraryNameFromCode(code);
-      if (name.has_value() && (*current)->HasLibrary(*name, code)) {
-        limit = std::nullopt;
-      }
+  libraries.reserve(target.size());
+  bool rebuild = false;
+  for (const LuaFunctionLibrary& entry : target) {
+    auto library = stage(entry, !load_limit);
+    if (!library.ok()) return library.status();
+    if (entry.disabled_api_.empty() && !library->disabled_api_.empty()) {
+      // A failed initializer may already have changed VM state (e.g. cjson
+      // settings). Discard it before inspecting another library. Rebuild the
+      // surviving set only once, even if several libraries are disabled.
+      staged = LuaWorkerRuntime::Create();
+      if (!staged.ok()) return staged.status();
+      g_lua_random_state = random_state;
+      rebuild = true;
+    } else {
+      (*staged)->CommitStagedFunctionLibrary();
     }
-    auto library = (*staged)->StageFunctionLibrary(code, limit);
-    if (!library.ok()) {
-      if (load_limit.has_value()) return library.status();
-      // No client sent this library just now, and the Lua error alone often
-      // does not tell which of the stored ones it is about.
-      return absl::Status(
-          library.status().code(),
-          absl::StrCat("Function library '",
-                       LuaFunctionLibraryNameFromCode(code).value_or(""),
-                       "': ", library.status().message()));
-    }
-    (*staged)->CommitStagedFunctionLibrary();
     libraries.push_back(std::move(*library));
   }
+  if (rebuild) {
+    staged = LuaWorkerRuntime::Create();
+    if (!staged.ok()) return staged.status();
+    g_lua_random_state = random_state;
+    for (auto& entry : libraries) {
+      auto library = stage(entry, false);
+      if (!library.ok()) return library.status();
+      (*staged)->CommitStagedFunctionLibrary();
+      entry = std::move(*library);
+    }
+  }
+  absl::Status scripts = (*current)->CopyScriptsTo(staged->get());
+  if (!scripts.ok()) return scripts;
   g_staged_lua_runtime = std::move(*staged);
   return libraries;
 }

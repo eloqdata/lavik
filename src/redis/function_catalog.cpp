@@ -29,6 +29,7 @@
 #include "lavik/fault_injection.h"
 #include "lavik/rdb.h"
 #include "lavik/replication_command.h"
+#include "spdlog/spdlog.h"
 
 namespace lavik {
 namespace {
@@ -60,7 +61,7 @@ bool FunctionCatalogSwapActive() noexcept {
 bool FunctionCatalog::SameLibrary(const LuaFunctionLibrary& left,
                                   const LuaFunctionLibrary& right) noexcept {
   if (left.name_ != right.name_ || left.engine_ != right.engine_ ||
-      left.code_ != right.code_ ||
+      left.code_ != right.code_ || left.disabled_api_ != right.disabled_api_ ||
       left.functions_.size() != right.functions_.size()) {
     return false;
   }
@@ -128,11 +129,15 @@ FunctionCatalog::StageCompleteCatalog(
       ReplicationCommandPayloadSource::Create(0, restore_args);
   if (!encoded_restore.ok()) co_return encoded_restore.status();
 
+  // Keep previously disabled entries distinct from fresh client submissions.
+  // Workers share only this immutable input, never closures or Lua state.
+  const auto entries = std::make_shared<const std::vector<LuaFunctionLibrary>>(
+      std::move(target));
   std::optional<std::vector<LuaFunctionLibrary>> canonical;
   unsigned staged_workers = 0;
   for (; staged_workers < storage_->worker_count(); ++staged_workers) {
-    auto stage = [codes, load_limit]() {
-      return StageCompleteLuaFunctionCatalogLocally(codes, load_limit);
+    auto stage = [entries, load_limit]() {
+      return StageCompleteLuaFunctionCatalogLocally(*entries, load_limit);
     };
     absl::StatusOr<std::vector<LuaFunctionLibrary>> result =
         staged_workers == bycorf::ThisWorker().id_
@@ -170,8 +175,16 @@ FunctionCatalog::StageCompleteCatalog(
   if (!canonical.has_value()) {
     co_return absl::FailedPreconditionError("Lua runtime has no workers");
   }
+  std::vector<std::size_t> newly_disabled;
+  for (std::size_t i = 0; i < canonical->size(); ++i) {
+    if (!(*canonical)[i].disabled_api_.empty() &&
+        (*entries)[i].disabled_api_.empty()) {
+      newly_disabled.push_back(i);
+    }
+  }
   co_return StagedCatalog{
       .libraries_ = std::move(*canonical),
+      .newly_disabled_ = std::move(newly_disabled),
       .dump_ = std::move(dump),
       .active_ = true,
   };
@@ -213,6 +226,14 @@ bycorf::Task<absl::Status> FunctionCatalog::CommitStagedCatalog(
     } else {
       (void)co_await bycorf::SubmitTo(worker, std::move(commit));
     }
+  }
+  for (const auto index : staged.newly_disabled_) {
+    const auto& library = staged.libraries_[index];
+    spdlog::warn(
+        "Function library '{}' is disabled because initialization "
+        "uses '{}'. Inspect FUNCTION LIST WITHCODE and repair it "
+        "with FUNCTION LOAD REPLACE or FUNCTION DELETE.",
+        library.name_, library.disabled_api_);
   }
   ReplaceStoredLuaFunctionCatalog(std::move(staged.libraries_));
   durability_token_ = token;

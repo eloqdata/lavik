@@ -30,12 +30,25 @@
 
 namespace {
 
+auto StageCatalog(const std::vector<std::string>& codes,
+                  std::optional<std::chrono::milliseconds> limit =
+                      lavik::kLuaFunctionLoadLimit) {
+  std::vector<lavik::LuaFunctionLibrary> target;
+  for (const auto& code : codes) {
+    target.push_back(
+        {.name_ = lavik::LuaFunctionLibraryNameFromCode(code).value_or(""),
+         .code_ = code,
+         .functions_ = {}});
+  }
+  return lavik::StageCompleteLuaFunctionCatalogLocally(target, limit);
+}
+
 class LuaCatalogReset {
  public:
   ~LuaCatalogReset() {
     lavik::AbortStagedLuaFunctionCatalogLocally();
     const std::vector<std::string> empty;
-    if (lavik::StageCompleteLuaFunctionCatalogLocally(empty).ok()) {
+    if (StageCatalog(empty).ok()) {
       lavik::CommitStagedLuaFunctionCatalogLocally();
     }
   }
@@ -57,8 +70,7 @@ TEST(LuaEvalTest, CatalogSwapKeepsSuspendedExecutionRuntimeAlive) {
       "redis.register_function{function_name='runtime_owner_value', "
       "callback=function(keys, args) return redis.call('PING') end, "
       "flags={'no-writes'}}"};
-  ASSERT_TRUE(
-      lavik::StageCompleteLuaFunctionCatalogLocally(first_catalog).ok());
+  ASSERT_TRUE(StageCatalog(first_catalog).ok());
   lavik::CommitStagedLuaFunctionCatalogLocally();
 
   const std::vector<std::string> no_arguments;
@@ -75,8 +87,7 @@ TEST(LuaEvalTest, CatalogSwapKeepsSuspendedExecutionRuntimeAlive) {
       "redis.register_function{function_name='runtime_owner_value', "
       "callback=function(keys, args) return 'new' end, "
       "flags={'no-writes'}}"};
-  ASSERT_TRUE(
-      lavik::StageCompleteLuaFunctionCatalogLocally(replacement_catalog).ok());
+  ASSERT_TRUE(StageCatalog(replacement_catalog).ok());
   lavik::CommitStagedLuaFunctionCatalogLocally();
 
   old_step = (*old_execution)->Resume("+PONG\r\n");
@@ -108,8 +119,7 @@ TEST(LuaEvalTest, FunctionLoadLimitCannotBeCaught) {
         "local function spin() for i=1,300000000 do end end\n" +
         std::string(body) +
         "redis.register_function('slow_load', function() return 1 end)"};
-    const auto staged =
-        lavik::StageCompleteLuaFunctionCatalogLocally(catalog, kLimit);
+    const auto staged = StageCatalog(catalog, kLimit);
     ASSERT_FALSE(staged.ok()) << body;
     EXPECT_NE(staged.status().message().find(
                   "FUNCTION LOAD exceeded the maximum execution time"),
@@ -194,7 +204,7 @@ TEST(LuaEvalTest, SandboxHidesFinalizersAndEnvironments) {
         "#!lua name=sandbox\n" + name +
         "(0, {})\n"
         "redis.register_function('sandbox', function() return 1 end)"};
-    const auto staged = lavik::StageCompleteLuaFunctionCatalogLocally(catalog);
+    const auto staged = StageCatalog(catalog);
     ASSERT_FALSE(staged.ok()) << name;
     EXPECT_NE(staged.status().message().find(expected), std::string_view::npos)
         << staged.status();
@@ -211,34 +221,86 @@ TEST(LuaEvalTest, FunctionLoadLimitSkipsAcceptedLibraries) {
   };
   constexpr std::chrono::milliseconds kLimit{1};
   const std::vector<std::string> first{library("slow_first")};
-  EXPECT_FALSE(
-      lavik::StageCompleteLuaFunctionCatalogLocally(first, kLimit).ok());
+  EXPECT_FALSE(StageCatalog(first, kLimit).ok());
   // Recovery and replication pass no limit.
-  ASSERT_TRUE(
-      lavik::StageCompleteLuaFunctionCatalogLocally(first, std::nullopt).ok());
+  ASSERT_TRUE(StageCatalog(first, std::nullopt).ok());
   lavik::CommitStagedLuaFunctionCatalogLocally();
   // An installed library is not judged again, but a new or changed one is.
-  EXPECT_TRUE(
-      lavik::StageCompleteLuaFunctionCatalogLocally(first, kLimit).ok());
+  EXPECT_TRUE(StageCatalog(first, kLimit).ok());
   lavik::AbortStagedLuaFunctionCatalogLocally();
   const std::vector<std::string> both{first.front(), library("slow_second")};
-  EXPECT_FALSE(
-      lavik::StageCompleteLuaFunctionCatalogLocally(both, kLimit).ok());
+  EXPECT_FALSE(StageCatalog(both, kLimit).ok());
+}
+
+TEST(LuaEvalTest, RemovedApisDisableOnlyTheStoredLibraryThatFailsToLoad) {
+  LuaCatalogReset reset;
+  const std::vector<std::string> no_args;
+  const auto precision = RunScript("return cjson.encode_number_precision()");
+  for (const std::string api : {"getfenv", "setfenv", "newproxy"}) {
+    SCOPED_TRACE(api);
+    const std::vector<std::string> catalog{
+        "#!lua name=legacy\n"
+        "redis.register_function('partial', function() return 0 end)\n"
+        "cjson.encode_number_precision(2)\n"
+        "local old = _G['" +
+            api + "']",
+        "#!lua name=good\n"
+        "redis.register_function('good', function() return 1 end)\n"
+        "redis.register_function('late', function() return getfenv(0) end)"};
+    auto staged = StageCatalog(catalog, std::nullopt);
+    ASSERT_TRUE(staged.ok()) << staged.status();
+    ASSERT_EQ(staged->size(), 2);
+    EXPECT_EQ(staged->front().disabled_api_, api);
+    EXPECT_EQ(staged->front().code_, catalog.front());
+    EXPECT_TRUE(staged->front().functions_.empty());
+    EXPECT_TRUE(staged->back().disabled_api_.empty());
+    lavik::CommitStagedLuaFunctionCatalogLocally();
+    EXPECT_EQ(RunScript("return cjson.encode_number_precision()"), precision);
+    EXPECT_FALSE(
+        lavik::LuaExecution::CreateFunction("partial", no_args, no_args).ok());
+    auto good = lavik::LuaExecution::CreateFunction("good", no_args, no_args);
+    ASSERT_TRUE(good.ok());
+    EXPECT_EQ((*good)->Start(false).reply_, ":1\r\n");
+    auto late = lavik::LuaExecution::CreateFunction("late", no_args, no_args);
+    ASSERT_TRUE(late.ok());
+    EXPECT_NE((*late)->Start(false).reply_.find("getfenv"), std::string::npos);
+
+    // A fresh client submission is strict even with byte-identical source.
+    EXPECT_FALSE(StageCatalog(catalog).ok());
+    EXPECT_TRUE(lavik::StageCompleteLuaFunctionCatalogLocally(*staged).ok());
+    lavik::AbortStagedLuaFunctionCatalogLocally();
+  }
+}
+
+TEST(LuaEvalTest, DisabledLibraryDoesNotExemptClientLoadFromDeadline) {
+  LuaCatalogReset reset;
+  const std::vector<std::string> catalog{
+      "#!lua name=legacy\n"
+      "for i=1,1000000 do end\n"
+      "local proxy = newproxy(true)\n"
+      "redis.register_function('legacy', function() return 1 end)"};
+  ASSERT_TRUE(StageCatalog(catalog, std::nullopt).ok());
+  lavik::CommitStagedLuaFunctionCatalogLocally();
+  const auto submitted = StageCatalog(catalog, std::chrono::milliseconds(0));
+  ASSERT_FALSE(submitted.ok());
+  EXPECT_NE(submitted.status().message().find("maximum execution time"),
+            std::string_view::npos)
+      << submitted.status();
 }
 
 TEST(LuaEvalTest, RefusedStoredLibraryIsNamed) {
   LuaCatalogReset reset;
-  // Versions with a more permissive sandbox accepted and stored such code.
-  for (const std::string_view body :
-       {"local floor = getfenv(0).math.floor\n",
-        "getmetatable('').__mod = string.format\n"}) {
+  for (
+      const std::string_view body :
+      {"local broken = ", "getmetatable('').__mod = string.format",
+       "return other_missing_api",
+       "pcall(function() return getfenv end); error('unrelated')",
+       R"(error("Script attempted to access nonexistent global variable 'getfenv'", 0))"}) {
     const std::vector<std::string> catalog{
         "#!lua name=good\n"
         "redis.register_function('good', function() return 1 end)",
-        "#!lua name=stored\n" + std::string(body) +
-            "redis.register_function('stored', function() return 1 end)"};
-    const auto staged =
-        lavik::StageCompleteLuaFunctionCatalogLocally(catalog, std::nullopt);
+        "#!lua name=stored\n" + std::string(body)};
+    const auto staged = StageCatalog(catalog, std::nullopt);
     ASSERT_FALSE(staged.ok()) << body;
     EXPECT_TRUE(
         staged.status().message().starts_with("Function library 'stored': "))

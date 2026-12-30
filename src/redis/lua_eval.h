@@ -66,6 +66,9 @@ struct LuaFunctionLibrary {
   std::string engine_ = "LUA";
   std::string code_;
   std::vector<LuaFunctionInfo> functions_;
+  // Recovery preserves the source but publishes no callbacks if initialization
+  // failed on a removed API. This is never serialized into FUNCTION DUMP.
+  std::string disabled_api_ = {};
 };
 
 // Parses only the library name from a Function shebang, returning nullopt when
@@ -184,10 +187,12 @@ inline constexpr std::chrono::milliseconds kLuaFunctionLoadLimit{500};
 // load_limit bounds libraries this worker has not accepted before. Callers
 // pass nullopt for catalogs that were already accepted elsewhere (durable
 // recovery, replication, RDB): a slower or busier machine must not reject
-// them. Their errors name the library.
+// them. Only these loads can disable a library on a removed sandbox API.
+// Existing disabled entries survive unrelated mutations without running again.
+// A client LOAD or RESTORE supplies fresh entries and must pass normal checks.
 absl::StatusOr<std::vector<LuaFunctionLibrary>>
 StageCompleteLuaFunctionCatalogLocally(
-    std::span<const std::string> library_codes,
+    std::span<const LuaFunctionLibrary> target,
     std::optional<std::chrono::milliseconds> load_limit =
         kLuaFunctionLoadLimit);
 void CommitStagedLuaFunctionCatalogLocally();
