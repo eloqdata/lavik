@@ -1554,7 +1554,7 @@ Task<absl::Status> StorageEngine::Impl::BuildShutdownCheckpointShard(
         const ExtentManifest extents = ExtentsFor(store, entry);
         std::string key;
         if (entry->key_complete()) {
-          key.assign(entry->key());
+          key = entry->CopyKey();
         } else {
           auto loaded = co_await LoadOutOfIndexKey(store, location,
                                                    entry->logical_key_size());

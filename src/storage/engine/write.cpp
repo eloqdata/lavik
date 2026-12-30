@@ -32,12 +32,12 @@ namespace lavik::storage {
 absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
     WorkerStore& store, RecordIndex& index, RecordIndex::Entry* entry,
     const Digest& digest, const RecordLocation& location, TxUndoLog* tx_undo,
-    bool add_pin_slot) {
+    bool add_pin_slot, const RecordIndex::EntryPlan* plan) {
   RecordIndex::Entry* replaced = nullptr;
   RecordIndex::Entry* current = index.ReplaceValue(
       entry,
       IndexUpdate(location, add_pin_slot || entry->value_.has_pin_slot()),
-      digest, &replaced);
+      digest, &replaced, plan);
   if (current == nullptr) {
     return absl::ResourceExhaustedError(
         "record index entry capacity exhausted");
@@ -223,7 +223,8 @@ Task<absl::StatusOr<SetResult>> StorageEngine::Impl::SetWithLockState(
       partition.indexes_.Get(db_id)) {
     auto& index = partition.indexes_[db_id];
     found = index.Find(digest, key);
-    if (found != nullptr && !found->key_complete()) [[unlikely]] {
+    if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+        [[unlikely]] {
       auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
       if (!resolved.ok()) {
         co_return resolved.status();
@@ -333,7 +334,8 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::UpdateExpirationLocked(
     co_return false;
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) {
       co_return resolved.status();
@@ -459,7 +461,8 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::DeleteLocked(
     co_return false;
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) {
       co_return resolved.status();
@@ -1521,6 +1524,9 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
   // Compensation must restore the pre-command state even when the authority
   // precondition that admitted the failed transaction is now stale.
   const MutationPrecondition bypass_mutation_precondition;
+  // Reuse inline storage across both undo passes. A loaded indirect key
+  // can be much larger, so keep its allocation local to one iteration.
+  std::string inline_key;
   // Reverse order: a key written twice in one transaction unwinds through
   // its intermediate version back to the original.
   for (auto it = undo.entries_.rbegin(); it != undo.entries_.rend(); ++it) {
@@ -1528,18 +1534,24 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
     RecordIndex::Entry* current = undo.Current(entry.entry_handle_);
     const RecordLocation applied = MaterializeIndexLocation(*current);
     std::string loaded_key;
+    std::string_view undo_key;
     if (!current->key_complete()) [[unlikely]] {
-      auto key =
-          co_await LoadOutOfIndexKey(store, MaterializeIndexLocation(*current),
-                                     current->logical_key_size());
+      auto key = co_await LoadOutOfIndexKey(store, applied,
+                                            current->logical_key_size());
       if (!key.ok()) {
         LatchRuntimeFailure(store);
         co_return key.status();
       }
       loaded_key = std::move(*key);
+      undo_key = loaded_key;
+    } else if (applied.grouped() || entry.previous_grouped_) {
+      // A grouped publication or slot clear can still need the key after
+      // ReplaceIndexLocation destroys the entry that owned its raw bytes.
+      current->CopyKeyTo(inline_key);
+      undo_key = inline_key;
+    } else {
+      undo_key = current->key(inline_key);
     }
-    const std::string_view undo_key =
-        current->key_complete() ? current->key() : std::string_view(loaded_key);
     const Digest undo_digest = ComputeDigest(undo_key);
     auto& partition = PartitionForKey(store, undo_key);
     GroupedObject::Handle applied_grouped;
@@ -1832,7 +1844,7 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       if (!loaded.ok()) co_return loaded.status();
       external_key = std::move(*loaded);
     }
-    const auto key = current->key_complete() ? current->key()
+    const auto key = current->key_complete() ? current->key(inline_key)
                                              : std::string_view(external_key);
     auto& partition = PartitionForKey(store, key);
     auto root_retirement = RetiredRecordOf(applied, nullptr);
@@ -3991,9 +4003,14 @@ acquire_active_stream:
          previous_entry->value_.logical_bytes() < index_logical_bytes ||
          RecordIndexPrefix::SequenceExtraFor(mutation_sequence) >
              previous_entry->value_.sequence_extra());
-    if (needs_index_allocation &&
-        !index_ptr->CanAllocateEntry(request.key_, has_index_extra,
-                                     index_tail_bytes)) {
+    // Keep the borrowed plan inside this non-suspending publication attempt.
+    // In-place overwrites do not inspect the key for packing.
+    const auto index_plan =
+        needs_index_allocation
+            ? index_ptr->PrepareEntry(request.key_, has_index_extra,
+                                      index_tail_bytes)
+            : std::nullopt;
+    if (needs_index_allocation && !index_plan) {
       // The handle's 21-bit page ID is a hard per-worker capacity boundary.
       // Check it after every suspension and before mutating the staging buffer,
       // so exhaustion is reported without leaving a durable record whose index
@@ -4014,10 +4031,9 @@ acquire_active_stream:
       }
     }
     std::optional<MemoryReservation> index_memory_reservation;
-    if (needs_index_allocation) {
+    if (index_plan) {
       const std::size_t allocation_bytes = index_ptr->RequiredAllocationBytes(
-          request.digest_, request.key_, has_index_extra,
-          previous_entry == nullptr, index_tail_bytes);
+          request.digest_, *index_plan, previous_entry == nullptr);
       if (allocation_bytes != 0) {
         index_memory_reservation = TryReserveMemory(allocation_bytes);
         if (!index_memory_reservation.has_value()) {
@@ -4604,9 +4620,9 @@ acquire_active_stream:
             current_tx_undo = &found->second;
           }
         }
-        auto replaced =
-            ReplaceIndexLocation(store, *index_ptr, previous_entry,
-                                 request.digest_, location, current_tx_undo);
+        auto replaced = ReplaceIndexLocation(
+            store, *index_ptr, previous_entry, request.digest_, location,
+            current_tx_undo, false, index_plan ? &*index_plan : nullptr);
         if (!replaced.ok()) {
           LatchRuntimeFailure(store);
           return replaced.status();
@@ -4639,7 +4655,7 @@ acquire_active_stream:
         }
       } else {
         inserted_entry =
-            index_ptr->InsertNew(request.digest_, request.key_, location);
+            index_ptr->InsertPlanned(request.digest_, *index_plan, location);
         if (inserted_entry == nullptr) {
           LatchRuntimeFailure(store);
           return absl::ResourceExhaustedError(

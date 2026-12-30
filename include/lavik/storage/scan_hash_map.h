@@ -35,6 +35,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -44,6 +45,7 @@
 #include "absl/container/inlined_vector.h"
 #include "lavik/memory.h"
 #include "lavik/retained_allocator.h"
+#include "lavik/storage/detail/index_key_codec.h"
 #include "lavik/storage/format.h"
 
 namespace lavik::storage {
@@ -113,22 +115,44 @@ class ScanHashMapEntryArena {
 
   // Returns false only when this allocation would need a new page and every
   // encodable page ID is already live. Physical allocator failure is fatal.
-  bool CanAllocate(std::size_t bytes) const noexcept;
+  // A variant is an opaque, immutable three-bit layout ID. Admission and
+  // allocation must use the same variant, even if the slot sizes coincide.
+  bool CanAllocate(std::size_t bytes, std::uint8_t variant = 0) const noexcept;
   // Returns conservative allocator headroom when bytes cannot reuse a live
   // page. It includes the exact retained growth of the directory array plus
   // aligned page/span storage. Availability and recycled-ID metadata are
   // intrusive and require no separate capacity growth; map admission adds room
   // for its own bucket and mutation bookkeeping.
-  std::size_t AllocationBytesIfNewPage(std::size_t bytes) const noexcept;
-  Allocation Allocate(std::size_t bytes);
+  std::size_t AllocationBytesIfNewPage(std::size_t bytes,
+                                       std::uint8_t variant = 0) const noexcept;
+  Allocation Allocate(std::size_t bytes, std::uint8_t variant = 0);
+  // Return the small slot size or zero for a dedicated allocation.
+  static std::size_t SlotBytes(std::size_t bytes) noexcept {
+    return bytes > 4096 ? 0 : ClassBytes(ClassFor(bytes));
+  }
   void Deallocate(Handle handle) noexcept;
 
-  // Resolve translates a handle read from an occupied live bucket. After a
+  // Both resolvers require a handle from an occupied live bucket. After a
   // successful PreallocateDirectory, it may run concurrently with owner-side
   // allocation/reclamation of OTHER entries. The caller must publish the handle
   // safely and keep its entry and the arena alive throughout the call and use
   // of the returned pointer. This is not a stale-handle validation or pin API.
-  void* Resolve(Handle handle) const noexcept;
+  struct Resolved {
+    void* pointer_;
+    std::uint8_t variant_;
+  };
+  // Read both the address and variant from one published descriptor.
+  Resolved ResolveWithVariant(Handle handle) const noexcept;
+  void* Resolve(Handle handle) const noexcept {
+    return ResolveWithVariant(handle).pointer_;
+  }
+  // Callers with only a live entry pointer, including detached entries, can
+  // recover the variant until the last slot on its page is reclaimed.
+  static std::uint8_t VariantOf(const void* entry) noexcept {
+    auto address = reinterpret_cast<std::uintptr_t>(entry);
+    return reinterpret_cast<const PageHeader*>(address & ~(kPageBytes - 1))
+        ->variant_;
+  }
   // HandleOf accepts an address owned by this arena and returns zero when the
   // aligned page belongs to a different arena. The same concurrent-access and
   // lifetime requirements as Resolve apply; arbitrary freed pointers are
@@ -184,7 +208,8 @@ class ScanHashMapEntryArena {
     std::uint8_t span_slot_ = 0;
     bool listed_available_ = false;
     std::uint8_t page_tag_ = 0;
-    std::array<std::byte, 20> padding_{};
+    std::uint8_t variant_ = 0;
+    std::array<std::byte, 19> padding_{};
   };
 
   static_assert(sizeof(PageHeader) == kPageHeaderBytes);
@@ -228,7 +253,7 @@ class ScanHashMapEntryArena {
   void AddAvailableSpan(SmallSpan* span);
   void RemoveAvailableSpan(SmallSpan* span) noexcept;
   PageHeader* AllocatePage(std::uint8_t class_index,
-                           std::size_t requested_bytes);
+                           std::size_t requested_bytes, std::uint8_t variant);
   void ReleasePage(PageHeader* page) noexcept;
   void AddAvailable(PageHeader* page);
   void RemoveAvailable(PageHeader* page) noexcept;
@@ -242,13 +267,14 @@ class ScanHashMapEntryArena {
   std::size_t allocated_spans_ = 0;
   // Directory slot zero stays empty so handle zero is the null reference.
   // A normal descriptor packs the 64 KiB-aligned page address with its small
-  // block size in the low 16 bits; the large marker reads its variable size
-  // from the page header. PreallocateDirectory fixes this array before remote
-  // readers are admitted; private arenas can instead grow on their owner.
-  // Descriptors use atomic_ref for release/acquire publication of immutable
-  // page layout. Unused slots are zero so HandleOf can reject foreign pages
-  // without reading the owner's mutable page-ID watermark. Freed slots encode
-  // the next free ID in-band. A stable directory does not pin pages.
+  // block size in bits 0..12 and layout variant in bits 13..15; the large
+  // marker reads its variable size from the page header. PreallocateDirectory
+  // fixes this array before remote readers are admitted; private arenas can
+  // instead grow on their owner. Descriptors use atomic_ref for release/acquire
+  // publication of immutable page layout. Unused slots are zero so HandleOf can
+  // reject foreign pages without reading the owner's mutable page-ID watermark.
+  // Freed slots encode the next free ID in-band. A stable directory does not
+  // pin pages.
   static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free);
   static_assert(std::atomic_ref<std::uint64_t>::required_alignment <=
                 alignof(std::uint64_t));
@@ -256,7 +282,23 @@ class ScanHashMapEntryArena {
   std::size_t directory_capacity_ = 0;
   std::uint32_t next_page_id_ = 1;
   std::uint32_t free_page_id_head_ = 0;
-  std::array<std::uint32_t, kSmallClassCount> available_page_heads_{};
+  static constexpr unsigned kVariantShift = 13;
+  static constexpr unsigned kSizeMask = (1u << kVariantShift) - 1;
+  static constexpr unsigned kVariantMask = (kPageBytes - 1) >> kVariantShift;
+  // Only allocate free-list heads for the five active layouts.
+  static constexpr unsigned kVariantCount = 5;
+  static_assert(kVariantCount <= kVariantMask + 1);
+  static_assert(kSizeMask >= 4096);
+  // Only the owner touches these heads. Packing each 21-bit page ID into
+  // three bytes keeps all five sets of free lists in a sub-KiB arena.
+  // Readers still use the aligned, atomically published directory.
+  struct [[gnu::packed]] AvailableHead {
+    std::uint32_t page_id_ : 24 = 0;
+  };
+  static_assert(kMaximumPageId < (1u << 24));
+  static_assert(sizeof(AvailableHead) == 3);
+  std::array<std::array<AvailableHead, kSmallClassCount>, kVariantCount>
+      available_page_heads_{};
   SmallSpan* small_spans_head_ = nullptr;
   SmallSpan* available_spans_head_ = nullptr;
 };
@@ -486,24 +528,24 @@ inline void ScanHashMapEntryArena::ReleasePageId(
 inline void ScanHashMapEntryArena::AddAvailable(PageHeader* page) {
   assert(page != nullptr && page->class_index_ < kSmallClassCount &&
          !page->listed_available_);
-  std::uint32_t& head = available_page_heads_[page->class_index_];
+  auto& head = available_page_heads_[page->variant_][page->class_index_];
   page->available_previous_ = 0;
-  page->available_next_ = head;
-  if (head != 0) {
-    PageHeader* next = PageFor(head << kSlotBits);
+  page->available_next_ = head.page_id_;
+  if (page->available_next_ != 0) {
+    PageHeader* next = PageFor(page->available_next_ << kSlotBits);
     assert(next != nullptr);
     next->available_previous_ = page->page_id_;
   }
-  head = page->page_id_;
+  head.page_id_ = page->page_id_;
   page->listed_available_ = true;
 }
 
 inline void ScanHashMapEntryArena::RemoveAvailable(PageHeader* page) noexcept {
   if (!page->listed_available_) return;
   if (page->available_previous_ == 0) {
-    std::uint32_t& head = available_page_heads_[page->class_index_];
-    assert(head == page->page_id_);
-    head = page->available_next_;
+    auto& head = available_page_heads_[page->variant_][page->class_index_];
+    assert(head.page_id_ == page->page_id_);
+    head.page_id_ = page->available_next_;
   } else {
     PageHeader* previous = PageFor(page->available_previous_ << kSlotBits);
     assert(previous != nullptr);
@@ -598,7 +640,8 @@ inline void ScanHashMapEntryArena::ReleaseSmallSpan(SmallSpan* span) noexcept {
 }
 
 inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::AllocatePage(
-    std::uint8_t class_index, std::size_t requested_bytes) {
+    std::uint8_t class_index, std::size_t requested_bytes,
+    std::uint8_t variant) {
   const std::uint32_t page_id = AllocatePageId();
   if (page_id == 0) return nullptr;
   const bool large = class_index == kLargeClassMarker;
@@ -644,6 +687,7 @@ inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::AllocatePage(
   }
   auto* page = new (storage) PageHeader();
   page->page_tag_ = page_tag_;
+  page->variant_ = variant;
   page->page_id_ = page_id;
   page->allocation_bytes_ = static_cast<std::uint32_t>(allocation_bytes);
   page->block_size_ = static_cast<std::uint32_t>(block_size);
@@ -656,8 +700,10 @@ inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::AllocatePage(
                           : static_cast<std::uint16_t>(
                                 (kPageBytes - kPageHeaderBytes) / block_size);
   assert(page->capacity_ != 0 && page->capacity_ <= (1U << kSlotBits));
+  assert(large || block_size <= kSizeMask);
   const std::uint64_t descriptor =
       reinterpret_cast<std::uintptr_t>(page) |
+      (std::uint64_t{variant} << kVariantShift) |
       static_cast<std::uint64_t>(large ? kLargeClassMarker : block_size);
   SetDirectoryDescriptor(page_id, descriptor);
   ++allocated_pages_;
@@ -676,20 +722,22 @@ inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::PageFor(
 }
 
 inline bool ScanHashMapEntryArena::CanAllocate(
-    std::size_t bytes) const noexcept {
+    std::size_t bytes, std::uint8_t variant) const noexcept {
+  assert(variant < kVariantCount);
   const std::uint8_t class_index = ClassFor(bytes);
   if (class_index != kLargeClassMarker &&
-      available_page_heads_[class_index] != 0) {
+      available_page_heads_[variant][class_index].page_id_ != 0) {
     return true;
   }
   return free_page_id_head_ != 0 || next_page_id_ <= maximum_page_id_;
 }
 
 inline std::size_t ScanHashMapEntryArena::AllocationBytesIfNewPage(
-    std::size_t bytes) const noexcept {
+    std::size_t bytes, std::uint8_t variant) const noexcept {
+  assert(variant < kVariantCount);
   const std::uint8_t class_index = ClassFor(bytes);
   if (class_index != kLargeClassMarker &&
-      available_page_heads_[class_index] != 0) {
+      available_page_heads_[variant][class_index].page_id_ != 0) {
     return 0;
   }
   const std::size_t directory_bytes = DirectoryGrowthBytesForNextPage();
@@ -724,15 +772,19 @@ inline std::size_t ScanHashMapEntryArena::AllocationBytesIfNewPage(
 }
 
 inline ScanHashMapEntryArena::Allocation ScanHashMapEntryArena::Allocate(
-    std::size_t bytes) {
+    std::size_t bytes, std::uint8_t variant) {
+  assert(variant < kVariantCount);
   const std::uint8_t class_index = ClassFor(bytes);
   PageHeader* page = nullptr;
-  if (class_index != kLargeClassMarker &&
-      available_page_heads_[class_index] != 0) {
-    page = PageFor(available_page_heads_[class_index] << kSlotBits);
+  const std::uint32_t head =
+      class_index == kLargeClassMarker
+          ? 0
+          : available_page_heads_[variant][class_index].page_id_;
+  if (head != 0) {
+    page = PageFor(head << kSlotBits);
     assert(page != nullptr);
   } else {
-    page = AllocatePage(class_index, bytes);
+    page = AllocatePage(class_index, bytes, variant);
   }
   if (page == nullptr) return {};
 
@@ -797,11 +849,14 @@ inline void ScanHashMapEntryArena::Deallocate(Handle handle) noexcept {
   if (page->live_count_ == 0) ReleasePage(page);
 }
 
-inline void* ScanHashMapEntryArena::Resolve(Handle handle) const noexcept {
+inline ScanHashMapEntryArena::Resolved
+ScanHashMapEntryArena::ResolveWithVariant(Handle handle) const noexcept {
   const std::uint32_t page_id = handle >> kSlotBits;
   assert(page_id != 0 && page_id <= maximum_page_id_);
   const std::uint64_t descriptor = DirectoryDescriptor(page_id);
-  const std::uint64_t marker = descriptor & std::uint64_t{0xffff};
+  const std::uint64_t marker = descriptor & kSizeMask;
+  const auto variant =
+      static_cast<std::uint8_t>((descriptor >> kVariantShift) & kVariantMask);
   assert(descriptor != 0 && marker != kFreePageMarker);
 
   const auto* page =
@@ -809,7 +864,7 @@ inline void* ScanHashMapEntryArena::Resolve(Handle handle) const noexcept {
   const std::uint16_t slot = static_cast<std::uint16_t>(handle & kSlotMask);
   if (marker == kLargeClassMarker) {
     assert(slot < page->capacity_);
-    return const_cast<std::byte*>(SlotAddress(page, slot));
+    return {const_cast<std::byte*>(SlotAddress(page, slot)), variant};
   }
 
   // The descriptor publishes immutable layout together with the page
@@ -820,8 +875,9 @@ inline void* ScanHashMapEntryArena::Resolve(Handle handle) const noexcept {
   assert(block_size >= kClassSizes.front() &&
          block_size <= kClassSizes.back() && block_size % 8 == 0);
   assert(slot < (kPageBytes - kPageHeaderBytes) / block_size);
-  return const_cast<std::byte*>(reinterpret_cast<const std::byte*>(page) +
-                                kPageHeaderBytes + slot * block_size);
+  return {const_cast<std::byte*>(reinterpret_cast<const std::byte*>(page) +
+                                 kPageHeaderBytes + slot * block_size),
+          variant};
 }
 
 inline ScanHashMapEntryArena::Handle ScanHashMapEntryArena::HandleOf(
@@ -1169,17 +1225,43 @@ class ScanHashMap {
   using StoredValue = typename EntryPolicy::StoredValue;
   using EntryExtra = typename EntryPolicy::Extra;
 
+  static constexpr bool kEncodeKeys = [] {
+    if constexpr (requires { EntryPolicy::kEncodeKeys; })
+      return EntryPolicy::kEncodeKeys;
+    return false;
+  }();
+  using KeyScratch =
+      std::conditional_t<kEncodeKeys, index_key::Scratch, std::array<char, 0>>;
+
+ private:
+  struct Layout {
+    std::size_t bytes;
+    std::uint8_t variant;
+    std::uint16_t prefix = 0;
+  };
+
+ public:
+  // A plan borrows immutable key bytes for one synchronous mutation. It
+  // reserves neither capacity nor memory. Discard it on a retry or yield.
+  class EntryPlan {
+    friend class ScanHashMap;
+    EntryPlan(std::string_view key, Layout layout, std::size_t value_bytes)
+        : key_(key), layout_(layout), value_bytes_(value_bytes) {}
+    std::string_view key_;
+    Layout layout_;
+    std::size_t value_bytes_;
+  };
+
   struct ExtendedEntry;
 
   struct Entry {
     static constexpr std::uint32_t kMaxLogicalKeySize =
         (std::uint32_t{1} << 31) - 1;
 
-    // Only the logical length precedes the key payload. The policy fixes the
-    // representation for each length, so replacing a value can copy the key
-    // tail unchanged. Keeping the aligned value first lets common entries
-    // use exactly the value's footprint instead of reserving another aligned
-    // word for fixed-width key metadata and a cached bucket hash.
+    // The varint always stores the logical key length. The page variant fixes
+    // the physical representation. Keeping the aligned value first lets common
+    // entries use exactly the value's footprint instead of reserving another
+    // aligned word for fixed-width key metadata and a cached bucket hash.
     StoredValue value_{};
 
     bool has_extra() const noexcept {
@@ -1211,7 +1293,8 @@ class ScanHashMap {
       return length <= EntryPolicy::kMaxInlineKeyBytes;
     }
 
-    // Payload bytes exclude the length varint and any value tail.
+    // Uncompressed payload size, excluding the length varint and value tail.
+    // PlanEntry accounts for the physical size on a packed page.
     static constexpr std::size_t KeyPayloadBytesFor(
         std::size_t length) noexcept {
       return KeyCompleteFor(length) ? length : sizeof(Digest);
@@ -1226,7 +1309,7 @@ class ScanHashMap {
     }
 
     // Returns bytes occupied by the tail key-metadata varint. Normal callers
-    // should use key(), key_complete(), and logical_key_size().
+    // should use key, key_complete and logical_key_size.
     std::uint8_t key_metadata_bytes() const noexcept {
       return DecodeKeyMetadata(tail()).encoded_bytes_;
     }
@@ -1235,13 +1318,66 @@ class ScanHashMap {
     static std::uint8_t KeyMetadataBytesFor(
         std::uint32_t logical_size) noexcept;
 
-    std::string_view key() const noexcept {
-      const KeyMetadata metadata = DecodeKeyMetadata(tail());
-      return KeyCompleteFor(metadata.logical_size_)
-                 ? std::string_view(reinterpret_cast<const char*>(
-                                        tail() + metadata.encoded_bytes_),
-                                    metadata.logical_size_)
-                 : std::string_view{};
+    // A raw view borrows the entry. A decoded view borrows the caller's
+    // buffer, which must survive all uses (including coroutine suspension).
+    std::string_view key(KeyScratch& scratch) const noexcept {
+      const auto* bytes = tail();
+      const auto metadata = DecodeKeyMetadata(bytes);
+      if (!KeyCompleteFor(metadata.logical_size_)) return {};
+      const auto* payload = bytes + metadata.encoded_bytes_;
+      if constexpr (kEncodeKeys)
+        return index_key::Decode(payload, metadata.logical_size_, encoding(),
+                                 scratch.data());
+      return {reinterpret_cast<const char*>(payload), metadata.logical_size_};
+    }
+    // Reuse an existing string in coroutine frames instead of retaining a
+    // maximum-sized scratch array across suspension. Raw keys still borrow
+    // the entry. Indirect keys leave the caller's loaded string untouched.
+    std::string_view key(std::string& storage) const
+      requires(kEncodeKeys)
+    {
+      const auto* bytes = tail();
+      const auto metadata = DecodeKeyMetadata(bytes);
+      const auto n = metadata.logical_size_;
+      if (!KeyCompleteFor(n)) return {};
+      const auto* payload = bytes + metadata.encoded_bytes_;
+      const auto enc = encoding();
+      if (!enc) return {reinterpret_cast<const char*>(payload), n};
+      storage.resize_and_overwrite(n, [&](char* out, std::size_t) noexcept {
+        index_key::Decode(payload, n, enc, out);
+        return n;
+      });
+      return storage;
+    }
+
+    // Keep inline bytes valid across entry replacement. Reuse the caller's
+    // capacity for raw keys too. Indirect entries have no inline key to copy.
+    void CopyKeyTo(std::string& storage) const
+      requires(kEncodeKeys)
+    {
+      const auto view = key(storage);
+      if (view.data() != storage.data()) storage.assign(view);
+    }
+
+    // Produce an owning copy when the key must outlive the entry.
+    std::string CopyKey() const
+      requires(kEncodeKeys)
+    {
+      std::string storage;
+      CopyKeyTo(storage);
+      return storage;
+    }
+
+    std::string_view key() const noexcept
+      requires(!kEncodeKeys)
+    {
+      KeyScratch scratch;
+      return key(scratch);
+    }
+    // Recover the variant from the page only for entry-only operations.
+    std::uint8_t encoding() const noexcept {
+      if constexpr (kEncodeKeys) return ScanHashMapEntryArena::VariantOf(this);
+      return 0;
     }
 
     Digest external_key_digest() const noexcept {
@@ -1255,7 +1391,7 @@ class ScanHashMap {
 
     // Match using the entry alone, including when no map is available.
     bool MatchesKey(const Digest& digest, std::string_view key) const noexcept {
-      return MatchesKeyAt(tail(), digest, key);
+      return MatchesKeyAt(tail(), digest, key, encoding());
     }
 
    private:
@@ -1265,14 +1401,23 @@ class ScanHashMap {
     }
 
     static bool MatchesKeyAt(const std::byte* bytes, const Digest& digest,
-                             std::string_view key) noexcept {
-      // A lookup used to decode this varint once for key_complete() and again
-      // for key(). At billion-key scale the random entry load is already a
-      // cache miss; decode its metadata only once after that load arrives.
-      const KeyMetadata metadata = DecodeKeyMetadata(bytes);
-      if (metadata.logical_size_ != key.size()) return false;
+                             std::string_view key,
+                             std::uint8_t encoding) noexcept {
+      // A one-byte varint covers almost all hits. Short queries can reject
+      // a longer key immediately, without a variable-length decode.
+      const auto first = std::to_integer<std::uint8_t>(*bytes);
+      KeyMetadata metadata{first, 1};
+      if (key.size() < 128) {
+        if (first != key.size()) return false;
+      } else {
+        metadata = DecodeKeyMetadata(bytes);
+        if (metadata.logical_size_ != key.size()) return false;
+      }
       const std::byte* payload = bytes + metadata.encoded_bytes_;
       if (KeyCompleteFor(metadata.logical_size_)) {
+        if constexpr (kEncodeKeys) {
+          if (encoding) return index_key::Equal(payload, key, encoding);
+        }
         // Decimal benchmark and application identifiers commonly occupy
         // 8--16 bytes. Two overlapping 8-byte comparisons cover that whole
         // range without reading beyond either object and avoid an out-of-line
@@ -1501,41 +1646,62 @@ class ScanHashMap {
     arena_ = std::move(arena);
   }
 
+  // Check page capacity and retain the selected representation for admission
+  // and publication. The value tail must describe the exact pending update.
+  std::optional<EntryPlan> PrepareEntry(std::string_view key, bool has_extra,
+                                        std::size_t tail) const noexcept {
+    if (key.size() > Entry::kMaxLogicalKeySize) return std::nullopt;
+    const auto layout = PlanEntry(key, has_extra, tail);
+    if (arena_ && !arena_->CanAllocate(layout.bytes, layout.variant))
+      return std::nullopt;
+    return EntryPlan(key, layout, ValueBytes(has_extra, tail));
+  }
+
   // After the caller validates key length, a false result is the explicit
-  // 32-bit page-ID capacity boundary. value_tail_bytes defaults to the policy
-  // maximum; pass the policy tail size for exact variable-tail admission.
-  // Callers that publish other state before
-  // insertion must check this while mutation remains owner-serialized and
+  // page-ID capacity boundary. Pass the exact tail for variable-width
+  // entries because it determines both the size class and the variant.
+  // Callers that publish other state before insertion must check this
+  // while mutation remains owner-serialized and
   // report ResourceExhausted instead of allowing the handle namespace to wrap.
   bool CanAllocateEntry(std::string_view key, bool has_extra,
                         std::size_t value_tail_bytes =
                             EntryPolicy::kMaxTailBytes) const noexcept {
-    if (key.size() > Entry::kMaxLogicalKeySize) return false;
-    const std::size_t bytes = EntryAllocationBytes(
-        static_cast<std::uint32_t>(key.size()), has_extra, value_tail_bytes);
-    return arena_ == nullptr || arena_->CanAllocate(bytes);
+    return PrepareEntry(key, has_extra, value_tail_bytes).has_value();
   }
 
   // Conservative physical allocation required before an entry replacement or
-  // insertion can be published. A zero result means the existing arena page
-  // and bucket storage suffice. Callers hold the returned process-memory
-  // reservation across the non-suspending mutation, closing the admission to
+  // insertion can be published. A zero result also covers a new page from
+  // an existing span. Check page ID capacity independently with
+  // CanAllocateEntry. Callers hold the returned process-memory reservation
+  // across the non-suspending mutation, closing the admission to
   // allocator-accounting race without adding work to ordinary page reuse.
   std::size_t RequiredAllocationBytes(
       const Digest& digest, std::string_view key, bool has_extra,
       bool inserting, std::size_t value_tail_bytes = EntryPolicy::kMaxTailBytes)
       const noexcept {
+    return AllocationBytes(digest, PlanEntry(key, has_extra, value_tail_bytes),
+                           inserting);
+  }
+
+  // Reuse the key layout, but check current page and bucket availability.
+  std::size_t RequiredAllocationBytes(const Digest& digest,
+                                      const EntryPlan& plan,
+                                      bool inserting) const noexcept {
+    return AllocationBytes(digest, plan.layout_, inserting);
+  }
+
+ private:
+  std::size_t AllocationBytes(const Digest& digest, const Layout& plan,
+                              bool inserting) const noexcept {
     auto add = [](std::size_t left, std::size_t right) noexcept {
       return right > std::numeric_limits<std::size_t>::max() - left
                  ? std::numeric_limits<std::size_t>::max()
                  : left + right;
     };
 
-    const std::size_t entry_bytes = EntryAllocationBytes(
-        static_cast<std::uint32_t>(key.size()), has_extra, value_tail_bytes);
-    std::size_t required = arena_ == nullptr
-                               ? ScanHashMapEntryArena::kPageBytes
-                               : arena_->AllocationBytesIfNewPage(entry_bytes);
+    std::size_t required = arena_ == nullptr ? ScanHashMapEntryArena::kPageBytes
+                                             : arena_->AllocationBytesIfNewPage(
+                                                   plan.bytes, plan.variant);
     if (required != 0) {
       required = add(required, kSlowPathBookkeepingAllowance);
     }
@@ -1572,6 +1738,7 @@ class ScanHashMap {
     return add(required, OverflowChildAllocationBytes(target, 1));
   }
 
+ public:
   // Releases an old representation returned by ReplaceValue after its
   // external pointer-keyed state has been migrated.
   void DestroyDetached(Entry* entry) noexcept {
@@ -1757,8 +1924,9 @@ class ScanHashMap {
   // through `replaced`. Before destroying it, the caller must migrate caches
   // that assume a live object; asynchronous address-only caches can instead
   // use FindAddress to validate membership before dereferencing.
+  // A supplied plan must refer to the verified key of the existing entry.
   Entry* ReplaceValue(Entry* existing, const Value& value, const Digest& digest,
-                      Entry** replaced) {
+                      Entry** replaced, const EntryPlan* plan = nullptr) {
     assert(existing != nullptr);
     assert(replaced != nullptr);
     auto write = read_states_.Write(Hash(digest));
@@ -1769,8 +1937,12 @@ class ScanHashMap {
       return existing;
     }
 
+    // Online writes already have the key. Recovery and rollback can still
+    // reconstruct it from the old entry when no caller-owned key is handy.
+    assert(!plan || existing->MatchesKey(digest, plan->key_));
     typename Entry::Allocation replacement =
-        Entry::CreateReplacement(EnsureArena(), *existing, value);
+        plan ? Entry::CreateImpl(EnsureArena(), digest, plan, value)
+             : Entry::CreateReplacement(EnsureArena(), *existing, value);
     if (replacement.entry_ == nullptr) return nullptr;
     const std::uint64_t hash = Hash(digest);
     const int tables = Rehashing() ? 2 : 1;
@@ -1831,6 +2003,12 @@ class ScanHashMap {
   Entry* InsertNew(const Digest& digest, std::string_view key,
                    const Value& value) {
     return InsertNewImpl(digest, key, value);
+  }
+
+  // Publish the exact key and representation selected during admission.
+  Entry* InsertPlanned(const Digest& digest, const EntryPlan& plan,
+                       const Value& value) {
+    return InsertNewImpl(digest, &plan, value);
   }
 
   // Insert a previously verified indirect identity without materializing
@@ -1894,8 +2072,8 @@ class ScanHashMap {
            bucket = Chained(*bucket) ? Child(table, bucket) : nullptr) {
         for (std::size_t slot = 0; slot < kEntriesPerBucket; ++slot) {
           if (Occupied(*bucket, slot) && bucket->hashes_[slot] == tag) {
-            Entry* entry = Resolve(bucket->entries_[slot]);
-            if (!KeyEquals(*entry, digest, key)) continue;
+            Entry* entry = MatchHandle(bucket->entries_[slot], digest, key);
+            if (!entry) continue;
             const EntryHandle handle = bucket->entries_[slot];
             ClearOccupied(bucket, slot);
             DestroyEntry(entry, handle);
@@ -2443,13 +2621,61 @@ class ScanHashMap {
     return static_cast<const Entry*>(arena_->Resolve(handle));
   }
 
-  static std::size_t EntryAllocationBytes(
-      std::uint32_t logical_size, bool has_extra,
-      std::size_t value_tail_bytes) noexcept {
-    const std::size_t metadata = Entry::KeyMetadataBytesFor(logical_size);
-    const std::size_t payload = Entry::KeyPayloadBytesFor(logical_size);
-    return (has_extra ? sizeof(ExtendedEntry) : sizeof(Entry)) +
-           value_tail_bytes + metadata + payload;
+  static std::size_t ValueBytes(bool has_extra, std::size_t tail) noexcept {
+    return (has_extra ? sizeof(ExtendedEntry) : sizeof(Entry)) + tail;
+  }
+
+  // Choose the same page family for admission, creation and replacement.
+  // A shorter payload only saves memory when the complete slot gets smaller.
+  static Layout PlanEntry(std::string_view key, bool has_extra,
+                          std::size_t tail) noexcept {
+    const auto n = static_cast<std::uint32_t>(key.size());
+    const auto fixed =
+        ValueBytes(has_extra, tail) + Entry::KeyMetadataBytesFor(n);
+    auto bytes = fixed + Entry::KeyPayloadBytesFor(n);
+    if constexpr (kEncodeKeys) {
+      static_assert(EntryPolicy::kMaxInlineKeyBytes == kInlineKeyMaxBytes);
+      if (Entry::KeyCompleteFor(n) && bytes > 32) {
+        using Arena = ScanHashMapEntryArena;
+        const auto raw = Arena::SlotBytes(bytes);
+        const auto bcd = fixed + index_key::BcdBytes(n);
+        // All other representations are at least as large as pure BCD.
+        if (Arena::SlotBytes(bcd) >= raw) return {bytes, 0};
+        const auto prefix =
+            static_cast<std::uint16_t>(index_key::PrefixLength(key));
+        if (!prefix) return {bcd, index_key::kBcd};
+        const auto ascii = fixed + index_key::AsciiBytes(n);
+        const auto ascii_slot = Arena::SlotBytes(ascii);
+        // The suffix is known to be decimal. Compare slot costs first so
+        // we only validate the remaining prefix when ASCII could win.
+        Layout fallback{bytes, index_key::kRaw};
+        auto fallback_slot = raw;
+        if (prefix < n) {
+          const auto mixed = fixed + Entry::KeyMetadataBytesFor(prefix) +
+                             prefix + index_key::BcdBytes(n - prefix);
+          const auto mixed_slot = Arena::SlotBytes(mixed);
+          if (mixed_slot < raw) {
+            fallback = {mixed, index_key::kPrefixBcd, prefix};
+            fallback_slot = mixed_slot;
+          }
+          // Keep either simpler encoding on ties. The varint always
+          // counts the original prefix, even when that prefix is packed.
+          if (prefix >= 8 && fallback_slot > 32) {
+            const auto packed = mixed - prefix + index_key::AsciiBytes(prefix);
+            const auto packed_slot = Arena::SlotBytes(packed);
+            if (packed_slot < fallback_slot && packed_slot < ascii_slot) {
+              if (!index_key::Ascii(key.substr(0, prefix))) return fallback;
+              return {packed, index_key::kAsciiPrefixBcd, prefix};
+            }
+          }
+        }
+        if (ascii_slot < raw && ascii_slot <= fallback_slot &&
+            index_key::Ascii(key.substr(0, prefix)))
+          return {ascii, index_key::kAscii};
+        return fallback;
+      }
+    }
+    return {bytes, 0};
   }
 
   void DestroyEntry(Entry* entry, EntryHandle handle) noexcept {
@@ -2518,7 +2744,8 @@ class ScanHashMap {
   }
 
   static std::uint64_t EntryHash(const Entry& entry) noexcept {
-    return Hash(entry.key_complete() ? ComputeDigest(entry.key())
+    KeyScratch scratch;
+    return Hash(entry.key_complete() ? ComputeDigest(entry.key(scratch))
                                      : entry.external_key_digest());
   }
 
@@ -2814,6 +3041,18 @@ class ScanHashMap {
     return AssignRehashDestinations(target, target_indexes, plan);
   }
 
+  // Both read-only and mutable lookup use the same directory load. Pull
+  // policy context from the map, never from a second random page-header line.
+  [[gnu::always_inline]] Entry* MatchHandle(EntryHandle handle,
+                                            const Digest& digest,
+                                            std::string_view key) const {
+    auto [address, variant] = arena_->ResolveWithVariant(handle);
+    auto* entry = static_cast<Entry*>(address);
+    const EntryPolicy policy(*arena_);
+    const auto* bytes =
+        entry->value_tail() + policy.TailBytesFor(entry->value_);
+    return Entry::MatchesKeyAt(bytes, digest, key, variant) ? entry : nullptr;
+  }
   // Consume the primary bucket's fingerprint mask before considering the
   // overflow chain. Keeping that continuation out of line avoids preserving
   // a broadcast vector across key-comparison calls on the first-bucket path.
@@ -2826,14 +3065,8 @@ class ScanHashMap {
          matches &= matches - 1) {
       const std::size_t slot = std::countr_zero(matches);
       if (Occupied(bucket, slot)) {
-        Entry* entry = Resolve(bucket.entries_[slot]);
-        // The mutable lookup can reuse the arena's policy for both key
-        // comparison and the ensuing update. Standalone readers can still
-        // recover it from the entry.
-        const EntryPolicy policy(*arena_);
-        const auto* bytes =
-            entry->value_tail() + policy.TailBytesFor(entry->value_);
-        if (Entry::MatchesKeyAt(bytes, digest, key)) return entry;
+        if (auto* entry = MatchHandle(bucket.entries_[slot], digest, key))
+          return entry;
       }
     }
     return nullptr;
@@ -2869,8 +3102,8 @@ class ScanHashMap {
          matches &= matches - 1) {
       const std::size_t slot = std::countr_zero(matches);
       if (Occupied(bucket, slot)) {
-        const Entry* entry = Resolve(bucket.entries_[slot]);
-        if (KeyEquals(*entry, digest, key)) return entry;
+        if (auto* entry = MatchHandle(bucket.entries_[slot], digest, key))
+          return entry;
       }
     }
     return nullptr;
@@ -2981,9 +3214,8 @@ class ScanHashMap {
          matches &= matches - 1) {
       const std::size_t slot = std::countr_zero(matches);
       if (Occupied(bucket, slot)) {
-        Entry* entry = Resolve(bucket.entries_[slot]);
-        if (KeyEquals(*entry, digest, key) && accept(std::as_const(*entry)))
-          return entry;
+        Entry* entry = MatchHandle(bucket.entries_[slot], digest, key);
+        if (entry && accept(std::as_const(*entry))) return entry;
       }
     }
     return nullptr;
@@ -3332,27 +3564,37 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   if constexpr (std::is_same_v<Key, std::string_view>) {
     key = input;
     key_bytes = key.size();
+  } else if constexpr (std::is_same_v<Key, const EntryPlan*>) {
+    key = input->key_;
+    key_bytes = key.size();
   } else {
     static_assert(std::is_same_v<Key, std::size_t>);
     key_bytes = input;
   }
   if (key_bytes > kMaxLogicalKeySize) return {};
   const std::uint32_t logical_size = static_cast<std::uint32_t>(key_bytes);
-  const std::size_t metadata_bytes = KeyMetadataBytesFor(logical_size);
-  const std::size_t payload_bytes = KeyPayloadBytesFor(logical_size);
-  const std::size_t tail_bytes = metadata_bytes + payload_bytes;
   const bool extended = EntryPolicy::HasExtraValue(value);
   const EntryPolicy policy(arena);
-  const std::size_t header_bytes =
-      (extended ? sizeof(ExtendedEntry) : sizeof(Entry)) +
-      policy.TailBytesFor(value);
-  if (tail_bytes > std::numeric_limits<std::size_t>::max() - header_bytes) {
-    return {};
+  Layout plan;
+  if constexpr (std::is_same_v<Key, std::string_view>) {
+    plan = PlanEntry(key, extended, policy.TailBytesFor(value));
+  } else if constexpr (std::is_same_v<Key, const EntryPlan*>) {
+    // A changed value footprint could overrun the admitted slot or select
+    // a different page family. Fail before allocating in release builds too.
+    if (input->value_bytes_ != ValueBytes(extended, policy.TailBytesFor(value)))
+      return {};
+    plan = input->layout_;
+  } else {
+    assert(!KeyCompleteFor(logical_size));
+    plan = {(extended ? sizeof(ExtendedEntry) : sizeof(Entry)) +
+                policy.TailBytesFor(value) + KeyMetadataBytesFor(logical_size) +
+                sizeof(Digest),
+            0};
   }
   static_assert(alignof(Entry) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
   static_assert(alignof(ExtendedEntry) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
   const ScanHashMapEntryArena::Allocation allocation =
-      arena.Allocate(header_bytes + tail_bytes);
+      arena.Allocate(plan.bytes, plan.variant);
   if (allocation.pointer_ == nullptr) return {};
   void* storage = allocation.pointer_;
   Entry* entry = nullptr;
@@ -3370,10 +3612,13 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   policy.InitializeTail(&entry->value_, value, entry->value_tail());
   const std::uint8_t written_metadata =
       EncodeKeyMetadata(entry->tail(), logical_size);
-  assert(written_metadata == metadata_bytes);
+  assert(written_metadata == KeyMetadataBytesFor(logical_size));
   std::byte* payload = entry->tail() + written_metadata;
   if (!KeyCompleteFor(logical_size)) {
     std::memcpy(payload, &digest, sizeof(digest));
+  } else if constexpr (kEncodeKeys) {
+    if (plan.prefix) payload += EncodeKeyMetadata(payload, plan.prefix);
+    index_key::Write(payload, key, plan.variant, plan.prefix);
   } else if (!key.empty()) {
     std::memcpy(payload, key.data(), key.size());
   }
@@ -3387,6 +3632,16 @@ typename ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
 ScanHashMap<Value, MaxBucketExponent, EntryPolicy, ReadStripeCount>::Entry::
     CreateReplacement(ScanHashMapEntryArena& arena, const Entry& source,
                       const Value& value) {
+  // A changed expiry or sequence width can move an otherwise identical key
+  // to another slot class. Reapply the same admission rule as on insertion.
+  if constexpr (kEncodeKeys) {
+    if (source.key_complete()) {
+      KeyScratch scratch;
+      return CreateImpl(arena, Digest{}, source.key(scratch), value);
+    }
+  }
+  // Only raw entries and digest-only keys may copy the tail verbatim.
+  assert(source.encoding() == index_key::kRaw);
   const std::size_t tail_bytes = source.tail_bytes();
   const bool extended = EntryPolicy::HasExtraValue(value);
   const EntryPolicy policy(arena);

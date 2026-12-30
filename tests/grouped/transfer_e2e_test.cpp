@@ -161,8 +161,11 @@ TEST(GroupedTransferE2e, FailedExecCopyKeepsOldGraphAndCommitsLaterCommand) {
   const std::string new_value(9 * 1024 * 1024, 'n');
   // A shared hash tag exercises destination ingestion after a previous write
   // on the same EXEC owner without conflating two physical disk populations.
-  const std::string source = "source{transfer-undo}";
-  const std::string destination = "destination{transfer-undo}";
+  // Recover two packed keys with different lengths on the same owner,
+  // then use the decoded destination through the failed COPY's rollback.
+  const std::string source = "source{transfer-undo}" + std::string(96, '0');
+  const std::string destination =
+      "destination{transfer-undo}" + std::string(48, '0');
   const std::string guard = "guard{transfer-undo}";
   {
     Server server(disk, 2);

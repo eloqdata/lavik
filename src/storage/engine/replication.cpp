@@ -477,8 +477,10 @@ bool StorageEngine::Impl::ScanPartitionInline(ScanPartitionState* state) {
           if (entry.value_.kind() == RecordKind::kValue &&
               !IsExpired(entry, state->now_ms_)) {
             if (entry.key_complete()) [[likely]] {
-              add_bytes(entry.key().size());
-              state->result_.keys_.emplace_back(entry.key());
+              RecordIndex::KeyScratch scratch;
+              const auto key = entry.key(scratch);
+              add_bytes(key.size());
+              state->result_.keys_.emplace_back(key);
               state->result_.value_types_.push_back(entry.value_.value_type());
               std::size_t value_bytes = entry.value_.logical_size();
               if (entry.value_.value_type() != ValueType::kString) {

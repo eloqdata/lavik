@@ -22,7 +22,7 @@ RecoveryExpiredTombstone StorageEngine::Impl::ExpiredWinner(
     const RecordIndex::Entry& entry, std::uint8_t db_id, bool detached) const {
   RecoveryExpiredTombstone expired;
   if (entry.key_complete()) {
-    expired.key_ = std::string(entry.key());
+    expired.key_ = entry.CopyKey();
   } else {
     expired.key_ = MaterializeIndexLocation(entry);
   }

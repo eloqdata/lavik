@@ -1927,9 +1927,11 @@ void VerifyTtlReapingReducesMemory(RespClient& client) {
   }
   auto key_for = [key_bytes](std::size_t index) {
     constexpr std::string_view prefix = "{ttl-memory}:";
-    const std::string suffix = std::to_string(index);
-    return std::string(prefix) +
-           std::string(key_bytes - prefix.size() - suffix.size(), '0') + suffix;
+    // End with high-bit padding so neither ASCII nor decimal-suffix packing
+    // can reduce the 100 MiB of key payload this test expects to reclaim.
+    std::string key = std::string(prefix) + std::to_string(index);
+    key.resize(key_bytes, '\xff');
+    return key;
   };
   const std::string survivor = key_for(expiring_keys);
   // Repeated inline overwrites advance the ordinary stream by at least

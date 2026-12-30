@@ -128,6 +128,9 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
   std::vector<std::vector<RecoveryLiveReference>> live(worker_count_);
   std::size_t buffered = 0;
   std::size_t released_since_collect = 0;
+  // Publish consumes the key before advancing to the next root. Reuse
+  // decode capacity across awaits without retaining a large indirect key.
+  std::string inline_key;
   for (auto it = roots.begin(); it != roots.end();) {
     // Detach this root's scratch before any failure path can erase the
     // index entry.
@@ -210,14 +213,14 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
       co_return absl::OkStatus();
     };
     const RecordLocation location = MaterializeIndexLocation(*entry);
-    std::string original;
-    std::string_view key = entry->key();
+    std::string external_key;
+    std::string_view key = entry->key(inline_key);
     if (!entry->key_complete()) {
       auto loaded = co_await LoadOutOfIndexKey(store, location,
                                                entry->logical_key_size());
       if (!loaded.ok()) co_return loaded.status();
-      original = std::move(*loaded);
-      key = original;
+      external_key = std::move(*loaded);
+      key = external_key;
     }
     auto& partition = PartitionForKey(store, key);
     const GroupedObjectVersion version{

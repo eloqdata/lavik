@@ -206,7 +206,7 @@ StorageEngine::Impl::RandomKeyLocal(std::uint8_t db_id) {
                          RecordIndex& index, RecordIndex::Entry* selected)
       -> Task<absl::StatusOr<std::optional<std::string>>> {
     if (selected->key_complete()) {
-      co_return std::optional<std::string>(std::string(selected->key()));
+      co_return std::optional<std::string>(selected->CopyKey());
     }
     const std::uintptr_t identity = reinterpret_cast<std::uintptr_t>(selected);
     const std::uint32_t hash =
@@ -268,7 +268,7 @@ StorageEngine::Impl::RandomKeyLocal(std::uint8_t db_id) {
     const std::uint64_t now_ms = UnixTimeMillis();
     if (IsExpired(*selected, now_ms)) {
       QueueExpiredCandidate(store, selected_partition->id_, db_id, *selected,
-                            selected->key());
+                            {});
       continue;
     }
     auto key = co_await materialize(*selected_partition, index, selected);
@@ -288,7 +288,7 @@ StorageEngine::Impl::RandomKeyLocal(std::uint8_t db_id) {
     index.ForEachWhile([&](RecordIndex::Entry& entry) {
       if (entry.value_.kind() != RecordKind::kValue) return true;
       if (IsExpired(entry, now_ms)) {
-        QueueExpiredCandidate(store, partition.id_, db_id, entry, entry.key());
+        QueueExpiredCandidate(store, partition.id_, db_id, entry, {});
       } else {
         selected = &entry;
         return false;
@@ -359,7 +359,7 @@ void StorageEngine::Impl::PrepareRemoteRead(RemoteReadAwaitable& result,
   if (result.trace_ && !result.trace_->diagnostics_) [[unlikely]]
     result.trace_->lookup_done_ns_ = result.trace_->NowNanos();
   if (!result.Current(*this)) return;
-  if (entry && !entry->key_complete()) return;
+  if (entry && !RecordIndex::Entry::KeyCompleteFor(key.size())) return;
   if (entry == nullptr || entry->value_.kind() == RecordKind::kTombstone) {
     // Ordinary absence needs only a code; a message allocates an Abseil
     // StatusRep.
@@ -780,16 +780,17 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
     const auto current = MaterializeIndexLocation(*found);
     const RecordIndexEntryPolicy policy(*store.record_index_entry_arena_);
     const auto tail = policy.TailBytesFor(IndexUpdate(current, true));
-    if (!index->CanAllocateEntry(key, current.has_expiry(), tail))
+    const auto plan = index->PrepareEntry(key, current.has_expiry(), tail);
+    if (!plan)
       co_return absl::ResourceExhaustedError("record index capacity exhausted");
-    auto reservation = TryReserveMemory(index->RequiredAllocationBytes(
-        digest, key, current.has_expiry(), false, tail));
+    auto reservation =
+        TryReserveMemory(index->RequiredAllocationBytes(digest, *plan, false));
     if (!reservation) {
       RecordMemoryRejection();
       co_return MemoryLimitError("OOM pinned index entry exceeds maxmemory");
     }
     auto replaced = ReplaceIndexLocation(store, *index, found, digest, current,
-                                         nullptr, true);
+                                         nullptr, true, &*plan);
     if (!replaced.ok()) co_return replaced.status();
     found = *replaced;
   }
@@ -836,7 +837,8 @@ Task<absl::StatusOr<DiskValue>> StorageEngine::Impl::GetWithLockState(
       co_return absl::NotFoundError("");
     auto& index = partition.indexes_[db_id];
     auto* found = index.Find(digest, key);
-    if (found != nullptr && !found->key_complete()) [[unlikely]] {
+    if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+        [[unlikely]] {
       if (optimistic_read) {
         // Verifying an out-of-index key suspends before we know this is the
         // requested key, so there is no lock-free linearization point yet.
@@ -941,7 +943,8 @@ Task<std::vector<BatchGetValue>> StorageEngine::Impl::BatchGetLocked(
     if (!partition.indexes_.Get(db_id)) continue;
     auto& index = partition.indexes_[db_id];
     auto* found = index.Find(request.digest_, request.key_);
-    if (found != nullptr && !found->key_complete()) [[unlikely]] {
+    if (found != nullptr &&
+        !RecordIndex::Entry::KeyCompleteFor(request.key_.size())) [[unlikely]] {
       // Key verification can itself require multiple extents or a remote block
       // owner. Keep it on the complete existing state machine rather than
       // duplicating that cold path in the flat batch reader.
@@ -1262,7 +1265,8 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::StringLengthLocked(
     co_return absl::NotFoundError("");
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) {
       co_return resolved.status();
@@ -1321,7 +1325,8 @@ Task<absl::StatusOr<ExpirationInfo>> StorageEngine::Impl::ReadKeyMetadataLocked(
     co_return ExpirationInfo{};
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) co_return resolved.status();
     found = *resolved;
@@ -1368,7 +1373,8 @@ Task<ExpirationInfo> StorageEngine::Impl::GetExpirationLocked(
     co_return ExpirationInfo{};
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) {
       co_return ExpirationInfo{};
@@ -1406,7 +1412,8 @@ Task<absl::StatusOr<RawValue>> StorageEngine::Impl::ReadRawValueLocked(
     co_return absl::NotFoundError("");
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) co_return resolved.status();
     found = *resolved;
@@ -1472,7 +1479,8 @@ Task<bool> StorageEngine::Impl::KeyLive(std::uint8_t db_id,
     co_return false;
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) {
       co_return false;
@@ -1504,7 +1512,8 @@ Task<bool> StorageEngine::Impl::ExistsLocked(std::uint8_t db_id,
     co_return false;
   auto& index = partition.indexes_[db_id];
   auto* found = index.Find(digest, key);
-  if (found != nullptr && !found->key_complete()) [[unlikely]] {
+  if (found != nullptr && !RecordIndex::Entry::KeyCompleteFor(key.size()))
+      [[unlikely]] {
     auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
     if (!resolved.ok()) {
       co_return false;
@@ -2040,7 +2049,7 @@ StorageEngine::Impl::FindVerifiedEntry(
   // between indirect keys must also match the previously checked record.
   auto* current = index.FindCandidateIf(
       digest, key, [&](const RecordIndex::Entry& candidate) {
-        return candidate.key_complete() ||
+        return RecordIndex::Entry::KeyCompleteFor(key.size()) ||
                MaterializeIndexLocation(candidate).SamePhysicalRecord(
                    verified_location);
       });
@@ -2061,7 +2070,10 @@ StorageEngine::Impl::FindVerifiedEntry(WorkerStore& store, RecordIndex& index,
   };
   for (;;) {
     RecordIndex::Entry* first = index.Find(digest, key);
-    if (first == nullptr || first->key_complete()) [[likely]] {
+    // A hit already checked the exact logical length, even for indirect
+    // candidates. Reuse it without chasing the entry's page header again.
+    if (first == nullptr || RecordIndex::Entry::KeyCompleteFor(key.size()))
+        [[likely]] {
       co_return first;
     }
     std::vector<Candidate> candidates;
