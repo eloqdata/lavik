@@ -445,7 +445,7 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
       co_return refill;
     }
   }
-  if (!can_allocate()) {
+  if (!can_allocate()) [[unlikely]] {
     allocator.comfortable_.store(false, std::memory_order_release);
     co_return absl::Status(absl::StatusCode::kResourceExhausted,
                            "device has no allocatable blocks");
@@ -461,7 +461,7 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     }
     allocator.next_allocation_epoch_ = range->first;
     allocator.reserved_epoch_end_ = range->second;
-    if (!can_allocate()) {
+    if (!can_allocate()) [[unlikely]] {
       allocator.comfortable_.store(false, std::memory_order_release);
       co_return absl::Status(absl::StatusCode::kResourceExhausted,
                              "device has no allocatable blocks");
@@ -1187,7 +1187,7 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
         defrag_live_limit_.load(std::memory_order_acquire);
     for (const std::size_t device_index : attempt_order) {
       auto allocated = co_await AllocateFromDevice(device_index, purpose);
-      if (allocated.ok()) {
+      if (allocated.ok()) [[likely]] {
         auto home = std::find(store.home_devices_.begin(),
                               store.home_devices_.end(), device_index);
         if (home != store.home_devices_.end()) {
