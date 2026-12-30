@@ -195,13 +195,19 @@ class WriteBufferTestPeer {
     impl.ReleaseDefragPermit(0);
   }
 
+  static void InitDefragDevices(StorageEngine::Impl& impl) {
+    impl.devices_.resize(2);
+    impl.devices_[1].id_ = 1;
+    impl.defrag_ready_by_device_ =
+        std::make_unique<moodycamel::ConcurrentQueue<std::uint16_t>[]>(2);
+    for (int i = 0; i < 2; ++i)
+      impl.device_allocators_.push_back(std::make_unique<DeviceAllocator>());
+  }
+
   static void CheckDefragBehindOtherDevice() {
     StorageEngine storage({});
     auto& impl = *storage.impl_;
-    impl.devices_.resize(2);
-    impl.devices_[1].id_ = 1;
-    for (int i = 0; i < 2; ++i)
-      impl.device_allocators_.push_back(std::make_unique<DeviceAllocator>());
+    InitDefragDevices(impl);
     auto store = std::make_unique<StorageEngine::Impl::WorkerStore>();
     const auto a = MakeBlockId(0, 12);
     const auto b = MakeBlockId(1, 12);
@@ -213,10 +219,12 @@ class WriteBufferTestPeer {
     // for its block both before and after A starts running.
     auto& first = *impl.device_allocators_[0];
     auto& second = *impl.device_allocators_[1];
-    first.pending_defrags_.store(1);
+    ASSERT_TRUE(impl.PublishDefragRequest(*store, 0, 0));
     EXPECT_TRUE(impl.DefragCanReclaim(only_b));
     ASSERT_TRUE(impl.TryAcquireDefragPermit(0));
-    first.pending_defrags_.store(0);
+    std::uint16_t worker;
+    ASSERT_TRUE(impl.defrag_ready_by_device_[0].try_dequeue(worker));
+    first.pending_defrags_.fetch_sub(1);
     EXPECT_EQ(impl.PopDefragBlock(*store), a);
     EXPECT_EQ(impl.DefragStats().pending_, 0u);
     EXPECT_TRUE(impl.DefragCanReclaim(only_b));
@@ -237,6 +245,49 @@ class WriteBufferTestPeer {
     impl.ReleaseDefragPermit(1);
     EXPECT_FALSE(impl.DefragCanReclaim(only_b));
     impl.ReleaseDefragPermit(0);
+  }
+
+  static void CheckDefragPublishFailure() {
+#if LAVIK_FAULTS_ENABLED
+    StorageEngine storage({});
+    auto& impl = *storage.impl_;
+    InitDefragDevices(impl);
+    auto store = std::make_unique<StorageEngine::Impl::WorkerStore>();
+    const std::size_t only_b[] = {1};
+    // Another worker on A can retry indefinitely. It cannot schedule B.
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(0));
+    impl.QueueDefragBlock(*store, MakeBlockId(1, 12));
+    store->defrag_enqueue_failures_for_test_ = 3;
+    EXPECT_FALSE(impl.PublishDefragRequest(*store, 1, 1));
+    EXPECT_EQ(store->defrag_enqueue_failures_for_test_, 1u);
+    EXPECT_EQ(impl.PendingDefrags(), 0u);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+
+    // The next event retries the original head. Its first attempt fails,
+    // then the retry publishes exactly one request for both blocks.
+    impl.QueueDefragBlock(*store, MakeBlockId(1, 13));
+    ASSERT_TRUE(impl.PublishDefragRequest(*store, 1, 1));
+    EXPECT_EQ(impl.PendingDefrags(), 1u);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(1));
+    std::uint16_t worker;
+    ASSERT_TRUE(impl.defrag_ready_by_device_[1].try_dequeue(worker));
+    EXPECT_EQ(worker, 1u);
+    EXPECT_FALSE(impl.defrag_ready_by_device_[1].try_dequeue(worker));
+    impl.device_allocators_[1]->pending_defrags_.fetch_sub(1);
+    EXPECT_EQ(impl.PopDefragBlock(*store), MakeBlockId(1, 12));
+    EXPECT_EQ(impl.device_allocators_[1]->queued_defrag_blocks_.load(), 1u);
+
+    // Failure at handoff withdraws the previously visible tail as well.
+    store->defrag_enqueue_failures_for_test_ = 2;
+    EXPECT_FALSE(impl.PublishDefragRequest(*store, 1, 1));
+    impl.ReleaseDefragPermit(1);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    EXPECT_EQ(impl.PendingDefrags(), 0u);
+    impl.ReleaseDefragPermit(0);
+#else
+    GTEST_SKIP() << "requires defrag queue failure injection";
+#endif
   }
 
   static Task<absl::Status> RunFinalDefragLimit(StorageEngine& storage) {
@@ -2146,6 +2197,10 @@ TEST(StorageAllocationTest, DefragProgressIsScopedToEligibleDevices) {
 
 TEST(StorageAllocationTest, SeesDefragBehindAnotherDevicesQueueHead) {
   WriteBufferTestPeer::CheckDefragBehindOtherDevice();
+}
+
+TEST(StorageAllocationTest, FailedDefragPublishCannotWaitOnOtherDevice) {
+  WriteBufferTestPeer::CheckDefragPublishFailure();
 }
 
 TEST(StorageAllocationTest, CrossDeviceRelocationClearsSourceStarvation) {

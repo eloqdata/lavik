@@ -1281,10 +1281,11 @@ devices, even when spare qpairs give it read access to other controllers.
 Foreground allocation may wait while an active flush, extent reclaim, or
 runnable defrag can still return space. Only defrag on an eligible device
 counts, including candidates queued behind another device's work on the same
-worker. Repeated failures to find relocation space stall only the source
-device. A successful relocation clears that stall even when it writes to
-another device. Allocation reports exhaustion only after a
-stable observation with no progress in flight. Paused defrag queues do not
+worker. If scheduling fails even after a retry, the worker's queue stops
+counting until a later request succeeds. Repeated failures to find relocation
+space stall only the source device. A successful relocation clears that stall
+even when it writes to another device. Allocation reports exhaustion only after
+a stable observation with no progress in flight. Paused defrag queues do not
 count as runnable progress, so a full-device write can report exhaustion.
 Resuming defrag allows later allocation to wait for and use
 the reclaimed block. Before an allocation reports exhaustion it raises the live

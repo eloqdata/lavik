@@ -424,7 +424,7 @@ Task<absl::Status> StorageEngine::Impl::WakeQueuedDefrags(
 void StorageEngine::Impl::QueueDefragBlock(WorkerStore& store,
                                            std::uint64_t block_id) {
   store.defrag_queue_.push_back(block_id);
-  if (devices_.size() > 1)
+  if (store.defrag_queue_counted_)
     device_allocators_[DeviceIndexForBlock(block_id)]
         ->queued_defrag_blocks_.fetch_add(1, std::memory_order_release);
 }
@@ -432,28 +432,60 @@ void StorageEngine::Impl::QueueDefragBlock(WorkerStore& store,
 std::uint64_t StorageEngine::Impl::PopDefragBlock(WorkerStore& store) {
   const auto block_id = store.defrag_queue_.front();
   store.defrag_queue_.pop_front();
-  if (devices_.size() > 1)
+  if (store.defrag_queue_counted_)
     device_allocators_[DeviceIndexForBlock(block_id)]
         ->queued_defrag_blocks_.fetch_sub(1, std::memory_order_release);
   return block_id;
 }
 
+bool StorageEngine::Impl::PublishDefragRequest(WorkerStore& store,
+                                               std::size_t device_index,
+                                               std::uint16_t worker_id) {
+  auto& pending = device_allocators_[device_index]->pending_defrags_;
+  // A consumer can take the request immediately. Reserve its count once
+  // across both attempts, and roll it back if neither reaches the queue.
+  pending.fetch_add(1, std::memory_order_acq_rel);
+  const auto enqueue = [&] {
+#if LAVIK_FAULTS_ENABLED
+    if (store.defrag_enqueue_failures_for_test_ != 0) {
+      --store.defrag_enqueue_failures_for_test_;
+      return false;
+    }
+#endif
+    return defrag_ready_by_device_[device_index].enqueue(worker_id);
+  };
+  const bool published = enqueue() || enqueue();
+  // Every candidate in this FIFO depends on the same worker request.
+  // On failure retain the blocks locally but withdraw their contribution
+  // until a later request succeeds. Normal pass handoffs need no scan.
+  if (devices_.size() > 1 && published != store.defrag_queue_counted_) {
+    for (const auto block : store.defrag_queue_) {
+      auto& count =
+          device_allocators_[DeviceIndexForBlock(block)]->queued_defrag_blocks_;
+      if (published)
+        count.fetch_add(1, std::memory_order_release);
+      else
+        count.fetch_sub(1, std::memory_order_release);
+    }
+    store.defrag_queue_counted_ = published;
+  }
+  if (!published) pending.fetch_sub(1, std::memory_order_acq_rel);
+  return published;
+}
+
 void StorageEngine::Impl::RequestDefrag(WorkerStore& store) {
-  if (shutdown_flush_requested_.load(std::memory_order_acquire) ||
-      store.defrag_running_ || store.defrag_waiting_ ||
-      store.defrag_queue_.empty()) {
+  if (store.defrag_running_ || store.defrag_waiting_) return;
+  if (store.defrag_queue_.empty()) {
+    store.defrag_queue_counted_ = false;
     return;
   }
+  if (shutdown_flush_requested_.load(std::memory_order_acquire)) return;
   const std::size_t device_index =
       DeviceIndexForBlock(store.defrag_queue_.front());
   store.defrag_waiting_ = true;
   SetDefragPending(true);
   store.defrag_waiting_device_ = device_index;
-  device_allocators_[device_index]->pending_defrags_.fetch_add(
-      1, std::memory_order_acq_rel);
-  if (!defrag_ready_by_device_[device_index].enqueue(store.worker_->id())) {
-    device_allocators_[device_index]->pending_defrags_.fetch_sub(
-        1, std::memory_order_acq_rel);
+  if (!PublishDefragRequest(store, device_index, store.worker_->id())) {
     store.defrag_waiting_ = false;
     SetDefragPending(false);
     spdlog::error("worker[{}] failed to enqueue defrag request for device {}",
@@ -474,7 +506,6 @@ bool StorageEngine::Impl::DefragCanReclaim(
     std::span<const std::size_t> devices) const noexcept {
   constexpr auto kPatience = std::chrono::milliseconds(100);
   const bool paused = defrag_config_.paused_.load(std::memory_order_acquire);
-  bool queued = false;
   for (const auto index : devices) {
     const auto& device = *device_allocators_[index];
     // The permit is acquired before either count drops. Check active last
@@ -494,17 +525,9 @@ bool StorageEngine::Impl::DefragCanReclaim(
         std::chrono::steady_clock::now().time_since_epoch() - since >=
             kPatience)
       continue;
-    if (pending || active) return true;
-    queued = true;
+    return true;
   }
-  if (!queued) return false;
-  // A starved head retries at the tail. Check for a running worker on
-  // either side of the pending scan: it publishes its next request before
-  // releasing the old permit and acquires a permit before consuming a request.
-  // A queue alone may be stranded if publishing the worker failed.
-  return active_defrags_.load(std::memory_order_acquire) != 0 ||
-         PendingDefrags() != 0 ||
-         active_defrags_.load(std::memory_order_acquire) != 0;
+  return false;
 }
 
 void StorageEngine::Impl::FinishDefragPass(WorkerStore& store, bool starved) {

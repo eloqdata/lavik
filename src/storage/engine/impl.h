@@ -2263,6 +2263,11 @@ class StorageEngine::Impl {
     std::deque<std::uint64_t> archive_pending_clears_;
     AsyncNotification archive_bit_cleared_;
     std::deque<std::uint64_t> defrag_queue_;
+    // Only a scheduled worker contributes queued candidates to device totals.
+    bool defrag_queue_counted_ = false;
+#if LAVIK_FAULTS_ENABLED
+    unsigned defrag_enqueue_failures_for_test_ = 0;
+#endif
     // Counts the calls of NoteRevivedBlocksLocal.
     std::uint64_t block_revivals_ = 0;
     std::vector<std::size_t> home_devices_;
@@ -5486,6 +5491,8 @@ class StorageEngine::Impl {
   // Publish candidates until their source device has an active permit.
   void QueueDefragBlock(WorkerStore& store, std::uint64_t block_id);
   std::uint64_t PopDefragBlock(WorkerStore& store);
+  bool PublishDefragRequest(WorkerStore& store, std::size_t device_index,
+                            std::uint16_t worker_id);
   void RequestDefrag(WorkerStore& store);
 
   // `starved`: the pass found no free block for its output.
