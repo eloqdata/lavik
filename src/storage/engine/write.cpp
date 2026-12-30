@@ -4208,17 +4208,22 @@ acquire_active_stream:
   auto publication =
       [&] [[gnu::always_inline]] () -> absl::StatusOr<Publication> {
     const bool has_index_extra = request.expire_at_ms_ != 0;
-    const unsigned index_logical_bytes = RecordIndexPrefix::LogicalBytesFor(
-        static_cast<std::uint32_t>(logical_size));
+    const bool tombstone = request.kind_ == RecordKind::kTombstone;
+    const auto sizes = RecordIndexPrefix::SizesFor(
+        static_cast<std::uint32_t>(total_disk_bytes),
+        static_cast<std::uint32_t>(logical_size),
+        request.value_type_ == ValueType::kString && !request.external_ &&
+            !grouped_root,
+        tombstone, record_header_bytes);
     const RecordIndexEntryPolicy policy(*store.record_index_entry_arena_);
     const auto index_tail_bytes = policy.TailBytesFor(
-        mutation_sequence, index_logical_bytes,
+        mutation_sequence, sizes.bytes(),
         previous_entry && previous_entry->value_.has_pin_slot());
     const bool needs_index_allocation =
         index_ptr != nullptr &&
         (previous_entry == nullptr ||
          previous_entry->has_extra() != has_index_extra ||
-         previous_entry->value_.logical_bytes() < index_logical_bytes ||
+         !previous_entry->value_.FitsSizes(sizes, tombstone) ||
          RecordIndexPrefix::SequenceExtraFor(mutation_sequence) >
              previous_entry->value_.sequence_extra());
     // Keep the borrowed plan inside this non-suspending publication attempt.
@@ -4232,8 +4237,8 @@ acquire_active_stream:
       // The handle's 21-bit page ID is a hard per-worker capacity boundary.
       // Check it after every suspension and before mutating the staging buffer,
       // so exhaustion is reported without leaving a durable record whose index
-      // entry cannot be published. Sequence and logical-size growth need the
-      // same reservation as expiry subtype changes. Page IDs never wrap.
+      // entry cannot be published. A change of size representation needs
+      // the same reservation as expiry or sequence growth. Page IDs never wrap.
       return absl::ResourceExhaustedError(
           "record index entry page capacity exhausted");
     }

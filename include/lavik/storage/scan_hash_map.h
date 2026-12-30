@@ -1278,14 +1278,15 @@ class ScanHashMap {
     Value value() const { return EntryPolicy::Load(value_, optional_extra()); }
 
     bool can_assign(const Value& value) const noexcept {
-      return has_extra() == EntryPolicy::HasExtraValue(value) &&
-             EntryPolicy::CanAssign(value_, value);
+      return CanAssignBound(
+          BindExisting(value, EntryPolicy::ForStored(value_)));
     }
 
     // Standalone entries may outlive their map. Recover the policy from
     // the entry only when the owning map is unavailable.
     void assign(const Value& value) {
-      AssignWith(value, EntryPolicy::ForStored(value_));
+      const auto policy = EntryPolicy::ForStored(value_);
+      AssignWith(BindExisting(value, policy), policy);
     }
 
     // A digest-only match requires the caller to verify the original bytes.
@@ -1305,7 +1306,13 @@ class ScanHashMap {
     }
 
     std::uint32_t logical_key_size() const noexcept {
-      return DecodeKeyMetadata(tail()).logical_size_;
+      return LogicalKeySizeAt(tail());
+    }
+
+    // Policies that reconstruct value metadata can read the same varint
+    // from a known key-tail address without resolving the arena again.
+    static std::uint32_t LogicalKeySizeAt(const std::byte* tail) noexcept {
+      return DecodeKeyMetadata(tail).logical_size_;
     }
 
     // Returns bytes occupied by the tail key-metadata varint. Normal callers
@@ -1395,8 +1402,29 @@ class ScanHashMap {
     }
 
    private:
+    // A policy may reconstruct a value field from the immutable key
+    // length. Only such policies need the varint on an existing entry.
+    static decltype(auto) Bind(const Value& value,
+                               std::size_t key_bytes) noexcept {
+      if constexpr (requires { EntryPolicy::BindKeySize(value, key_bytes); })
+        return EntryPolicy::BindKeySize(value, key_bytes);
+      else
+        return (value);
+    }
+    decltype(auto) BindExisting(const Value& value,
+                                const EntryPolicy& policy) const noexcept {
+      if constexpr (requires { EntryPolicy::BindKeySize(value, 0); })
+        return Bind(value, LogicalKeySizeAt(value_tail() +
+                                            policy.TailBytesFor(value_)));
+      else
+        return (value);
+    }
+    bool CanAssignBound(const Value& value) const noexcept {
+      return has_extra() == EntryPolicy::HasExtraValue(value) &&
+             EntryPolicy::CanAssign(value_, value);
+    }
     void AssignWith(const Value& value, const EntryPolicy& policy) {
-      assert(can_assign(value));
+      assert(CanAssignBound(value));
       policy.Assign(&value_, optional_extra(), value, value_tail());
     }
 
@@ -1925,15 +1953,17 @@ class ScanHashMap {
   // that assume a live object; asynchronous address-only caches can instead
   // use FindAddress to validate membership before dereferencing.
   // A supplied plan must refer to the verified key of the existing entry.
-  Entry* ReplaceValue(Entry* existing, const Value& value, const Digest& digest,
+  Entry* ReplaceValue(Entry* existing, const Value& input, const Digest& digest,
                       Entry** replaced, const EntryPlan* plan = nullptr) {
     assert(existing != nullptr);
     assert(replaced != nullptr);
     auto write = read_states_.Write(Hash(digest));
     RequireDrained(write);
     *replaced = nullptr;
-    if (existing->can_assign(value)) {
-      existing->AssignWith(value, EntryPolicy(*arena_));
+    const EntryPolicy policy(*arena_);
+    const auto& value = existing->BindExisting(input, policy);
+    if (existing->CanAssignBound(value)) {
+      existing->AssignWith(value, policy);
       return existing;
     }
 
@@ -1976,8 +2006,8 @@ class ScanHashMap {
     if (Entry* existing = Find(digest, key); existing != nullptr) {
       // The inline policy never changes representation. Specialized policies
       // use ReplaceValue when a new value needs a different representation.
-      assert(existing->can_assign(value));
-      existing->AssignWith(value, EntryPolicy(*arena_));
+      existing->AssignWith(Entry::Bind(value, key.size()),
+                           EntryPolicy(*arena_));
       return {existing, false, false};
     }
 
@@ -3558,7 +3588,7 @@ typename ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
 ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
             ReadStripeCount>::Entry::CreateImpl(ScanHashMapEntryArena& arena,
                                                 const Digest& digest, Key input,
-                                                const Value& value) {
+                                                const Value& update) {
   std::string_view key;
   std::size_t key_bytes;
   if constexpr (std::is_same_v<Key, std::string_view>) {
@@ -3573,6 +3603,7 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   }
   if (key_bytes > kMaxLogicalKeySize) return {};
   const std::uint32_t logical_size = static_cast<std::uint32_t>(key_bytes);
+  const auto& value = Bind(update, key_bytes);
   const bool extended = EntryPolicy::HasExtraValue(value);
   const EntryPolicy policy(arena);
   Layout plan;

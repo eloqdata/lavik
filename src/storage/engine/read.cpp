@@ -779,7 +779,8 @@ Task<absl::StatusOr<bool>> StorageEngine::Impl::StringPin(std::uint8_t db_id,
   if (!found->value_.has_pin_slot()) {
     const auto current = MaterializeIndexLocation(*found);
     const RecordIndexEntryPolicy policy(*store.record_index_entry_arena_);
-    const auto tail = policy.TailBytesFor(IndexUpdate(current, true));
+    const auto tail = policy.TailBytesFor(
+        policy.BindKeySize(IndexUpdate(current, true), key.size()));
     const auto plan = index->PrepareEntry(key, current.has_expiry(), tail);
     if (!plan)
       co_return absl::ResourceExhaustedError("record index capacity exhausted");
