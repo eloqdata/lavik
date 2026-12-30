@@ -709,11 +709,13 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     unlock.Adopt();
     if (allocator.failed_) co_return *allocator.failed_;
   }
+  const auto free_before = allocator.cold_free_.size();
   for (const auto& block : blocks) {
     if (!QuarantineLocal(device_index, allocator, block.block_id_))
       allocator.cold_free_.push_back(block.block_id_);
   }
-  defrag_starved_since_.store(0, std::memory_order_release);
+  if (allocator.cold_free_.size() != free_before)
+    allocator.defrag_starved_since_.store(0, std::memory_order_release);
   co_return absl::OkStatus();
 }
 
@@ -1222,14 +1224,9 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
       continue;
     }
     if (!wait) co_return DiskSpaceExhausted();
-    const bool defrag_can_reclaim =
-        !DefragStarved() &&
-        (active_defrags_.load(std::memory_order_acquire) != 0 ||
-         (pending_defrags_.load(std::memory_order_acquire) != 0 &&
-          !defrag_config_.paused_.load(std::memory_order_acquire)));
     // All eligible disks were tried. A batch in remote cleanup still owns
     // capacity even after releasing the allocator lock.
-    if (defrag_can_reclaim ||
+    if (DefragCanReclaim(attempt_order) ||
         (options_.archive_ &&
          active_archive_retirements_.load(std::memory_order_acquire) != 0) ||
         active_flushes_.load(std::memory_order_acquire) != 0 ||
@@ -1292,8 +1289,7 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
         "allocator: out of disk space;{} flushes={} defrags={}/{} "
         "extent_reclaims={}",
         devices, active_flushes_.load(std::memory_order_relaxed),
-        active_defrags_.load(std::memory_order_relaxed),
-        pending_defrags_.load(std::memory_order_relaxed),
+        active_defrags_.load(std::memory_order_relaxed), PendingDefrags(),
         active_extent_reclaims_.load(std::memory_order_relaxed));
     co_return DiskSpaceExhausted();
   }

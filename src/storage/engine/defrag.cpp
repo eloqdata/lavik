@@ -351,7 +351,7 @@ bool StorageEngine::Impl::TryAcquireDefragPermit(std::size_t device_index) {
     return false;
   }
   std::atomic<unsigned>& device_active =
-      active_defrags_by_device_[device_index];
+      device_allocators_[device_index]->active_defrags_;
   unsigned active = device_active.load(std::memory_order_acquire);
   while (active < defrag_config_.max_active_per_device_.load(
                       std::memory_order_acquire)) {
@@ -366,8 +366,8 @@ bool StorageEngine::Impl::TryAcquireDefragPermit(std::size_t device_index) {
 }
 
 void StorageEngine::Impl::ReleaseDefragPermit(std::size_t device_index) {
-  active_defrags_by_device_[device_index].fetch_sub(1,
-                                                    std::memory_order_acq_rel);
+  device_allocators_[device_index]->active_defrags_.fetch_sub(
+      1, std::memory_order_acq_rel);
   active_defrags_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
@@ -402,7 +402,8 @@ Task<absl::Status> StorageEngine::Impl::WakeQueuedDefrags(
       ReleaseDefragPermit(device_index);
       co_return absl::OkStatus();
     }
-    pending_defrags_.fetch_sub(1, std::memory_order_acq_rel);
+    device_allocators_[device_index]->pending_defrags_.fetch_sub(
+        1, std::memory_order_acq_rel);
     absl::Status started;
     if (worker_id == bycorf::ThisWorker().id_) {
       started = co_await StartQueuedDefrag(worker_id, device_index);
@@ -431,9 +432,11 @@ void StorageEngine::Impl::RequestDefrag(WorkerStore& store) {
   store.defrag_waiting_ = true;
   SetDefragPending(true);
   store.defrag_waiting_device_ = device_index;
-  pending_defrags_.fetch_add(1, std::memory_order_acq_rel);
+  device_allocators_[device_index]->pending_defrags_.fetch_add(
+      1, std::memory_order_acq_rel);
   if (!defrag_ready_by_device_[device_index].enqueue(store.worker_->id())) {
-    pending_defrags_.fetch_sub(1, std::memory_order_acq_rel);
+    device_allocators_[device_index]->pending_defrags_.fetch_sub(
+        1, std::memory_order_acq_rel);
     store.defrag_waiting_ = false;
     SetDefragPending(false);
     spdlog::error("worker[{}] failed to enqueue defrag request for device {}",
@@ -443,15 +446,33 @@ void StorageEngine::Impl::RequestDefrag(WorkerStore& store) {
   store.worker_->SpawnBackground(WakeQueuedDefrags(device_index));
 }
 
-// Only a returned block can help a pass that found none. Writers must not wait
-// for such passes: without a free block, the device would never refuse a write.
-bool StorageEngine::Impl::DefragStarved() const noexcept {
+unsigned StorageEngine::Impl::PendingDefrags() const noexcept {
+  unsigned pending = 0;
+  for (const auto& device : device_allocators_)
+    pending += device->pending_defrags_.load(std::memory_order_acquire);
+  return pending;
+}
+
+bool StorageEngine::Impl::DefragCanReclaim(
+    std::span<const std::size_t> devices) const noexcept {
   constexpr auto kPatience = std::chrono::milliseconds(100);
-  const std::chrono::steady_clock::duration since{
-      defrag_starved_since_.load(std::memory_order_acquire)};
-  return since.count() != 0 &&
-         std::chrono::steady_clock::now().time_since_epoch() - since >=
-             kPatience;
+  const bool paused = defrag_config_.paused_.load(std::memory_order_acquire);
+  for (const auto index : devices) {
+    const auto& device = *device_allocators_[index];
+    // WakeQueuedDefrags acquires the active permit before dropping pending.
+    // Check pending first so the handoff cannot hide a runnable pass.
+    if ((paused ||
+         device.pending_defrags_.load(std::memory_order_acquire) == 0) &&
+        device.active_defrags_.load(std::memory_order_acquire) == 0)
+      continue;
+    // A pass that keeps retrying without output space must not prevent FULL.
+    const std::chrono::steady_clock::duration since{
+        device.defrag_starved_since_.load(std::memory_order_acquire)};
+    if (since.count() == 0 ||
+        std::chrono::steady_clock::now().time_since_epoch() - since < kPatience)
+      return true;
+  }
+  return false;
 }
 
 void StorageEngine::Impl::FinishDefragPass(WorkerStore& store, bool starved) {
@@ -498,10 +519,11 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
       defrag_config_.block_sleep_ms_.load(std::memory_order_acquire);
   if (starved) {
     std::chrono::steady_clock::rep not_starved = 0;
-    defrag_starved_since_.compare_exchange_strong(
-        not_starved,
-        std::chrono::steady_clock::now().time_since_epoch().count(),
-        std::memory_order_acq_rel);
+    device_allocators_[store->active_defrag_device_]
+        ->defrag_starved_since_.compare_exchange_strong(
+            not_starved,
+            std::chrono::steady_clock::now().time_since_epoch().count(),
+            std::memory_order_acq_rel);
     MaybeQueueDefrag(*store, candidate);
     // Each attempt reads the whole block again.
     constexpr std::uint32_t kStarvedSleepMs = 10;

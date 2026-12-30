@@ -161,6 +161,39 @@ class WriteBufferTestPeer {
     co_return absl::OkStatus();
   }
 
+  static void CheckDefragReclaimDevices() {
+    StorageEngine storage({});
+    auto& impl = *storage.impl_;
+    for (int i = 0; i < 2; ++i)
+      impl.device_allocators_.push_back(std::make_unique<DeviceAllocator>());
+    auto& first = *impl.device_allocators_[0];
+    auto& second = *impl.device_allocators_[1];
+    const std::size_t both[] = {0, 1};
+    const std::size_t only_first[] = {0};
+    const std::size_t only_second[] = {1};
+    const auto starved = (std::chrono::steady_clock::now().time_since_epoch() -
+                          std::chrono::seconds(1))
+                             .count();
+    first.defrag_starved_since_.store(starved);
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(0));
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(1));
+    // SPDK writers can have disjoint home devices. A fallback writer can
+    // still wait for the second device even if the first cannot make progress.
+    EXPECT_FALSE(impl.DefragCanReclaim(only_first));
+    EXPECT_TRUE(impl.DefragCanReclaim(only_second));
+    EXPECT_TRUE(impl.DefragCanReclaim(both));
+    second.defrag_starved_since_.store(starved);
+    EXPECT_FALSE(impl.DefragCanReclaim(both));
+    second.defrag_starved_since_.store(0);
+    second.pending_defrags_.store(1);
+    impl.ReleaseDefragPermit(1);
+    EXPECT_TRUE(impl.DefragCanReclaim(both));
+    EXPECT_EQ(impl.DefragStats().pending_, 1u);
+    impl.defrag_config_.paused_.store(true);
+    EXPECT_FALSE(impl.DefragCanReclaim(both));
+    impl.ReleaseDefragPermit(0);
+  }
+
   static Task<absl::Status> RunFinalDefragLimit(StorageEngine& storage) {
     auto& impl = *storage.impl_;
     const auto ceiling = impl.kDefragLiveLimits.back();
@@ -2022,6 +2055,10 @@ TEST(StorageAllocationTest, SharedStreamRespectsActiveRelocationReserve) {
 
 TEST(StorageAllocationTest, RetriesWhileFinalDefragCandidatesAreQueued) {
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFinalDefragLimit);
+}
+
+TEST(StorageAllocationTest, DefragProgressIsScopedToEligibleDevices) {
+  WriteBufferTestPeer::CheckDefragReclaimDevices();
 }
 
 TEST(DeviceMetadataBufferTest, ReusesBuffersWithOrdinaryPoolsExhausted) {

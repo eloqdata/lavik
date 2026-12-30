@@ -1334,6 +1334,11 @@ struct DeviceAllocator {
   // Blocks whose live records are being copied elsewhere. Only the owner
   // increments it.
   std::atomic<unsigned> active_relocations_{0};
+  // Reclaim progress matters only on devices the waiting writer can use.
+  std::atomic<unsigned> active_defrags_{0};
+  std::atomic<unsigned> pending_defrags_{0};
+  // First pass without output space, reset when this device gets a block back.
+  std::atomic<std::chrono::steady_clock::rep> defrag_starved_since_{0};
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
   // Shared by archive dirty bits during writes and checkpoint discovery
@@ -3013,7 +3018,7 @@ class StorageEngine::Impl {
         .record_sleep_us_ =
             defrag_config_.record_sleep_us_.load(std::memory_order_acquire),
         .active_ = active_defrags_.load(std::memory_order_acquire),
-        .pending_ = pending_defrags_.load(std::memory_order_acquire),
+        .pending_ = PendingDefrags(),
         .live_limit_permille_ =
             defrag_live_limit_.load(std::memory_order_acquire),
     };
@@ -5473,7 +5478,9 @@ class StorageEngine::Impl {
 
   // `starved`: the pass found no free block for its output.
   void FinishDefragPass(WorkerStore& store, bool starved = false);
-  bool DefragStarved() const noexcept;
+  // Whether a runnable pass can still free a block for this allocation.
+  bool DefragCanReclaim(std::span<const std::size_t> devices) const noexcept;
+  unsigned PendingDefrags() const noexcept;
 
   Task<absl::Status> DefragOne(WorkerStore* store);
 
@@ -5566,7 +5573,6 @@ class StorageEngine::Impl {
   std::vector<BlockStateLookup> block_state_lookup_;
   std::vector<std::unique_ptr<DeviceAllocator>> device_allocators_;
   std::vector<std::size_t> defrag_reserve_blocks_;
-  std::unique_ptr<std::atomic<unsigned>[]> active_defrags_by_device_;
   std::unique_ptr<moodycamel::ConcurrentQueue<std::uint16_t>[]>
       defrag_ready_by_device_;
   std::unique_ptr<RecoveryDeviceCursor[]> recovery_device_cursors_;
@@ -5764,10 +5770,6 @@ class StorageEngine::Impl {
   // global mutex.
   std::array<AsyncMutex, kLogicalDatabaseCount> replica_db_epoch_mutexes_;
   std::atomic<unsigned> active_defrags_{0};
-  std::atomic<unsigned> pending_defrags_{0};
-  // Since when defrag passes find no free block, or zero. Any returned block
-  // resets it.
-  std::atomic<std::chrono::steady_clock::rep> defrag_starved_since_{0};
 #if LAVIK_FAULTS_ENABLED
   // Synchronous owner-side injection after a staging-release pin snapshot.
   // Models a remote unpin without OS scheduling; absent in production builds.

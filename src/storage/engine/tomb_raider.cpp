@@ -372,7 +372,7 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
         (std::chrono::steady_clock::now() >= memory_check ||
          (repeat_round &&
           active_defrags_.load(std::memory_order_acquire) == 0 &&
-          pending_defrags_.load(std::memory_order_acquire) == 0))) {
+          PendingDefrags() == 0))) {
       for_memory = co_await TombstonesUnderMemoryPressure();
 #if LAVIK_FAULTS_ENABLED
       if (tomb_raider_test_hook_) {

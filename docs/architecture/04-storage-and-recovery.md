@@ -1279,11 +1279,12 @@ foreground allocations across its weighted home devices. io_uring can then
 fall back to every other configured device; SPDK allocates only from its home
 devices, even when spare qpairs give it read access to other controllers.
 Foreground allocation may wait while an active flush, extent reclaim, or
-runnable defrag can still return
-space; it reports exhaustion only after a stable observation with no progress
-in flight. A queued defrag while defrag is paused is deliberately not counted
-as runnable progress, so a full-device write reports exhaustion instead of
-waiting forever. Resuming defrag allows later allocation to wait for and use
+runnable defrag can still return space. Only defrag on an eligible device
+counts. Repeated failures to find relocation space on one device do not
+suppress progress on another. Allocation reports exhaustion only after a
+stable observation with no progress in flight. Paused defrag queues do not
+count as runnable progress, so a full-device write can report exhaustion.
+Resuming defrag allows later allocation to wait for and use
 the reclaimed block. Before an allocation reports exhaustion it raises the live
 share up to which blocks are defrag candidates, in steps from 50 to 87.5
 percent, and queues the blocks that now qualify. It does this only when the
