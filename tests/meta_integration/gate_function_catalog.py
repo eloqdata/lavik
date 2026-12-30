@@ -16,6 +16,7 @@
 """Managed Function catalog commands through real Meta and native replication."""
 
 import concurrent.futures
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -234,6 +235,14 @@ def full_restart_and_stale_reads(root):
             client.call("FUNCTION", "LOAD", library("full_catalog", "kept"))
             == "full_catalog"
         )
+        flags = (
+            "#!lua name=flags\n"
+            "redis.register_function{function_name='offline', "
+            "callback=function() return 'ok' end, flags={'no-writes','allow-stale'}}\n"
+            "redis.register_function{function_name='online', "
+            "callback=function() return 'ok' end, flags={'no-writes'}}"
+        )
+        assert client.call("FUNCTION", "LOAD", flags) == "flags"
         expected.append(snapshot(client))
 
     def dirty_target(target):
@@ -285,6 +294,25 @@ def full_restart_and_stale_reads(root):
                 reader.call("CONFIG", "SET", "replica-serve-stale-data", "no")
                 for subcommand in ("DUMP", "LIST"):
                     rejects(reader, ("FUNCTION", subcommand), "MASTERDOWN")
+                rejects(reader, ("GET", "k"), "MASTERDOWN")
+                rejects(
+                    reader,
+                    ("EVAL", "#!lua flags=allow-stale\nreturn 1", 0),
+                    "write flag",
+                )
+                header = "#!lua flags=no-writes,allow-stale\n"
+                script = header + "return redis.call('ECHO','ok')"
+                sha = hashlib.sha1(script.encode()).hexdigest()
+                for suffix in ("_RO", ""):
+                    rejects(reader, ("EVAL" + suffix, "return 1", 0), "MASTERDOWN")
+                    rejects(reader, ("FCALL" + suffix, "online", 0), "MASTERDOWN")
+                    assert reader.call("EVAL" + suffix, script, 0) == "ok"
+                    assert reader.call("EVALSHA" + suffix, sha, 0) == "ok"
+                    assert reader.call("FCALL" + suffix, "offline", 0) == "ok"
+                    probe = header + "return redis.pcall('GET',KEYS[1]).err"
+                    assert "stale replica" in reader.call(
+                        "EVAL" + suffix, probe, 1, "k"
+                    )
                 reader.call("CONFIG", "SET", "replica-serve-stale-data", "yes")
                 assert snapshot(reader) == expected[0]
             finally:

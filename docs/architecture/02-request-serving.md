@@ -434,11 +434,17 @@ ownership, persistence, replay, and failure behavior are described in the
 `EVAL`, `EVALSHA`, their `_RO` variants, `FCALL`, and `FCALL_RO` derive their
 key set from `numkeys`. The command layer acquires those declared keys through
 one transaction before starting Lua. The `_RO` command variants use shared
-holds; ordinary `EVAL`, `EVALSHA`, and `FCALL` use exclusive holds regardless
-of the declared runtime flags. A script declares its flags in an optional
+holds. Ordinary `EVAL`, `EVALSHA`, and `FCALL` use exclusive holds except
+when admitted as read-only calls on a disconnected Single replica.
+A script declares its flags in an optional
 `#!lua flags=...` first line, and they are checked before it runs exactly like
-those of a Function. Without that line only its individual commands are
-checked. Calls made through `redis.call` or
+those of a Function. When a disconnected Single replica refuses stale reads,
+only scripts and Functions declaring both `allow-stale` and `no-writes` may
+run. All six invocation forms then use read-only admission and shared holds.
+Keyed commands inside Lua still fail, and no flag permits execution while the
+dataset is loading. Without a header, an EVAL script has no such exemption.
+
+Calls made through `redis.call` or
 `redis.pcall` own arguments extracted from the Lua stack and transfer that
 owner into the command request for keyed execution inside those retained holds.
 Argument ownership survives VM suspension and cross-worker execution.

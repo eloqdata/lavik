@@ -8346,6 +8346,10 @@ Task<absl::Status> ArmOnlyShardCallback(void*, const tx::ShardSlice&) {
 Task<absl::Status> ExecRunShardCallback(void* context,
                                         const tx::ShardSlice& slice);
 
+constexpr char kStaleReplicaError[] =
+    "MASTERDOWN Link with primary is down and replica-serve-stale-data is set "
+    "to no";
+
 bool IsLuaReadOnlyKind(CommandKind kind) {
   return kind == CommandKind::kEvalRo || kind == CommandKind::kEvalShaRo ||
          kind == CommandKind::kFCallRo;
@@ -8517,6 +8521,16 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
     CommandReply local = ExecuteSimpleLocalCommand(command, local_builder);
     co_return EncodedCommandReply{std::string(local.encoded_),
                                   local_builder.outcome()};
+  }
+
+  // allow-stale admits the script, never a data command inside it. Keyed
+  // commands go straight to the transaction and bypass normal dispatch.
+  if (!command.replication_origin_ && g_replication != nullptr &&
+      g_replication->dataset_read_state() ==
+          ReplicationManager::DatasetReadState::kStaleDisabled) {
+    co_return EncodeCommandRejection(
+        "ERR Can not execute the command on a stale replica",
+        CommandErrorReason::kClusterDown);
   }
 
   std::vector<ExecKey> command_keys;
@@ -9003,6 +9017,14 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
         CommandErrorReasonForStatus(execution.status()));
   }
   const std::uint64_t script_flags = (*execution)->flags();
+  // Check the actual callback after any wait for a VM or catalog swap.
+  if (!request.replication_origin_ && g_replication != nullptr &&
+      (script_flags & kLuaFunctionAllowStale) == 0 &&
+      g_replication->dataset_read_state() ==
+          ReplicationManager::DatasetReadState::kStaleDisabled) {
+    co_return EncodeCommandRejection(kStaleReplicaError,
+                                     CommandErrorReason::kClusterDown);
+  }
   // Functions, and scripts with a header, state in advance what they do.
   const bool declares_flags = (script_flags & kLuaScriptWithoutHeader) == 0;
   if (declares_flags && cluster::IsClusterClientMode() &&
@@ -13343,9 +13365,9 @@ const char* CommandServingGenerationError(
   if (read_state == ReplicationManager::DatasetReadState::kLoading) {
     return "LOADING Lavik is loading the dataset from the primary";
   }
-  if (read_state == ReplicationManager::DatasetReadState::kStaleDisabled) {
-    return "MASTERDOWN Link with primary is down and replica-serve-stale-data "
-           "is set to no";
+  if (read_state == ReplicationManager::DatasetReadState::kStaleDisabled &&
+      !IsLuaReadOnlyKind(request.kind_)) {
+    return kStaleReplicaError;
   }
   if (g_replication->ServingGenerationMatches(request.serving_generation_)) {
     return nullptr;
@@ -13408,14 +13430,25 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
   if (g_replication != nullptr && !LoadingAllowedCommand(request)) {
     const auto state = g_replication->dataset_read_state();
     if (state != ReplicationManager::DatasetReadState::kReadable) [[unlikely]] {
-      co_return BuiltReply(reply_builder.AppendRejectedError(
-          state == ReplicationManager::DatasetReadState::kStaleDisabled
-              ? CommandErrorReason::kClusterDown
-              : CommandErrorReason::kLoading,
-          state == ReplicationManager::DatasetReadState::kStaleDisabled
-              ? "MASTERDOWN Link with primary is down and "
-                "replica-serve-stale-data is set to no"
-              : "LOADING Lavik is loading the dataset from the primary"));
+      if (state == ReplicationManager::DatasetReadState::kLoading) {
+        co_return BuiltReply(reply_builder.AppendRejectedError(
+            CommandErrorReason::kLoading,
+            "LOADING Lavik is loading the dataset from the primary"));
+      }
+      if (!IsLuaInvocationCommand(request) || ctx.in_multi_) {
+        co_return BuiltReply(reply_builder.AppendRejectedError(
+            CommandErrorReason::kClusterDown, kStaleReplicaError));
+      }
+      // Only a complete, disconnected Single replica reaches this path.
+      // Use read admission and shared holds even for EVAL/EVALSHA/FCALL.
+      // The VM checks both allow-stale and no-writes before execution.
+      if (!IsLuaReadOnlyKind(kind)) {
+        request.spec_ =
+            FindCommand(kind == CommandKind::kEval      ? "eval_ro"
+                        : kind == CommandKind::kEvalSha ? "evalsha_ro"
+                                                        : "fcall_ro");
+        request.kind_ = request.spec_->kind_;
+      }
     }
   }
   if (cluster::MetaManaged()) {
