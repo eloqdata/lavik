@@ -998,14 +998,91 @@ TEST(RecordIndexTest, CodecBoundariesAndBinaryProbes) {
       ASSERT_EQ(index.Find(digest, k), e);
       ASSERT_EQ(e->logical_key_size(), n);
       ASSERT_EQ(e->key_metadata_bytes(), n < 128 ? 1 : 2);
-      if (ch == char(0xff) || n > 128 || n <= 15)
+      if (ch == char(0xff) || n <= 15)
         EXPECT_EQ(e->encoding(), index_key::kRaw);
+      if (n >= 129 && ch == '0') EXPECT_EQ(e->encoding(), index_key::kBcd);
       if (n) {
         k.back() ^= 1;
         EXPECT_FALSE(e->MatchesKey(digest, k));
       }
     }
   }
+}
+
+TEST(RecordIndexTest, PrefixBcdPreservesBinaryPrefixesAndLongSuffixes) {
+  const auto layout = IndexBlockLayout::For(1, 131069);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1024, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  const RecordLocation v(1, 1, 3, 0, 10, RecordLocation{}.metadata_);
+  RecordIndex::KeyScratch scratch;
+  // A prefix size of 128 changes the inner varint width. A size of 256
+  // catches accidental truncation to a byte even when the total fits.
+  for (const unsigned prefix : {1, 4, 127, 128, 255, 256, 1025, 1536}) {
+    for (const unsigned size : {2047, 2048}) {
+      std::string k(prefix, '\0');
+      k.back() = '\xff';
+      k.append(size - prefix, '0');
+      k.back() = '9';
+      const auto digest = ComputeDigest(k);
+      auto* entry = index.InsertNew(digest, k, v);
+      ASSERT_NE(entry, nullptr);
+      ASSERT_EQ(entry->encoding(), index_key::kPrefixBcd);
+      EXPECT_EQ(entry->key(scratch), k);
+      EXPECT_EQ(entry->CopyKey(), k);
+      EXPECT_EQ(std::as_const(index).Find(digest, k), entry);
+      // Force fingerprint matches on both sides of the split. Check that
+      // high-bit data cannot masquerade as an unpacked decimal digit.
+      for (auto i : {0U, prefix - 1, prefix, size - 1}) {
+        k[i] ^= 0x80;
+        EXPECT_EQ(index.Find(digest, k), nullptr);
+        k[i] ^= 0x80;
+      }
+      EXPECT_TRUE(index.Erase(digest, k));
+    }
+  }
+  const std::string long_key = "user" + std::string(2045, '0');
+  const auto digest = ComputeDigest(long_key);
+  auto* indirect = index.InsertNew(digest, long_key, v);
+  ASSERT_NE(indirect, nullptr);
+  EXPECT_FALSE(indirect->key_complete());
+  EXPECT_EQ(indirect->encoding(), index_key::kRaw);
+  EXPECT_EQ(indirect->external_key_digest(), digest);
+  EXPECT_TRUE(indirect->key(scratch).empty());
+}
+
+TEST(RecordIndexTest, SuffixPackingChoosesSmallestSlotAcrossReplacement) {
+  const auto layout = IndexBlockLayout::For(1, 131069);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      1024, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  RecordLocation value(1, 1, 3, 0, 10, RecordLocation{}.metadata_);
+  const std::string k = "user0000000000000000001";
+  const auto digest = ComputeDigest(k);
+  auto* entry = index.InsertNew(digest, k, value);
+  ASSERT_NE(entry, nullptr);
+  ASSERT_EQ(entry->encoding(), index_key::kPrefixBcd);
+  EXPECT_EQ(entry->CopyKey(), k);
+  EXPECT_EQ(entry->key_metadata_bytes(), 1);
+  for (int i = 2; i < 5000; ++i) {
+    const auto other = "user000000000000000000" + std::to_string(i);
+    ASSERT_NE(index.InsertNew(ComputeDigest(other), other, value), nullptr);
+  }
+  while (index.Maintain()) {
+  }
+  EXPECT_EQ(std::as_const(index).Find(digest, k), entry);
+  // Sequence growth takes the packed slot from 30 to 34 bytes. ASCII
+  // and raw then require 40 and 42 bytes respectively.
+  value.mutation_sequence_ = UINT64_MAX;
+  RecordIndex::Entry* old = nullptr;
+  auto* newer = index.ReplaceValue(entry, value, digest, &old);
+  ASSERT_NE(newer, nullptr);
+  ASSERT_EQ(old, entry);
+  EXPECT_EQ(newer->encoding(), index_key::kAscii);
+  EXPECT_EQ(newer->CopyKey(), k);
+  EXPECT_EQ(old->CopyKey(), k);
+  EXPECT_EQ(index.Find(digest, k), newer);
+  index.DestroyDetached(old);
 }
 
 TEST(RecordIndexTest, AdmissionAndPageReuseRespectKeyRepresentation) {
@@ -1017,12 +1094,13 @@ TEST(RecordIndexTest, AdmissionAndPageReuseRespectKeyRepresentation) {
   const RecordLocation value(1, 1, 3, 0, 1024, RecordLocation{}.metadata_);
   const auto tail =
       RecordIndexEntryPolicy(*arena).TailBytesFor(IndexUpdate(value, false));
-  // All three keys fit a 32-byte slot. With one page ID, the next encoding
+  // All four keys fit a 32-byte slot. With one page ID, the next encoding
   // must wait for the old page to drain, even with free slots on that page.
-  const std::string keys[] = {"0000000000123456", "user:000100000000", "raw"};
-  for (unsigned i = 0; i < 3; ++i) {
+  const std::string keys[] = {"0000000000123456", "user:000100000000", "raw",
+                              "user6284781860667377211"};
+  for (unsigned i = 0; i < std::size(keys); ++i) {
     const auto& key = keys[i];
-    const auto& other = keys[(i + 1) % 3];
+    const auto& other = keys[(i + 1) % std::size(keys)];
     const auto digest = ComputeDigest(key);
     ASSERT_TRUE(index.CanAllocateEntry(key, false, tail));
     auto* inserted = index.InsertNew(digest, key, value);

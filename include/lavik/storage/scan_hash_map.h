@@ -1294,9 +1294,39 @@ class ScanHashMap {
       const auto* payload = bytes + metadata.encoded_bytes_;
       if constexpr (kEncodeKeys)
         return index_key::Decode(payload, metadata.logical_size_, encoding(),
-                                 scratch);
+                                 scratch.data());
       return {reinterpret_cast<const char*>(payload), metadata.logical_size_};
     }
+    // Reuse an existing string in coroutine frames instead of retaining a
+    // maximum-sized scratch array across suspension. Raw keys still borrow
+    // the entry. Indirect keys leave the caller's loaded string untouched.
+    std::string_view key(std::string& storage) const
+      requires(kEncodeKeys)
+    {
+      const auto* bytes = tail();
+      const auto metadata = DecodeKeyMetadata(bytes);
+      const auto n = metadata.logical_size_;
+      if (!KeyCompleteFor(n)) return {};
+      const auto* payload = bytes + metadata.encoded_bytes_;
+      const auto enc = encoding();
+      if (!enc) return {reinterpret_cast<const char*>(payload), n};
+      storage.resize_and_overwrite(n, [&](char* out, std::size_t) noexcept {
+        index_key::Decode(payload, n, enc, out);
+        return n;
+      });
+      return storage;
+    }
+
+    // Produce an owning copy when the key must outlive the entry.
+    std::string CopyKey() const
+      requires(kEncodeKeys)
+    {
+      std::string storage;
+      const auto view = key(storage);
+      if (view.data() != storage.data()) storage.assign(view);
+      return storage;
+    }
+
     std::string_view key() const noexcept
       requires(!kEncodeKeys)
     {
@@ -2519,6 +2549,7 @@ class ScanHashMap {
   struct Layout {
     std::size_t bytes;
     std::uint8_t variant;
+    std::uint16_t prefix = 0;
   };
   // Choose the same page family for admission, creation and replacement.
   // A shorter payload only saves memory when the complete slot gets smaller.
@@ -2529,16 +2560,31 @@ class ScanHashMap {
                  Entry::KeyMetadataBytesFor(n);
     auto bytes = fixed + Entry::KeyPayloadBytesFor(n);
     if constexpr (kEncodeKeys) {
-      static_assert(Entry::KeyCompleteFor(index_key::kLimit));
-      if (n <= index_key::kLimit && bytes > 32) {
-        auto raw = ScanHashMapEntryArena::SlotBytes(bytes);
-        auto bcd = fixed + index_key::Bytes(n, index_key::kBcd);
-        if (bcd >= raw || ScanHashMapEntryArena::SlotBytes(bcd) >= raw)
-          return {bytes, 0};
-        if (index_key::Digits(key)) return {bcd, index_key::kBcd};
-        auto ascii = fixed + index_key::Bytes(n, index_key::kAscii);
-        if (ScanHashMapEntryArena::SlotBytes(ascii) < raw &&
-            index_key::Ascii(key))
+      static_assert(EntryPolicy::kMaxInlineKeyBytes == kInlineKeyMaxBytes);
+      if (Entry::KeyCompleteFor(n) && bytes > 32) {
+        using Arena = ScanHashMapEntryArena;
+        const auto raw = Arena::SlotBytes(bytes);
+        const auto bcd = fixed + index_key::BcdBytes(n);
+        // All other representations are at least as large as pure BCD.
+        if (Arena::SlotBytes(bcd) >= raw) return {bytes, 0};
+        const auto prefix =
+            static_cast<std::uint16_t>(index_key::PrefixLength(key));
+        if (!prefix) return {bcd, index_key::kBcd};
+        const auto ascii = fixed + index_key::AsciiBytes(n);
+        const auto ascii_slot = Arena::SlotBytes(ascii);
+        // Keep the existing ASCII page family on a tie. A binary prefix
+        // can still benefit from BCD when ASCII is unavailable.
+        if (prefix < n) {
+          const auto mixed = fixed + Entry::KeyMetadataBytesFor(prefix) +
+                             prefix + index_key::BcdBytes(n - prefix);
+          const auto mixed_slot = Arena::SlotBytes(mixed);
+          if (mixed_slot < raw) {
+            if (ascii_slot <= mixed_slot && index_key::Ascii(key))
+              return {ascii, index_key::kAscii};
+            return {mixed, index_key::kPrefixBcd, prefix};
+          }
+        }
+        if (ascii_slot < raw && index_key::Ascii(key))
           return {ascii, index_key::kAscii};
       }
     }
@@ -3475,7 +3521,8 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   if (!KeyCompleteFor(logical_size)) {
     std::memcpy(payload, &digest, sizeof(digest));
   } else if constexpr (kEncodeKeys) {
-    index_key::Write(payload, key, plan.variant);
+    if (plan.prefix) payload += EncodeKeyMetadata(payload, plan.prefix);
+    index_key::Write(payload, key, plan.variant, plan.prefix);
   } else if (!key.empty()) {
     std::memcpy(payload, key.data(), key.size());
   }

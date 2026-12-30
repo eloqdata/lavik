@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <cstring>
 #include <string_view>
+
+#include "lavik/storage/format.h"
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #elif defined(__ARM_NEON)
@@ -35,22 +37,12 @@ static_assert(std::endian::native == std::endian::little);
 // Page variants are private to the runtime index. A length always counts
 // original bytes. This preserves leading zeros, odd final digits and arbitrary
 // binary keys without changing varints or the digest input.
-enum Encoding : std::uint8_t { kRaw, kBcd, kAscii };
-// Bound scratch space in maintenance operations and coroutine frames. Longer
-// keys keep their original representation, including the indirect-key cutoff.
-inline constexpr unsigned kLimit = 128;
-using Scratch = std::array<char, kLimit>;
+enum Encoding : std::uint8_t { kRaw, kBcd, kAscii, kPrefixBcd };
+using Scratch = std::array<char, kInlineKeyMaxBytes>;
 
-// The last partial ASCII group stays verbatim.
-inline std::size_t Bytes(std::size_t n, std::uint8_t enc) noexcept {
-  return enc == kBcd ? (n + 1) / 2 : enc == kAscii ? n - n / 8 : n;
-}
-
-inline bool Digits(std::string_view s) noexcept {
-  for (unsigned char c : s)
-    if (static_cast<unsigned>(c - '0') > 9) return false;
-  return true;
-}
+// The last partial ASCII group stays verbatim. BCD rounds an odd suffix up.
+inline std::size_t BcdBytes(std::size_t n) noexcept { return (n + 1) / 2; }
+inline std::size_t AsciiBytes(std::size_t n) noexcept { return n - n / 8; }
 
 inline bool Ascii(std::string_view s) noexcept {
   unsigned char high = 0;
@@ -69,12 +61,49 @@ inline Word Load(const void* p) noexcept {
   return v;
 }
 
-// The planner has already validated the input and reserved Bytes() bytes.
-inline void Write(std::byte* dst, std::string_view key,
-                  std::uint8_t enc) noexcept {
+// Only a trailing run needs to be numeric. The prefix may contain zeros,
+// high bytes or other digit runs. Check groups from the end so a long
+// nonnumeric prefix costs at most one partial group.
+inline std::size_t PrefixLength(std::string_view key) noexcept {
+  std::size_t n = key.size();
+  while (n >= 8) {
+    const Word x = Load(key.data() + n - 8);
+    // With all high nibbles equal to 3, adding six cannot carry across
+    // bytes. It changes a high nibble exactly for low nibbles 10..15.
+    constexpr Word mask = 0xf0f0f0f0f0f0f0f0ULL;
+    constexpr Word zero = 0x3030303030303030ULL;
+    if ((x & mask) != zero || ((x + 0x0606060606060606ULL) & mask) != zero)
+      break;
+    n -= 8;
+  }
+  while (n && static_cast<unsigned>(key[n - 1] - '0') <= 9) --n;
+  return n;
+}
+
+// A nonempty prefix is followed by at least one digit, so its unsigned
+// varint fits in two bytes. The outer key length includes both parts.
+static_assert(kInlineKeyMaxBytes <= (1U << 14));
+inline std::size_t ReadPrefix(const unsigned char*& p) noexcept {
+  const unsigned first = *p++;
+  if (first < 128) return first;
+  return (first & 127) | (static_cast<unsigned>(*p++) << 7);
+}
+
+// The planner has already validated the suffix. The caller writes the
+// prefix-length varint using the same encoder as the logical key length.
+inline void Write(std::byte* dst, std::string_view key, std::uint8_t enc,
+                  std::size_t prefix) noexcept {
   auto* p = reinterpret_cast<unsigned char*>(dst);
   auto* s = key.data();
   auto n = key.size();
+  if (enc == kPrefixBcd) {
+    assert(prefix && prefix < n);
+    std::memcpy(p, s, prefix);
+    p += prefix;
+    s += prefix;
+    n -= prefix;
+    enc = kBcd;
+  }
   if (enc == kBcd) {
     while (n >= 2) {
       *p++ = (s[0] - '0') | ((s[1] - '0') << 4);
@@ -114,12 +143,21 @@ inline Word UnpackBcd(const unsigned char* p) noexcept {
 
 // Raw views borrow the entry. Packed views use the caller's scratch buffer.
 inline std::string_view Decode(const std::byte* data, std::size_t n,
-                               std::uint8_t enc, Scratch& scratch) noexcept {
+                               std::uint8_t enc, char* buffer) noexcept {
   if (!enc) return {reinterpret_cast<const char*>(data), n};
-  assert(n <= kLimit);
+  assert(n <= kInlineKeyMaxBytes);
   auto* p = reinterpret_cast<const unsigned char*>(data);
-  auto* out = scratch.data();
+  auto* out = buffer;
   const auto length = n;
+  if (enc == kPrefixBcd) {
+    const auto prefix = ReadPrefix(p);
+    assert(prefix && prefix < n);
+    std::memcpy(out, p, prefix);
+    p += prefix;
+    out += prefix;
+    n -= prefix;
+    enc = kBcd;
+  }
   while (n >= 8) {
     const Word x = enc == kBcd ? UnpackBcd(p) : UnpackAscii(p);
     std::memcpy(out, &x, 8);
@@ -132,7 +170,7 @@ inline std::string_view Decode(const std::byte* data, std::size_t n,
       out[i] = '0' + ((p[i / 2] >> (4 * (i % 2))) & 15);
   } else if (n)
     std::memcpy(out, p, n);
-  return {scratch.data(), length};
+  return {buffer, length};
 }
 
 // Keep packed comparison separate from raw lookup. Expand into registers
@@ -142,6 +180,21 @@ inline std::string_view Decode(const std::byte* data, std::size_t n,
   auto* p = reinterpret_cast<const unsigned char*>(data);
   auto* s = key.data();
   auto n = key.size();
+  if (enc == kPrefixBcd) {
+    const auto prefix = ReadPrefix(p);
+    assert(prefix && prefix < n);
+    // Four-byte prefixes are common on short decimal IDs. A fixed width
+    // lets the compiler compare one unaligned word without a libc call.
+    if (prefix == 4) {
+      if (std::memcmp(s, p, 4) != 0) return false;
+    } else if (std::memcmp(s, p, prefix) != 0) {
+      return false;
+    }
+    s += prefix;
+    p += prefix;
+    n -= prefix;
+    enc = kBcd;
+  }
   if (enc == kBcd) {
 #if defined(__SSE2__) || defined(__ARM_NEON)
     while (n >= 16) {

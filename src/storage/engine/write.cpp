@@ -1541,9 +1541,8 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       }
       loaded_key = std::move(*key);
     }
-    RecordIndex::KeyScratch undo_scratch;
     const std::string_view undo_key = current->key_complete()
-                                          ? current->key(undo_scratch)
+                                          ? current->key(loaded_key)
                                           : std::string_view(loaded_key);
     const Digest undo_digest = ComputeDigest(undo_key);
     auto& partition = PartitionForKey(store, undo_key);
@@ -1837,8 +1836,7 @@ Task<absl::Status> StorageEngine::Impl::RollbackTxLocal(
       if (!loaded.ok()) co_return loaded.status();
       external_key = std::move(*loaded);
     }
-    RecordIndex::KeyScratch scratch;
-    const auto key = current->key_complete() ? current->key(scratch)
+    const auto key = current->key_complete() ? current->key(external_key)
                                              : std::string_view(external_key);
     auto& partition = PartitionForKey(store, key);
     auto root_retirement = RetiredRecordOf(applied, nullptr);

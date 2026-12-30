@@ -206,8 +206,7 @@ StorageEngine::Impl::RandomKeyLocal(std::uint8_t db_id) {
                          RecordIndex& index, RecordIndex::Entry* selected)
       -> Task<absl::StatusOr<std::optional<std::string>>> {
     if (selected->key_complete()) {
-      RecordIndex::KeyScratch scratch;
-      co_return std::optional<std::string>(std::string(selected->key(scratch)));
+      co_return std::optional<std::string>(selected->CopyKey());
     }
     const std::uintptr_t identity = reinterpret_cast<std::uintptr_t>(selected);
     const std::uint32_t hash =

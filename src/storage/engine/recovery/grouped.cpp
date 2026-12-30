@@ -211,8 +211,7 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     };
     const RecordLocation location = MaterializeIndexLocation(*entry);
     std::string original;
-    RecordIndex::KeyScratch scratch;
-    std::string_view key = entry->key(scratch);
+    std::string_view key = entry->key(original);
     if (!entry->key_complete()) {
       auto loaded = co_await LoadOutOfIndexKey(store, location,
                                                entry->logical_key_size());
