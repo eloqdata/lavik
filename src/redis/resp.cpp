@@ -17,8 +17,13 @@
 #include "lavik/resp.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -26,6 +31,10 @@
 #include <string_view>
 
 #include "absl/strings/str_cat.h"
+
+extern "C" {
+#include "fpconv_dtoa.h"
+}
 
 namespace lavik {
 
@@ -724,21 +733,37 @@ std::string_view ReplyBuilder::AppendBoolean(bool value) {
   return AppendInteger(value ? 1 : 0);
 }
 
-std::string_view ReplyBuilder::AppendDouble(double value) {
-  char digits[64];
-  const auto [end, error] =
-      std::to_chars(digits, digits + sizeof(digits), value);
-  assert(error == std::errc{});
-  if (version_ == RespVersion::k3) {
-    buffer_.push_back(',');
-  } else {
-    buffer_.push_back('$');
-    AppendUnsigned(buffer_, static_cast<std::uint64_t>(end - digits));
-    buffer_.append("\r\n");
+std::string_view FormatDoubleTo(
+    double value, std::span<char, kMaximumFormattedDoubleBytes> output) {
+  if (value == 0) return std::signbit(value) ? "-0" : "0";
+  if (std::isnan(value)) return "nan";
+  return FormatLuaNumberTo(value, output);
+}
+
+std::string_view FormatLuaNumberTo(
+    double value, std::span<char, kMaximumFormattedDoubleBytes> output) {
+  // Match Redis double2ll's cutoff. Above it even integral doubles take
+  // fpconv's path, which can emit fewer significant digits or an exponent.
+  constexpr double kSafeIntegerLimit =
+      static_cast<double>(std::numeric_limits<std::int64_t>::max() / 2);
+  if (value >= -kSafeIntegerLimit && value <= kSafeIntegerLimit &&
+      std::trunc(value) == value) {
+    const auto formatted =
+        std::to_chars(output.data(), output.data() + output.size(),
+                      static_cast<std::int64_t>(value));
+    assert(formatted.ec == std::errc{});
+    return std::string_view(output.data(), formatted.ptr);
   }
-  buffer_.append(digits, end);
-  buffer_.append("\r\n");
-  return buffer_;
+  // Matching notation alone misses ties between shortest decimals. Lua can
+  // use these bytes as a key or member, so the last digit matters too.
+  static_assert(kMaximumFormattedDoubleBytes >= 24);
+  const int size = fpconv_dtoa(value, output.data());
+  return std::string_view(output.data(), static_cast<std::size_t>(size));
+}
+
+std::string_view ReplyBuilder::AppendDouble(double value) {
+  std::array<char, kMaximumFormattedDoubleBytes> buffer;
+  return AppendDoubleText(FormatDoubleTo(value, buffer));
 }
 
 std::string_view ReplyBuilder::AppendDoubleText(std::string_view value) {
@@ -801,8 +826,14 @@ std::string_view ReplyBuilder::AppendError(std::string_view prefix,
   outcome_ = {CommandResult::kFailed, CommandErrorReason::kClientError,
               CommandErrorPrefixForReply(prefix.empty() ? message : prefix)};
   buffer_.push_back('-');
+  const std::size_t line = buffer_.size();
   buffer_.append(prefix);
   buffer_.append(message);
+  // An error is one line, and messages can quote client or script text. A line
+  // break inside would end this reply and start a forged one.
+  std::replace_if(
+      buffer_.begin() + static_cast<std::ptrdiff_t>(line), buffer_.end(),
+      [](char byte) { return byte == '\r' || byte == '\n'; }, ' ');
   buffer_.append("\r\n");
   return buffer_;
 }

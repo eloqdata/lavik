@@ -880,6 +880,90 @@ TEST(ListE2eTest, FreshMinimumStorageUsesImplicitEmptyCatalog) {
   }
 }
 
+TEST(ListE2eTest, DisabledFunctionLibrarySurvivesImportRestartAndRepair) {
+  const std::string prefix = lavik::test::TestDataPath(
+      "lavik-disabled-function-" + std::to_string(::getpid()));
+  const std::string data = prefix + ".data";
+  const std::string log = prefix + ".log";
+  const std::string snapshot = prefix + ".rdb";
+  FileCleanup data_cleanup(data), log_cleanup(log), rdb_cleanup(snapshot);
+  const int fd =
+      ::open(data.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::posix_fallocate(fd, 0, 256ULL * 1024 * 1024), 0);
+  ASSERT_EQ(::close(fd), 0);
+
+  // Old versions stored only the library sources. Importing those bytes lets
+  // the same binary exercise both RDB recovery and the next local restart.
+  const std::vector<std::string> codes{
+      "#!lua name=good\nredis.register_function('working', function() return "
+      "42 end)",
+      "#!lua name=legacy\n"
+      "redis.register_function('partial', function() return 0 end)\n"
+      "local floor = getfenv(0).math.floor",
+      "#!lua name=obsolete\nlocal proxy = newproxy(true)\n"
+      "redis.register_function('obsolete', function() return 1 end)"};
+  lavik::rdb::StreamEncoder encoder(10);
+  std::ofstream output(snapshot, std::ios::binary);
+  output << encoder.Header();
+  for (const auto& code : codes) {
+    const auto fragment = lavik::rdb::EncodeFunctionLibraryEntry(code);
+    encoder.Account(fragment);
+    output << fragment;
+  }
+  output << encoder.Finish();
+  output.close();
+  ASSERT_TRUE(output.good());
+
+  const auto port = FindFreePort();
+  const auto dump = lavik::rdb::EncodeFunctionDump(codes);
+  {
+    ServerProcess server(g_lavik_binary, port, data, log, 2, {},
+                         {"--load-rdb", snapshot});
+    RespClient client(port);
+    EXPECT_EQ(client.Command({"SET", "key", "kept"}), "+OK");
+    EXPECT_EQ(client.Command({"FCALL", "working", "0"}), ":42");
+    EXPECT_EQ(client.Command({"FUNCTION", "DUMP"}), Bulk(dump));
+    server.Stop();
+  }
+  {
+    ServerProcess server(g_lavik_binary, port, data, log, 2);
+    RespClient client(port);
+    EXPECT_EQ(client.Command({"GET", "key"}), Bulk("kept"));
+    EXPECT_EQ(client.Command({"FCALL", "working", "0"}), ":42");
+    EXPECT_EQ(client.Command({"FCALL", "partial", "0"}),
+              "-ERR Function not found");
+    const auto list = client.Command(
+        {"FUNCTION", "LIST", "LIBRARYNAME", "legacy", "WITHCODE"});
+    EXPECT_NE(list.find(Bulk("disabled_reason")), std::string::npos);
+    EXPECT_NE(list.find("getfenv"), std::string::npos);
+    EXPECT_NE(list.find(Bulk(codes[1])), std::string::npos);
+    EXPECT_NE(list.find(Bulk("functions") + "\r\n*0"), std::string::npos);
+    EXPECT_TRUE(client.Command({"FUNCTION", "LOAD", "REPLACE", codes[1]})
+                    .starts_with("-ERR"));
+    EXPECT_TRUE(client.Command({"FUNCTION", "RESTORE", dump, "FLUSH"})
+                    .starts_with("-ERR"));
+    EXPECT_EQ(client.Command({"FUNCTION", "DUMP"}), Bulk(dump));
+    EXPECT_EQ(client.Command({"FUNCTION", "DELETE", "obsolete"}), "+OK");
+    EXPECT_EQ(
+        client.Command({"FUNCTION", "LOAD", "REPLACE",
+                        "#!lua name=legacy\nredis.register_function('partial', "
+                        "function() return 7 end)"}),
+        Bulk("legacy"));
+    server.Stop();
+  }
+  {
+    ServerProcess server(g_lavik_binary, port, data, log, 2);
+    RespClient client(port);
+    EXPECT_EQ(client.Command({"FCALL", "partial", "0"}), ":7");
+    EXPECT_EQ(client.Command({"FCALL", "working", "0"}), ":42");
+    const auto list = client.Command({"FUNCTION", "LIST"});
+    EXPECT_EQ(list.find("disabled_reason"), std::string::npos);
+    EXPECT_EQ(list.find("obsolete"), std::string::npos);
+    server.Stop();
+  }
+}
+
 TEST(ListE2eTest, FunctionCatalogCrashRecoverySelectsCommittedRoot) {
 #if defined(NDEBUG) && !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires a Debug or fault-instrumented server";

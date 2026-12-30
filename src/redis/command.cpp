@@ -56,6 +56,7 @@
 #include "bycorf/io/storage.h"
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/cycle_clock.h"
+#include "bycorf/runtime/sync.h"
 #include "bycorf/runtime/worker.h"
 #include "client_limit.h"
 #include "cluster_command.h"
@@ -125,8 +126,20 @@ std::string g_server_config_file;
 std::chrono::steady_clock::time_point g_server_start;
 // Cached closures share the worker VM's KEYS/ARGV globals. Keep Lua scripts
 // serialized across redis.call() yields on a worker; ordinary commands are
-// not subject to this gate.
+// not subject to this gate. Scripts wait in arrival order: the next one polls
+// the flag, the others wait for its turn. One poller keeps the worker from
+// going to sleep between the short steps of a script on other workers, which
+// costs more than the poll, and the rest do not take part in every round.
+thread_local AsyncMutex g_lua_turn_mutex;
 thread_local bool g_lua_execution_active = false;
+
+class LuaExecutionGuard {
+ public:
+  LuaExecutionGuard() = default;
+  LuaExecutionGuard(const LuaExecutionGuard&) = delete;
+  LuaExecutionGuard& operator=(const LuaExecutionGuard&) = delete;
+  ~LuaExecutionGuard() { g_lua_execution_active = false; }
+};
 
 struct ClientConnectionRecord {
   enum class Type { kNormal, kReplica, kPubSub };
@@ -8336,10 +8349,9 @@ Task<absl::Status> ArmOnlyShardCallback(void*, const tx::ShardSlice&) {
 Task<absl::Status> ExecRunShardCallback(void* context,
                                         const tx::ShardSlice& slice);
 
-bool IsDeclaredLuaKey(CommandArgsView keys, std::string_view candidate) {
-  return std::any_of(keys.begin(), keys.end(),
-                     [&](std::string_view key) { return key == candidate; });
-}
+constexpr char kStaleReplicaError[] =
+    "MASTERDOWN Link with primary is down and replica-serve-stale-data is set "
+    "to no";
 
 bool IsLuaReadOnlyKind(CommandKind kind) {
   return kind == CommandKind::kEvalRo || kind == CommandKind::kEvalShaRo ||
@@ -8478,7 +8490,7 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
   }
   const bool write = (flags & kCmdWrite) != 0;
   if ((IsLuaReadOnlyKind(eval_request.kind_) ||
-       (lua_execution->function_flags() & kLuaFunctionNoWrites) != 0) &&
+       (lua_execution->flags() & kLuaFunctionNoWrites) != 0) &&
       (flags & (kCmdWrite | kCmdMayReplicate)) != 0) {
     co_return EncodeCommandRejection(
         "ERR Write commands are not allowed from read-only scripts.",
@@ -8492,10 +8504,10 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
         "READONLY You can't write against a read only replica.",
         CommandErrorReason::kReadOnly);
   }
-  const bool function_allows_oom =
-      (lua_execution->function_flags() &
+  const bool script_allows_oom =
+      (lua_execution->flags() &
        (kLuaFunctionAllowOom | kLuaFunctionNoWrites)) != 0;
-  if (write && !function_allows_oom && MayGrowMemory(command) &&
+  if (write && !script_allows_oom && MayGrowMemory(command) &&
       RejectForMemory(0)) {
     co_return EncodeCommandRejection(
         "OOM command not allowed when used memory > 'maxmemory'.",
@@ -8514,12 +8526,29 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
                                   local_builder.outcome()};
   }
 
+  // allow-stale admits the script, never a data command inside it. Keyed
+  // commands go straight to the transaction and bypass normal dispatch.
+  if (!command.replication_origin_ && g_replication != nullptr &&
+      g_replication->dataset_read_state() ==
+          ReplicationManager::DatasetReadState::kStaleDisabled) {
+    co_return EncodeCommandRejection(
+        "ERR Can not execute the command on a stale replica",
+        CommandErrorReason::kClusterDown);
+  }
+
   std::vector<ExecKey> command_keys;
-  command_keys.reserve(keys->count());
+  command_keys.reserve(keys->count() + 1);
   std::uint32_t slot = 0;
-  for (std::size_t index = keys->first_; index <= keys->last_;
-       index += keys->step_) {
-    if (!IsDeclaredLuaKey(declared_keys, command.args_[index])) {
+  // The key view of a sorted-set aggregation covers only its sources, so the
+  // destination that precedes them is added here.
+  const bool zset_aggregate_store =
+      command.kind_ == CommandKind::kZDiffStore ||
+      command.kind_ == CommandKind::kZInterStore ||
+      command.kind_ == CommandKind::kZUnionStore;
+  for (std::size_t index = zset_aggregate_store ? 1 : keys->first_;
+       index <= keys->last_;
+       index = index < keys->first_ ? keys->first_ : index + keys->step_) {
+    if (!lua_execution->DeclaresKey(command.args_[index])) {
       co_return EncodeCommandRejection(
           "ERR Script attempted to access an undeclared key",
           CommandErrorReason::kPermission);
@@ -8552,12 +8581,15 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
     }
   }
 
+  // Read-only scripts have no write receipts. The locked helpers take the
+  // per-worker receipts by reference but touch them only for writes, so an
+  // empty vector stands in when a read runs without them.
+  std::vector<storage::TxShardWrites> no_writes;
   if (command.kind_ == CommandKind::kSortRo) {
     // SORT's derived reads must use the outer script's already-held keys;
     // acquiring new locks here could deadlock against another transaction.
     std::vector<SortExecKey> sort_keys;
     for (const auto& key : declared_keys) sort_keys.push_back({.name_ = key});
-    std::vector<storage::TxShardWrites> no_writes;
     co_return co_await ExecuteSortCommandLocked(
         command, sort_keys, no_writes, /*deterministic_set_order=*/true);
   }
@@ -8604,9 +8636,10 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
 
   EncodedCommandReply reply;
   if (routed_multi && sequential != ExecSequentialFamily::kNone) {
-    reply = co_await ExecuteExecSequentialCommand(sequential, command,
-                                                  command_keys, *tx_writes,
-                                                  /*script_context=*/true);
+    reply = co_await ExecuteExecSequentialCommand(
+        sequential, command, command_keys,
+        tx_writes == nullptr ? no_writes : *tx_writes,
+        /*script_context=*/true);
     CollectLuaReplicationEffects(command, reply, effects);
     co_return reply;
   }
@@ -8619,7 +8652,7 @@ Task<EncodedCommandReply> ExecuteLuaRedisCallBody(
     // single request rather than cloning its arguments into a temporary queue.
     InitExecRun(run, std::span<const CommandRequest>(&command, 1), all_keys,
                 replies, reply_chunks, 0, 1);
-    run.tx_writes_ = tx_writes->data();
+    run.tx_writes_ = tx_writes == nullptr ? nullptr : tx_writes->data();
     absl::Status dispatched = co_await transaction->Execute(
         &ExecRunShardCallback, &run, /*release=*/false);
     if (!dispatched.ok()) {
@@ -8747,30 +8780,24 @@ Task<EncodedCommandReply> ExecuteLuaRedisCall(
 }
 
 Task<bool> BeginLuaExecution(OnlineLatencyTrace* diagnostics = nullptr) {
-  while (g_lua_execution_active) {
-    TraceSpanScope admission(diagnostics, TraceStage::kAdmissionWait);
-    co_await Yield(*ThisWorker().self_);
-  }
+  TraceSpanScope admission(diagnostics, TraceStage::kAdmissionWait);
+  bycorf::Worker& worker = *ThisWorker().self_;
+  co_await g_lua_turn_mutex.Lock();
+  UnlockGuard turn(&g_lua_turn_mutex, &worker);
+  while (g_lua_execution_active) co_await Yield(worker);
   g_lua_execution_active = true;
   co_return true;
 }
 
-class LuaExecutionGuard {
- public:
-  LuaExecutionGuard() = default;
-  LuaExecutionGuard(const LuaExecutionGuard&) = delete;
-  LuaExecutionGuard& operator=(const LuaExecutionGuard&) = delete;
-  ~LuaExecutionGuard() { g_lua_execution_active = false; }
-};
-
 Task<bool> CacheLuaScriptOnAllWorkers(const std::string& sha,
-                                      std::string_view bytecode) {
+                                      std::string_view bytecode,
+                                      std::uint64_t flags) {
   auto operation = co_await AcquireFunctionCatalogOperation();
   bytecode = StoreLuaScript(sha, bytecode);
   if (bytecode.empty()) co_return false;
   for (unsigned worker = 0; worker < g_storage->worker_count(); ++worker) {
-    auto cache = [sha, bytecode] {
-      return CacheLuaScriptLocally(sha, bytecode);
+    auto cache = [sha, bytecode, flags] {
+      return CacheLuaScriptLocally(sha, bytecode, flags);
     };
     bool cached = false;
     if (worker == ThisWorker().id_) {
@@ -8922,12 +8949,6 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
 
   const bool source_kind = IsEvalSourceKind(request.kind_);
   const bool function_kind = IsFCallCommand(request);
-  std::unique_ptr<FunctionCatalogOperationGuard> function_catalog_guard;
-  if (function_kind) {
-    const auto started = bycorf::ReadCycleCounter();
-    function_catalog_guard = co_await AcquireFunctionCatalogOperation();
-    *admission_ticks += bycorf::ReadCycleCounter() - started;
-  }
   std::string_view script;
   std::string sha;
   if (source_kind) {
@@ -8944,21 +8965,46 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
   const auto declared_keys = request.args_.View().subspan(key_begin, key_count);
   const std::size_t argv_begin = 3 + key_count;
   const auto script_argv = request.args_.View().subspan(argv_begin);
-  const auto vm_wait_started = bycorf::ReadCycleCounter();
-  (void)co_await BeginLuaExecution(request.latency_trace_);
-  *admission_ticks += bycorf::ReadCycleCounter() - vm_wait_started;
+  const auto admission_started = bycorf::ReadCycleCounter();
+  for (;;) {
+    (void)co_await BeginLuaExecution(request.latency_trace_);
+    // A Function is looked up below without suspending, in this worker's own
+    // runtime. That needs no Function guard: the guard is taken again and again
+    // while clients change the catalog or publish new scripts, and an FCALL
+    // that needed it together with its turn for the VM would hardly ever run.
+    // Only the swap to a new catalog must not overlap. Do not wait for its end
+    // while owning the VM, because it needs every worker and cached scripts
+    // would wait too.
+    if (!function_kind || !FunctionCatalogSwapActive()) break;
+    g_lua_execution_active = false;
+    TraceSpanScope admission(request.latency_trace_,
+                             TraceStage::kAdmissionWait);
+    while (FunctionCatalogSwapActive()) co_await Yield(*ThisWorker().self_);
+  }
+  *admission_ticks += bycorf::ReadCycleCounter() - admission_started;
   LuaExecutionGuard lua_execution;
   TraceSpanScope script_prepare(request.latency_trace_,
                                 TraceStage::kScriptPrepare);
   const bool source_cached =
       source_kind && !sha.empty() && FindCachedLuaScript(sha).has_value();
+  LuaScriptHeader header;
+  if (source_kind && !source_cached) {
+    auto parsed = ParseLuaScriptHeader(script);
+    if (!parsed.ok()) {
+      co_return EncodeCommandError(
+          absl::StrCat("ERR ", parsed.status().message()),
+          CommandErrorReasonForStatus(parsed.status()));
+    }
+    header = *parsed;
+  }
   absl::StatusOr<std::unique_ptr<LuaExecution>> execution =
       function_kind
           ? LuaExecution::CreateFunction(request.args_[1], declared_keys,
                                          script_argv, request.resp_version_)
       : source_kind && !source_cached
-          ? LuaExecution::Create(script, declared_keys, script_argv,
-                                 request.resp_version_)
+          ? LuaExecution::Create(script.substr(header.size_), declared_keys,
+                                 script_argv, request.resp_version_,
+                                 header.flags_)
           : LuaExecution::CreateCached(sha, declared_keys, script_argv,
                                        request.resp_version_);
   if (!execution.ok()) {
@@ -8973,49 +9019,56 @@ Task<EncodedCommandReply> ExecuteEvalWithTransaction(
                      execution.status().message()),
         CommandErrorReasonForStatus(execution.status()));
   }
-  if (function_kind && cluster::IsClusterClientMode() &&
-      ((*execution)->function_flags() & kLuaFunctionNoCluster) != 0) {
-    // Redis refuses no-cluster functions on cluster nodes (script.c; the text
+  const std::uint64_t script_flags = (*execution)->flags();
+  // Check the actual callback after any wait for a VM or catalog swap.
+  if (!request.replication_origin_ && g_replication != nullptr &&
+      (script_flags & kLuaFunctionAllowStale) == 0 &&
+      g_replication->dataset_read_state() ==
+          ReplicationManager::DatasetReadState::kStaleDisabled) {
+    co_return EncodeCommandRejection(kStaleReplicaError,
+                                     CommandErrorReason::kClusterDown);
+  }
+  // Functions, and scripts with a header, state in advance what they do.
+  const bool declares_flags = (script_flags & kLuaScriptWithoutHeader) == 0;
+  if (declares_flags && cluster::IsClusterClientMode() &&
+      (script_flags & kLuaFunctionNoCluster) != 0) {
+    // Redis refuses no-cluster scripts on cluster nodes (script.c; the text
     // is verbatim and addReplyError prefixes "-ERR "). The check sits after
-    // function resolution (the flags are only known then) and before any
-    // execution. It precedes the *_ro write-flag check so FCALL_RO on a
-    // no-cluster function reports the cluster reason first.
+    // script resolution (the flags are only known then) and before any
+    // execution. It precedes the *_ro write-flag check so a *_RO call of a
+    // no-cluster script reports the cluster reason first.
     co_return EncodeCommandError(
         "ERR Can not run script on cluster, 'no-cluster' flag is set.");
   }
-  if (request.kind_ == CommandKind::kFCallRo &&
-      (((*execution)->function_flags() & kLuaFunctionNoWrites) == 0)) {
+  if (declares_flags && IsLuaReadOnlyKind(request.kind_) &&
+      (script_flags & kLuaFunctionNoWrites) == 0) {
     co_return EncodeCommandError(
         "ERR Can not execute a script with write flag using *_ro command.");
   }
-  if (function_kind) {
-    const std::uint64_t flags = (*execution)->function_flags();
+  if (declares_flags) {
     const bool reject_writes = g_replication != nullptr
                                    ? g_replication->reject_writes()
                                    : g_replica_read_only;
     if (!request.replication_origin_ && reject_writes &&
-        (flags & kLuaFunctionNoWrites) == 0) {
+        (script_flags & kLuaFunctionNoWrites) == 0) {
       co_return EncodeCommandError(
           "READONLY Can not run script with write flag on readonly replica",
           CommandErrorReason::kReadOnly);
     }
-    if ((flags & (kLuaFunctionAllowOom | kLuaFunctionNoWrites)) == 0 &&
+    if ((script_flags & (kLuaFunctionAllowOom | kLuaFunctionNoWrites)) == 0 &&
         RejectForMemory(0)) {
       co_return EncodeCommandError(
           "OOM allow-oom flag is not set on the script, can not run it when "
           "used memory > 'maxmemory'",
           CommandErrorReason::kOom);
     }
-    // The callback is rooted on this coroutine's stack, and LuaExecution owns
-    // the worker runtime that created the thread. Catalog replacement can
-    // therefore retire that whole VM without invalidating the in-flight call.
-    // Keep the catalog barrier only around lookup instead of serializing all
-    // FCALL execution process-wide.
-    function_catalog_guard.reset();
   }
+  // A Function's callback is rooted on this coroutine's stack, and LuaExecution
+  // owns the worker runtime that created the thread. Catalog replacement can
+  // therefore retire that whole VM without invalidating the in-flight call.
   if (source_kind && !source_cached && !sha.empty()) {
-    const bool cached =
-        co_await CacheLuaScriptOnAllWorkers(sha, (*execution)->bytecode());
+    const bool cached = co_await CacheLuaScriptOnAllWorkers(
+        sha, (*execution)->bytecode(), script_flags);
     if (!cached) {
       co_return EncodeCommandError("ERR unable to cache compiled Lua script");
     }
@@ -9267,14 +9320,24 @@ Task<CommandReply> ExecuteScript(const CommandRequest& request,
     if (FindCachedLuaScript(sha).has_value()) {
       co_return BuiltReply(reply_builder.AppendBulkString(sha));
     }
-    auto execution = LuaExecution::Create(request.args_[2], empty, empty);
+    const std::string_view script = request.args_[2];
+    const auto header = ParseLuaScriptHeader(script);
+    if (!header.ok()) {
+      co_return BuiltReply(reply_builder.AppendError(
+          CommandErrorReasonForStatus(header.status()),
+          absl::StrCat("ERR ", header.status().message())));
+    }
+    auto execution =
+        LuaExecution::Create(script.substr(header->size_), empty, empty,
+                             RespVersion::k2, header->flags_);
     if (!execution.ok()) {
       co_return BuiltReply(reply_builder.AppendError(
           CommandErrorReasonForStatus(execution.status()),
           absl::StrCat("ERR Error compiling script: ",
                        execution.status().message())));
     }
-    if (!(co_await CacheLuaScriptOnAllWorkers(sha, (*execution)->bytecode()))) {
+    if (!(co_await CacheLuaScriptOnAllWorkers(sha, (*execution)->bytecode(),
+                                              header->flags_))) {
       co_return BuiltReply(
           reply_builder.AppendError("ERR unable to cache compiled Lua script"));
     }
@@ -9349,8 +9412,11 @@ Task<absl::Status> ApplyFunctionCatalogTarget(
   });
   absl::Status authorized = RecheckClusterRequestAuthority(request);
   if (!authorized.ok()) co_return authorized;
-  auto staged =
-      co_await GlobalFunctionCatalog().StageCompleteCatalog(std::move(target));
+  // The primary already enforced the load limit on a replicated mutation.
+  auto staged = co_await GlobalFunctionCatalog().StageCompleteCatalog(
+      std::move(target), request.replication_origin_
+                             ? std::nullopt
+                             : std::optional(kLuaFunctionLoadLimit));
   if (!staged.ok()) co_return staged.status();
   auto publication = co_await PrepareFunctionMutationPublication(request);
   if (!publication.ok()) {
@@ -9376,6 +9442,11 @@ Task<absl::Status> ApplyFunctionCatalogTarget(
   }
   co_return absl::OkStatus();
 }
+
+// Copies of each library source that FUNCTION RESTORE holds at its peak: the
+// request and decoded text, the old and new catalogs, the durable dump and the
+// replication payload, and one more on every worker that builds the libraries.
+std::size_t FunctionRestoreCopies() { return 8 + g_storage->worker_count(); }
 
 CommandReply FunctionMutationError(const CommandRequest& request,
                                    ReplyBuilder& reply_builder,
@@ -9564,10 +9635,31 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
             "APPEND or REPLACE."));
       }
     }
+    constexpr std::string_view kInvalidPayload =
+        "ERR DUMP payload version or checksum are wrong";
+    const auto expanded = rdb::MeasureFunctionDump(request.args_[2]);
+    if (absl::IsOutOfRange(expanded.status())) {
+      co_return FunctionMutationError(request, reply_builder,
+                                      expanded.status());
+    }
+    // Do not decode a payload that cannot be measured: entries in front of the
+    // bad one would be expanded without an admission.
+    if (!expanded.ok()) {
+      co_return BuiltReply(reply_builder.AppendError(kInvalidPayload));
+    }
+    std::optional<MemoryReservation> admission;
+    // A replica must follow its source, which admitted the same catalog.
+    if (!request.replication_origin_) {
+      admission = TryReserveMemory(*expanded * FunctionRestoreCopies());
+      if (!admission) {
+        RecordMemoryRejection();
+        co_return BuiltReply(
+            reply_builder.AppendError("OOM FUNCTION RESTORE expanded size"));
+      }
+    }
     auto decoded = rdb::DecodeFunctionDump(request.args_[2]);
     if (!decoded.ok()) {
-      co_return BuiltReply(reply_builder.AppendError(
-          "ERR DUMP payload version or checksum are wrong"));
+      co_return BuiltReply(reply_builder.AppendError(kInvalidPayload));
     }
     const std::vector<LuaFunctionLibrary> previous =
         SnapshotLuaFunctionLibraries();
@@ -9629,7 +9721,8 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
       if (pattern.has_value() && !RedisGlobMatch(*pattern, library.name_)) {
         continue;
       }
-      reply_builder.AppendMapHeader(with_code ? 4 : 3);
+      const bool disabled = !library.disabled_api_.empty();
+      reply_builder.AppendMapHeader(3 + with_code + disabled);
       reply_builder.AppendBulkString("library_name");
       reply_builder.AppendBulkString(library.name_);
       reply_builder.AppendBulkString("engine");
@@ -9648,6 +9741,12 @@ Task<CommandReply> ExecuteFunction(const CommandRequest& request,
         }
         reply_builder.AppendBulkString("flags");
         AppendLuaFunctionFlags(reply_builder, function.flags_);
+      }
+      if (disabled) {
+        reply_builder.AppendBulkString("disabled_reason");
+        reply_builder.AppendBulkString(
+            absl::StrCat("Library initialization requires disabled Lua API '",
+                         library.disabled_api_, "'"));
       }
       if (with_code) {
         reply_builder.AppendBulkString("library_code");
@@ -13269,9 +13368,9 @@ const char* CommandServingGenerationError(
   if (read_state == ReplicationManager::DatasetReadState::kLoading) {
     return "LOADING Lavik is loading the dataset from the primary";
   }
-  if (read_state == ReplicationManager::DatasetReadState::kStaleDisabled) {
-    return "MASTERDOWN Link with primary is down and replica-serve-stale-data "
-           "is set to no";
+  if (read_state == ReplicationManager::DatasetReadState::kStaleDisabled &&
+      !IsLuaReadOnlyKind(request.kind_)) {
+    return kStaleReplicaError;
   }
   if (g_replication->ServingGenerationMatches(request.serving_generation_)) {
     return nullptr;
@@ -13334,14 +13433,25 @@ Task<CommandReply> DispatchCommandImpl(ConnectionContext& ctx,
   if (g_replication != nullptr && !LoadingAllowedCommand(request)) {
     const auto state = g_replication->dataset_read_state();
     if (state != ReplicationManager::DatasetReadState::kReadable) [[unlikely]] {
-      co_return BuiltReply(reply_builder.AppendRejectedError(
-          state == ReplicationManager::DatasetReadState::kStaleDisabled
-              ? CommandErrorReason::kClusterDown
-              : CommandErrorReason::kLoading,
-          state == ReplicationManager::DatasetReadState::kStaleDisabled
-              ? "MASTERDOWN Link with primary is down and "
-                "replica-serve-stale-data is set to no"
-              : "LOADING Lavik is loading the dataset from the primary"));
+      if (state == ReplicationManager::DatasetReadState::kLoading) {
+        co_return BuiltReply(reply_builder.AppendRejectedError(
+            CommandErrorReason::kLoading,
+            "LOADING Lavik is loading the dataset from the primary"));
+      }
+      if (!IsLuaInvocationCommand(request) || ctx.in_multi_) {
+        co_return BuiltReply(reply_builder.AppendRejectedError(
+            CommandErrorReason::kClusterDown, kStaleReplicaError));
+      }
+      // Only a complete, disconnected Single replica reaches this path.
+      // Use read admission and shared holds even for EVAL/EVALSHA/FCALL.
+      // The VM checks both allow-stale and no-writes before execution.
+      if (!IsLuaReadOnlyKind(kind)) {
+        request.spec_ =
+            FindCommand(kind == CommandKind::kEval      ? "eval_ro"
+                        : kind == CommandKind::kEvalSha ? "evalsha_ro"
+                                                        : "fcall_ro");
+        request.kind_ = request.spec_->kind_;
+      }
     }
   }
   if (cluster::MetaManaged()) {

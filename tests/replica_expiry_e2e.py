@@ -412,10 +412,6 @@ def exercise_rollback(primary, replica):
     """A command fails in a transaction, and a later one writes its key."""
     for mode in ("multi", "script"):
         for i, (seeds, failing, following) in enumerate(ROLLBACKS):
-            # Sorted-set store destination routing inside Lua scripts is added
-            # in a separate pull request.
-            if mode == "script" and failing[0] == "ZUNIONSTORE":
-                continue
             key = f"k:rollback:{mode}:{i}"
             for command in seeds:
                 primary.call(*fill(command, key))

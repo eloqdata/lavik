@@ -122,7 +122,9 @@ struct lua_State {
   TValue env;  /* temporary place for environments */
   GCObject *openupval;  /* list of open upvalues in this stack */
   GCObject *gclist;
+  struct ParserBuffer *parserbuffers;  /* nested loads owned by this thread */
   struct lua_longjmp *errorJmp;  /* current error recover point */
+  const char *errortag;  /* host tag on the last runtime error */
   ptrdiff_t errfunc;  /* current error handling function (stack index) */
 };
 

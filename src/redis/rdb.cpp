@@ -2995,6 +2995,25 @@ std::string EncodeFunctionDump(std::span<const std::string> libraries) {
   return payload;
 }
 
+absl::StatusOr<std::size_t> MeasureFunctionDump(std::string_view payload) {
+  if (payload.size() < 10) return Bad("truncated FUNCTION DUMP payload");
+  Reader reader(payload.substr(0, payload.size() - 10));
+  std::size_t source_bytes = 0, bytes = 0;
+  while (!reader.done()) {
+    std::uint8_t type = 0;
+    if (!reader.Byte(&type) || type != kFunction2)
+      return Bad("FUNCTION DUMP payload contains a non-function entry");
+    auto length = MeasureString(&reader);
+    if (!length.ok()) return length.status();
+    source_bytes += *length;
+    bytes += *length + 2 * sizeof(std::string);
+    if (source_bytes > storage::kMaxFunctionCatalogBytes)
+      return absl::OutOfRangeError(
+          "Function catalog dump exceeds the 1 GiB limit");
+  }
+  return bytes;
+}
+
 absl::StatusOr<std::vector<std::string>> DecodeFunctionDump(
     std::string_view payload) {
   if (payload.size() < 10) return Bad("truncated FUNCTION DUMP payload");

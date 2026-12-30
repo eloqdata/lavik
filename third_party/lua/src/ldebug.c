@@ -614,15 +614,19 @@ static void addinfo (lua_State *L, const char *msg) {
 }
 
 
-void luaG_errormsg (lua_State *L) {
-  if (L->errfunc != 0) {  /* is there an error handling function? */
+void luaG_errormsg (lua_State *L, const char *tag) {
+  /* An error raised by a hook stops the script. Do not hand it to a message
+     handler of that script: hooks are off here, so nothing could stop it. */
+  if (L->errfunc != 0 && L->allowhook) {  /* is there an error function? */
     StkId errfunc = restorestack(L, L->errfunc);
     if (!ttisfunction(errfunc)) luaD_throw(L, LUA_ERRERR);
     setobjs2s(L, L->top, L->top - 1);  /* move argument */
     setobjs2s(L, L->top - 1, errfunc);  /* push function */
     incr_top(L);
     luaD_call(L, L->top - 2, 1);  /* call it */
+    tag = NULL;  /* the handler supplied a new error object */
   }
+  L->errortag = tag;
   luaD_throw(L, LUA_ERRRUN);
 }
 
@@ -632,6 +636,6 @@ void luaG_runerror (lua_State *L, const char *fmt, ...) {
   va_start(argp, fmt);
   addinfo(L, luaO_pushvfstring(L, fmt, argp));
   va_end(argp);
-  luaG_errormsg(L);
+  luaG_errormsg(L, NULL);
 }
 

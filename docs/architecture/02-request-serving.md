@@ -104,6 +104,9 @@ name, or reply-version state is changed. The selected version follows every
 subsequent `CommandRequest` and `ReplyBuilder`. RESP3 handlers can therefore
 emit native nulls, booleans, doubles, maps, sets, and push frames, while the same
 logical replies retain their RESP2-compatible encodings on RESP2 connections.
+Double replies and Lua command arguments use Redis 7.2 decimal conversion.
+Replies preserve signed zero and normalize NaNs. Lua arguments use integer
+zero for either sign of zero and preserve the NaN sign.
 An `EXEC` retains its entry version for the outer aggregate header; a queued
 `HELLO` changes later child replies and the connection version that remains
 after `EXEC`.
@@ -421,8 +424,8 @@ guard and can temporarily observe the per-worker transition.
 `FunctionCatalog` owns the deeper Function lifecycle. A mutation constructs a
 complete hidden runtime on every worker, verifies identical metadata, commits
 the canonical `FUNCTION DUMP` to storage, and only then swaps the runtime and
-process-global maps. Function invocations, reads, mutations, RDB installation,
-and promotion capture share its guard. Startup restores and validates the
+process-global maps. Function catalog reads, mutations, RDB installation, and
+promotion capture share its guard. Startup restores and validates the
 durable catalog before Redis readiness when one exists; a fresh set starts
 with the canonical empty catalog without allocating a durable root. Full
 ownership, persistence, replay, and failure behavior are described in the
@@ -431,8 +434,17 @@ ownership, persistence, replay, and failure behavior are described in the
 `EVAL`, `EVALSHA`, their `_RO` variants, `FCALL`, and `FCALL_RO` derive their
 key set from `numkeys`. The command layer acquires those declared keys through
 one transaction before starting Lua. The `_RO` command variants use shared
-holds; ordinary `EVAL`, `EVALSHA`, and `FCALL` use exclusive holds regardless
-of the Function's runtime flags. Calls made through `redis.call` or
+holds. Ordinary `EVAL`, `EVALSHA`, and `FCALL` use exclusive holds except
+when admitted as read-only calls on a disconnected Single replica.
+A script declares its flags in an optional
+`#!lua flags=...` first line, and they are checked before it runs exactly like
+those of a Function. When a disconnected Single replica refuses stale reads,
+only scripts and Functions declaring both `allow-stale` and `no-writes` may
+run. All six invocation forms then use read-only admission and shared holds.
+Keyed commands inside Lua still fail, and no flag permits execution while the
+dataset is loading. Without a header, an EVAL script has no such exemption.
+
+Calls made through `redis.call` or
 `redis.pcall` own arguments extracted from the Lua stack and transfer that
 owner into the command request for keyed execution inside those retained holds.
 Argument ownership survives VM suspension and cross-worker execution.
@@ -466,21 +478,44 @@ replication effects remain attached to the outer invocation rather than
 becoming independent commands.
 
 Cached closures share VM globals, so Lua invocations are serialized per worker
-even when a script yields to execute a command on another owner. The persistent
+even when a script yields to execute a command on another owner. They enter the
+worker's VM in arrival order, and only the next one polls for it. The persistent
 global table and its lookup metatable are recursively read-only; reads of
 absent globals fail instead of returning nil, matching the Redis sandbox and
 preventing scripts from probing disabled libraries. Ordinary commands do not
-take this worker-local Lua gate. Once an invocation exceeds
+take this worker-local Lua gate. An invocation holds its database admission
+and declared keys before it waits for the worker's VM. A newly compiled script
+is published to every worker under the process-wide Function guard while its
+invocation owns the VM, so nothing may wait for a VM while it holds that guard.
+`FCALL` does not take the guard. It resolves its Function in its worker's own
+runtime and avoids only the short swap to a new catalog: it gives the VM back
+until the swap has reached every worker, then queues again. A catalog change
+therefore holds up neither cached scripts nor Functions. Once an invocation
+exceeds
 `lua-time-limit`, however, a process-wide busy flag makes ordinary non-replay
 commands return `BUSY`; the matching `SCRIPT KILL` or `FUNCTION KILL` and
 `FUNCTION STATS` bypass the ordinary execution gates and remain admissible.
-Lua 5.1 cannot yield across a protected-call C boundary, however, so a script
-that repeatedly catches its instruction-hook error can monopolize its worker.
-A kill connection accepted by that same worker cannot be read until the
-invocation yields; callers must retry through another connection while this
-worker-affinity limitation remains. An invocation that has written or came
-from replication cannot be killed in a way that would expose partial effects.
-Process shutdown follows the same rule and waits for such an invocation.
+From then on the invocation gives its worker a turn after every 100,000 Lua
+instructions, so a kill can arrive on any connection. Only one long call of a C
+library function, such as a slow pattern match, holds the worker until it
+returns.
+
+Lua 5.1 cannot yield below a C function, so an invocation runs on a C stack of
+its own (`src/redis/script_stack.h`), which the worker reuses for the next one.
+`redis.call` and the instruction hook leave that stack for the worker's. Both
+therefore work at any depth of `pcall`, coroutines, library callbacks and
+metamethods, and all coroutines of an invocation share its instruction hook. An
+invocation that is destroyed while suspended drops its stack without unwinding
+it, so nothing on that stack may own memory. A nested `load(reader)` keeps
+its scanner buffer on the Lua thread until parsing finishes or the thread
+is collected.
+
+The global `pcall` follows Redis 7: a caught error table with an `err` field,
+such as an error of `redis.call`, is returned as that text.
+
+An invocation that has written or came from replication cannot be killed in a
+way that would expose partial effects. Process shutdown follows the same rule
+and waits for such an invocation.
 
 ## Pub/Sub mode
 
@@ -655,7 +690,7 @@ real server executable.
 | Final logical-mutation precondition and WATCH/publication seam | `include/lavik/storage/engine.h`, `src/storage/engine/write.cpp`, `src/storage/engine/hash_tree.cpp` |
 | Type-family command handlers | `src/redis/string_command.cpp`, `src/redis/list_command.cpp`, `src/redis/hash_command.cpp`, `src/redis/set_command.cpp`, `src/redis/zset_command.cpp`, `src/redis/stream_command.cpp`, `src/redis/sort_command.cpp` |
 | Blocking waiter ownership and wakeups | `src/redis/blocking_wait.h`, `src/redis/blocking_wait.cpp` |
-| Worker-local Lua VM, script cache, Function runtime staging, invocation state, and command re-entry | `src/redis/lua_eval.h`, `src/redis/lua_eval.cpp`, `src/redis/command.cpp` |
+| Worker-local Lua VM, script cache, Function runtime staging, invocation state, and command re-entry | `src/redis/lua_eval.h`, `src/redis/lua_eval.cpp`, `src/redis/script_stack.h`, `src/redis/script_stack.cpp`, `src/redis/command.cpp` |
 | Durable process-global Function catalog lifecycle | `src/redis/function_catalog.h`, `src/redis/function_catalog.cpp`, `src/storage/engine/system_state.cpp` |
 | Pub/Sub session queues, worker-local registries, fan-out, and subscribed connection serving | `include/lavik/pubsub.h`, `src/redis/pubsub.cpp`, `src/redis/server.cpp` |
 | SLOWLOG shards, command-stat reset, and client/Sentinel administration | `include/lavik/slowlog.h`, `src/redis/slowlog.cpp`, `include/lavik/metrics.h`, `src/metrics.cpp`, `src/redis/command.cpp` |

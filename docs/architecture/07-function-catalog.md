@@ -28,9 +28,11 @@ a storage identity or a Lavik-specific catalog transition.
 The public module operations stage a complete target, snapshot its canonical
 `FUNCTION DUMP`, make that dump durable, swap the worker runtimes and global
 metadata, recover at startup, and expose the current local durability token.
-Callers share one Function operation guard with `FCALL`, catalog reads,
-catalog mutation, RDB installation, and promotion capture. Hidden staging is
-therefore never externally callable.
+Catalog reads, catalog mutation, RDB installation, and promotion capture share
+one Function operation guard. `FCALL` resolves its Function in its worker's
+visible runtime without that guard and never overlaps the swap, so a call that
+starts after another client has seen a new catalog sees it too. Hidden staging
+is never externally callable.
 
 The catalog is shared across logical databases and belongs to one local
 replicated dataset. Managed Single and Cluster authorize client catalog
@@ -59,9 +61,12 @@ it only after its last suspended or running execution releases the thread.
 `FUNCTION LOAD`, `DELETE`, `FLUSH`, and `RESTORE` compute the complete target
 catalog while holding the Function guard. Every worker receives a new hidden
 runtime containing the ordinary script cache plus all target Function
-libraries. Compilation, registration, flags, descriptions, and resulting
-metadata must agree on every worker. Any failure destroys all hidden runtimes
-and leaves the visible and durable catalog unchanged.
+libraries. Registration, flags, descriptions and any disabled status must
+agree on every worker. A staging failure destroys all hidden runtimes and
+leaves the visible and durable catalog unchanged. For new client submissions
+Lua periodically checks a wall-clock deadline during initialization. Native
+calls and the final instructions between checks can run past the deadline.
+Installed libraries, startup recovery, replication and RDB import are exempt.
 
 A successful primary mutation follows one commit order:
 
@@ -133,6 +138,22 @@ present. Before Redis becomes ready, the Function module decodes the selected
 dump, stages it on every worker, verifies consistent metadata, and swaps it
 into service; corruption or compilation divergence fails startup.
 
+The dump stores library sources. Startup, replication and RDB import run each
+initializer to discover its callbacks. If an uncaught lookup of `getfenv`,
+`setfenv` or `newproxy` stops initialization, the catalog retains the library
+and disables all its callbacks, including any registered before the error.
+Other libraries remain callable. Other initialization errors still fail
+recovery. A lookup inside a callback affects only that invocation.
+
+Disabled status is derived locally and does not change the dump or durable
+token. `FUNCTION LIST` includes a `disabled_reason` and an empty function list
+for a disabled library. `WITHCODE` and `FUNCTION DUMP` preserve its source.
+Since function names are registered dynamically, unpublished functions use
+the usual `Function not found` reply. Unrelated edits retain disabled entries.
+Clients can delete the library or replace it with corrected code. Client
+`FUNCTION LOAD` and `FUNCTION RESTORE` reject incompatible initializers even
+when resubmitting the original source.
+
 ## RDB and full synchronization
 
 RDB import retains its validate-functions, import-keys, install-functions
@@ -155,13 +176,13 @@ population activation and catalog readiness.
 Promotion first fences and drains replica applies while database admission is
 still open. It then closes and drains that admission before taking the Function
 guard, capturing the current `CatalogDurabilityToken`, crossing the storage
-durability barrier, and committing `PromotionBase`. The gate-before-Function-
-guard order matches FUNCTION/FCALL locking; with database admission closed, no
-new catalog mutation can enter before capture. If the catalog token does not
-still match at commit, preparation fails. Later primary Function mutations
-advance the catalog generation while preserving the base. Recovery accepts a
-catalog in the same system-state lineage only when it is not older than the
-base token.
+durability barrier, and committing `PromotionBase`. The
+gate-before-Function-guard order matches the locking of FUNCTION commands; with
+database admission closed, no new catalog mutation can enter before capture. If
+the catalog token does not still match at commit, preparation fails. Later
+primary Function mutations advance the catalog generation while preserving the
+base. Recovery accepts a catalog in the same system-state lineage only when it
+is not older than the base token.
 
 No transition identity or pre/post digest exists. Same-boot duplicate
 suppression belongs to replication history and next-event cursors; a restart

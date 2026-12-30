@@ -589,6 +589,34 @@ TEST(RdbTest, ComputesFunctionDumpSizeAcrossLengthEncodings) {
             EncodeFunctionDump(libraries).size());
 }
 
+TEST(RdbTest, MeasuresFunctionDumpFromStatedLengths) {
+  // 100 bytes that claim to expand to `size` bytes.
+  const auto library = [](std::uint32_t size) {
+    return Hex("f5c3") + RdbLength(100) + RdbLength(size) +
+           std::string(100, '\0');
+  };
+  auto small = MeasureFunctionDump(Dump(library(1 << 20) + library(1 << 20)));
+  ASSERT_TRUE(small.ok()) << small.status();
+  EXPECT_GE(*small, 2 << 20);
+  EXPECT_LT(*small, (2 << 20) + 1024);
+
+  constexpr std::uint32_t kHalf = 512 << 20;
+  EXPECT_TRUE(MeasureFunctionDump(Dump(library(kHalf) + library(kHalf))).ok());
+  EXPECT_TRUE(absl::IsOutOfRange(
+      MeasureFunctionDump(Dump(library(kHalf) + library(kHalf) + library(1)))
+          .status()));
+
+  // Many empty sources still cost memory for their strings.
+  std::string empty;
+  for (int i = 0; i < 1000; ++i) empty += Hex("f500");
+  auto measured = MeasureFunctionDump(Dump(empty));
+  ASSERT_TRUE(measured.ok());
+  EXPECT_GE(*measured, 1000 * sizeof(std::string));
+
+  EXPECT_FALSE(MeasureFunctionDump("short").ok());
+  EXPECT_FALSE(MeasureFunctionDump(Dump(Hex("00") + RdbString("a"))).ok());
+}
+
 TEST(RdbTest, RejectsCorruptAndUnsupportedCompleteFiles) {
   std::string corrupt =
       RdbFile(Hex("00") + RdbString("k") + RdbString("v"), 11);

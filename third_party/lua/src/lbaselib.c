@@ -18,6 +18,7 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "lstate.h"
 
 
 
@@ -340,17 +341,18 @@ static int luaB_assert (lua_State *L) {
 
 
 static int luaB_unpack (lua_State *L) {
-  int i, e, n;
+  int i, e;
+  unsigned int n;
   luaL_checktype(L, 1, LUA_TTABLE);
   i = luaL_optint(L, 2, 1);
   e = luaL_opt(L, luaL_checkint, 3, luaL_getn(L, 1));
   if (i > e) return 0;  /* empty range */
-  n = e - i + 1;  /* number of elements */
-  if (n <= 0 || !lua_checkstack(L, n))  /* n <= 0 means arith. overflow */
+  n = (unsigned int)e - (unsigned int)i;  /* number of elements minus 1 */
+  if (n >= INT_MAX || !lua_checkstack(L, ++n))
     return luaL_error(L, "too many results to unpack");
   lua_rawgeti(L, 1, i);  /* push arg[i] (avoiding overflow problems) */
-  while (i++ < e)  /* push arg[i + 1...e] */
-    lua_rawgeti(L, 1, i);
+  while (i < e)  /* push arg[i + 1...e]; `i' must not pass INT_MAX */
+    lua_rawgeti(L, 1, ++i);
   return n;
 }
 
@@ -515,7 +517,23 @@ static int luaB_costatus (lua_State *L) {
 }
 
 
-static int auxresume (lua_State *L, lua_State *co, int narg) {
+/*
+** Hooks are per thread, so without this every coroutine gets its own
+** instruction budget and a hook change made inside a coroutine (such as
+** the switch to a line hook on SCRIPT KILL) never reaches its resumer.
+** Only one thread runs at a time, so handing the hook back and forth on
+** resume makes all threads share one hook and one count.
+*/
+static void movehook (lua_State *from, lua_State *to) {
+  to->hook = from->hook;
+  to->hookmask = from->hookmask;
+  to->basehookcount = from->basehookcount;
+  to->hookcount = from->hookcount;
+}
+
+
+static int auxresume (lua_State *L, lua_State *co, int narg,
+                      const char **tag) {
   int status = costatus(L, co);
   if (!lua_checkstack(co, narg))
     luaL_error(L, "too many arguments to resume");
@@ -525,7 +543,9 @@ static int auxresume (lua_State *L, lua_State *co, int narg) {
   }
   lua_xmove(L, co, narg);
   lua_setlevel(L, co);
+  movehook(L, co);
   status = lua_resume(co, narg);
+  movehook(co, L);
   if (status == 0 || status == LUA_YIELD) {
     int nres = lua_gettop(co);
     if (!lua_checkstack(L, nres + 1))
@@ -534,6 +554,8 @@ static int auxresume (lua_State *L, lua_State *co, int narg) {
     return nres;
   }
   else {
+    /* wrap propagates the failure, resume returns the message as data. */
+    if (tag && status == LUA_ERRRUN) *tag = lua_errortag(co);
     lua_xmove(co, L, 1);  /* move error message */
     return -1;  /* error flag */
   }
@@ -544,7 +566,7 @@ static int luaB_coresume (lua_State *L) {
   lua_State *co = lua_tothread(L, 1);
   int r;
   luaL_argcheck(L, co, 1, "coroutine expected");
-  r = auxresume(L, co, lua_gettop(L) - 1);
+  r = auxresume(L, co, lua_gettop(L) - 1, NULL);
   if (r < 0) {
     lua_pushboolean(L, 0);
     lua_insert(L, -2);
@@ -560,14 +582,15 @@ static int luaB_coresume (lua_State *L) {
 
 static int luaB_auxwrap (lua_State *L) {
   lua_State *co = lua_tothread(L, lua_upvalueindex(1));
-  int r = auxresume(L, co, lua_gettop(L));
+  const char *tag = NULL;
+  int r = auxresume(L, co, lua_gettop(L), &tag);
   if (r < 0) {
     if (lua_isstring(L, -1)) {  /* error object is a string? */
       luaL_where(L, 1);  /* add extra info */
       lua_insert(L, -2);
       lua_concat(L, 2);
     }
-    lua_error(L);  /* propagate error */
+    lua_errorwithtag(L, tag);  /* propagate error */
   }
   return r;
 }
