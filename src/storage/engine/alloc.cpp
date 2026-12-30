@@ -715,7 +715,7 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
       allocator.cold_free_.push_back(block.block_id_);
   }
   if (allocator.cold_free_.size() != free_before)
-    allocator.defrag_starved_since_.store(0, std::memory_order_release);
+    allocator.NoteDefragProgress();
   co_return absl::OkStatus();
 }
 

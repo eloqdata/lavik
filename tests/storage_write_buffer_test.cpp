@@ -81,6 +81,7 @@ class WriteBufferTestPeer {
     kEpochChanged,
     kSourceChanged,
     kNoStaging,
+    kCrossDeviceDefrag,
     kShutdownProgress,
     kStoppedFrame,
     kCheckpoint,
@@ -191,6 +192,50 @@ class WriteBufferTestPeer {
     EXPECT_EQ(impl.DefragStats().pending_, 1u);
     impl.defrag_config_.paused_.store(true);
     EXPECT_FALSE(impl.DefragCanReclaim(both));
+    impl.ReleaseDefragPermit(0);
+  }
+
+  static void CheckDefragBehindOtherDevice() {
+    StorageEngine storage({});
+    auto& impl = *storage.impl_;
+    impl.devices_.resize(2);
+    impl.devices_[1].id_ = 1;
+    for (int i = 0; i < 2; ++i)
+      impl.device_allocators_.push_back(std::make_unique<DeviceAllocator>());
+    auto store = std::make_unique<StorageEngine::Impl::WorkerStore>();
+    const auto a = MakeBlockId(0, 12);
+    const auto b = MakeBlockId(1, 12);
+    const std::size_t only_b[] = {1};
+    impl.QueueDefragBlock(*store, a);
+    impl.QueueDefragBlock(*store, b);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    // Only the head has a worker request. A writer confined to B can wait
+    // for its block both before and after A starts running.
+    auto& first = *impl.device_allocators_[0];
+    auto& second = *impl.device_allocators_[1];
+    first.pending_defrags_.store(1);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(0));
+    first.pending_defrags_.store(0);
+    EXPECT_EQ(impl.PopDefragBlock(*store), a);
+    EXPECT_EQ(impl.DefragStats().pending_, 0u);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    impl.defrag_config_.paused_.store(true);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    impl.defrag_config_.paused_.store(false);
+    const auto starved = (std::chrono::steady_clock::now().time_since_epoch() -
+                          std::chrono::seconds(1))
+                             .count();
+    first.defrag_starved_since_.store(starved);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    second.defrag_starved_since_.store(starved);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    second.NoteDefragProgress();
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(1));
+    EXPECT_EQ(impl.PopDefragBlock(*store), b);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    impl.ReleaseDefragPermit(1);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
     impl.ReleaseDefragPermit(0);
   }
 
@@ -1643,6 +1688,44 @@ class WriteBufferTestPeer {
     while (store.flush_running_ || store.standby_prefetch_pending_)
       co_await bycorf::Yield(worker);
 
+    if (scenario == Scenario::kCrossDeviceDefrag) {
+      const auto from = impl.DeviceIndexForBlock(source.block_id());
+      const auto to = 1 - from;
+      if (store.standby_block_ &&
+          impl.DeviceIndexForBlock(store.standby_block_->block_id_) != to) {
+        status = co_await impl.ReturnReservedBlock(*store.standby_block_);
+        if (!status.ok()) co_return status;
+        store.standby_block_.reset();
+      }
+      if (!store.standby_block_) {
+        auto dest = co_await impl.AllocateFromDeviceLocal(
+            to, AllocationPurpose::kDefrag);
+        if (!dest.ok()) co_return dest.status();
+        store.standby_block_ = *dest;
+      }
+      // Stop after the copy. Returning the source would itself reset the
+      // timestamp and mask a missed cross-device progress notification.
+      auto& since = impl.device_allocators_[from]->defrag_starved_since_;
+      since.store((std::chrono::steady_clock::now().time_since_epoch() -
+                   std::chrono::seconds(1))
+                      .count());
+      auto& state = *impl.FindBlockState(store, source.block_id());
+      state.CloseRemotePins();
+      state.defragging_ = true;
+      const auto [file, offset] = impl.FileOffset(source.block_id());
+      status = co_await impl.SalvageBlockRecords(
+          store, source.block_id(), state, file, offset,
+          store.buffers_.maintenance_read_buffer(MaintenanceReadKind::kDefrag));
+      state.defragging_ = false;
+      if (!status.ok()) co_return status;
+      const auto current =
+          impl.MaterializeIndexLocation(*index.Find(digest, key));
+      EXPECT_EQ(impl.DeviceIndexForBlock(current.block_id()), to);
+      EXPECT_TRUE(state.allocated_);
+      EXPECT_EQ(since.load(), 0);
+      co_return co_await impl.CleanBlockLocked(store, source.block_id());
+    }
+
     // Keep a ready physical allocation, then hold the foreground allocation
     // gate throughout the relocation. A maintenance writer must never join
     // that gate: its owner can itself be waiting for defrag to reclaim space.
@@ -2059,6 +2142,14 @@ TEST(StorageAllocationTest, RetriesWhileFinalDefragCandidatesAreQueued) {
 
 TEST(StorageAllocationTest, DefragProgressIsScopedToEligibleDevices) {
   WriteBufferTestPeer::CheckDefragReclaimDevices();
+}
+
+TEST(StorageAllocationTest, SeesDefragBehindAnotherDevicesQueueHead) {
+  WriteBufferTestPeer::CheckDefragBehindOtherDevice();
+}
+
+TEST(StorageAllocationTest, CrossDeviceRelocationClearsSourceStarvation) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kCrossDeviceDefrag, 2);
 }
 
 TEST(DeviceMetadataBufferTest, ReusesBuffersWithOrdinaryPoolsExhausted) {

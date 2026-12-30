@@ -1337,8 +1337,17 @@ struct DeviceAllocator {
   // Reclaim progress matters only on devices the waiting writer can use.
   std::atomic<unsigned> active_defrags_{0};
   std::atomic<unsigned> pending_defrags_{0};
-  // First pass without output space, reset when this device gets a block back.
+  // On multi-device stores a worker can have candidates for this device
+  // behind a different device's scheduled pass. Pending counts only workers.
+  std::atomic<std::uint64_t> queued_defrag_blocks_{0};
   std::atomic<std::chrono::steady_clock::rep> defrag_starved_since_{0};
+
+  // A successful copy can use output space on another device. Invalidate
+  // the source's stall observation before waiting for destination durability.
+  void NoteDefragProgress() noexcept {
+    if (defrag_starved_since_.load(std::memory_order_relaxed) != 0) [[unlikely]]
+      defrag_starved_since_.store(0, std::memory_order_release);
+  }
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
   // Shared by archive dirty bits during writes and checkpoint discovery
@@ -5474,6 +5483,9 @@ class StorageEngine::Impl {
 
   Task<absl::Status> WakeQueuedDefrags(std::size_t device_index);
 
+  // Publish candidates until their source device has an active permit.
+  void QueueDefragBlock(WorkerStore& store, std::uint64_t block_id);
+  std::uint64_t PopDefragBlock(WorkerStore& store);
   void RequestDefrag(WorkerStore& store);
 
   // `starved`: the pass found no free block for its output.
