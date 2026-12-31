@@ -1072,6 +1072,33 @@ TEST(RecordIndexTest, BlockWidthTracksDeviceCountAndLargestCapacity) {
   }
 }
 
+TEST(RecordIndexTest, BlockExtensionUpdatesPreserveAdjacentInlineKey) {
+  const std::string key = "xy";
+  const auto digest = ComputeDigest(key);
+  const auto value = InlineStringLocation(key, 1024);
+  // With neither an explicit logical size nor a sequence high word, the
+  // key length immediately follows the last byte of the block extension.
+  for (const auto& [devices, capacity] :
+       {std::pair{6U, 228864U}, std::pair{4U, 1U << 25},
+        std::pair{256U, 1U << 27}, std::pair{65536U, 1U << 27}}) {
+    const auto layout = IndexBlockLayout::For(devices, capacity);
+    auto arena = std::make_shared<ScanHashMapEntryArena>(
+        2, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+    RecordIndex index(arena);
+    auto* entry = index.InsertNew(digest, key, value);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->value_.logical_bytes(), 0);
+    const auto block = MakeBlockId(devices - 1, capacity - 1);
+    for (auto id : std::array<std::uint64_t, 2>{block, 0}) {
+      entry->assign(RecordLocation(id, 2, 3, 0, 1024, value.metadata_));
+      const auto decoded = RecordIndexEntryPolicy(*arena).Decode(entry->value_);
+      EXPECT_EQ(decoded.block_id_, id);
+      EXPECT_EQ(decoded.logical_size_, 1024);
+      EXPECT_EQ(entry->CopyKey(), key);
+    }
+  }
+}
+
 TEST(RecordIndexTest, DetachedEntriesRetainTheirOwnDeviceSplit) {
   // The same packed number represents two different physical addresses.
   const auto split = IndexBlockLayout::For(3, 171648);

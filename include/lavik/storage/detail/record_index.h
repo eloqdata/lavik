@@ -303,8 +303,7 @@ class BasicRecordIndexPrefix {
         (offset_and_block_ >> 21) | (std::uint64_t{block_middle()} << 11);
     if constexpr (Primary) packed &= (1U << kInlineBits) - 1;
     if (layout.extra_bytes_ != 0) {
-      std::uint32_t high = 0;
-      std::memcpy(&high, extension(), layout.extra_bytes_);
+      const auto high = LoadNarrow(extension(), layout.extra_bytes_);
       packed |= std::uint64_t{high} << kInlineBits;
     }
     return layout.Decode(packed);
@@ -328,9 +327,7 @@ class BasicRecordIndexPrefix {
                                             tx_tagged(), has_expiry());
       return total_disk_bytes() - header - size_code();
     }
-    std::uint32_t word = 0;
-    CopyLogical(&word, logical, logical_bytes());
-    return word;
+    return LoadNarrow(logical, logical_bytes());
   }
 
   // An in-place update may retain more logical and sequence bytes than
@@ -347,7 +344,7 @@ class BasicRecordIndexPrefix {
     SetBit(kPinSlotShift, slot);
     auto* logical = StoreSizes(tail, value, layout);
     assert(!width || LogicalBytesFor(value.logical_size_) <= width);
-    CopyLogical(logical, &value.logical_size_, width);
+    StoreNarrow(logical, value.logical_size_, width);
     StoreSequenceHigh(logical, value.mutation_sequence_);
   }
 
@@ -411,24 +408,47 @@ class BasicRecordIndexPrefix {
   std::uint8_t type_code() const noexcept {
     return (metadata_ >> kTypeCodeShift) & 7;
   }
-  // A narrow size followed by an empty key can lie at the end of a
-  // 16- or 24-byte slot. A masked word operation would access the next
-  // entry. Keep the copy sizes constant for the compiler.
-  static void CopyLogical(void* to, const void* from, unsigned width) noexcept {
+  // Block extensions and logical sizes may end next to a key or a slot
+  // boundary. Access only their stored bytes. Returning a zero-extended
+  // integer avoids a partial stack store followed by a full-width reload.
+  [[gnu::always_inline]] static std::uint32_t LoadNarrow(
+      const std::byte* from, unsigned width) noexcept {
+    switch (width) {
+      case 0:
+        return 0;
+      case 1:
+        return std::to_integer<std::uint32_t>(*from);
+      case 2:
+      case 3: {
+        std::uint16_t low;
+        std::memcpy(&low, from, sizeof(low));
+        if (width == 2) return low;
+        return low | (std::to_integer<std::uint32_t>(from[2]) << 16);
+      }
+      case 4: {
+        std::uint32_t word;
+        std::memcpy(&word, from, sizeof(word));
+        return word;
+      }
+      default:
+        std::unreachable();
+    }
+  }
+  static void StoreNarrow(std::byte* to, std::uint32_t word,
+                          unsigned width) noexcept {
     switch (width) {
       case 0:
         return;
       case 1:
-        std::memcpy(to, from, 1);
+        *to = static_cast<std::byte>(word);
         return;
       case 2:
-        std::memcpy(to, from, 2);
-        return;
       case 3:
-        std::memcpy(to, from, 3);
+        std::memcpy(to, &word, 2);
+        if (width == 3) to[2] = static_cast<std::byte>(word >> 16);
         return;
       case 4:
-        std::memcpy(to, from, 4);
+        std::memcpy(to, &word, sizeof(word));
         return;
       default:
         std::unreachable();
@@ -446,7 +466,7 @@ class BasicRecordIndexPrefix {
                                    IndexBlockLayout layout) noexcept {
     if (layout.extra_bytes_) {
       const auto high = PackedBlock(id, layout) >> kInlineBits;
-      std::memcpy(tail, &high, layout.extra_bytes_);
+      StoreNarrow(tail, static_cast<std::uint32_t>(high), layout.extra_bytes_);
     }
     return tail + layout.extra_bytes_;
   }
@@ -624,7 +644,7 @@ struct RecordIndexEntryPolicy {
     static_assert(std::endian::native == std::endian::little);
     const auto& value = update.location_;
     tail = stored->StoreSizes(tail, value, layout_);
-    StoredValue::CopyLogical(tail, &value.logical_size_,
+    StoredValue::StoreNarrow(tail, value.logical_size_,
                              stored->logical_bytes());
     stored->StoreSequenceHigh(tail, value.mutation_sequence_);
     if (update.pin_slot_) {
