@@ -771,6 +771,26 @@ TEST(RdbTest, AcceptsHistoricalCollectionEncodings) {
   }
 }
 
+TEST(RdbTest, ReadsZipmapLengthsAroundTheLongLengthMarker) {
+  for (const std::uint32_t size : {252, 253, 254, 300}) {
+    std::string length;
+    if (size < 254) {
+      length.push_back(static_cast<char>(size));
+    } else {
+      length = Hex("fe");
+      PutLe32(&length, size);
+    }
+    // Both the field and the value have the tested length.
+    const std::string field(size, 'f'), value(size, 'v');
+    const std::string zipmap =
+        Hex("01") + length + field + length + Hex("00") + value + Hex("ff");
+    auto decoded = DecodeDump(Dump(Hex("09") + RdbString(zipmap), 4));
+    ASSERT_TRUE(decoded.ok()) << size << ": " << decoded.status();
+    EXPECT_EQ(decoded->logical_size_, 1);
+    EXPECT_NE(decoded->encoded_.find(field + value), std::string::npos) << size;
+  }
+}
+
 TEST(RdbTest, AcceptsAllRedisStreamEncodings) {
   const std::string node =
       Hex("0110000000000000000100000000000000001d1d0000000a000101000101018166"
@@ -788,6 +808,32 @@ TEST(RdbTest, AcceptsAllRedisStreamEncodings) {
   }
 }
 
+TEST(RdbTest, AcceptsStreamIdDeltaOutsideInt64) {
+  // DUMP from Redis 7.0 after XADD 1-1 and XADD 1-18446744073709551615. The
+  // second entry stores the sequence difference as the listpack integer -2.
+  const std::string dump =
+      Hex("1301100000000000000001000000000000000129290000000f000201000101018161"
+          "020001020100010001816202040102010001dffe028162020401ff020181ffffffff"
+          "ffffffff0101000002000a00406cdb64cd9dbfd3");
+  auto decoded = DecodeDump(dump);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  EXPECT_EQ(decoded->logical_size_, 2);
+
+  auto streaming = DumpReader::Open(dump);
+  ASSERT_TRUE(streaming.ok()) << streaming.status();
+  std::vector<std::string> ids;
+  for (bool done = false; !done;) {
+    auto page = streaming->ReadCollectionPage();
+    ASSERT_TRUE(page.ok()) << page.status();
+    for (const std::string& row : page->elements_) {
+      if (row.front() == '\1') ids.push_back(row.substr(1, 16));
+    }
+    done = page->done_;
+  }
+  EXPECT_EQ(
+      ids, (std::vector<std::string>{Hex("00000000000000010000000000000001"),
+                                     Hex("0000000000000001ffffffffffffffff")}));
+}
 TEST(RdbTest, RejectsChecksumAndMalformedObjects) {
   std::string valid = Dump(Hex("0003666f6f"));
   valid.back() ^= 1;
