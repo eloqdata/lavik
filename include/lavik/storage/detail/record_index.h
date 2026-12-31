@@ -155,8 +155,12 @@ class BasicRecordIndexPrefix {
   static SizeLayout SizesFor(std::uint32_t disk_bytes, std::uint32_t logical,
                              bool plain_string, bool tombstone,
                              std::size_t header_bytes) noexcept {
-    // The promotion threshold is a write policy, not a durable size limit.
-    // Keep the explicit lengths for old records and noncanonical locations.
+    // Keep explicit lengths for older on-disk layouts. The 8 KiB promotion
+    // threshold governs new writes. Recovery can encounter a large compact
+    // record before it sees the newer version that supersedes it.
+    // TODO: Retire the extension in a future format version once writes,
+    // replication and recovery guarantee that primary record lengths fit
+    // in 11 bits in 8-byte units and inline String sizes are derivable.
     const bool wide =
         disk_bytes / kRecordAlignment >= kLengthMask ||
         (plain_string && disk_bytes != AlignRecord(header_bytes + logical));
