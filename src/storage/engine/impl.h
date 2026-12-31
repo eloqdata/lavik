@@ -1341,39 +1341,12 @@ struct DeviceAllocator {
   // behind a different device's scheduled pass. Pending counts only workers.
   std::atomic<std::uint64_t> queued_defrag_blocks_{0};
   std::atomic<std::chrono::steady_clock::rep> defrag_starved_since_{0};
-  // The first and the last time that a busy device refused a read of a defrag
-  // pass. A pass that succeeds and any returned block reset the first to zero.
-  std::atomic<std::chrono::steady_clock::rep> defrag_refused_since_{0};
-  std::atomic<std::chrono::steady_clock::rep> defrag_refused_until_{0};
-
-  // Only a returned block can help a pass that found none. Writers must not
-  // wait for such passes, nor for those whose reads the device keeps refusing:
-  // without a free block, the device would never refuse a write.
-  bool DefragStarved() const noexcept {
-    using std::chrono::steady_clock;
-    constexpr steady_clock::duration kPatience = std::chrono::milliseconds(100);
-    const steady_clock::duration since{
-        defrag_starved_since_.load(std::memory_order_acquire)};
-    if (since.count() != 0 &&
-        steady_clock::now().time_since_epoch() - since >= kPatience)
-      return true;
-    // The pass after a refusal can read its block and take longer than this, so
-    // the time since the last refusal does not count.
-    const steady_clock::duration refused_since{
-        defrag_refused_since_.load(std::memory_order_acquire)};
-    const steady_clock::duration refused_until{
-        defrag_refused_until_.load(std::memory_order_acquire)};
-    return refused_since.count() != 0 &&
-           refused_until - refused_since >= kPatience;
-  }
 
   // A successful copy can use output space on another device. Invalidate
   // the source's stall observation before waiting for destination durability.
   void NoteDefragProgress() noexcept {
     if (defrag_starved_since_.load(std::memory_order_relaxed) != 0) [[unlikely]]
       defrag_starved_since_.store(0, std::memory_order_release);
-    if (defrag_refused_since_.load(std::memory_order_relaxed) != 0) [[unlikely]]
-      defrag_refused_since_.store(0, std::memory_order_release);
   }
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
@@ -1494,18 +1467,17 @@ inline absl::StatusOr<StoragePathInfo> ProbeStoragePath(
   };
 }
 
-inline StorageIoAwaitable ReadStorageBuffer(Worker& worker, FixedFile file,
-                                            FixedBuffer buffer, bool registered,
-                                            std::uint64_t offset) {
-  return StorageIoAwaitable(worker, file, buffer, registered, offset,
-                            StorageIoKind::kRead);
+inline bycorf::SizeIoAwaitable ReadStorageBuffer(Worker& worker, FixedFile file,
+                                                 FixedBuffer buffer,
+                                                 bool registered,
+                                                 std::uint64_t offset) {
+  if (registered) {
+    return bycorf::ReadFixed(worker, file, buffer, offset);
+  }
+  return bycorf::Read(worker, file,
+                      std::span<std::byte>(buffer.data_, buffer.size_), offset);
 }
 
-// A write that a busy device refuses is repeated. A part of it can already be
-// on the device then, but the repeat puts the same bytes in the same place: the
-// caller owns the buffer and does not change it before this task completes.
-// Nothing can depend on the part either, because only after this task may a
-// caller sync the file, read the range back, or write what refers to it.
 inline Task<absl::StatusOr<std::size_t>> WriteStorageBuffer(
     Worker& worker, FixedFile file, std::span<const std::byte> buffer,
     bool registered, FixedBuffer registered_buffer, std::uint64_t offset) {
@@ -1522,17 +1494,10 @@ inline Task<absl::StatusOr<std::size_t>> WriteStorageBuffer(
                              "invalid registered write buffer");
     }
     PendingDeviceWrites::Scope pending(PendingDeviceWrites::Local());
-    co_return co_await StorageIoAwaitable(worker, file, target, true, offset,
-                                          StorageIoKind::kWrite);
+    co_return co_await bycorf::WriteFixed(worker, file, target, offset);
   }
   PendingDeviceWrites::Scope pending(PendingDeviceWrites::Local());
-  const FixedBuffer source = {
-      .data_ = const_cast<std::byte*>(buffer.data()),
-      .size_ = buffer.size(),
-      .index_ = 0,
-  };
-  co_return co_await StorageIoAwaitable(worker, file, source, false, offset,
-                                        StorageIoKind::kWrite);
+  co_return co_await bycorf::Write(worker, file, buffer, offset);
 }
 
 inline Task<absl::Status> SyncStorageFile(Worker& worker, FixedFile file) {
@@ -4013,7 +3978,6 @@ class StorageEngine::Impl {
     std::size_t read_bytes_ = 0;
     std::uint8_t db_id_;
     bool coalesce_;
-    RefusedIoRetry retry_;
     BlockState* pinned_ = nullptr;
     ReadFlightRegistry* flights_ = nullptr;
     std::size_t flight_hash_ = 0;
@@ -4042,7 +4006,6 @@ class StorageEngine::Impl {
     bool await_ready() const noexcept { return ready_.has_value(); }
     std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting);
     absl::Status await_resume();
-    void Complete(bycorf::Worker& worker, int result, unsigned flags) override;
 
    private:
     friend class LoadValueAwaitableTestPeer;
@@ -4058,7 +4021,7 @@ class StorageEngine::Impl {
     };
     void PrepareBuffer();
     std::coroutine_handle<> SuspendRead(std::coroutine_handle<> awaiting);
-    absl::Status SubmitRead();
+    bool SubmitRead(std::coroutine_handle<> awaiting);
     bool DecodeHeader(std::span<const std::byte, kBlockHeaderBytes> bytes,
                       BlockHeader& header) const;
     Task<absl::Status> ReadInChunks();
@@ -4067,7 +4030,6 @@ class StorageEngine::Impl {
     WorkerStore& store_;
     ExtentRef ref_;
     std::uint32_t extent_index_;
-    RefusedIoRetry retry_;
     std::size_t source_offset_;
     std::span<std::byte> destination_;
     ReadLatencyTrace* trace_ = nullptr;
@@ -5533,8 +5495,7 @@ class StorageEngine::Impl {
                             std::uint16_t worker_id);
   void RequestDefrag(WorkerStore& store);
 
-  // `starved`: the pass found no free block for its output, or a busy device
-  // refused a read.
+  // `starved`: the pass found no free block for its output.
   void FinishDefragPass(WorkerStore& store, bool starved = false);
   // Whether a runnable pass can still free a block for this allocation.
   bool DefragCanReclaim(std::span<const std::size_t> devices) const noexcept;
@@ -5857,8 +5818,6 @@ class StorageEngine::Impl {
   // Replace only the physical scan, retaining promotion validation, progress
   // tracking and destination durability waits in deterministic runtime tests.
   std::function<Task<absl::Status>()> tx_promotion_scan_for_test_;
-  // The same for a defrag pass over a block with live records.
-  std::function<Task<absl::Status>()> defrag_scan_for_test_;
 #endif
   std::atomic<std::int64_t> tx_cleaner_next_run_ms_{0};
   std::atomic<bool> tx_cleaner_dirty_{true};
