@@ -360,10 +360,8 @@ TEST(IndexReadersTest, ConcurrentReadersNeverObservePartialEntryReplacement) {
     auto write = map.CloseForWrite(digest);
     while (!write.ready()) std::this_thread::yield();
     auto* entry = map.Find(digest, "live");
-    RecordLocation next;
-    next.mutation_sequence_ = i;
-    next.logical_size_ = i;
-    next.expire_at_ms_ = i % 2 == 0 ? 123 : 0;
+    const RecordLocation next(1, i, 1, i % 2 == 0 ? 123 : 0, i,
+                              RecordLocation{}.metadata_);
     RecordIndex::Entry* retired = nullptr;
     auto* replacement = map.ReplaceValue(entry, next, digest, &retired);
     if (replacement == nullptr) {
@@ -508,7 +506,7 @@ static_assert(sizeof(RecordLocation) == 40);
 static_assert(sizeof(RecordIndexValue) == 24);
 static_assert(sizeof(RecordIndexPrefix) == 12);
 static_assert(sizeof(RecordIndex::Entry) == 12);
-static_assert(sizeof(RecordIndex::ExtendedEntry) == 20);
+static_assert(sizeof(RecordIndex::ExtendedEntry) == 18);
 
 RecordLocation MaterializeForTest(const RecordIndex::Entry& entry,
                                   std::uint64_t allocation_epoch,
@@ -764,7 +762,7 @@ TEST(RecordLocationTest, VariableLogicalSizePreservesMetadataAndKeyTail) {
         const bool tombstone = (flags & 64) != 0;
         const auto type = tombstone ? ValueType::kNone
                                     : static_cast<ValueType>(1 + flags % 6);
-        const std::uint64_t expiry = (flags & 32) ? UINT64_MAX : 0;
+        const std::uint64_t expiry = (flags & 32) ? kMaxExpireAtMs : 0;
         const bool indirect = flags & 16;
         const auto key_size =
             indirect ? kInlineKeyMaxBytes + 1 + inline_size : inline_size;
@@ -950,6 +948,31 @@ TEST(RecordIndexTest, SmallSlotsOnlyPackKeysWhenTheClassChanges) {
                   reinterpret_cast<std::uintptr_t>(entry),
               slot);
   }
+}
+
+TEST(RecordIndexTest, ExpiringNineDigitKeysFitAdjacent24ByteSlots) {
+  const auto layout = IndexBlockLayout::For(1, 171648);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      2, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  const std::string key = "100000000";
+  auto value = InlineStringLocation(key, 1024, false, true);
+  value.expire_at_ms_ = 4102444800123ULL;
+  auto* first = index.InsertNew(ComputeDigest(key), key, value);
+  auto* second =
+      index.InsertNew(ComputeDigest("100000001"), "100000001", value);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(first->encoding(), index_key::kBcd);
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(second) -
+                reinterpret_cast<std::uintptr_t>(first),
+            24);
+  value.expire_at_ms_ = kMaxExpireAtMs;
+  first->assign(value);
+  EXPECT_EQ(first->CopyKey(), key);
+  EXPECT_EQ(MaterializeForTest(*first, 3).expire_at_ms_, value.expire_at_ms_);
+  EXPECT_EQ(second->CopyKey(), "100000001");
+  EXPECT_EQ(MaterializeForTest(*second, 3).expire_at_ms_, 4102444800123ULL);
 }
 
 TEST(RecordIndexTest, ShortLogicalSizeDoesNotOverwriteAdjacentEntry) {

@@ -80,6 +80,28 @@ struct IndexBlockLayout {
   }
 };
 
+// A fixed six-byte absolute Unix timestamp follows the 12-byte prefix.
+// Writes and recovery reject larger deadlines before publishing an entry.
+// Copy only those six bytes so an update cannot overwrite the next field.
+struct RecordIndexExpiry {
+  RecordIndexExpiry() noexcept = default;
+  RecordIndexExpiry(std::uint64_t value) noexcept { *this = value; }
+  RecordIndexExpiry& operator=(std::uint64_t value) noexcept {
+    static_assert(std::endian::native == std::endian::little);
+    assert(value <= kMaxExpireAtMs);
+    std::memcpy(bytes_.data(), &value, bytes_.size());
+    return *this;
+  }
+  operator std::uint64_t() const noexcept {
+    std::uint64_t value = 0;
+    std::memcpy(&value, bytes_.data(), bytes_.size());
+    return value;
+  }
+  std::array<std::byte, 6> bytes_{};
+};
+static_assert(sizeof(RecordIndexExpiry) == 6);
+static_assert(kMaxExpireAtMs == (1ULL << (8 * sizeof(RecordIndexExpiry))) - 1);
+
 // Block owner and allocation epoch stay in BlockState. Materialize a
 // complete RecordLocation before carrying a location across suspension.
 // Only arena-backed primary entries use the storage set's block layout.
@@ -495,7 +517,7 @@ class BasicRecordIndexPrefix {
   }
   const std::byte* extension() const noexcept {
     return reinterpret_cast<const std::byte*>(this) + sizeof(*this) +
-           static_cast<unsigned>(has_expiry()) * sizeof(std::uint64_t);
+           static_cast<unsigned>(has_expiry()) * sizeof(RecordIndexExpiry);
   }
   SequenceWord sequence_low_ = 0;
   // Primary metadata, low to high: 11 length units, 10 state bits, 3 bits
@@ -529,24 +551,6 @@ class alignas(4) RecordIndexValue final : public BasicRecordIndexPrefix<false> {
 };
 static_assert(sizeof(RecordIndexValue) == 24);
 static_assert(std::is_trivially_copyable_v<RecordIndexValue>);
-
-// The expiry begins at byte 12. A byte-backed word preserves its full range
-// without padding the derived entry back up to an eight-byte boundary.
-struct RecordIndexExpiry {
-  RecordIndexExpiry() noexcept = default;
-  RecordIndexExpiry(std::uint64_t value) noexcept { *this = value; }
-  RecordIndexExpiry& operator=(std::uint64_t value) noexcept {
-    std::memcpy(bytes_.data(), &value, sizeof(value));
-    return *this;
-  }
-  operator std::uint64_t() const noexcept {
-    std::uint64_t value;
-    std::memcpy(&value, bytes_.data(), sizeof(value));
-    return value;
-  }
-  std::array<std::byte, 8> bytes_{};
-};
-static_assert(sizeof(RecordIndexExpiry) == 8);
 
 // Borrowed only while constructing or updating a primary index entry.
 struct IndexUpdate {
@@ -737,6 +741,6 @@ static_assert(sizeof(RecordLocationCore) == 32);
 static_assert(sizeof(RecordLocation) == 40);
 static_assert(alignof(RecordLocation) == 8);
 static_assert(sizeof(RecordIndex::Entry) == 12);
-static_assert(sizeof(RecordIndex::ExtendedEntry) == 20);
+static_assert(sizeof(RecordIndex::ExtendedEntry) == 18);
 
 }  // namespace lavik::storage

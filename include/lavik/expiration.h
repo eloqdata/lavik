@@ -24,6 +24,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "lavik/redis_parse.h"
+#include "lavik/storage/format.h"
 
 namespace lavik {
 
@@ -81,7 +82,8 @@ inline absl::StatusOr<std::uint64_t> ParseRedisExpirationDeadline(
     // positive sentinel that the write path immediately converts to a tomb.
     return std::uint64_t{1};
   }
-  if (value <= 0) return invalid();
+  if (value <= 0 || static_cast<std::uint64_t>(value) > storage::kMaxExpireAtMs)
+    return invalid();
   return static_cast<std::uint64_t>(value);
 }
 

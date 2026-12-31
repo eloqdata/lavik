@@ -3487,6 +3487,11 @@ Task<absl::Status> StorageEngine::Impl::WriteRecordLocked(
     co_return absl::Status(absl::StatusCode::kFailedPrecondition,
                            "storage writer is stopped after an IO failure");
   }
+  // Non-Redis callers and replicated writes can bypass command parsing.
+  // Reject an unrepresentable deadline before staging a durable record.
+  if (request.expire_at_ms_ > kMaxExpireAtMs) [[unlikely]]
+    co_return absl::InvalidArgumentError(
+        "expiration exceeds 48-bit millisecond limit");
   if (logical_size == std::numeric_limits<std::uint64_t>::max()) {
     logical_size = payload_bytes;
   }

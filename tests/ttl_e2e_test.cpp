@@ -772,6 +772,27 @@ int main(int argc, char** argv) {
       Expect(client.Command({"PEXPIRETIME", "conditional"}), ":-1",
              "PEXPIRETIME persistent");
 
+      const std::string max_deadline = std::to_string((1ULL << 48) - 1);
+      const std::string overflow = std::to_string(1ULL << 48);
+      Expect(
+          client.Command({"SET", "deadline-limit", "v", "PXAT", max_deadline}),
+          "+OK", "maximum 48-bit deadline");
+      Expect(client.Command({"SET", "deadline-limit", "x", "PXAT", overflow}),
+             "-ERR invalid expire time in 'set' command", "SET PXAT overflow");
+      Expect(client.Command({"PEXPIREAT", "deadline-limit", overflow}),
+             "-ERR invalid expire time in 'pexpireat' command",
+             "PEXPIREAT overflow");
+      Expect(client.Command({"PEXPIRE", "deadline-limit", max_deadline}),
+             "-ERR invalid expire time in 'pexpire' command",
+             "relative TTL overflow");
+      Expect(client.Command({"PEXPIRETIME", "deadline-limit"}),
+             ":" + max_deadline,
+             "rejected updates preserve the exact deadline");
+      Expect(client.Command({"GET", "deadline-limit"}), "$1\r\nv",
+             "rejected updates preserve the value");
+      Expect(client.Command({"DEL", "deadline-limit"}), ":1",
+             "remove deadline-limit");
+
       Expect(client.Command({"SET", "expireat-past", "v"}), "+OK",
              "past EXPIREAT seed");
       Expect(client.Command({"EXPIREAT", "expireat-past", "1"}), ":1",

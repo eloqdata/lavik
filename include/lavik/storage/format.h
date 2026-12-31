@@ -64,6 +64,9 @@ inline constexpr std::uint64_t kExtentManifestMagic =
     0x3154464e4d564cULL;  // LVMNFT1
 inline constexpr std::uint64_t kHashValueMagic =
     0x3145554c4156484cULL;  // LHVALUE1
+// Absolute Unix milliseconds supported by the primary index. Disk and
+// replication fields remain 64-bit so older deadlines can be validated.
+inline constexpr std::uint64_t kMaxExpireAtMs = (1ULL << 48) - 1;
 inline constexpr std::uint64_t kMaxStringBytes = 512ULL * 1024 * 1024;
 // BITFIELD bounds the starting bit like Redis 7.2. A 64-bit field beginning
 // at the final legal offset can extend through eight additional bytes.

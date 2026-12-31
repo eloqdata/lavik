@@ -4200,8 +4200,6 @@ absl::StatusOr<storage::SetOptions> ParseSetOptions(
   bool expiration_seen = false;
   bool get_seen = false;
   const std::uint64_t now_ms = request.TimeMs();
-  constexpr std::uint64_t kMaxTimestamp =
-      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
 
   for (std::size_t i = 3; i < args.size(); ++i) {
     const std::string_view option = args[i];
@@ -4253,22 +4251,13 @@ absl::StatusOr<storage::SetOptions> ParseSetOptions(
                           "invalid expire time in 'set' command");
     }
     const std::uint64_t amount = static_cast<std::uint64_t>(parsed);
-    if (ex || exat) {
-      if (amount > kMaxTimestamp / 1000) {
-        return absl::Status(absl::StatusCode::kInvalidArgument,
-                            "invalid expire time in 'set' command");
-      }
+    const std::uint64_t base = (ex || px) ? now_ms : 0;
+    const std::uint64_t limit = storage::kMaxExpireAtMs - base;
+    if (base > storage::kMaxExpireAtMs ||
+        amount > ((ex || exat) ? limit / 1000 : limit)) {
+      return absl::InvalidArgumentError("invalid expire time in 'set' command");
     }
-    const std::uint64_t millis = (ex || exat) ? amount * 1000 : amount;
-    if (ex || px) {
-      if (millis > kMaxTimestamp - now_ms) {
-        return absl::Status(absl::StatusCode::kInvalidArgument,
-                            "invalid expire time in 'set' command");
-      }
-      options.expire_at_ms_ = now_ms + millis;
-    } else {
-      options.expire_at_ms_ = millis;
-    }
+    options.expire_at_ms_ = base + ((ex || exat) ? amount * 1000 : amount);
   }
   return options;
 }
@@ -4371,14 +4360,11 @@ absl::Status ParseRestoreTtl(std::string_view text, std::uint64_t now_ms,
   }
   if (ttl == 0) return absl::OkStatus();
   const std::uint64_t unsigned_ttl = static_cast<std::uint64_t>(ttl);
-  if (options->absttl_) {
-    options->expire_at_ms_ = unsigned_ttl;
-  } else {
-    if (unsigned_ttl > std::numeric_limits<std::uint64_t>::max() - now_ms) {
-      return absl::InvalidArgumentError("Invalid TTL value, must be >= 0");
-    }
-    options->expire_at_ms_ = now_ms + unsigned_ttl;
-  }
+  const auto base = options->absttl_ ? 0 : now_ms;
+  if (base > storage::kMaxExpireAtMs ||
+      unsigned_ttl > storage::kMaxExpireAtMs - base)
+    return absl::InvalidArgumentError("TTL exceeds maximum expiration time");
+  options->expire_at_ms_ = base + unsigned_ttl;
   return absl::OkStatus();
 }
 

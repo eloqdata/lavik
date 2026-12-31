@@ -323,6 +323,9 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       }
     }
     if (candidate_newer) {
+      if (recovered.location_.expire_at_ms_ > kMaxExpireAtMs) [[unlikely]]
+        return absl::FailedPreconditionError(
+            "record expiration exceeds 48-bit millisecond limit");
       if (recovered.location_.grouped() !=
           (recovered.grouped_root_ != nullptr)) {
         return absl::DataLossError(

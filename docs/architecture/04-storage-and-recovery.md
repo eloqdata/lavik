@@ -721,6 +721,10 @@ the logical size from the record length, the disk header size and the
 alignment padding. Header size depends on the original key length or indirect
 key ID, transaction tag and expiry. Grouped and external values and records
 using the length extension retain an explicit logical size.
+The optional index expiry stores absolute Unix milliseconds in a fixed
+48-bit field, independent of process uptime. Disk and replication still
+carry 64 bits. Writes and recovery reject deadlines above 2^48 − 1 ms to
+avoid wrapping a distant expiration into an earlier one.
 Auxiliary arrays own fixed-width values independent of the arena.
 
 A primary index page has one immutable key representation, published with its

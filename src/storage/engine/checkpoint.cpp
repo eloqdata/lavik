@@ -2591,6 +2591,9 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
         if (has_expiry) {
           std::memcpy(&expire_at_ms, entry_cursor + sizeof(entry),
                       sizeof(expire_at_ms));
+          if (expire_at_ms > kMaxExpireAtMs)
+            return absl::FailedPreconditionError(
+                "checkpoint expiration exceeds 48-bit millisecond limit");
           if (expire_at_ms == 0) {
             return absl::InternalError("checkpoint expiry extension is zero");
           }
