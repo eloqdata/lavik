@@ -1351,6 +1351,16 @@ bool MetaLeaseChallengeRotation::IsCommittedOwner(
   });
 }
 
+void detail::FencedOwnerCandidacy::ObserveDesiredState(
+    std::span<const control::WireDesiredGroup> groups,
+    std::string_view local_node_id) noexcept {
+  const bool waiting = std::ranges::any_of(groups, [&](const auto& group) {
+    return IsFencedHistoricalOwner(group, local_node_id) &&
+           !group.failover_transition->candidate_action.has_value();
+  });
+  if (!waiting) waiting_since_.reset();
+}
+
 bool detail::FencedOwnerCandidacy::MayOffer(
     std::span<const control::WireDesiredGroup> groups,
     std::string_view local_node_id,
@@ -2322,6 +2332,8 @@ struct MetaControlClientService::Impl {
     }
     directory_ = std::move(directory);
     state->desired_ = std::move(next);
+    state->fenced_owner_candidacy_.ObserveDesiredState(
+        state->desired_->local.groups, options_.node_id_);
     if (policy_only) {
       // This path installs the new local projection without Install(), but
       // it has the same applied-state observability boundary.
@@ -2535,6 +2547,11 @@ struct MetaControlClientService::Impl {
           storage::OldestDeviceWriteMs() < storage::kDeviceStallMs) {
         population.applied_next_lsns_ =
             co_await replication_.SampleFencedOwnerFrontier();
+        // The sample waits for the data workers. A write that started to hang
+        // in the meantime would fail the preparation in the same way.
+        if (storage::OldestDeviceWriteMs() >= storage::kDeviceStallMs) {
+          population.applied_next_lsns_.reset();
+        }
       }
 
       ClusterSourcePauseStatus source_pause_status =

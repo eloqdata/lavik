@@ -408,6 +408,43 @@ TEST(FencedOwnerCandidacyTest, OffersOnlyWhenNoOtherMemberIsSelected) {
   EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + 4h));
 }
 
+TEST(FencedOwnerCandidacyTest, WaitsAgainAfterACandidateBetweenTwoSamples) {
+  using namespace std::chrono_literals;
+  constexpr char kLocal[] = "1111111111111111111111111111111111111111";
+  constexpr char kOther[] = "2222222222222222222222222222222222222222";
+  const control::WireId128 assignment{1};
+  std::array groups{control::WireDesiredGroup{
+      .group_id = "group-a",
+      .members = {{.node_id = kLocal, .assignment_id = assignment}},
+      .owner_node_id = kLocal,
+      .owner_assignment_id = assignment,
+      .group_term = 8,
+      .failover_transition =
+          control::WireFailoverTransition{
+              .mode = control::WireFailoverMode::kUncontrolled,
+              .target_term = 8},
+  }};
+  detail::FencedOwnerCandidacy candidacy;
+  const std::chrono::steady_clock::time_point start{};
+  const auto delay = detail::FencedOwnerCandidacy::kDelay;
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start));
+
+  // An update that selects nobody leaves the wait alone.
+  candidacy.ObserveDesiredState(groups, kLocal);
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + delay - 1ms));
+
+  // Two updates select and drop a replica before the next sample.
+  auto& action = groups[0].failover_transition->candidate_action;
+  action = control::WireFailoverCandidateAction{
+      .candidate = {.node_id = kOther, .assignment_id = {2}}};
+  candidacy.ObserveDesiredState(groups, kLocal);
+  action.reset();
+  candidacy.ObserveDesiredState(groups, kLocal);
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + delay));
+  EXPECT_FALSE(candidacy.MayOffer(groups, kLocal, start + 2 * delay - 1ms));
+  EXPECT_TRUE(candidacy.MayOffer(groups, kLocal, start + 2 * delay));
+}
+
 TEST(MetaCandidateProjectionTest,
      FencedHistoricalOwnerUsesAuthenticatedSelfOriginLineage) {
   constexpr char kLocal[] = "1111111111111111111111111111111111111111";

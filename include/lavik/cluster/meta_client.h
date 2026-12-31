@@ -303,6 +303,12 @@ class FencedOwnerCandidacy {
  public:
   static constexpr std::chrono::milliseconds kDelay{2000};
 
+  // Call for every desired state that replaces another. MayOffer() only samples
+  // the state, and a candidate can be selected and dropped between two samples.
+  // That candidate still had its turn, so the wait must start again.
+  void ObserveDesiredState(std::span<const control::WireDesiredGroup> groups,
+                           std::string_view local_node_id) noexcept;
+
   bool MayOffer(std::span<const control::WireDesiredGroup> groups,
                 std::string_view local_node_id,
                 std::chrono::steady_clock::time_point now) noexcept;
