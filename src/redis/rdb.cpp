@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,6 +27,7 @@
 
 #include "absl/container/node_hash_map.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/strip.h"
 #include "lavik/error_detail.h"
 #include "lavik/memory.h"
 #include "lavik/storage/detail/ordered_compact_codec.h"
@@ -37,8 +39,8 @@
 namespace lavik::rdb {
 namespace {
 
-// Redis 7.2 RDB constants. The format and CRC implementation are derived from
-// Redis 7.2, distributed under the three-clause BSD license.
+// Redis 7.2 RDB constants. The format is derived from Redis 7.2, distributed
+// under the three-clause BSD license.
 constexpr std::uint8_t kString = 0;
 constexpr std::uint8_t kList = 1;
 constexpr std::uint8_t kSet = 2;
@@ -61,6 +63,9 @@ constexpr std::uint8_t kStreamListpacks2 = 19;
 constexpr std::uint8_t kSetListpack = 20;
 constexpr std::uint8_t kStreamListpacks3 = 21;
 
+// Key counts of one slot, written by a Redis 7.4 or later cluster node before
+// the keys of that slot.
+constexpr std::uint8_t kSlotInfo = 244;
 constexpr std::uint8_t kFunction2 = 245;
 constexpr std::uint8_t kFunctionPreGa = 246;
 constexpr std::uint8_t kModuleAux = 247;
@@ -73,8 +78,6 @@ constexpr std::uint8_t kExpireTime = 253;
 constexpr std::uint8_t kSelectDb = 254;
 constexpr std::uint8_t kEof = 255;
 
-constexpr std::uint64_t kCrcPolynomial = 0xad93d23594c935a9ULL;
-
 // Lavik's v1 Stream layout includes macro-node counts; it is independent of
 // the standard Redis RDB version and has no legacy development decoder.
 constexpr std::string_view kStreamMagic = "LXS1";
@@ -86,30 +89,31 @@ absl::Status Bad(std::string_view detail = {}) {
                      : absl::StrCat("Bad data format: ", detail));
 }
 
-std::uint64_t Reflect64(std::uint64_t value) {
-  std::uint64_t result = value & 1;
-  for (unsigned bit = 1; bit < 64; ++bit) {
-    value >>= 1;
-    result = (result << 1) | (value & 1);
+// Formats that keep the encoding of every object type known here and only add
+// types: 12 is Redis 7.4 to 8.4, 13 is Redis 8.6 and 80 is Valkey 9.0 and 9.1.
+// This is not true for each later version. Redis 8.8 changed the listpack
+// encoding without a new type number, so a version is added here only after a
+// check.
+bool IsReadableVersion(unsigned version) {
+  return version <= 13 || version == 80;
+}
+
+absl::Status UnsupportedType(unsigned type) {
+  // Redis uses 22 to 25 and Valkey uses 22 for a hash with field expirations.
+  // Loading it as a plain hash would keep fields that should disappear.
+  if (type >= 22 && type <= 25) {
+    return Bad(absl::StrCat("unsupported object type ", type,
+                            " (hash with field expiration)"));
   }
-  return result;
+  return Bad(absl::StrCat(
+      type >= 128 ? "unsupported opcode " : "unsupported object type ", type));
 }
 
 std::uint64_t UpdateCrc64(std::uint64_t crc, std::string_view input) {
-  for (unsigned char byte : input) {
-    for (unsigned mask = 1; mask <= 0x80; mask <<= 1) {
-      bool high = (crc & (std::uint64_t{1} << 63)) != 0;
-      if ((byte & mask) != 0) high = !high;
-      crc <<= 1;
-      if (high) crc ^= kCrcPolynomial;
-    }
-  }
-  return crc;
+  return storage::ExtendCrc64(crc, std::as_bytes(std::span(input)));
 }
 
-std::uint64_t Crc64(std::string_view input) {
-  return Reflect64(UpdateCrc64(0, input));
-}
+std::uint64_t Crc64(std::string_view input) { return UpdateCrc64(0, input); }
 
 void PutLe16(std::string* out, std::uint16_t value) {
   out->push_back(static_cast<char>(value));
@@ -841,11 +845,12 @@ absl::StatusOr<std::vector<std::string>> DecodeZipmap(
   auto length = [&](std::uint32_t* value) -> bool {
     if (at >= input.size()) return false;
     std::uint8_t first = static_cast<std::uint8_t>(input[at++]);
-    if (first < 253) {
+    // One byte holds a length up to 253. 254 announces 32 bits, 255 is the end.
+    if (first < 254) {
       *value = first;
       return true;
     }
-    if (first != 253 || input.size() - at < 4) return false;
+    if (first != 254 || input.size() - at < 4) return false;
     *value =
         static_cast<unsigned char>(input[at]) |
         (static_cast<std::uint32_t>(static_cast<unsigned char>(input[at + 1]))
@@ -889,18 +894,11 @@ struct Id {
   friend auto operator<=>(const Id&, const Id&) = default;
 };
 
-bool AddStreamIdDelta(std::uint64_t base, std::int64_t delta,
-                      std::uint64_t* result) {
-  if (delta >= 0) {
-    const std::uint64_t amount = static_cast<std::uint64_t>(delta);
-    if (amount > UINT64_MAX - base) return false;
-    *result = base + amount;
-    return true;
-  }
-  const std::uint64_t amount = static_cast<std::uint64_t>(-(delta + 1)) + 1;
-  if (amount > base) return false;
-  *result = base - amount;
-  return true;
+// Redis stores the difference of two unsigned ID halves as a signed listpack
+// integer. A difference outside the int64 range is stored modulo 2^64, so the
+// sum has to wrap as well.
+std::uint64_t AddStreamIdDelta(std::uint64_t base, std::int64_t delta) {
+  return base + static_cast<std::uint64_t>(delta);
 }
 
 struct Entry {
@@ -1015,12 +1013,11 @@ absl::StatusOr<std::vector<Entry>> DecodeStreamNode(
       static_cast<std::uint64_t>(live) + static_cast<std::uint64_t>(deleted);
   for (std::uint64_t record = 0; record < records; ++record) {
     std::int64_t flags = 0, ms_delta = 0, seq_delta = 0;
-    Id id;
     if (!integer(&flags) || !integer(&ms_delta) || !integer(&seq_delta) ||
-        flags < 0 || (flags & ~3) != 0 ||
-        !AddStreamIdDelta(master.ms, ms_delta, &id.ms) ||
-        !AddStreamIdDelta(master.seq, seq_delta, &id.seq))
+        flags < 0 || (flags & ~3) != 0)
       return Bad("invalid Stream entry header");
+    const Id id{.ms = AddStreamIdDelta(master.ms, ms_delta),
+                .seq = AddStreamIdDelta(master.seq, seq_delta)};
     Entry entry{.id = id, .fields = {}};
     std::int64_t fields = master_fields;
     const bool same_fields = (flags & 2) != 0;
@@ -1365,7 +1362,7 @@ absl::StatusOr<LogicalValue> DecodeRdbObject(Reader* reader,
   }
   if (type == kModulePreGa || type == kModule2)
     return Bad("Redis Module values are unsupported");
-  return Bad("unknown object type");
+  return UnsupportedType(type);
 }
 
 storage::ValueType CollectionType(std::uint8_t type) {
@@ -2414,7 +2411,8 @@ void EncodeStreamRdb(std::string* out, const Stream& stream) {
   }
 }
 
-absl::StatusOr<std::string> EncodeRdbObject(const LogicalValue& logical) {
+// The type byte and body shared by RDB files and DUMP payloads.
+absl::StatusOr<std::string> EncodeRdbBody(const LogicalValue& logical) {
   std::string out;
   if (logical.type == storage::ValueType::kString) {
     out.push_back(kString);
@@ -2454,8 +2452,6 @@ absl::StatusOr<std::string> EncodeRdbObject(const LogicalValue& logical) {
     EncodeStreamRdb(&out, std::get<Stream>(logical.value));
   } else
     return Bad("unsupported Lavik type");
-  PutLe16(&out, kVersion);
-  PutLe64(&out, Crc64(out));
   return out;
 }
 
@@ -2500,18 +2496,20 @@ absl::StatusOr<FileReader> FileReader::Open(const std::string& path) {
     return absl::InvalidArgumentError("invalid RDB file header");
   }
   if (!input.Read(0, sizeof(header), header)) return input.status();
-  if (!std::string_view(header, sizeof(header)).starts_with("REDIS")) {
+  // Redis writes "REDIS" and four digits. Valkey 9 changed this to "VALKEY" and
+  // three digits.
+  std::string_view digits(header, sizeof(header));
+  const bool valkey = absl::ConsumePrefix(&digits, "VALKEY");
+  if (!valkey && !absl::ConsumePrefix(&digits, "REDIS")) {
     return absl::InvalidArgumentError("invalid RDB file header");
   }
   unsigned version = 0;
-  const char* version_begin = header + 5;
-  const char* version_end = version_begin + 4;
-  const auto parsed = std::from_chars(version_begin, version_end, version);
-  if (parsed.ec != std::errc{} || parsed.ptr != version_end || version == 0 ||
-      version > kVersion) {
+  const char* digits_end = digits.data() + digits.size();
+  const auto parsed = std::from_chars(digits.data(), digits_end, version);
+  if (parsed.ec != std::errc{} || parsed.ptr != digits_end || version == 0 ||
+      valkey != (version >= 80) || !IsReadableVersion(version)) {
     return absl::InvalidArgumentError(
-        absl::StrCat("unsupported RDB file version '",
-                     std::string_view(version_begin, 4), "'"));
+        absl::StrCat("unsupported RDB file version '", digits, "'"));
   }
 
   // The checksum footer was introduced with RDB version 5. Redis writes a
@@ -2532,7 +2530,7 @@ absl::StatusOr<FileReader> FileReader::Open(const std::string& path) {
         crc = UpdateCrc64(crc, part);
         at += part.size();
       }
-      if (Reflect64(crc) != expected) {
+      if (crc != expected) {
         return absl::InvalidArgumentError("RDB file checksum is invalid");
       }
     }
@@ -2634,7 +2632,17 @@ absl::StatusOr<std::optional<FileEntry>> FileReader::NextImpl(
 
     if (impl_->entry_metadata_) {
       // Expiry/LRU/LFU metadata must be followed immediately by an object.
-      if (type >= kAux) return Bad("RDB key metadata is not followed by a key");
+      if (type >= kSlotInfo)
+        return Bad("RDB key metadata is not followed by a key");
+    }
+    if (type == kSlotInfo) {
+      // Slot number, keys and keys with an expiration. Only a sizing hint.
+      for (unsigned i = 0; i < 3; ++i) {
+        auto hint = ReadLength(&impl_->reader_);
+        if (!hint.ok()) return hint.status();
+        if (hint->encoded) return Bad("invalid RDB slot information");
+      }
+      continue;
     }
     if (type == kAux) {
       impl_->reader_.ResetExpandedAccounting();
@@ -2691,6 +2699,12 @@ absl::StatusOr<std::optional<FileEntry>> FileReader::NextImpl(
       });
     }
 
+    // What follows an unknown byte has an unknown length. Report the byte, not
+    // the damage that reading a key from there would find.
+    if (type != kString && type != kModulePreGa && type != kModule2 &&
+        CollectionType(type) == storage::ValueType::kNone) {
+      return UnsupportedType(type);
+    }
     impl_->reader_.ResetExpandedAccounting();
     auto key = ReadString(&impl_->reader_);
     if (!key.ok()) return key.status();
@@ -2796,7 +2810,7 @@ std::string DumpEncoder::Finish() {
   std::string trailer;
   PutLe16(&trailer, kVersion);
   crc_ = UpdateCrc64(crc_, trailer);
-  PutLe64(&trailer, Reflect64(crc_));
+  PutLe64(&trailer, crc_);
   return trailer;
 }
 
@@ -2816,7 +2830,7 @@ std::string StreamEncoder::Finish() {
   finished_ = true;
   std::string trailer(1, static_cast<char>(kEof));
   crc_ = UpdateCrc64(crc_, trailer);
-  PutLe64(&trailer, Reflect64(crc_));
+  PutLe64(&trailer, crc_);
   return trailer;
 }
 
@@ -2886,7 +2900,7 @@ absl::Status FileWriter::Finish() {
   absl::Status status = impl_->Write(std::string_view(&eof, 1));
   if (status.ok()) {
     std::string checksum;
-    PutLe64(&checksum, Reflect64(impl_->crc_));
+    PutLe64(&checksum, impl_->crc_);
     status = impl_->Write(checksum, false);
   }
   if (status.ok() && ::fdatasync(impl_->fd_) != 0) {
@@ -2925,7 +2939,11 @@ absl::Status FileWriter::Finish() {
 absl::StatusOr<std::string> EncodeDump(const storage::RawValue& value) {
   auto logical = DecodeRaw(value);
   if (!logical.ok()) return logical.status();
-  return EncodeRdbObject(*logical);
+  auto dump = EncodeRdbBody(*logical);
+  if (!dump.ok()) return dump.status();
+  PutLe16(&*dump, kVersion);
+  PutLe64(&*dump, Crc64(*dump));
+  return dump;
 }
 
 absl::StatusOr<std::string> EncodeFileEntry(std::uint8_t db_id,
@@ -2935,22 +2953,23 @@ absl::StatusOr<std::string> EncodeFileEntry(std::uint8_t db_id,
       key.size() > storage::MaxKeyBytes()) {
     return absl::InvalidArgumentError("invalid RDB file entry");
   }
-  auto dump = EncodeDump(value);
-  if (!dump.ok()) return dump.status();
-  if (dump->size() < 11) {
-    return absl::InternalError("encoded RDB object is truncated");
-  }
+  auto logical = DecodeRaw(value);
+  if (!logical.ok()) return logical.status();
+  // The file writer checksums the whole file. A DUMP footer computed here
+  // would only cost the data worker time.
+  auto body = EncodeRdbBody(*logical);
+  if (!body.ok()) return body.status();
   std::string output;
-  output.reserve(key.size() + dump->size() + 24);
+  output.reserve(key.size() + body->size() + 24);
   output.push_back(static_cast<char>(kSelectDb));
   WriteLength(&output, db_id);
   if (value.expire_at_ms_ != 0) {
     output.push_back(static_cast<char>(kExpireTimeMs));
     PutLe64(&output, value.expire_at_ms_);
   }
-  output.push_back((*dump)[0]);
+  output.push_back((*body)[0]);
   WriteString(&output, key);
-  output.append(dump->data() + 1, dump->size() - 11);
+  output.append(*body, 1);
   return output;
 }
 
@@ -3021,7 +3040,7 @@ absl::StatusOr<std::vector<std::string>> DecodeFunctionDump(
   std::uint16_t version = 0;
   std::uint64_t checksum = 0;
   if (!footer.Le16(&version) || !footer.Le64(&checksum) || version == 0 ||
-      version > kVersion ||
+      !IsReadableVersion(version) ||
       Crc64(payload.substr(0, payload.size() - 8)) != checksum) {
     return Bad("FUNCTION DUMP payload version or checksum is invalid");
   }
@@ -3056,7 +3075,8 @@ absl::StatusOr<storage::RawValue> DecodeDump(std::string_view payload) {
   Reader footer(payload.substr(payload.size() - 10));
   std::uint16_t version = 0;
   std::uint64_t expected = 0;
-  if (!footer.Le16(&version) || !footer.Le64(&expected) || version > kVersion ||
+  if (!footer.Le16(&version) || !footer.Le64(&expected) ||
+      !IsReadableVersion(version) ||
       Crc64(payload.substr(0, payload.size() - 8)) != expected)
     return absl::InvalidArgumentError(
         "DUMP payload version or checksum are wrong");
@@ -3102,7 +3122,8 @@ absl::StatusOr<DumpReader> DumpReader::Open(std::string_view payload) {
   Reader footer(payload.substr(payload.size() - 10));
   std::uint16_t version = 0;
   std::uint64_t expected = 0;
-  if (!footer.Le16(&version) || !footer.Le64(&expected) || version > kVersion ||
+  if (!footer.Le16(&version) || !footer.Le64(&expected) ||
+      !IsReadableVersion(version) ||
       Crc64(payload.substr(0, payload.size() - 8)) != expected)
     return absl::InvalidArgumentError(
         "DUMP payload version or checksum are wrong");
