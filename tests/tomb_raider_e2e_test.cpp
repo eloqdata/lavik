@@ -1386,7 +1386,7 @@ class TombRaiderControllerService final : public bycorf::Service {
                                                 kind == FlushKind::kAllSync);
   }
 
-  // A busy device can refuse a read. Only that round is lost.
+  // A busy device can refuse a read. At worst, only that round is lost.
   bycorf::Task<absl::Status> ExerciseRefusedRead() {
     // Force a disk read so the injected refusal exercises the pinned read
     // path, including cleanup before the next round.
@@ -1425,6 +1425,21 @@ class TombRaiderControllerService final : public bycorf::Service {
     if (!off.ok()) co_return off;
     if (!refused)
       co_return absl::FailedPreconditionError("no read was refused");
+
+    // A refused read of a block gets another try within its round.
+    int refusals = 3;
+    Peer::SetHook(*storage_,
+                  [&](Peer::Point point) -> bycorf::Task<absl::Status> {
+                    if (point != Peer::Point::kRecordBlockRead || refusals == 0)
+                      co_return absl::OkStatus();
+                    --refusals;
+                    co_return absl::UnavailableError("injected refused read");
+                  });
+    status = co_await Peer::Run(*storage_);
+    Peer::SetHook(*storage_, {});
+    if (!status.ok()) co_return status;
+    if (refusals != 0)
+      co_return absl::FailedPreconditionError("the round read no block");
     co_return absl::OkStatus();
   }
 
