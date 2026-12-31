@@ -543,12 +543,82 @@ void StorageEngine::Impl::FinishDefragPass(WorkerStore& store, bool starved) {
   store.worker_->SpawnBackground(WakeQueuedDefrags(completed_device));
 }
 
-Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
-  if (store->defrag_queue_.empty()) {
-    FinishDefragPass(*store);
+Task<absl::Status> StorageEngine::Impl::DefragForSpace(WorkerStore& store,
+                                                       TombRaiderRound& round) {
+  auto full = co_await FindFullDevices();
+  if (full.workers_.empty() || !TombRaiderRoundValid(round, &store) ||
+      defrag_config_.paused_.load(std::memory_order_acquire))
     co_return absl::OkStatus();
+
+  // Try cheaper sources first without raising the ordinary admission limit.
+  // A single snapshot prevents repeatedly copying our own output. Only a
+  // record block can release the older versions that keep tombstones alive.
+  constexpr std::array<unsigned, 4> limits{900, 950, 975, 995};
+  std::array<std::vector<ReservedBlock>, limits.size()> candidates;
+  const auto eligible = [&](const BlockState& state, std::uint64_t id) {
+    return state.kind_ == BlockKind::kRecords && !state.in_memory_ &&
+           !state.freeing_ && !state.release_pending_ &&
+           !state.defrag_queued_ && !state.defragging_ &&
+           !state.flush_queued_ && !state.flush_in_progress_ &&
+           state.committed_bytes_ > kBlockHeaderBytes &&
+           !IsActiveBlock(store, id);
+  };
+  const auto qualifies = [](const BlockState& state, std::uint64_t limit) {
+    return std::uint64_t{state.live_bytes_} * 1000 <=
+           (state.committed_bytes_ - kBlockHeaderBytes) * limit;
+  };
+  ForEachOwnedBlock(store, [&](std::uint64_t id, BlockState& state) {
+    if (!full.devices_[DeviceIndexForBlock(id)] || !eligible(state, id)) return;
+    for (std::size_t i = 0; i < limits.size(); ++i) {
+      if (qualifies(state, limits[i])) {
+        candidates[i].push_back({id, state.allocation_epoch_});
+        break;
+      }
+    }
+  });
+
+  for (std::size_t i = 0; i < limits.size(); ++i) {
+    for (const auto& source : candidates[i]) {
+      if (!TombRaiderRoundValid(round, &store) ||
+          defrag_config_.paused_.load(std::memory_order_acquire))
+        co_return absl::OkStatus();
+      const auto id = source.block_id_;
+      const auto device = DeviceIndexForBlock(id);
+      if (!full.devices_[device]) continue;
+      auto* state = FindBlockState(store, id);
+      if (!state || state->allocation_epoch_ != source.allocation_epoch_ ||
+          !eligible(*state, id) || !qualifies(*state, limits[i]) ||
+          state->pin_count() != 0)
+        continue;
+      // The worker has one defrag buffer. Give normal queued work priority
+      // and never enqueue a backlog of dense blocks behind it.
+      if (store.defrag_running_ || store.defrag_waiting_ ||
+          !store.defrag_queue_.empty() || !TryAcquireDefragPermit(device))
+        co_return absl::OkStatus();
+      store.defrag_running_ = true;
+      store.active_defrag_device_ = device;
+      SetDefragActive(true);
+      auto status = co_await DefragOne(&store, &round, id);
+      if (!status.ok()) co_return status;
+      // Free blocks are owned by the allocator. Its comfortable flag changes
+      // on allocation, so it can lag the retirement we just completed.
+      full = co_await FindFullDevices();
+      if (full.workers_.empty()) co_return absl::OkStatus();
+    }
   }
-  const std::uint64_t candidate = PopDefragBlock(*store);
+  co_return absl::OkStatus();
+}
+
+Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store,
+                                                  TombRaiderRound* round,
+                                                  std::uint64_t candidate) {
+  if (round == nullptr) {
+    if (store->defrag_queue_.empty()) {
+      FinishDefragPass(*store);
+      co_return absl::OkStatus();
+    }
+    candidate = PopDefragBlock(*store);
+  }
   BlockState* candidate_state = FindBlockState(*store, candidate);
   if (candidate_state == nullptr) {
     FinishDefragPass(*store);
@@ -556,7 +626,11 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
   }
   candidate_state->defrag_queued_ = false;
 
-  absl::Status status = co_await CleanBlockLocked(*store, candidate);
+  absl::Status status = co_await CleanBlockLocked(*store, candidate, round);
+  if (round && absl::IsCancelled(status)) {
+    FinishDefragPass(*store);
+    co_return status;
+  }
   if (status.ok()) {
     RecordDefragMetric(DefragMetricResult::kSuccess);
   } else if (status.code() == absl::StatusCode::kResourceExhausted) {
@@ -583,8 +657,22 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
     constexpr std::uint32_t kStarvedSleepMs = 10;
     block_sleep_ms = std::max(block_sleep_ms, kStarvedSleepMs);
   }
-  if (block_sleep_ms != 0 &&
-      !shutdown_flush_requested_.load(std::memory_order_acquire)) {
+  if (round != nullptr) {
+    // Both pacing settings apply to this pass. Allow population changes
+    // to cancel even a long configured delay.
+    block_sleep_ms = std::max(
+        block_sleep_ms,
+        tomb_raider_config_.block_sleep_ms_.load(std::memory_order_relaxed));
+    while (block_sleep_ms && TombRaiderRoundValid(*round, store)) {
+      const auto delay = std::min(block_sleep_ms, 100u);
+      if (!(co_await bycorf::SleepFor(*store->worker_,
+                                      std::chrono::milliseconds(delay)))
+               .ok())
+        break;
+      block_sleep_ms -= delay;
+    }
+  } else if (block_sleep_ms != 0 &&
+             !shutdown_flush_requested_.load(std::memory_order_acquire)) {
     // Hold the device permit during an asynchronous cooldown. This paces the
     // device rather than merely delaying this worker while another worker
     // immediately takes its place. SleepFor suspends only this background
@@ -999,8 +1087,7 @@ void MergeRelocationFences(std::vector<RelocationDurabilityFence>* into,
 }  // namespace
 
 Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
-    WorkerStore& store, std::uint64_t block_id, MaintenanceReadKind reader,
-    TombRaiderRound* round) {
+    WorkerStore& store, std::uint64_t block_id, TombRaiderRound* round) {
   BlockState* source_ptr = FindBlockState(store, block_id);
   if (source_ptr == nullptr) {
     co_return absl::OkStatus();
@@ -1044,7 +1131,8 @@ Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
     else
       salvaged = co_await SalvageBlockRecords(
           store, block_id, source, source_file_id, source_block_offset,
-          store.buffers_.maintenance_read_buffer(reader), nullptr,
+          store.buffers_.maintenance_read_buffer(MaintenanceReadKind::kDefrag),
+          nullptr,
           /*stop_on_shutdown=*/false, round);
     if (!salvaged.ok()) {
       source.defragging_ = false;

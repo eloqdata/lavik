@@ -1154,8 +1154,8 @@ struct ReservedBlock {
 
 enum class AllocationPurpose : std::uint8_t {
   kForeground,
-  // Deletions free more space than their records need, so they may use most of
-  // the protected reserve. A full device then still accepts them.
+  // Let deletions use most of the reserve to create reclaimable space.
+  // Their tombstones can consume that space before defrag frees a block.
   kDelete,
   // A commit record is small and completes data that is already stored. Until
   // it is written, the cleaner cannot free the blocks of its transaction, so it
@@ -5323,8 +5323,6 @@ class StorageEngine::Impl {
     std::array<std::uint64_t, kLogicalDatabaseCount> db_epochs_{};
     std::vector<std::array<std::uint64_t, kLogicalDatabaseCount>> indexes_;
     std::atomic<bool> cancelled_{false};
-    // The sweep compacts blocks with garbage instead of only reading them.
-    bool compact_ = false;
   };
 
 #if LAVIK_FAULTS_ENABLED
@@ -5360,12 +5358,19 @@ class StorageEngine::Impl {
   // of them for a round to make room for writes. Zero if there is no such
   // worker.
   Task<std::size_t> TombstonesUnderMemoryPressure();
-  // The tombstones of all workers whose ordinary writes find no free block, if
-  // a round can make room for them. Zero otherwise.
-  Task<std::size_t> TombstonesOnFullDevice();
+  // A free block helps only writers that can allocate on that device.
+  struct FullDevices {
+    std::vector<bool> devices_;
+    std::vector<unsigned> workers_;
+    bool refuses_deletions_ = false;
+  };
+  Task<FullDevices> FindFullDevices();
+  // No value means ordinary allocations can proceed. Zero means the device
+  // is still full but further deletes can make a sweep worthwhile.
+  Task<std::optional<std::size_t>> TombstonesOnFullDevice();
   struct FullDeviceSchedule {
     std::chrono::steady_clock::time_point next_{};
-    // refused_writes_ of the engine after the last round.
+    // Last refusal observed before a completed check or cleanup.
     std::uint64_t refused_writes_ = 0;
   };
   // Runs rounds if writes were refused since the last ones, and tombstones and
@@ -5374,8 +5379,7 @@ class StorageEngine::Impl {
                                   FullDeviceSchedule& schedule);
   absl::Status ApplyTombRaiderConfig(TombRaiderConfigUpdate update);
   void NoteTombRaiderResult(WorkerStore& store, const absl::Status& result);
-  // `compact`: also free the space of deleted values, block by block. Their
-  // tombstones can then go in the same round.
+  // A space-pressure follow-up lets defrag retire old copies before marking.
   Task<absl::Status> RunTombRaider(bool compact = false);
   // Does not include user OFF: operator reconfiguration lets an admitted
   // round finish, whereas population replacement and shutdown must drain it.
@@ -5529,7 +5533,12 @@ class StorageEngine::Impl {
   bool DefragCanReclaim(std::span<const std::size_t> devices) const noexcept;
   unsigned PendingDefrags() const noexcept;
 
-  Task<absl::Status> DefragOne(WorkerStore* store);
+  // Pressure candidates are admitted one at a time so they cannot outlive
+  // the round or keep the ordinary queue busy after space returns.
+  Task<absl::Status> DefragForSpace(WorkerStore& store, TombRaiderRound& round);
+  Task<absl::Status> DefragOne(WorkerStore* store,
+                               TombRaiderRound* round = nullptr,
+                               std::uint64_t candidate = 0);
 
   Task<absl::Status> DefragRecordCheckpoint(WorkerStore& store);
 
@@ -5552,12 +5561,9 @@ class StorageEngine::Impl {
   Task<absl::Status> AwaitRelocationDurable(
       const RelocationDurabilityFence& fence);
 
-  // `reader` names the buffer that the caller owns. With `round`, the pass ends
-  // with a cancelled status when that round is no longer valid.
-  Task<absl::Status> CleanBlockLocked(
-      WorkerStore& store, std::uint64_t block_id,
-      MaintenanceReadKind reader = MaintenanceReadKind::kDefrag,
-      TombRaiderRound* round = nullptr);
+  Task<absl::Status> CleanBlockLocked(WorkerStore& store,
+                                      std::uint64_t block_id,
+                                      TombRaiderRound* round = nullptr);
 
   // Rewrites every record in the block that is still current, so the block ends
   // up with no reachable data and the caller can free it. Clears `defragging`

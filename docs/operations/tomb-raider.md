@@ -33,7 +33,8 @@ replicas. Exactly one of three scheduling modes is configured at a time:
 `TOMBRAIDER ON` restores the schedule active before `OFF`.
 `TOMBRAIDER BLOCK-SLEEP <milliseconds>` changes the pause after each scanned or
 rewritten block and takes effect during the current round. Zero disables the
-pause.
+Tomb Raider pause. Pressure-driven relocation uses the longer of this pause
+and the defrag block pause.
 `TOMBRAIDER STATUS` reports the mode, interval, block pause, daily time,
 timezone, whether a round is running, and its current eligibility and blocking
 reason. Disabled or unavailable schedulers continue checking at most once per
@@ -54,19 +55,25 @@ least ten seconds, before memory can start the next one. The wait doubles, up to
 one hour, while the rounds do not help. The interval restarts after every round.
 `OFF` disables these rounds too.
 
-The scheduled modes also start a round early when a write or a deletion was
-refused with `out of disk space` and the tombstones use at least a quarter of
-the space that defrag keeps free. Their size is an estimate from the average
-length of all keys. If the device refuses deletions too, the largest possible
-size counts instead. The tombstone of a small value is almost as
-large as the value, so deletions of small values can use up the space that is
-kept for them before any block has enough garbage for defrag. If the round
-leaves at least half of the tombstones, a second round follows. It rewrites
-every block that has at least 0.5% garbage and at least half of the average
-share, which frees the deleted values together with their tombstones. This can
-rewrite most of a full device. Deletions succeed again after these rounds, or
-already while they run. While defrag is paused, the second round does not start,
-and a running one rewrites no more blocks.
+After an allocation fails with `out of disk space`, the scheduled modes check
+for space on each worker's usable devices. While ordinary allocations remain
+blocked, the scheduler checks again at most once per second for enough
+tombstones to start a round. When all workers can allocate again, these checks
+stop until the next refusal. An early round starts when tombstones account for
+at least a quarter of the affected reserve. The estimate uses average key
+length, or the maximum inline key length if deletions are also blocked.
+
+Random deletions of small values can fill the reserve even when every block
+is too dense for ordinary defrag. If the first round removes less than half
+the tombstones and space is still exhausted, a second round can use defrag
+before the sweep. Each worker considers sealed record blocks in order of
+increasing live fraction, with limits of 90%, 95%, 97.5% and 99.5%. This can
+rewrite most of a full device. Restoring ordinary allocation capacity stops
+further pressure-driven rewrites on the affected devices after the current
+block. Pausing defrag prevents the follow-up or stops further rewrites in a
+running round. A sweep already admitted still runs to completion unless
+cancelled by shutdown or a population change.
+
 If the rounds removed at least an eighth of the tombstones, the next ones wait
 as long as they took, otherwise nine times as long, and at least ten seconds.
 If the device cannot read a block, such a round ends early and the server goes

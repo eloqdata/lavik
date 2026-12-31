@@ -107,9 +107,12 @@ class WriteBufferTestPeer {
     kFullDeviceReadError,
     kFullDeviceMixedKeys,
     kFullDeviceSwitchedOff,
+    kRecoveredDuringSweep,
     kFullDeviceShortRead,
     kCompactionPause,
     kCompactionCancel,
+    kCompactionRecovered,
+    kFullDevicePolling,
     kFileLock,
   };
 
@@ -1309,11 +1312,21 @@ class WriteBufferTestPeer {
         co_return absl::InternalError("long tombstones did not start a round");
       co_return absl::OkStatus();
     }
-    if (scenario == Scenario::kFullDeviceSwitchedOff) {
+    const bool recover = scenario == Scenario::kRecoveredDuringSweep;
+    if (recover || scenario == Scenario::kFullDeviceSwitchedOff) {
       impl.tomb_raider_test_hook_ = [&](Point point) -> Task<absl::Status> {
         if (point != Point::kAfterMark) co_return absl::OkStatus();
         // Paused defrag would prevent the second round as well.
         impl.defrag_config_.paused_.store(false);
+        if (recover) {
+          // Another allocation fails before an unrelated retirement restores
+          // capacity. Completing this round must not swallow that refusal.
+          impl.refused_writes_.fetch_add(1);
+          allocator.next_pristine_ = pristine;
+          allocator.ready_blocks_ = ready;
+          allocator.cold_free_ = cold;
+          co_return absl::OkStatus();
+        }
         auto changed = impl.ApplyTombRaiderConfig(
             {.action_ = TombRaiderConfigAction::kInterval,
              .value_ = 60 * 60 * 1000});
@@ -1325,7 +1338,10 @@ class WriteBufferTestPeer {
       impl.defrag_config_.paused_.store(true);
       if (!ran || storage.TombRaiderStats().rounds_ != rounds + 1 ||
           storage.TombRaiderStats().space_rounds_ != 1)
-        co_return absl::InternalError("OFF did not leave exactly one round");
+        co_return absl::InternalError("unexpected pressure follow-up round");
+      if (recover &&
+          (schedule.refused_writes_ != 1 || impl.refused_writes_.load() != 2))
+        co_return absl::InternalError("lost a refusal during the sweep");
       const auto kept = co_await impl.CountTombstonesLocal(store);
       // Otherwise no second round would follow anyway.
       if (kept.count_ <= tombstones.count_ / 2)
@@ -1388,6 +1404,31 @@ class WriteBufferTestPeer {
     auto& store = impl.CurrentStore();
     auto status = co_await storage.CompleteStorageStartup();
     if (!status.ok()) co_return status;
+    if (scenario == Scenario::kFullDevicePolling) {
+      StorageEngine::Impl::FullDeviceSchedule schedule;
+      const auto reserve = impl.defrag_reserve_blocks_[0];
+      absl::Cleanup restore = [&] { impl.defrag_reserve_blocks_[0] = reserve; };
+      impl.defrag_reserve_blocks_[0] = impl.FreeBlocks(0);
+      impl.refused_writes_.fetch_add(1);
+      if (co_await impl.MakeRoomOnFullDevice(store, schedule) ||
+          schedule.refused_writes_ != 0)
+        co_return absl::InternalError("missed pressure before enough deletes");
+      impl.defrag_reserve_blocks_[0] = reserve;
+      schedule.next_ = {};
+      if (co_await impl.MakeRoomOnFullDevice(store, schedule) ||
+          schedule.refused_writes_ != 1)
+        co_return absl::InternalError("did not acknowledge restored capacity");
+      // Without a new refusal, another poll must skip probing devices.
+      impl.defrag_reserve_blocks_[0] = impl.FreeBlocks(0);
+      if (co_await impl.MakeRoomOnFullDevice(store, schedule) ||
+          schedule.next_ != std::chrono::steady_clock::time_point{})
+        co_return absl::InternalError("continued polling after recovery");
+      impl.refused_writes_.fetch_add(1);
+      if (co_await impl.MakeRoomOnFullDevice(store, schedule) ||
+          schedule.next_ == std::chrono::steady_clock::time_point{})
+        co_return absl::InternalError("ignored a subsequent refusal");
+      co_return absl::OkStatus();
+    }
     // One sealed block with too little garbage for defrag.
     const std::string value(4096, 'v');
     for (unsigned i = 0; i != 600; ++i) {
@@ -1423,6 +1464,62 @@ class WriteBufferTestPeer {
         ++blocks;
     });
 
+    const auto reserve = impl.defrag_reserve_blocks_[0];
+    absl::Cleanup restore = [&] { impl.defrag_reserve_blocks_[0] = reserve; };
+    if (scenario == Scenario::kCompactionRecovered) {
+      // A second, denser block would be moved at the next threshold.
+      for (unsigned i = 0; i != 520; ++i) {
+        auto wrote =
+            co_await storage.Set(0, "dense-" + std::to_string(i % 500), value);
+        if (!wrote.ok()) co_return wrote.status();
+      }
+      if (!store.active_block_)
+        co_return absl::InternalError("fixture lost the denser block");
+      const auto dense = store.active_block_->block_id_;
+      const auto dense_epoch =
+          impl.FindBlockState(store, dense)->allocation_epoch_;
+      impl.SealActiveBlocks(store);
+      while (store.flush_running_ ||
+             impl.FindBlockState(store, dense)->in_memory_) {
+        if (std::chrono::steady_clock::now() >= deadline)
+          co_return absl::DeadlineExceededError("denser block was not sealed");
+        co_await bycorf::Yield(*store.worker_);
+      }
+      impl.defrag_reserve_blocks_[0] = impl.FreeBlocks(0);
+      impl.defrag_config_.record_sleep_us_.store(100);
+      bool ended = false;
+      bool released = false;
+      const auto recover = [&]() -> Task<absl::Status> {
+        while (!ended) {
+          const auto* active = impl.FindBlockState(store, block_id);
+          if (!active || active->allocation_epoch_ != epoch ||
+              active->defragging_)
+            break;
+          co_await bycorf::Yield(*store.worker_);
+        }
+        // Model an unrelated retirement while the first block is in flight.
+        impl.defrag_reserve_blocks_[0] = reserve;
+        released = true;
+        co_return absl::OkStatus();
+      };
+      store.worker_->SpawnBackground(recover());
+      const auto rounds = storage.TombRaiderStats().rounds_;
+      status = co_await impl.RunTombRaider(/*compact=*/true);
+      ended = true;
+      while (!released) co_await bycorf::Yield(*store.worker_);
+      if (!status.ok()) co_return status;
+      const auto* first = impl.FindBlockState(store, block_id);
+      const auto* second = impl.FindBlockState(store, dense);
+      if ((first && first->allocation_epoch_ == epoch) || !second ||
+          second->allocation_epoch_ != dense_epoch ||
+          storage.TombRaiderStats().rounds_ != rounds + 1)
+        co_return absl::InternalError(
+            "defrag did not stop at recovered capacity or sweep did not "
+            "finish");
+      co_return absl::OkStatus();
+    }
+
+    impl.defrag_reserve_blocks_[0] = impl.FreeBlocks(0);
     if (scenario == Scenario::kCompactionCancel) {
       // Suspends the pass after each record.
       impl.defrag_config_.record_sleep_us_.store(1000);
@@ -1923,9 +2020,12 @@ class WriteBufferTestPeer {
     if (scenario == Scenario::kFullDeviceReadError ||
         scenario == Scenario::kFullDeviceMixedKeys ||
         scenario == Scenario::kFullDeviceSwitchedOff ||
+        scenario == Scenario::kRecoveredDuringSweep ||
         scenario == Scenario::kFullDeviceShortRead)
       co_return co_await RunFullDeviceRound(storage, scenario);
-    if (scenario == Scenario::kCompactionPause ||
+    if (scenario == Scenario::kFullDevicePolling ||
+        scenario == Scenario::kCompactionRecovered ||
+        scenario == Scenario::kCompactionPause ||
         scenario == Scenario::kCompactionCancel)
       co_return co_await RunCompaction(storage, scenario);
     if (scenario == Scenario::kStoppedFrame)
@@ -2415,11 +2515,26 @@ TEST(StorageFullDeviceTest, OffDuringARoundKeepsTheNextOneFromStarting) {
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceSwitchedOff);
 }
 
+TEST(StorageFullDeviceTest, RecoveryDuringSweepSkipsDefragAndKeepsNewRefusal) {
+#if !LAVIK_FAULTS_ENABLED
+  GTEST_SKIP() << "requires tomb raider hooks";
+#endif
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecoveredDuringSweep);
+}
+
 TEST(StorageFullDeviceTest, ShortReadEndsTheRoundButNotTheServer) {
 #if !LAVIK_FAULTS_ENABLED
   GTEST_SKIP() << "requires tomb raider hooks";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDeviceShortRead);
+}
+
+TEST(StorageFullDeviceTest, StopsPollingUntilTheNextRefusal) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFullDevicePolling);
+}
+
+TEST(StorageFullDeviceTest, RecoveryStopsDefragAndCompletesTheSweep) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kCompactionRecovered);
 }
 
 TEST(StorageFullDeviceTest, RoundPausesAfterACompactedBlock) {
