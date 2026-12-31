@@ -428,7 +428,7 @@ including direct segment indexing and root-only TTL updates, is described in
 flush alignment, per-device defrag concurrency, configured
 paths, capacities, and membership. A fresh regular file must be an 8 MiB
 multiple. A raw device uses its complete 8 MiB blocks and ignores a shorter
-tail. With the current fixed metadata and eight-block per-device defrag reserve,
+tail. With the current fixed metadata and a per-device reserve of at least eight blocks,
 each device needs at least 80 MiB. A fresh set with no system-state root denotes
 the canonical empty Function catalog and consumes no foreground block merely
 to record that absence. Catalog bodies and manifests use the ordinary
@@ -619,6 +619,9 @@ Recovery proceeds as follows:
    unshielded indexed winner [without a tombstone](#expiry-and-tombstones).
    The flush cannot persist that removal. After a crash, the same value can
    reappear if its record survives and the clock rolls back before its expiry.
+   An indexed winner that shields an older value or has groups stays in the
+   index in this case, with the remaining ones, and active expiration retries
+   after startup.
    Only confirmed disk exhaustion permits skipping a detached root's repair.
 8. Recovered blocks remain sealed. Each worker's next physical LSN and the
    global transaction ID counter are seeded above all durable values before
@@ -820,7 +823,11 @@ process budget and each worker's full share. Exceeding either stops startup.
 Usage above the online limit alone triggers a warning. The 90-percent policy
 resumes before startup import and serving. An over-budget worker rejects new
 retained growth while reads and reclamation that need no such growth can
-proceed. Admission resumes as soon as the requested allocation fits.
+proceed. Admission resumes as soon as the requested allocation fits. A deletion
+needs some memory before it can release any: for the list of the records that it
+retires, and sometimes for an index entry of another size. It may reserve up to
+95 percent of the share for this, so it also works when the online share is
+used up.
 
 Retained memory includes fixed read/write pools and maintenance, device-metadata,
 zero-header, and export workspaces. These are allocated at startup and retained
@@ -1191,6 +1198,10 @@ reply time. `StorageDurabilityStats` reports dirty staging bytes, pending
 flushes, pending transaction decisions and a latched terminal failure flag.
 Successful quiescent completion requires both no pending work and no failure;
 a concurrent diagnostic snapshot is not a per-command durability fence.
+Other records leave the last 512 KiB of a transaction block to commit records,
+so that the commits of acknowledged transactions find space on a full device.
+Records and prepared group batches that are too large for that may use a whole
+empty block.
 Foreground capacity exhaustion before a queued commit append retains its
 receipts for retry; later commits on that worker wait behind it. Other queued
 commit failures and storage I/O failures fail-stop storage. Direct, awaited
@@ -1231,26 +1242,77 @@ buffers so already staged reads do not follow recycled memory.
 ### Allocation bitmap and cold reuse
 
 The persistent allocation bitmap is the recovery authority, not merely an
-allocation hint. Device allocators activate ready IDs in batches and preserve
-eight allocatable blocks per device for defrag. Each worker first balances
+allocation hint. Device allocators activate ready IDs in batches and keep a protected
+reserve per device: eight blocks, or 1/128 of the data blocks if that is more.
+On a small device with many workers it is two blocks for each worker of the
+device, but at most a quarter of the data blocks: on a full device, each worker
+may have to open one block for transactions and one for relocated records.
+The reserve counts every free block of the device, also those that are not
+activated yet, because it can be larger than one activation batch.
+Defrag and a rollback, both its records and the extents of a large value, may use
+all of the reserve; a failed rollback stops the server. Transaction commit
+records leave one block for each relocation in progress and one more: they are
+small, and the cleaner cannot free the blocks of a transaction before its commit
+is durable. Deletions leave one block more than that, because they free more
+space than their records need; a full device therefore still accepts them. Every
+other write is limited to the blocks above the reserve. It can fill a block that was opened from the
+reserve only when the reserve is whole again, if necessary after it has put a
+normal block in its place. Growing writes therefore cannot use up the reserve
+through the append streams that they share with relocation and deletion. Active
+expiration of a key that shields no older value does not use the reserve; it has
+its own fallback for a [full device](#expiry-and-tombstones).
+
+Emptying a block needs up to one new block before the old one becomes free. If
+many workers did this at the same time with little space left, all of them could
+stop half-way. A relocation pass therefore starts only if the device has a free
+block for every pass in progress and one more, or if no other pass is running.
+The transaction cleaner frees its sources only at the end of a round, so its
+promotions leave one more block when they run at the same time as others.
+
+A refused multi-key write restores its index entries and writes nothing: without
+a commit record, recovery discards the records that it has already stored. A
+rollback queues the blocks of the restored versions for defrag again, because a
+pass may have skipped these versions while they were hidden.
+
+Each worker first balances
 foreground allocations across its weighted home devices. io_uring can then
 fall back to every other configured device; SPDK allocates only from its home
 devices, even when spare qpairs give it read access to other controllers.
 Foreground allocation may wait while an active flush, extent reclaim, or
-runnable defrag can still return
-space; it reports exhaustion only after a stable observation with no progress
-in flight. A queued defrag while defrag is paused is deliberately not counted
-as runnable progress, so a full-device write reports exhaustion instead of
-waiting forever. Resuming defrag allows later allocation to wait for and use
-the reclaimed block.
+runnable defrag can still return space. Only defrag on an eligible device
+counts, including candidates queued behind another device's work on the same
+worker. If scheduling fails even after a retry, the worker's queue stops
+counting until a later request succeeds. Repeated failures to find relocation
+space stall only the source device. A successful relocation clears that stall
+even when it writes to another device. Allocation reports exhaustion only after
+a stable observation with no progress in flight. Paused defrag queues do not
+count as runnable progress, so a full-device write can report exhaustion.
+Resuming defrag allows later allocation to wait for and use
+the reclaimed block. Before an allocation reports exhaustion it raises the live
+share up to which blocks are defrag candidates, in steps from 50 to 87.5
+percent, and queues the blocks that now qualify. It does this only when the
+transaction cleaner, which costs less, did not free a block in time. The share
+returns to 50 percent when the device has space again. Blocks with the records of
+long keys always keep the limit of 50 percent. Each moved long key waits for its
+own flush and so starts a new page, and a fuller block could need as much space
+as it frees.
 
 A foreground writer that has released worker store state also waits for an
 already running transaction-cleaner round before treating exhaustion as final.
 Returning a block wakes capacity waiters immediately; round completion wakes
-them even if leases or pins prevented reclamation. Each allocation joins at
-most one round, so the cleaner's persistent retry loop cannot make a writer
-wait for its own live transaction. Relocation uses the protected reserve and
-does not join this foreground wait.
+them even if leases or pins prevented reclamation. Other writers can take every
+block that a round returns, so an allocation also waits for the next round if
+the last one retired a block. After one second, the next refusal is final. A
+writer that needs space ends the pause between two rounds. If that is a long
+pause and something changed since the last round, the writer waits for the round
+too. A round without progress ends the wait, so the cleaner's persistent retry
+loop cannot make a writer wait for its own live transaction. Relocation uses the
+protected reserve and does not join this foreground wait.
+
+One writer for each append stream allocates, and the others queue behind it. If
+it is refused, the writers that are already in the queue try once more, but do
+not wait for space. Otherwise each of them would wait for the full time after
+the one before. Deletions do wait, because they are what frees space.
 
 Current reclaimed-block lifecycle is:
 
@@ -1300,7 +1362,8 @@ An extent owner waits for pins, removes runtime state, and returns the ID throug
 the cold-free bitmap lifecycle.
 
 An ordinary records block becomes a defrag candidate only when it is durable,
-inactive, unpinned, and at most 50 percent live. Its owner scans the committed
+inactive, unpinned, and at most 50 percent live, or more while
+[space is short](#allocation-bitmap-and-cold-reuse). Its owner scans the committed
 image and asks each current key owner to relocate only an index-current record,
 preserving mutation sequence, epochs, expiry, and logical type. Concurrent
 mutation, epoch change, or prior relocation makes the candidate stale rather
@@ -1326,7 +1389,10 @@ exclusive lock.
 The coroutine's interval and per-cycle scan, deletion, and index-maintenance
 budgets are process-wide runtime settings exposed through `CONFIG SET/GET`.
 Workers sample budgets after waking and retain them for that cycle; changing
-the interval affects the next sleep without interrupting an existing one.
+the interval affects the next sleep without interrupting an existing one. While
+expired keys wait, a worker may use a bounded multiple of the scan and deletion
+budgets. As the backlog clears, the budgets gradually return to their configured
+values.
 These settings neither grant expiration authority nor bypass pause/drain
 boundaries. Defaults, ranges, and commands are documented in
 [Active expiration tuning](../operations/active-expiration.md).
@@ -1361,6 +1427,7 @@ Deletion normally publishes a durable tombstone before retiring the value,
 remaining safe across wall-clock rollback. If foreground space is exhausted,
 runtime expiration and startup cleanup may instead remove an unshielded expired
 value from the indexes and live-byte accounting to restore write capacity.
+Startup cleanup leaves grouped values to runtime expiration.
 Shielding values require a tombstone because an older durable value could
 otherwise reappear. A value of a pending transaction stays in the index until
 its commit record is durable, because a later write to the key has to find it to
@@ -1410,7 +1477,10 @@ conservative tombstone and shielding state and the next round repeats the proof.
 
 Index capacity follows removal from the in-memory index: replacing a value with a
 tombstone retains its slot, while erasing the entry enables incremental bucket
-shrinking. Worker-local maintenance completes pending rehashes even without
+shrinking. When a worker is close to its memory limit and tombstones hold a
+relevant part of its share, the scheduler therefore starts a round ahead of the
+configured time and limits such rounds to a fraction of the elapsed time.
+Worker-local maintenance completes pending rehashes even without
 foreground requests or expiring keys, including on replicas. It shares the
 expiration pause/drain boundary used by stable scans and shutdown checkpoints.
 Shrinking preserves entry addresses and the cursor guarantee that continuously
@@ -1496,7 +1566,9 @@ substitute for the storage epoch used by recovery.
 
 Transaction cleaning seals a Tx block when its append stream rolls over, has
 received no append for one minute, or has a nearly full tail with no active
-writer at a cleaner round. Once the block is durable and every transaction
+writer at a cleaner round. A deletion that finds no space also seals the
+emptiest open Tx block of all workers, if that is almost empty and has no active
+writer. Once the block is durable and every transaction
 represented in it has settled, the cleaner can relocate its
 current committed winners into ordinary untagged blocks and discard aborted
 or obsolete versions. It awaits each relevant commit decision's durability
@@ -1504,7 +1576,11 @@ before promotion. A block carrying a commit decision remains allocated until
 every Tx block naming that transaction or grouped batch has no live tagged
 winner, dependency pin, or unpaid relocation fence. Durable ordinary copies
 can survive a crash without the old decision even while their Tx source blocks
-remain allocated. Destination durability, source pins, and the allocation
+remain allocated. If the device is short of space and a round could free
+nothing, the cleaner copies the commit decisions that other blocks still need
+out of the empty ones, waits until the copies are durable, and frees the empty
+blocks. Recovery accepts a commit record from the Tx block of any worker.
+Destination durability, source pins, and the allocation
 bitmap retirement still order its cold-free return;
 UUID and extent dependencies follow the same source-block lifetime.
 
@@ -1525,7 +1601,10 @@ without waiting for the cooldown. If that fails too, no shutdown checkpoint is
 published, and the next start scans every allocated block and refuses to serve
 until the block is readable again.
 
-Each worker keeps one transaction append stream. The active append block does
+Each worker keeps one transaction append stream. Its last 512 KiB are for commit
+records; deletions and moved commit records may use a quarter of that. If a
+worker has no room for a commit record and cannot get a block, another worker
+with room writes the record. The active append block does
 not count toward the reported sealed Tx-record backlog. That backlog describes
 cleanup work rather than a write-admission limit. A sealed block can return its
 staging buffer after flushing and releasing read pins while its physical
@@ -1535,11 +1614,13 @@ block; the buffer pool and allocator enforce their actual capacity limits.
 
 Sealing a block and releasing a transaction's final writer lease request one
 coalesced background cleaner. It continues while sealed work remains, backing
-off when leases, pins, or retryable failures prevent progress. Periodic flush
-also starts pending cleaning, including progress originating outside a worker.
-Standalone grouped writes request this work without joining its completion;
-serious cleaner errors remain observable by subsequent standalone grouped
-writes. Online cleaning can be disabled through its runtime configuration.
+off when leases, pins, or retryable failures prevent progress. The pause grows
+from 50 ms to one second while rounds free nothing, and is one second while a
+block is unreadable. A newly sealed block ends it. Periodic flush also starts
+pending cleaning, including progress originating outside a worker. Standalone
+grouped writes request this work without joining its completion; serious cleaner
+errors remain observable by subsequent standalone grouped writes. Online
+cleaning can be disabled through its runtime configuration.
 
 Transaction receipts hold a shared lease until the transaction can no longer
 append. The cleaner first observes released leases, then takes a second

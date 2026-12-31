@@ -163,6 +163,9 @@ enum class ActiveExpirationConfigKey : std::uint8_t {
   kMapStepsPerCycle,
   kDeletesPerCycle,
   kIndexMaintenanceStepsPerCycle,
+  // Upper bound for the multiple of the scan and deletion budgets that a worker
+  // may use while expired keys wait. One keeps the budgets fixed.
+  kMaxBacklogFactor,
 };
 
 enum class DefragConfigAction : std::uint8_t {
@@ -185,6 +188,8 @@ struct DefragTotals {
   std::uint32_t record_sleep_us_ = 0;
   unsigned active_ = 0;
   unsigned pending_ = 0;
+  // Share of live bytes up to which a block is compacted.
+  std::uint32_t live_limit_permille_ = 0;
 };
 
 // Cold-path observability for tests and operators that need to know whether
@@ -294,6 +299,8 @@ struct TombRaiderConfigUpdate {
 
 struct TombRaiderTotals {
   std::uint64_t rounds_ = 0;
+  // Rounds started outside the schedule because memory was nearly full.
+  std::uint64_t memory_rounds_ = 0;
   std::uint64_t reaped_ = 0;
   std::uint64_t refreshed_ = 0;
   std::uint64_t interval_ms_ = 0;
@@ -918,6 +925,9 @@ struct ListOperation {
   // Multi-key callers leave this false even when they have no durable tx;
   // storage independently excludes transactions and native candidate/loading.
   bool prepare_unlocked_ = false;
+  // A push treats the key as missing and replaces its value of any type, and
+  // its deadline, with one write. A refused push leaves the old value alone.
+  bool replace_existing_ = false;
   // Only read-only range consumers may opt into immutable page blocks.
   // Internal mutable consumers retain the owned-string representation.
   bool packed_output_ = false;
@@ -1447,6 +1457,8 @@ struct TxShardWrites {
   };
   std::vector<Fence> fences_;
   std::vector<Retired> retirements_;
+  // Set by the first record that is not a deletion.
+  bool stores_values_ = false;
   // Final metadata is collected while the key lock is held and collapsed
   // before publication. Its charge outlives the actual vector/key buffers.
   RetainedMemoryCharge expiration_charge_;
@@ -2317,8 +2329,9 @@ class StorageEngine {
   // Undo every journaled write of the transaction on the calling shard:
   // overwritten keys get their previous location back (and their partitions
   // force a replica re-copy, since aborted values may already have shipped),
-  // freshly created keys get a normal tombstone appended. Must run on the
-  // owning shard with the transaction's key locks still held.
+  // freshly created keys leave the index. This writes nothing, so it also works
+  // on a full device, but the transaction must not commit afterwards. Must run
+  // on the owning shard with the transaction's key locks still held.
   // With `compensation`, restore every undo entry by appending a later record
   // carrying the same transaction id. This is required for command-local
   // rollback inside EXEC: its outer commit must make the restored state, not

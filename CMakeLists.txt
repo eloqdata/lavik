@@ -2399,11 +2399,26 @@ endforeach()
     )
     set_tests_properties(lavik_paused_defrag_full_e2e PROPERTIES TIMEOUT 120)
     add_test(
+      NAME lavik_full_device_restart_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_restart_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_full_device_restart_e2e PROPERTIES TIMEOUT 600)
+    add_test(
       NAME lavik_legacy_header_recovery_e2e
       COMMAND lavik_flushdb_reclaim_e2e_test $<TARGET_FILE:lavik>
               --legacy-header-only
     )
     set_tests_properties(lavik_legacy_header_recovery_e2e PROPERTIES TIMEOUT 60)
+    add_test(
+      NAME lavik_full_device_commit_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_commit_e2e.py
+              $<TARGET_FILE:lavik>
+              $<IF:${lavik_data_test_faults},--faults,--no-faults>
+    )
+    set_tests_properties(lavik_full_device_commit_e2e PROPERTIES TIMEOUT 600)
 
     add_executable(lavik_tomb_raider_e2e_test
       tests/tomb_raider_e2e_test.cpp
@@ -2430,6 +2445,14 @@ endforeach()
       )
       set_tests_properties(lavik_tomb_raider_multiworker PROPERTIES TIMEOUT 120)
     endif()
+
+    add_test(
+      NAME lavik_tomb_raider_memory_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/tomb_raider_memory_e2e.py
+              $<TARGET_FILE:lavik>
+    )
+    set_tests_properties(lavik_tomb_raider_memory_e2e PROPERTIES TIMEOUT 600)
 
     add_executable(lavik_multikey_e2e_test
       tests/multikey_e2e_test.cpp
@@ -2552,6 +2575,20 @@ endforeach()
         PROPERTIES TIMEOUT 180)
     endforeach()
 
+    add_test(NAME lavik_full_device_delete_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_delete_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_full_device_delete_e2e PROPERTIES TIMEOUT 600)
+
+    add_test(NAME lavik_full_device_long_keys_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/full_device_long_keys_e2e.py
+              $<TARGET_FILE:lavik>
+              $<IF:${lavik_data_test_faults},--faults,--no-faults>)
+    set_tests_properties(lavik_full_device_long_keys_e2e
+      PROPERTIES TIMEOUT 300)
+
     add_test(
       NAME lavik_defrag_payload_e2e
       COMMAND ${Python3_EXECUTABLE}
@@ -2584,11 +2621,18 @@ endforeach()
     )
     set_tests_properties(lavik_large_bulk_e2e PROPERTIES TIMEOUT 180)
 
+    add_test(NAME lavik_delete_at_memory_limit_e2e
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/delete_at_memory_limit_e2e.py
+              $<TARGET_FILE:lavik>)
+    set_tests_properties(lavik_delete_at_memory_limit_e2e
+      PROPERTIES TIMEOUT 300)
+
     # Each case owns independent servers and scratch files. Register them
     # separately so new scenarios do not consume the retry matrix's timeout
     # and the CI planner can distribute them across isolated runners.
     foreach(retry_case natural shutdown injected superseded matrix dependent
-                       overwritten)
+                       overwritten joined)
       add_test(NAME lavik_tx_commit_retry_e2e.${retry_case}
         COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/tx_commit_retry_e2e.py

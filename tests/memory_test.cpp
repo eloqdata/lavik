@@ -417,6 +417,31 @@ TEST(RecoveryMemoryTest, RoutesWithinRemainingWorkerShare) {
 }  // namespace
 }  // namespace lavik::storage
 
+TEST(MemoryTest, ReclaimMayUseHalfOfTheHeadroom) {
+  constexpr std::uint64_t kMaximum = 1024ULL * 1024 * 1024;
+  ASSERT_TRUE(lavik::InitMemoryLimit(kMaximum, 1).ok());
+  lavik::BindMemoryAccountingShard(0);
+  lavik::RefreshMemoryStats();
+  const auto baseline = lavik::GetMemoryStats().used_bytes_;
+  const auto steady = kMaximum - kMaximum / 10;
+  const auto reclaim = kMaximum - kMaximum / 20;
+  ASSERT_LT(baseline, steady);
+  auto full = lavik::TryReserveMemory(steady - baseline);
+  ASSERT_TRUE(full);
+  EXPECT_FALSE(lavik::TryReserveMemory(1));
+  EXPECT_FALSE(lavik::TryReserveMemory(reclaim - steady + 1,
+                                       lavik::MemoryAdmission::kReclaim));
+  auto headroom = lavik::TryReserveMemory(reclaim - steady,
+                                          lavik::MemoryAdmission::kReclaim);
+  ASSERT_TRUE(headroom);
+  EXPECT_FALSE(lavik::TryReserveMemory(1, lavik::MemoryAdmission::kReclaim));
+  headroom.reset();
+  // The reservation of a deletion must not open the headroom for growth.
+  EXPECT_FALSE(lavik::TryReserveMemory(1));
+  full.reset();
+  lavik::BindMemoryAccountingShard(lavik::kMaxMemoryWorkers);
+}
+
 TEST(MemoryTest, RecoveryAtFullBudgetLimitsGrowthUntilReclaimed) {
   constexpr std::uint64_t kMaximum = 1024ULL * 1024 * 1024;
   ASSERT_TRUE(lavik::InitMemoryLimit(kMaximum, 1).ok());

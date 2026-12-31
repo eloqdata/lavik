@@ -75,6 +75,11 @@ struct WorkerMemoryStats {
   std::uint64_t retained_limit_bytes_ = 0;
 };
 
+// kReclaim is for the short-lived bookkeeping of an operation that frees memory
+// or space, such as a deletion. It may use half of the 10% headroom, so that
+// such an operation still works on a worker whose share is full.
+enum class MemoryAdmission : std::uint8_t { kGrowth, kReclaim };
+
 // Holds retained-memory headroom while a long-lived allocation is being
 // constructed. It is intentionally short-lived: the retained owner takes over
 // the actual usable bytes once allocation succeeds.
@@ -102,7 +107,7 @@ class MemoryReservation {
  private:
   friend class RetainedMemoryCharge;
   friend std::optional<MemoryReservation> TryReserveMemory(
-      std::size_t bytes) noexcept;
+      std::size_t bytes, MemoryAdmission admission) noexcept;
   MemoryReservation(std::size_t bytes, unsigned shard, bool admitted) noexcept
       : bytes_(bytes), shard_(shard), admitted_(admitted) {}
 
@@ -239,7 +244,9 @@ bool WouldExceedMemoryLimit(std::size_t additional_bytes) noexcept;
 // touch only that worker's cache line; they never contend for a process-global
 // balance. A configured limit of zero (before InitMemoryLimit) is treated as
 // unlimited so allocator-backed containers remain usable in isolated tests.
-std::optional<MemoryReservation> TryReserveMemory(std::size_t bytes) noexcept;
+std::optional<MemoryReservation> TryReserveMemory(
+    std::size_t bytes,
+    MemoryAdmission admission = MemoryAdmission::kGrowth) noexcept;
 // Returns mimalloc's usable size for an ordinary allocation, or SIZE_MAX when
 // the request cannot be represented safely.
 std::size_t AllocatorUsableSizeForRequest(std::size_t requested_bytes) noexcept;

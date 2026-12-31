@@ -682,16 +682,10 @@ absl::Status StorageEngine::Impl::Prepare(unsigned worker_count) {
               return left.id_ < right.id_;
             });
 
-  ConfigureDefragReserves();
-  active_defrags_by_device_ =
-      std::make_unique<std::atomic<unsigned>[]>(devices_.size());
+  ConfigureDefragReserves(worker_count);
   defrag_ready_by_device_ =
       std::make_unique<moodycamel::ConcurrentQueue<std::uint16_t>[]>(
           devices_.size());
-  for (std::size_t device_index = 0; device_index < devices_.size();
-       ++device_index) {
-    active_defrags_by_device_[device_index].store(0, std::memory_order_relaxed);
-  }
   total_data_blocks_ = 0;
   std::uint64_t foreground_blocks = 0;
   // Sized once and never resized: BlockState pointers are held across

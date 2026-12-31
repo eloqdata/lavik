@@ -292,6 +292,20 @@ Task<absl::Status> StorageEngine::Impl::RefillReadyBlocksLocal(
   if (activated.empty()) {
     co_return absl::OkStatus();
   }
+  allocator.activating_blocks_ += activated.size();
+  struct ActivatingGuard {
+    std::size_t* count_;
+    std::size_t amount_;
+    ~ActivatingGuard() {
+      if (count_ != nullptr) *count_ -= amount_;
+    }
+    void Release() {
+      if (count_ != nullptr) {
+        *count_ -= amount_;
+        count_ = nullptr;
+      }
+    }
+  } activating_guard{&allocator.activating_blocks_, activated.size()};
 
   // The bitmap does not retain a durable high-water mark: after restart, even
   // offsets beyond next_pristine_ may contain retired records from an earlier
@@ -327,7 +341,84 @@ Task<absl::Status> StorageEngine::Impl::RefillReadyBlocksLocal(
   }
   allocator.ready_blocks_.insert(allocator.ready_blocks_.end(),
                                  activated.begin(), activated.end());
+  activating_guard.Release();
   co_return absl::OkStatus();
+}
+
+std::size_t StorageEngine::Impl::ReservedBlocks(
+    std::size_t device_index, AllocationPurpose purpose) const noexcept {
+  // Each relocation in progress may still need its block, and one is for the
+  // next.
+  const std::size_t relocations =
+      1 + device_allocators_[device_index]->active_relocations_.load(
+              std::memory_order_acquire);
+  std::size_t reserve =
+      std::max(DefragReserveForDevice(device_index), relocations);
+  switch (purpose) {
+    case AllocationPurpose::kDefrag:
+    case AllocationPurpose::kRollback:
+      return 0;
+    case AllocationPurpose::kPromotion:
+      // Alone, it empties its source with one block.
+      reserve = relocations > 2 ? 1 : 0;
+      break;
+    case AllocationPurpose::kCommit:
+      reserve = relocations;
+      break;
+    case AllocationPurpose::kDelete:
+      reserve = relocations + 1;
+      break;
+    case AllocationPurpose::kRedisExportBacklog:
+      // Redis export history is disposable. Keep two more free blocks per
+      // device for ordinary writes; a full export aborts instead of consuming
+      // the last foreground headroom or parking a foreground allocator behind
+      // its own log.
+      reserve += 2;
+      break;
+    default:
+      break;
+  }
+  return reserve;
+}
+
+std::size_t StorageEngine::Impl::FreeBlocks(
+    std::size_t device_index) const noexcept {
+  const DeviceAllocator& allocator = *device_allocators_[device_index];
+  return allocator.ready_blocks_.size() + allocator.activating_blocks_ +
+         allocator.cold_free_.size() +
+         (devices_[device_index].capacity_blocks_ - allocator.next_pristine_);
+}
+
+Task<absl::Status> StorageEngine::Impl::AdmitRelocation(
+    WorkerStore& store, std::size_t device_index, AllocationPurpose purpose) {
+  DeviceAllocator& allocator = *device_allocators_[device_index];
+  for (;;) {
+    const bool admitted = co_await bycorf::SubmitTo(
+        allocator.owner_, [this, &allocator, device_index, purpose] {
+          const unsigned active =
+              allocator.active_relocations_.load(std::memory_order_acquire);
+          const unsigned reserved =
+              purpose == AllocationPurpose::kPromotion ? 1 : 0;
+          if (active != 0 && FreeBlocks(device_index) <= active + reserved)
+            return false;
+          allocator.active_relocations_.fetch_add(1, std::memory_order_relaxed);
+          return true;
+        });
+    if (admitted) co_return absl::OkStatus();
+    absl::Status waited =
+        co_await bycorf::SleepFor(*store.worker_, std::chrono::milliseconds(1));
+    if (!waited.ok()) co_return waited;
+  }
+}
+
+Task<bool> StorageEngine::Impl::ReserveIsWhole(std::uint64_t block_id,
+                                               AllocationPurpose purpose) {
+  const std::size_t device_index = DeviceIndexForBlock(block_id);
+  co_return co_await bycorf::SubmitTo(
+      device_allocators_[device_index]->owner_, [this, device_index, purpose] {
+        return FreeBlocks(device_index) >=
+               ReservedBlocks(device_index, purpose);
+      });
 }
 
 Task<absl::StatusOr<ReservedBlock>>
@@ -340,22 +431,22 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
   if (allocator.failed_.has_value()) {
     co_return *allocator.failed_;
   }
-  // Redis export history is disposable. Keep two more free blocks per device
-  // for ordinary writes; a full export aborts instead of consuming the last
-  // foreground headroom or parking a foreground allocator behind its own log.
-  const std::size_t reserve =
-      purpose == AllocationPurpose::kDefrag
-          ? 0
-          : DefragReserveForDevice(device_index) +
-                (purpose == AllocationPurpose::kRedisExportBacklog ? 2 : 0);
-  if (allocator.ready_blocks_.size() <= reserve) {
+  const std::size_t protected_blocks = DefragReserveForDevice(device_index);
+  // Activation changes which blocks are ready, not the total free space.
+  // Recheck both after each suspension as relocation demand can change.
+  const auto can_allocate = [&] {
+    return !allocator.ready_blocks_.empty() &&
+           FreeBlocks(device_index) > ReservedBlocks(device_index, purpose);
+  };
+  if (allocator.ready_blocks_.empty()) {
     absl::Status refill =
         co_await RefillReadyBlocksLocal(device_index, allocator);
     if (!refill.ok()) {
       co_return refill;
     }
   }
-  if (allocator.ready_blocks_.size() <= reserve) {
+  if (!can_allocate()) [[unlikely]] {
+    allocator.comfortable_.store(false, std::memory_order_release);
     co_return absl::Status(absl::StatusCode::kResourceExhausted,
                            "device has no allocatable blocks");
   }
@@ -370,6 +461,11 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     }
     allocator.next_allocation_epoch_ = range->first;
     allocator.reserved_epoch_end_ = range->second;
+    if (!can_allocate()) [[unlikely]] {
+      allocator.comfortable_.store(false, std::memory_order_release);
+      co_return absl::Status(absl::StatusCode::kResourceExhausted,
+                             "device has no allocatable blocks");
+    }
   }
   if (allocator.next_allocation_epoch_ > RecordLocation::kAllocationEpochMask) {
     // The durable epoch remains 64-bit, but publishing a block that the
@@ -385,9 +481,34 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
     // drain has already declared the worker quiescent.
     MaybeRefillDeviceInBackground(device_index, allocator);
   }
+  const std::size_t left = FreeBlocks(device_index);
+  const std::size_t comfortable =
+      protected_blocks +
+      std::max<std::size_t>(protected_blocks,
+                            devices_[device_index].data_block_count_ / 32);
+  const bool is_comfortable = left > comfortable;
+  allocator.comfortable_.store(is_comfortable, std::memory_order_release);
+  if (is_comfortable &&
+      defrag_live_limit_.load(std::memory_order_relaxed) !=
+          kDefragLiveLimits.front() &&
+      std::all_of(device_allocators_.begin(), device_allocators_.end(),
+                  [](const auto& each) {
+                    return each->comfortable_.load(std::memory_order_acquire);
+                  })) {
+    defrag_live_limit_.store(kDefragLiveLimits.front(),
+                             std::memory_order_relaxed);
+  }
+  // The block has already been removed. A shared stream can accept ordinary
+  // writes only if their full reserve, including active relocations, remains.
   co_return ReservedBlock{
       .block_id_ = block_id,
       .allocation_epoch_ = allocator.next_allocation_epoch_++,
+      .tier_ =
+          left >= ReservedBlocks(device_index, AllocationPurpose::kForeground)
+              ? ReserveTier::kForeground
+          : left >= ReservedBlocks(device_index, AllocationPurpose::kDelete)
+              ? ReserveTier::kDelete
+              : ReserveTier::kDefrag,
   };
 }
 
@@ -405,8 +526,7 @@ void StorageEngine::Impl::MaybeRefillDeviceInBackground(
       allocator.cold_free_.empty()) {
     return;  // Nothing to activate; allocation reports exhaustion itself.
   }
-  if (allocator.ready_blocks_.size() >=
-      DefragReserveForDevice(device_index) + kLowWaterBlocks) {
+  if (allocator.ready_blocks_.size() >= kLowWaterBlocks) {
     return;
   }
   allocator.refill_pending_ = true;
@@ -530,10 +650,11 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
   // never written). Preserve every archived header until the tombstone
   // and the subsequent dirty-bit clear are both durable.
   if (options_.archive_) {
-    for (auto [id, epoch] : blocks) {
-      if (!epoch) continue;
-      auto status = co_await WaitForArchiveClear(id);
-      if (status.ok()) status = co_await SetArchiveDirtyLocal(id, true);
+    for (const auto& block : blocks) {
+      if (!block.allocation_epoch_) continue;
+      auto status = co_await WaitForArchiveClear(block.block_id_);
+      if (status.ok())
+        status = co_await SetArchiveDirtyLocal(block.block_id_, true);
       if (!status.ok()) {
         allocator.failed_ = status;
         LatchRuntimeFailure();
@@ -565,11 +686,12 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
   if (options_.archive_) {
     unlock.Unlock();
     auto& store = *stores_[allocator.owner_];
-    for (const auto block : blocks) {
-      auto [id, epoch] = block;
-      if (!epoch) continue;
-      auto removed = co_await options_.archive_->RetireRemoteBlock(id, epoch);
-      if (removed.ok()) removed = co_await SetArchiveDirtyLocal(id, false);
+    for (const auto& block : blocks) {
+      if (!block.allocation_epoch_) continue;
+      auto removed = co_await options_.archive_->RetireRemoteBlock(
+          block.block_id_, block.allocation_epoch_);
+      if (removed.ok())
+        removed = co_await SetArchiveDirtyLocal(block.block_id_, false);
       if (!removed.ok()) {
         allocator.failed_ = removed;
         LatchRuntimeFailure();
@@ -587,10 +709,13 @@ Task<absl::Status> StorageEngine::Impl::ReturnColdBlocksLocal(
     unlock.Adopt();
     if (allocator.failed_) co_return *allocator.failed_;
   }
+  const auto free_before = allocator.cold_free_.size();
   for (const auto& block : blocks) {
     if (!QuarantineLocal(device_index, allocator, block.block_id_))
       allocator.cold_free_.push_back(block.block_id_);
   }
+  if (allocator.cold_free_.size() != free_before)
+    allocator.NoteDefragProgress();
   co_return absl::OkStatus();
 }
 
@@ -991,8 +1116,17 @@ Task<absl::Status> StorageEngine::Impl::PersistEpochValues(
   co_return absl::OkStatus();
 }
 
+absl::Status StorageEngine::Impl::DiskSpaceExhausted() {
+  auto exhausted =
+      WithErrorDetail(absl::ResourceExhaustedError("out of disk space"),
+                      ErrorDetail::kDiskSpace);
+  exhausted.SetPayload(kDiskSpaceExhaustionTypeUrl, absl::Cord("foreground"));
+  return exhausted;
+}
+
 Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
-    WorkerStore& store, AllocationPurpose purpose) {
+    WorkerStore& store, AllocationPurpose purpose, CompactFullerBlocks compact,
+    bool wait) {
   std::vector<std::size_t> home_order(store.home_devices_.size());
   for (std::size_t i = 0; i < home_order.size(); ++i) {
     home_order[i] = i;
@@ -1035,8 +1169,12 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
       }
     }
   }
+  std::uint32_t raised_live_limit = kDefragLiveLimits.front();
   while (true) {
-    if (purpose == AllocationPurpose::kForeground &&
+    if ((purpose == AllocationPurpose::kForeground ||
+         purpose == AllocationPurpose::kDelete ||
+         purpose == AllocationPurpose::kCommit ||
+         purpose == AllocationPurpose::kRollback) &&
         shutdown_flush_requested_.load(std::memory_order_acquire)) {
       co_return absl::UnavailableError("storage is shutting down");
     }
@@ -1047,9 +1185,11 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
     }
     const std::uint64_t generation_before =
         space_reclaim_generation_.load(std::memory_order_acquire);
+    const std::uint32_t live_limit =
+        defrag_live_limit_.load(std::memory_order_acquire);
     for (const std::size_t device_index : attempt_order) {
       auto allocated = co_await AllocateFromDevice(device_index, purpose);
-      if (allocated.ok()) {
+      if (allocated.ok()) [[likely]] {
         auto home = std::find(store.home_devices_.begin(),
                               store.home_devices_.end(), device_index);
         if (home != store.home_devices_.end()) {
@@ -1067,12 +1207,13 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
     // Defrag allocations consume the protected reserve. Waiting for another
     // defrag from inside DefragOne would deadlock when the reserve is truly
     // exhausted, so only foreground allocation waits for reclaim progress.
-    if (purpose == AllocationPurpose::kDefrag ||
-        purpose == AllocationPurpose::kRedisExportBacklog ||
+    const bool relocates = purpose == AllocationPurpose::kDefrag ||
+                           purpose == AllocationPurpose::kPromotion;
+    if (relocates || purpose == AllocationPurpose::kRedisExportBacklog ||
         purpose == AllocationPurpose::kShutdownMetadata) {
       co_return absl::Status(
           absl::StatusCode::kResourceExhausted,
-          purpose == AllocationPurpose::kDefrag ? "defrag reserve is exhausted"
+          relocates ? "defrag reserve is exhausted"
           : purpose == AllocationPurpose::kRedisExportBacklog
               ? "Redis export backlog device space is exhausted"
               : "shutdown metadata space is exhausted");
@@ -1082,13 +1223,10 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
     if (generation_after != generation_before) {
       continue;
     }
-    const bool defrag_can_reclaim =
-        active_defrags_.load(std::memory_order_acquire) != 0 ||
-        (pending_defrags_.load(std::memory_order_acquire) != 0 &&
-         !defrag_config_.paused_.load(std::memory_order_acquire));
+    if (!wait) co_return DiskSpaceExhausted();
     // All eligible disks were tried. A batch in remote cleanup still owns
     // capacity even after releasing the allocator lock.
-    if (defrag_can_reclaim ||
+    if (DefragCanReclaim(attempt_order) ||
         (options_.archive_ &&
          active_archive_retirements_.load(std::memory_order_acquire) != 0) ||
         active_flushes_.load(std::memory_order_acquire) != 0 ||
@@ -1107,26 +1245,53 @@ Task<absl::StatusOr<ReservedBlock>> StorageEngine::Impl::AllocateBlock(
         generation_after) {
       continue;
     }
+    // Compacting fuller blocks costs more writes for each block it frees, but
+    // that is better than a refusal while the device still holds garbage.
+    const bool cleaner_helps =
+        tx_cleaner_running_.load(std::memory_order_acquire) ||
+        (tx_cleaner_progressed_.load(std::memory_order_acquire) &&
+         HasSealedTxBacklog());
+    if ((compact == CompactFullerBlocks::kAlways ||
+         (compact == CompactFullerBlocks::kAfterCleaner && !cleaner_helps)) &&
+        !defrag_config_.paused_.load(std::memory_order_acquire)) {
+      const std::uint32_t attempt_limit =
+          std::max(live_limit, raised_live_limit);
+      auto raised =
+          co_await RaiseDefragLiveLimit(attempt_limit, &raised_live_limit);
+      if (!raised.ok()) co_return raised.status();
+      if (*raised) continue;
+    }
+    struct FreeCounts {
+      std::uint64_t ready_ = 0;
+      std::uint64_t cold_ = 0;
+      std::uint64_t pristine_ = 0;
+    };
     std::string devices;
     for (std::size_t d = 0; d < device_allocators_.size(); ++d) {
-      const DeviceAllocator& allocator = *device_allocators_[d];
+      // Only its owner may read the state of an allocator.
+      const FreeCounts free =
+          co_await bycorf::SubmitTo(device_allocators_[d]->owner_, [this, d] {
+            const DeviceAllocator& allocator = *device_allocators_[d];
+            return FreeCounts{
+                .ready_ = allocator.ready_blocks_.size(),
+                .cold_ = allocator.cold_free_.size(),
+                .pristine_ =
+                    devices_[d].capacity_blocks_ - allocator.next_pristine_,
+            };
+          });
       devices += " dev" + std::to_string(d) +
-                 " ready=" + std::to_string(allocator.ready_blocks_.size()) +
-                 " cold=" + std::to_string(allocator.cold_free_.size()) +
+                 " ready=" + std::to_string(free.ready_) +
+                 " cold=" + std::to_string(free.cold_) +
+                 " pristine=" + std::to_string(free.pristine_) +
                  " reserve=" + std::to_string(DefragReserveForDevice(d));
     }
     spdlog::warn(
         "allocator: out of disk space;{} flushes={} defrags={}/{} "
         "extent_reclaims={}",
         devices, active_flushes_.load(std::memory_order_relaxed),
-        active_defrags_.load(std::memory_order_relaxed),
-        pending_defrags_.load(std::memory_order_relaxed),
+        active_defrags_.load(std::memory_order_relaxed), PendingDefrags(),
         active_extent_reclaims_.load(std::memory_order_relaxed));
-    auto exhausted =
-        WithErrorDetail(absl::ResourceExhaustedError("out of disk space"),
-                        ErrorDetail::kDiskSpace);
-    exhausted.SetPayload(kDiskSpaceExhaustionTypeUrl, absl::Cord("foreground"));
-    co_return exhausted;
+    co_return DiskSpaceExhausted();
   }
 }
 

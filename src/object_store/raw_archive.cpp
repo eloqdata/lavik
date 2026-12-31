@@ -507,8 +507,9 @@ absl::Status Reconcile(OfflineNetwork& net, const ArchiveClient& client,
   }
   auto status = PublishRawMetadata(net, client, gen, disks, false);
   if (!status.ok()) return status;
-  for (auto [id, epoch] : retired) {
-    status = net.Run(PublishTombstone(client, gen, id, epoch));
+  for (const auto& block : retired) {
+    status = net.Run(PublishTombstone(client, gen, block.block_id_,
+                                      block.allocation_epoch_));
     if (!status.ok()) return status;
   }
   // Worker startup consumes these pages only after all repairs succeed.

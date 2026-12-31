@@ -84,6 +84,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
       EXPECT_TRUE(
           PumpUntil([&] { return DriverIdle() && CapacityTasksDone(); }));
       for (auto& task : capacity_tasks_) task.reset();
+      queued_capacity_.reset();
       capacity_probe_.reset();
       storage_.impl_->tx_cleaner_round_for_test_ = {};
       storage_.impl_->tx_cleaner_retry_delay_for_test_ = {};
@@ -151,7 +152,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     auto& engine = *storage_.impl_;
     engine.devices_.push_back(
         StorageDevice{.capacity_blocks_ = 16, .data_block_count_ = 15});
-    engine.ConfigureDefragReserves();
+    engine.ConfigureDefragReserves(kWorkers);
     auto allocator = std::make_unique<DeviceAllocator>();
     allocator->owner_ = 0;
     allocator->next_pristine_ = 16;
@@ -160,6 +161,9 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     for (std::uint64_t id = 1; id <= 8; ++id)
       allocator->ready_blocks_.push_back(id);
     engine.device_allocators_.push_back(std::move(allocator));
+    // The fixture has no block map to compact, and these tests are about the
+    // space that the cleaner frees.
+    engine.defrag_config_.paused_.store(true);
     for (unsigned owner = 0; owner < kWorkers; ++owner) {
       Store(owner).home_devices_.push_back(0);
       Store(owner).home_device_allocations_.push_back(0);
@@ -181,17 +185,24 @@ class TxCleanerPipelineTestPeer : public testing::Test {
         .resume();
   }
 
-  Task<absl::StatusOr<ReservedBlock>> AllocateForeground(unsigned owner,
-                                                         bool unlock_writer) {
+  // Deletions may use most of the reserve. Leave only what they may not use.
+  void DrainReserve() {
+    storage_.impl_->device_allocators_[0]->ready_blocks_.resize(2);
+  }
+
+  Task<absl::StatusOr<ReservedBlock>> Allocate(
+      unsigned owner, bool unlock_writer,
+      AllocationPurpose purpose = AllocationPurpose::kForeground) {
     auto& store = Store(owner);
     // Match a real rollover: retain the stream gate, but allow maintenance
     // to take store state while AcquireWriteBlock waits for capacity.
-    co_await store.active_block_allocation_mutex_.Lock();
+    const bool may_wait = co_await storage_.impl_->LockAllocationGate(
+        store, store.active_block_allocation_mutex_, purpose);
     UnlockGuard gate(&store.active_block_allocation_mutex_, store.worker_);
     co_await store.store_state_mutex_.Lock();
     UnlockGuard unlock(&store.store_state_mutex_, store.worker_);
-    auto result =
-        co_await storage_.impl_->AcquireWriteBlock(store, false, unlock_writer);
+    auto result = co_await storage_.impl_->AcquireWriteBlock(
+        store, purpose, unlock_writer, may_wait);
     // Probe without enqueuing a second lock waiter. If restoration regresses,
     // take the missing lock so the guard can still clean up safely.
     auto probe = store.store_state_mutex_.Lock();
@@ -199,9 +210,26 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     co_return result;
   }
 
-  void StartCapacity(unsigned owner, bool unlock_writer = true) {
-    capacity_tasks_[owner].emplace(AllocateForeground(owner, unlock_writer));
+  void StartCapacity(
+      unsigned owner, bool unlock_writer = true,
+      AllocationPurpose purpose = AllocationPurpose::kForeground) {
+    capacity_tasks_[owner].emplace(Allocate(owner, unlock_writer, purpose));
     StartTask(*capacity_tasks_[owner], owner);
+  }
+
+  // A second writer of the worker. It waits for the gate of the first one.
+  void StartQueuedCapacity(unsigned owner, AllocationPurpose purpose =
+                                               AllocationPurpose::kForeground) {
+    queued_capacity_.emplace(Allocate(owner, true, purpose));
+    StartTask(*queued_capacity_, owner);
+  }
+
+  bool QueuedCapacityDone() const {
+    return queued_capacity_ && queued_capacity_->done();
+  }
+
+  absl::StatusOr<ReservedBlock> QueuedCapacityResult() {
+    return std::move(*queued_capacity_).TakeResult();
   }
 
   bool CapacityDone(unsigned owner) const {
@@ -211,6 +239,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
   bool CapacityTasksDone() const {
     for (const auto& task : capacity_tasks_)
       if (task && !task->done()) return false;
+    if (queued_capacity_ && !queued_capacity_->done()) return false;
     return !capacity_probe_ || capacity_probe_->done();
   }
 
@@ -249,6 +278,13 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     StartTask(*capacity_probe_, owner);
   }
 
+  // A block came back, but another writer has taken it.
+  void ReportReclaimedSpace() {
+    On(0);
+    storage_.impl_->space_reclaim_generation_.fetch_add(1);
+    storage_.impl_->NotifyTxCleanerCapacityWaiters();
+  }
+
   void ReleaseCapacityBlock() {
     On(0);
     // Supply one durably reclaimed block on its allocator owner. The real
@@ -256,6 +292,18 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     storage_.impl_->device_allocators_[0]->ready_blocks_.push_back(9);
     storage_.impl_->space_reclaim_generation_.fetch_add(1);
     storage_.impl_->NotifyTxCleanerCapacityWaiters();
+  }
+
+  void MarkUnreadableBlock() {
+    storage_.impl_->tx_cleaner_unreadable_.store(true);
+  }
+
+  void WantCleanerRound() { storage_.impl_->tx_cleaner_wanted_.store(true); }
+
+  void ChangeTxBlocks() { storage_.impl_->tx_cleaner_dirty_.store(true); }
+
+  void CountRetiredBlock() {
+    storage_.impl_->tx_cleaner_retired_blocks_.fetch_add(1);
   }
 
   void PreparePromotion() {
@@ -379,6 +427,25 @@ class TxCleanerPipelineTestPeer : public testing::Test {
     if (!PumpUntil([&] { return task.done(); }))
       return absl::DeadlineExceededError("cleaner round did not finish");
     return std::move(task).TakeResult();
+  }
+
+  // Whether a round seals an open block that is full up to the room for commit
+  // records.
+  bool RoundSealsNearlyFullBlock() {
+    auto& store = Store(0);
+    store.active_tx_block_ = ActiveBlock{
+        .block_id_ = 1,
+        .allocation_epoch_ = 7,
+        .committed_bytes_ =
+            kStorageBlockBytes - StorageEngine::Impl::kTxCommitRoomBytes,
+        .kind_ = BlockKind::kTransaction,
+    };
+    auto task = storage_.impl_->InspectTxBlocksLocal(store, true);
+    StartTask(task, 0);
+    EXPECT_TRUE(PumpUntil([&] { return task.done(); }));
+    const bool sealed = !store.active_tx_block_;
+    store.active_tx_block_.reset();
+    return sealed;
   }
 
   Task<absl::Status> Promotion(std::uint64_t epoch = 7,
@@ -578,6 +645,7 @@ class TxCleanerPipelineTestPeer : public testing::Test {
   AsyncNotification round_continue_;
   std::array<std::optional<Task<absl::StatusOr<ReservedBlock>>>, kWorkers>
       capacity_tasks_;
+  std::optional<Task<absl::StatusOr<ReservedBlock>>> queued_capacity_;
   std::optional<Task<bool>> capacity_probe_;
   std::array<bool, kWorkers> capacity_lock_restored_{};
   unsigned promotion_scans_ = 0;
@@ -1379,6 +1447,140 @@ TEST_F(TxCleanerPipelineTestPeer,
 }
 
 TEST_F(TxCleanerPipelineTestPeer,
+       LosingAllocatorFollowsRoundsWhileTheyRetireBlocks) {
+  PrepareFullDevice();
+  AddLiveBacklog();
+  pause_round_ = true;
+  RequestCleaning(0);
+  ASSERT_TRUE(PumpUntil([&] { return rounds_ == 1; }));
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+
+  // The round frees a block, but another writer takes it first.
+  CountRetiredBlock();
+  ResumeRound(true);
+  ASSERT_TRUE(
+      PumpUntil([&] { return rounds_ == 2 && CapacityWaiters(1) == 1; }));
+  EXPECT_FALSE(CapacityDone(1));
+
+  ReleaseCapacityBlock();
+
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+  EXPECT_TRUE(CapacityResult(1).ok());
+
+  // The next writer sees rounds without progress and must not wait longer.
+  StartCapacity(1);
+  ResumeRound(true);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+  EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(1).status()));
+  EXPECT_EQ(CapacityWaiters(1), 0);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, WriterGivesUpAndTheQueueDoesNotWaitAgain) {
+  PrepareFullDevice();
+  AddLiveBacklog();
+  pause_round_ = true;
+  RequestCleaning(0);
+  ASSERT_TRUE(PumpUntil([&] { return rounds_ == 1; }));
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+  StartQueuedCapacity(1);
+
+  // The round does not end, and others take every block that it frees.
+  ASSERT_TRUE(PumpUntil([&] {
+    if (CapacityWaiters(1) == 1) ReportReclaimedSpace();
+    return CapacityDone(1);
+  }));
+  EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(1).status()));
+
+  // Nothing would end a second wait.
+  ASSERT_TRUE(PumpUntil([&] { return QueuedCapacityDone(); }));
+  EXPECT_TRUE(absl::IsResourceExhausted(QueuedCapacityResult().status()));
+  EXPECT_TRUE(CleanerRoundRunning());
+
+  // A writer that comes later waits.
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+  ReleaseCapacityBlock();
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+  EXPECT_TRUE(CapacityResult(1).ok());
+  EXPECT_TRUE(capacity_lock_restored_[1]);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, QueuedDeletionStillWaitsAfterARefusal) {
+  PrepareFullDevice();
+  DrainReserve();
+  AddLiveBacklog();
+  pause_round_ = true;
+  RequestCleaning(0);
+  ASSERT_TRUE(PumpUntil([&] { return rounds_ == 1; }));
+  StartCapacity(1, true, AllocationPurpose::kDelete);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+  StartQueuedCapacity(1, AllocationPurpose::kDelete);
+
+  ASSERT_TRUE(PumpUntil([&] {
+    if (CapacityWaiters(1) == 1) ReportReclaimedSpace();
+    return CapacityDone(1);
+  }));
+  EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(1).status()));
+
+  ASSERT_TRUE(PumpUntil([&] { return CapacityWaiters(1) == 1; }));
+  EXPECT_FALSE(QueuedCapacityDone());
+  ReleaseCapacityBlock();
+  ASSERT_TRUE(PumpUntil([&] { return QueuedCapacityDone(); }));
+  EXPECT_TRUE(QueuedCapacityResult().ok());
+}
+
+TEST_F(TxCleanerPipelineTestPeer,
+       WriterEndsThePauseThatAnUnreadableBlockCauses) {
+  PrepareFullDevice();
+  AddLiveBacklog();
+  round_ = [this] {
+    MarkUnreadableBlock();
+    // The second round finds a block that was sealed in the meantime.
+    if (rounds_ == 2) ReleaseCapacityBlock();
+    return absl::OkStatus();
+  };
+  RequestCleaning(0);
+  ASSERT_TRUE(
+      PumpUntil([&] { return rounds_ == 1 && !CleanerRoundRunning(); }));
+
+  const auto started = std::chrono::steady_clock::now();
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+
+  EXPECT_TRUE(CapacityResult(1).ok());
+  EXPECT_EQ(rounds_, 2);
+  // Without the wake-up the next round starts after one second.
+  EXPECT_LT(std::chrono::steady_clock::now() - started,
+            std::chrono::milliseconds(700));
+}
+
+TEST_F(TxCleanerPipelineTestPeer, WriterEndsALongPauseOnlyAfterAChange) {
+  PrepareFullDevice();
+  AddLiveBacklog();
+  round_ = [this] {
+    if (rounds_ == 3) ReleaseCapacityBlock();
+    return absl::OkStatus();
+  };
+  RequestCleaning(0);
+  ASSERT_TRUE(
+      PumpUntil([&] { return rounds_ == 2 && !CleanerRoundRunning(); }));
+
+  // Another round would find what the last one found.
+  StartCapacity(0);
+  ASSERT_TRUE(CapacityDone(0));
+  EXPECT_TRUE(absl::IsResourceExhausted(CapacityResult(0).status()));
+
+  ChangeTxBlocks();
+  StartCapacity(1);
+  ASSERT_TRUE(PumpUntil([&] { return CapacityDone(1); }));
+
+  EXPECT_TRUE(CapacityResult(1).ok());
+  EXPECT_EQ(rounds_, 3);
+}
+
+TEST_F(TxCleanerPipelineTestPeer,
        NoProgressRoundReturnsFullWithoutWaitingForOwnLease) {
   PrepareFullDevice();
   AddLiveBacklog();
@@ -1598,6 +1800,30 @@ TEST_F(TxCleanerPipelineTestPeer, ExhaustedOrCancelledScanIsRetried) {
   EXPECT_EQ(promotion_scans_, 3);
 }
 
+TEST_F(TxCleanerPipelineTestPeer, QueuedCommitOfAnotherWorkerKeepsItsRoom) {
+  PreparePromotion();
+  auto& predecessor = receipts_.emplace_back();
+  On(1);
+  storage_.InitializeTxWrites(1, std::span(&predecessor, 1));
+  std::vector<TxShardWrites> writes(1);
+  writes[0].predecessors_.push_back(
+      {.txid_ = 1, .lease_ = predecessor.transaction_lease_});
+  writes[0].transaction_lease_ = std::make_shared<TransactionLease>(2);
+  writes[0].transaction_lease_->JoinChain(*predecessor.transaction_lease_, 0);
+  // It waits for the predecessor in the queue of worker 0, but is counted on
+  // worker 1.
+  ASSERT_TRUE(EnqueueDiagnosticCommit(2, std::move(writes), 1));
+  ASSERT_TRUE(PumpUntil(
+      [&] { return storage_.TxCommitBatchStats().queue_depth_ == 1; }));
+  EXPECT_FALSE(RoundSealsNearlyFullBlock());
+
+  receipts_.clear();
+  ASSERT_TRUE(PumpUntil(
+      [&] { return Diagnostics().durability_.tx_commits_pending_ == 0; }));
+  Pump();
+  EXPECT_TRUE(RoundSealsNearlyFullBlock());
+}
+
 TEST_F(TxCleanerPipelineTestPeer, FullDeviceStillRetiresPromotedBlocks) {
   ASSERT_TRUE(storage_.ConfigureTxCleanerCooldown(0).ok());
   PreparePromotionWithSpaceForOne();
@@ -1724,6 +1950,20 @@ TEST_F(TxCleanerPipelineTestPeer, UnreadableBacklogIsPolledSlowly) {
   EXPECT_EQ(promotion_scans_, 1);
 }
 
+TEST_F(TxCleanerPipelineTestPeer, RoundsThatFreeNothingBecomeRarer) {
+  AddLiveBacklog();
+  round_ = [this] {
+    if (rounds_ == 4) WantCleanerRound();
+    if (rounds_ == 6) CompleteBacklog();
+    return absl::OkStatus();
+  };
+  RequestCleaning();
+
+  ASSERT_TRUE(PumpUntil([&] { return DriverIdle(); }));
+  // The request made during the fourth round ends the pause behind it.
+  EXPECT_EQ(retry_delays_, (std::vector<std::uint64_t>{50, 100, 200, 400, 50}));
+}
+
 TEST_F(TxCleanerPipelineTestPeer, RollbackInvalidatesCompletedPromotion) {
   PreparePromotion();
   EXPECT_EQ(Promote(), absl::OkStatus());
@@ -1733,6 +1973,24 @@ TEST_F(TxCleanerPipelineTestPeer, RollbackInvalidatesCompletedPromotion) {
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(Promote(), absl::OkStatus());
   EXPECT_EQ(promotion_scans_, 2);
+}
+
+TEST_F(TxCleanerPipelineTestPeer, FailedAbortStopsTheServer) {
+  PreparePromotion();
+  TxShardWrites writes;
+  writes.txid_ = 1;
+  // The block was allocated again after this record was written into it.
+  writes.retirements_.push_back({.block_id_ = 1,
+                                 .allocation_epoch_ = 6,
+                                 .total_disk_bytes_ = 128,
+                                 .aborted_auxiliary_ = true});
+
+  auto abort = storage_.FinishTxLocal(writes, /*rollback=*/true);
+  StartTask(abort, 0);
+  ASSERT_TRUE(PumpUntil([&] { return abort.done(); }));
+
+  EXPECT_TRUE(absl::IsInternal(std::move(abort).TakeResult()));
+  EXPECT_TRUE(storage_.RuntimeFailureLatched());
 }
 
 TEST_F(TxCleanerPipelineTestPeer, ReusedAllocationRequiresFreshPromotion) {

@@ -1410,6 +1410,8 @@ constexpr std::string_view kActiveExpirationDeletesConfig =
     "active-expiration-deletes-per-cycle";
 constexpr std::string_view kActiveExpirationIndexMaintenanceStepsConfig =
     "active-expiration-index-maintenance-steps-per-cycle";
+constexpr std::string_view kActiveExpirationMaxBacklogFactorConfig =
+    "active-expiration-max-backlog-factor";
 constexpr std::string_view kShutdownCheckpointConfig = "shutdown-checkpoint";
 constexpr std::string_view kForegroundBudgetConfig = "foreground-budget-us";
 constexpr std::string_view kBackgroundBudgetConfig = "background-budget-us";
@@ -1451,6 +1453,7 @@ enum class RuntimeConfigKey : std::uint8_t {
   kActiveExpirationMapSteps,
   kActiveExpirationDeletes,
   kActiveExpirationIndexMaintenanceSteps,
+  kActiveExpirationMaxBacklogFactor,
   kShutdownCheckpoint,
   kForegroundBudget,
   kBackgroundBudget,
@@ -1536,6 +1539,9 @@ constexpr std::array kRuntimeConfigs{
     RuntimeConfigDescriptor{
         kActiveExpirationIndexMaintenanceStepsConfig,
         RuntimeConfigKey::kActiveExpirationIndexMaintenanceSteps},
+    RuntimeConfigDescriptor{
+        kActiveExpirationMaxBacklogFactorConfig,
+        RuntimeConfigKey::kActiveExpirationMaxBacklogFactor},
     RuntimeConfigDescriptor{kShutdownCheckpointConfig,
                             RuntimeConfigKey::kShutdownCheckpoint},
     RuntimeConfigDescriptor{kForegroundBudgetConfig,
@@ -1577,6 +1583,8 @@ std::optional<storage::ActiveExpirationConfigKey> ActiveExpirationKey(
       return Key::kDeletesPerCycle;
     case RuntimeConfigKey::kActiveExpirationIndexMaintenanceSteps:
       return Key::kIndexMaintenanceStepsPerCycle;
+    case RuntimeConfigKey::kActiveExpirationMaxBacklogFactor:
+      return Key::kMaxBacklogFactor;
     default:
       return std::nullopt;
   }
@@ -1743,6 +1751,7 @@ Task<CommandReply> ExecuteConfig(const CommandRequest& request,
         case RuntimeConfigKey::kActiveExpirationMapSteps:
         case RuntimeConfigKey::kActiveExpirationDeletes:
         case RuntimeConfigKey::kActiveExpirationIndexMaintenanceSteps:
+        case RuntimeConfigKey::kActiveExpirationMaxBacklogFactor:
           return std::to_string(g_storage->ActiveExpirationConfigValue(
               *ActiveExpirationKey(key)));
         case RuntimeConfigKey::kShutdownCheckpoint:
@@ -5347,6 +5356,9 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
     info += "total_commands_processed:" +
             std::to_string(runtime_metrics->TotalCalls()) + "\r\n";
     info += "tomb_raider_rounds:" + std::to_string(raider.rounds_) + "\r\n";
+    info +=
+        "tomb_raider_memory_rounds:" + std::to_string(raider.memory_rounds_) +
+        "\r\n";
     info += "tomb_raider_reaped:" + std::to_string(raider.reaped_) + "\r\n";
     info +=
         "tomb_raider_refreshed:" + std::to_string(raider.refreshed_) + "\r\n";
@@ -5379,7 +5391,9 @@ Task<CommandReply> ExecuteInfo(const CommandRequest& request,
         "defrag_record_sleep_us:" + std::to_string(defrag.record_sleep_us_) +
         "\r\n";
     info += "defrag_active:" + std::to_string(defrag.active_) + "\r\n";
-    info += "defrag_pending:" + std::to_string(defrag.pending_) + "\r\n\r\n";
+    info += "defrag_pending:" + std::to_string(defrag.pending_) + "\r\n";
+    info += "defrag_live_limit_permille:" +
+            std::to_string(defrag.live_limit_permille_) + "\r\n\r\n";
     info += "tx_cleaner_rounds:" + std::to_string(tx_cleaner.rounds_) + "\r\n";
     info +=
         "tx_cleaner_failures:" + std::to_string(tx_cleaner.failures_) + "\r\n";
@@ -6371,14 +6385,8 @@ Task<absl::Status> RenameSingleShardCallback(void* opaque,
     }
   }
   writes.collect_undo_ = false;
-  // Keep each await in its own statement. GCC 13 can reuse the coroutine-frame
-  // slot incorrectly when both arms of a conditional expression suspend.
-  absl::Status finished;
-  if (written.ok()) {
-    finished = co_await g_storage->FinishTxLocal(writes);
-  } else {
-    finished = co_await g_storage->RollbackTxLocal(writes.txid_, &writes);
-  }
+  const absl::Status finished =
+      co_await g_storage->FinishTxLocal(writes, /*rollback=*/!written.ok());
   co_return written.ok() ? finished : (finished.ok() ? written : finished);
 }
 
@@ -6561,12 +6569,8 @@ Task<absl::Status> CopySingleShardCallback(void* opaque,
   }
   storage::TxShardWrites& writes = context->writes_[bycorf::ThisWorker().id_];
   writes.collect_undo_ = false;
-  absl::Status finished;
-  if (status.ok()) {
-    finished = co_await g_storage->FinishTxLocal(writes);
-  } else {
-    finished = co_await g_storage->RollbackTxLocal(writes.txid_, &writes);
-  }
+  const absl::Status finished =
+      co_await g_storage->FinishTxLocal(writes, /*rollback=*/!status.ok());
   co_return status.ok() ? finished : (finished.ok() ? status : finished);
 }
 
@@ -6718,12 +6722,8 @@ Task<absl::Status> MSetNxSingleShardCallback(void* opaque,
   absl::Status written = co_await MSetNxWriteLocal(context);
   storage::TxShardWrites& writes = context->writes_[bycorf::ThisWorker().id_];
   writes.collect_undo_ = false;
-  absl::Status finished;
-  if (written.ok()) {
-    finished = co_await g_storage->FinishTxLocal(writes);
-  } else {
-    finished = co_await g_storage->RollbackTxLocal(writes.txid_, &writes);
-  }
+  const absl::Status finished =
+      co_await g_storage->FinishTxLocal(writes, /*rollback=*/!written.ok());
   co_return written.ok() ? finished : (finished.ok() ? written : finished);
 }
 
@@ -6839,8 +6839,8 @@ Task<absl::Status> MultiKeyShardCallback(void* context,
             &ctx->mutation_precondition_);
         if (!result.ok()) {
           if (!ctx->tx_writes_.empty()) {
-            (void)co_await g_storage->RollbackTxLocal(
-                ctx->tx_writes_.front().txid_);
+            (void)co_await g_storage->FinishTxLocal(
+                ctx->tx_writes_[ThisWorker().id_], /*rollback=*/true);
           }
           co_return result.status();
         }
@@ -6862,8 +6862,8 @@ Task<absl::Status> MultiKeyShardCallback(void* context,
             slice.now_ms_, ctx->request_->latency_trace_);
         if (!deleted.ok()) {
           if (!ctx->tx_writes_.empty()) {
-            (void)co_await g_storage->RollbackTxLocal(
-                ctx->tx_writes_.front().txid_);
+            (void)co_await g_storage->FinishTxLocal(
+                ctx->tx_writes_[ThisWorker().id_], /*rollback=*/true);
           }
           co_return deleted.status();
         }

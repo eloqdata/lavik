@@ -959,7 +959,7 @@ Task<absl::Status> StorageEngine::WaitForTxCommitCapacity(
 
 Task<absl::Status> StorageEngine::FinishTxLocal(TxShardWrites& shard,
                                                 bool rollback) {
-  if (rollback) return impl_->RollbackTxLocal(shard.txid_);
+  if (rollback) return impl_->AbortTxLocal(shard);
   // FULL consumes participant after-images before its final cut. Publishing
   // in CommitTxWrites would be too late for async commits and could run on
   // the coordinator instead of this participant's owner.
@@ -988,7 +988,11 @@ TxCommitBatchTotals StorageEngine::TxCommitBatchStats() const {
 
 Task<absl::Status> StorageEngine::RollbackTxLocal(std::uint64_t txid,
                                                   TxShardWrites* compensation) {
-  return impl_->RollbackTxLocal(txid, compensation);
+  auto rolled_back = co_await impl_->RollbackTxLocal(txid, compensation);
+  // As in AbortTxLocal: the undo log is gone, so nobody can finish the
+  // rollback.
+  if (!rolled_back.ok()) impl_->LatchRuntimeFailure(impl_->CurrentStore());
+  co_return rolled_back;
 }
 
 Task<absl::Status> StorageEngine::DiscardTxUndoLocal(std::uint64_t txid) {

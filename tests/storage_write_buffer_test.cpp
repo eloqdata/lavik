@@ -81,6 +81,7 @@ class WriteBufferTestPeer {
     kEpochChanged,
     kSourceChanged,
     kNoStaging,
+    kCrossDeviceDefrag,
     kShutdownProgress,
     kStoppedFrame,
     kCheckpoint,
@@ -91,6 +92,8 @@ class WriteBufferTestPeer {
     kRecoveryUuidRehash,
     kRecoveryRehash,
     kDeviceMetadata,
+    kRelocationReserve,
+    kFinalDefragLimit,
     kStartupCatalog,
     kResumeActiveStreams,
     kRetirementSnapshots,
@@ -129,6 +132,180 @@ class WriteBufferTestPeer {
     // storage and survive its subsequent reuse.
     std::fill_n(read.data_, read.size_, std::byte{0});
     EXPECT_EQ(*impl.recovered_catalog_dump_, expected);
+  }
+
+  static Task<absl::Status> RunRelocationReserve(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    auto& store = impl.CurrentStore();
+    while (store.standby_prefetch_pending_)
+      co_await bycorf::Yield(*store.worker_);
+    auto& allocator = *impl.device_allocators_[0];
+    const auto reserve = impl.DefragReserveForDevice(0);
+    // One more block than the static reserve would normally be available.
+    // With that many relocations in flight, the next one needs it instead.
+    while (impl.FreeBlocks(0) > reserve + 1) {
+      auto block = co_await impl.AllocateFromDeviceLocal(
+          0, AllocationPurpose::kForeground);
+      if (!block.ok()) co_return block.status();
+      EXPECT_EQ(block->tier_, ReserveTier::kForeground);
+    }
+    EXPECT_EQ(impl.FreeBlocks(0), reserve + 1);
+    allocator.active_relocations_.store(reserve);
+    absl::Cleanup reset = [&] { allocator.active_relocations_.store(0); };
+    auto ordinary = co_await impl.AllocateFromDeviceLocal(
+        0, AllocationPurpose::kForeground);
+    EXPECT_TRUE(absl::IsResourceExhausted(ordinary.status()));
+    auto relocated =
+        co_await impl.AllocateFromDeviceLocal(0, AllocationPurpose::kDefrag);
+    if (!relocated.ok()) co_return relocated.status();
+    EXPECT_EQ(relocated->tier_, ReserveTier::kDefrag);
+    co_return absl::OkStatus();
+  }
+
+  static void CheckDefragReclaimDevices() {
+    StorageEngine storage({});
+    auto& impl = *storage.impl_;
+    for (int i = 0; i < 2; ++i)
+      impl.device_allocators_.push_back(std::make_unique<DeviceAllocator>());
+    auto& first = *impl.device_allocators_[0];
+    auto& second = *impl.device_allocators_[1];
+    const std::size_t both[] = {0, 1};
+    const std::size_t only_first[] = {0};
+    const std::size_t only_second[] = {1};
+    const auto starved = (std::chrono::steady_clock::now().time_since_epoch() -
+                          std::chrono::seconds(1))
+                             .count();
+    first.defrag_starved_since_.store(starved);
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(0));
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(1));
+    // SPDK writers can have disjoint home devices. A fallback writer can
+    // still wait for the second device even if the first cannot make progress.
+    EXPECT_FALSE(impl.DefragCanReclaim(only_first));
+    EXPECT_TRUE(impl.DefragCanReclaim(only_second));
+    EXPECT_TRUE(impl.DefragCanReclaim(both));
+    second.defrag_starved_since_.store(starved);
+    EXPECT_FALSE(impl.DefragCanReclaim(both));
+    second.defrag_starved_since_.store(0);
+    second.pending_defrags_.store(1);
+    impl.ReleaseDefragPermit(1);
+    EXPECT_TRUE(impl.DefragCanReclaim(both));
+    EXPECT_EQ(impl.DefragStats().pending_, 1u);
+    impl.defrag_config_.paused_.store(true);
+    EXPECT_FALSE(impl.DefragCanReclaim(both));
+    impl.ReleaseDefragPermit(0);
+  }
+
+  static void InitDefragDevices(StorageEngine::Impl& impl) {
+    impl.devices_.resize(2);
+    impl.devices_[1].id_ = 1;
+    impl.defrag_ready_by_device_ =
+        std::make_unique<moodycamel::ConcurrentQueue<std::uint16_t>[]>(2);
+    for (int i = 0; i < 2; ++i)
+      impl.device_allocators_.push_back(std::make_unique<DeviceAllocator>());
+  }
+
+  static void CheckDefragBehindOtherDevice() {
+    StorageEngine storage({});
+    auto& impl = *storage.impl_;
+    InitDefragDevices(impl);
+    auto store = std::make_unique<StorageEngine::Impl::WorkerStore>();
+    const auto a = MakeBlockId(0, 12);
+    const auto b = MakeBlockId(1, 12);
+    const std::size_t only_b[] = {1};
+    impl.QueueDefragBlock(*store, a);
+    impl.QueueDefragBlock(*store, b);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    // Only the head has a worker request. A writer confined to B can wait
+    // for its block both before and after A starts running.
+    auto& first = *impl.device_allocators_[0];
+    auto& second = *impl.device_allocators_[1];
+    ASSERT_TRUE(impl.PublishDefragRequest(*store, 0, 0));
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(0));
+    std::uint16_t worker;
+    ASSERT_TRUE(impl.defrag_ready_by_device_[0].try_dequeue(worker));
+    first.pending_defrags_.fetch_sub(1);
+    EXPECT_EQ(impl.PopDefragBlock(*store), a);
+    EXPECT_EQ(impl.DefragStats().pending_, 0u);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    impl.defrag_config_.paused_.store(true);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    impl.defrag_config_.paused_.store(false);
+    const auto starved = (std::chrono::steady_clock::now().time_since_epoch() -
+                          std::chrono::seconds(1))
+                             .count();
+    first.defrag_starved_since_.store(starved);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    second.defrag_starved_since_.store(starved);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    second.NoteDefragProgress();
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(1));
+    EXPECT_EQ(impl.PopDefragBlock(*store), b);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    impl.ReleaseDefragPermit(1);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    impl.ReleaseDefragPermit(0);
+  }
+
+  static void CheckDefragPublishFailure() {
+#if LAVIK_FAULTS_ENABLED
+    StorageEngine storage({});
+    auto& impl = *storage.impl_;
+    InitDefragDevices(impl);
+    auto store = std::make_unique<StorageEngine::Impl::WorkerStore>();
+    const std::size_t only_b[] = {1};
+    // Another worker on A can retry indefinitely. It cannot schedule B.
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(0));
+    impl.QueueDefragBlock(*store, MakeBlockId(1, 12));
+    store->defrag_enqueue_failures_for_test_ = 3;
+    EXPECT_FALSE(impl.PublishDefragRequest(*store, 1, 1));
+    EXPECT_EQ(store->defrag_enqueue_failures_for_test_, 1u);
+    EXPECT_EQ(impl.PendingDefrags(), 0u);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+
+    // The next event retries the original head. Its first attempt fails,
+    // then the retry publishes exactly one request for both blocks.
+    impl.QueueDefragBlock(*store, MakeBlockId(1, 13));
+    ASSERT_TRUE(impl.PublishDefragRequest(*store, 1, 1));
+    EXPECT_EQ(impl.PendingDefrags(), 1u);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_b));
+    ASSERT_TRUE(impl.TryAcquireDefragPermit(1));
+    std::uint16_t worker;
+    ASSERT_TRUE(impl.defrag_ready_by_device_[1].try_dequeue(worker));
+    EXPECT_EQ(worker, 1u);
+    EXPECT_FALSE(impl.defrag_ready_by_device_[1].try_dequeue(worker));
+    impl.device_allocators_[1]->pending_defrags_.fetch_sub(1);
+    EXPECT_EQ(impl.PopDefragBlock(*store), MakeBlockId(1, 12));
+    EXPECT_EQ(impl.device_allocators_[1]->queued_defrag_blocks_.load(), 1u);
+
+    // Failure at handoff withdraws the previously visible tail as well.
+    store->defrag_enqueue_failures_for_test_ = 2;
+    EXPECT_FALSE(impl.PublishDefragRequest(*store, 1, 1));
+    impl.ReleaseDefragPermit(1);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_b));
+    EXPECT_EQ(impl.PendingDefrags(), 0u);
+    impl.ReleaseDefragPermit(0);
+#else
+    GTEST_SKIP() << "requires defrag queue failure injection";
+#endif
+  }
+
+  static Task<absl::Status> RunFinalDefragLimit(StorageEngine& storage) {
+    auto& impl = *storage.impl_;
+    const auto ceiling = impl.kDefragLiveLimits.back();
+    // Model the window after publication and before the final worker queues
+    // its candidates. A waiter must retry without clearing the raiser's flag.
+    impl.defrag_live_limit_.store(ceiling);
+    impl.defrag_limit_raising_.store(true);
+    auto retry = co_await impl.RaiseDefragLiveLimit(ceiling, nullptr);
+    EXPECT_TRUE(impl.defrag_limit_raising_.exchange(false));
+    if (!retry.ok()) co_return retry.status();
+    EXPECT_TRUE(*retry);
+    auto exhausted = co_await impl.RaiseDefragLiveLimit(ceiling, nullptr);
+    if (!exhausted.ok()) co_return exhausted.status();
+    EXPECT_FALSE(*exhausted);
+    EXPECT_FALSE(impl.defrag_limit_raising_.load());
+    co_return absl::OkStatus();
   }
 
   static Task<absl::Status> RunDeviceMetadata(StorageEngine& storage) {
@@ -1518,6 +1695,10 @@ class WriteBufferTestPeer {
     }
     if (scenario == Scenario::kDeviceMetadata)
       co_return co_await RunDeviceMetadata(storage);
+    if (scenario == Scenario::kRelocationReserve)
+      co_return co_await RunRelocationReserve(storage);
+    if (scenario == Scenario::kFinalDefragLimit)
+      co_return co_await RunFinalDefragLimit(storage);
     if (scenario == Scenario::kRecoveryIdentities)
       co_return co_await RunRecoveryIdentities(storage);
     if (scenario == Scenario::kRecoveryUuidRehash)
@@ -1558,12 +1739,51 @@ class WriteBufferTestPeer {
     while (store.flush_running_ || store.standby_prefetch_pending_)
       co_await bycorf::Yield(worker);
 
+    if (scenario == Scenario::kCrossDeviceDefrag) {
+      const auto from = impl.DeviceIndexForBlock(source.block_id());
+      const auto to = 1 - from;
+      if (store.standby_block_ &&
+          impl.DeviceIndexForBlock(store.standby_block_->block_id_) != to) {
+        status = co_await impl.ReturnReservedBlock(*store.standby_block_);
+        if (!status.ok()) co_return status;
+        store.standby_block_.reset();
+      }
+      if (!store.standby_block_) {
+        auto dest = co_await impl.AllocateFromDeviceLocal(
+            to, AllocationPurpose::kDefrag);
+        if (!dest.ok()) co_return dest.status();
+        store.standby_block_ = *dest;
+      }
+      // Stop after the copy. Returning the source would itself reset the
+      // timestamp and mask a missed cross-device progress notification.
+      auto& since = impl.device_allocators_[from]->defrag_starved_since_;
+      since.store((std::chrono::steady_clock::now().time_since_epoch() -
+                   std::chrono::seconds(1))
+                      .count());
+      auto& state = *impl.FindBlockState(store, source.block_id());
+      state.CloseRemotePins();
+      state.defragging_ = true;
+      const auto [file, offset] = impl.FileOffset(source.block_id());
+      status = co_await impl.SalvageBlockRecords(
+          store, source.block_id(), state, file, offset,
+          store.buffers_.maintenance_read_buffer(MaintenanceReadKind::kDefrag));
+      state.defragging_ = false;
+      if (!status.ok()) co_return status;
+      const auto current =
+          impl.MaterializeIndexLocation(*index.Find(digest, key));
+      EXPECT_EQ(impl.DeviceIndexForBlock(current.block_id()), to);
+      EXPECT_TRUE(state.allocated_);
+      EXPECT_EQ(since.load(), 0);
+      co_return co_await impl.CleanBlockLocked(store, source.block_id());
+    }
+
     // Keep a ready physical allocation, then hold the foreground allocation
     // gate throughout the relocation. A maintenance writer must never join
     // that gate: its owner can itself be waiting for defrag to reclaim space.
     if (!store.standby_block_) {
       co_await store.store_state_mutex_.Lock();
-      auto reserved = co_await impl.AcquireWriteBlock(store, true, true);
+      auto reserved = co_await impl.AcquireWriteBlock(
+          store, AllocationPurpose::kDefrag, true);
       store.store_state_mutex_.Unlock(worker);
       if (!reserved.ok()) co_return reserved.status();
       store.standby_block_ = *reserved;
@@ -1961,6 +2181,30 @@ TEST(StorageRecoveryBufferTest, ScansWithoutOrdinarySlotsOrOverflow) {
   GTEST_SKIP() << "requires allocation failure injection";
 #endif
   RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRecoveryRead);
+}
+
+TEST(StorageAllocationTest, SharedStreamRespectsActiveRelocationReserve) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kRelocationReserve);
+}
+
+TEST(StorageAllocationTest, RetriesWhileFinalDefragCandidatesAreQueued) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kFinalDefragLimit);
+}
+
+TEST(StorageAllocationTest, DefragProgressIsScopedToEligibleDevices) {
+  WriteBufferTestPeer::CheckDefragReclaimDevices();
+}
+
+TEST(StorageAllocationTest, SeesDefragBehindAnotherDevicesQueueHead) {
+  WriteBufferTestPeer::CheckDefragBehindOtherDevice();
+}
+
+TEST(StorageAllocationTest, FailedDefragPublishCannotWaitOnOtherDevice) {
+  WriteBufferTestPeer::CheckDefragPublishFailure();
+}
+
+TEST(StorageAllocationTest, CrossDeviceRelocationClearsSourceStarvation) {
+  RunWriteBufferScenario(WriteBufferTestPeer::Scenario::kCrossDeviceDefrag, 2);
 }
 
 TEST(DeviceMetadataBufferTest, ReusesBuffersWithOrdinaryPoolsExhausted) {

@@ -253,6 +253,8 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
     auto result = co_await g_storage->ExecuteListLocked(
         db_id, source, storage::ComputeDigest(source), operation, &writes);
     if (!result.ok()) {
+      // The List has not changed, but some of its new pages may be stored.
+      (void)co_await g_storage->FinishTxLocal(writes, /*rollback=*/true);
       co_return SingleShardListOutcome(result.status());
     }
     if (result->values_.empty()) {
@@ -295,6 +297,7 @@ Task<SingleShardListOutcome> ExecuteSingleShardListMulti(
   auto popped = co_await g_storage->ExecuteListLocked(
       db_id, source, storage::ComputeDigest(source), pop, &writes);
   if (!popped.ok()) {
+    (void)co_await g_storage->FinishTxLocal(writes, /*rollback=*/true);
     co_return SingleShardListOutcome(popped.status());
   }
   if (popped->values_.empty()) {
@@ -875,6 +878,12 @@ Task<CommandReply> ExecuteListMultiKey(const CommandRequest& request,
         return g_storage->ExecuteListLocked(db, key, source_digest, pop, write);
       });
   if (!popped.ok() || popped->values_.empty()) {
+    if (!popped.ok()) {
+      (void)co_await bycorf::SubmitTaskTo(
+          source_owner, [write = &writes[source_owner]] {
+            return g_storage->FinishTxLocal(*write, /*rollback=*/true);
+          });
+    }
     (void)co_await release();
     if (!popped.ok()) {
       co_return BuiltReply(AppendStorageError(reply_builder, popped.status()));
