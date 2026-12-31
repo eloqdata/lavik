@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,8 +38,8 @@
 namespace lavik::rdb {
 namespace {
 
-// Redis 7.2 RDB constants. The format and CRC implementation are derived from
-// Redis 7.2, distributed under the three-clause BSD license.
+// Redis 7.2 RDB constants. The format is derived from Redis 7.2, distributed
+// under the three-clause BSD license.
 constexpr std::uint8_t kString = 0;
 constexpr std::uint8_t kList = 1;
 constexpr std::uint8_t kSet = 2;
@@ -73,8 +74,6 @@ constexpr std::uint8_t kExpireTime = 253;
 constexpr std::uint8_t kSelectDb = 254;
 constexpr std::uint8_t kEof = 255;
 
-constexpr std::uint64_t kCrcPolynomial = 0xad93d23594c935a9ULL;
-
 // Lavik's v1 Stream layout includes macro-node counts; it is independent of
 // the standard Redis RDB version and has no legacy development decoder.
 constexpr std::string_view kStreamMagic = "LXS1";
@@ -86,30 +85,11 @@ absl::Status Bad(std::string_view detail = {}) {
                      : absl::StrCat("Bad data format: ", detail));
 }
 
-std::uint64_t Reflect64(std::uint64_t value) {
-  std::uint64_t result = value & 1;
-  for (unsigned bit = 1; bit < 64; ++bit) {
-    value >>= 1;
-    result = (result << 1) | (value & 1);
-  }
-  return result;
-}
-
 std::uint64_t UpdateCrc64(std::uint64_t crc, std::string_view input) {
-  for (unsigned char byte : input) {
-    for (unsigned mask = 1; mask <= 0x80; mask <<= 1) {
-      bool high = (crc & (std::uint64_t{1} << 63)) != 0;
-      if ((byte & mask) != 0) high = !high;
-      crc <<= 1;
-      if (high) crc ^= kCrcPolynomial;
-    }
-  }
-  return crc;
+  return storage::ExtendCrc64(crc, std::as_bytes(std::span(input)));
 }
 
-std::uint64_t Crc64(std::string_view input) {
-  return Reflect64(UpdateCrc64(0, input));
-}
+std::uint64_t Crc64(std::string_view input) { return UpdateCrc64(0, input); }
 
 void PutLe16(std::string* out, std::uint16_t value) {
   out->push_back(static_cast<char>(value));
@@ -2414,7 +2394,8 @@ void EncodeStreamRdb(std::string* out, const Stream& stream) {
   }
 }
 
-absl::StatusOr<std::string> EncodeRdbObject(const LogicalValue& logical) {
+// The type byte and body shared by RDB files and DUMP payloads.
+absl::StatusOr<std::string> EncodeRdbBody(const LogicalValue& logical) {
   std::string out;
   if (logical.type == storage::ValueType::kString) {
     out.push_back(kString);
@@ -2454,8 +2435,6 @@ absl::StatusOr<std::string> EncodeRdbObject(const LogicalValue& logical) {
     EncodeStreamRdb(&out, std::get<Stream>(logical.value));
   } else
     return Bad("unsupported Lavik type");
-  PutLe16(&out, kVersion);
-  PutLe64(&out, Crc64(out));
   return out;
 }
 
@@ -2532,7 +2511,7 @@ absl::StatusOr<FileReader> FileReader::Open(const std::string& path) {
         crc = UpdateCrc64(crc, part);
         at += part.size();
       }
-      if (Reflect64(crc) != expected) {
+      if (crc != expected) {
         return absl::InvalidArgumentError("RDB file checksum is invalid");
       }
     }
@@ -2796,7 +2775,7 @@ std::string DumpEncoder::Finish() {
   std::string trailer;
   PutLe16(&trailer, kVersion);
   crc_ = UpdateCrc64(crc_, trailer);
-  PutLe64(&trailer, Reflect64(crc_));
+  PutLe64(&trailer, crc_);
   return trailer;
 }
 
@@ -2816,7 +2795,7 @@ std::string StreamEncoder::Finish() {
   finished_ = true;
   std::string trailer(1, static_cast<char>(kEof));
   crc_ = UpdateCrc64(crc_, trailer);
-  PutLe64(&trailer, Reflect64(crc_));
+  PutLe64(&trailer, crc_);
   return trailer;
 }
 
@@ -2886,7 +2865,7 @@ absl::Status FileWriter::Finish() {
   absl::Status status = impl_->Write(std::string_view(&eof, 1));
   if (status.ok()) {
     std::string checksum;
-    PutLe64(&checksum, Reflect64(impl_->crc_));
+    PutLe64(&checksum, impl_->crc_);
     status = impl_->Write(checksum, false);
   }
   if (status.ok() && ::fdatasync(impl_->fd_) != 0) {
@@ -2925,7 +2904,11 @@ absl::Status FileWriter::Finish() {
 absl::StatusOr<std::string> EncodeDump(const storage::RawValue& value) {
   auto logical = DecodeRaw(value);
   if (!logical.ok()) return logical.status();
-  return EncodeRdbObject(*logical);
+  auto dump = EncodeRdbBody(*logical);
+  if (!dump.ok()) return dump.status();
+  PutLe16(&*dump, kVersion);
+  PutLe64(&*dump, Crc64(*dump));
+  return dump;
 }
 
 absl::StatusOr<std::string> EncodeFileEntry(std::uint8_t db_id,
@@ -2935,22 +2918,23 @@ absl::StatusOr<std::string> EncodeFileEntry(std::uint8_t db_id,
       key.size() > storage::MaxKeyBytes()) {
     return absl::InvalidArgumentError("invalid RDB file entry");
   }
-  auto dump = EncodeDump(value);
-  if (!dump.ok()) return dump.status();
-  if (dump->size() < 11) {
-    return absl::InternalError("encoded RDB object is truncated");
-  }
+  auto logical = DecodeRaw(value);
+  if (!logical.ok()) return logical.status();
+  // The file writer checksums the whole file. A DUMP footer computed here
+  // would only cost the data worker time.
+  auto body = EncodeRdbBody(*logical);
+  if (!body.ok()) return body.status();
   std::string output;
-  output.reserve(key.size() + dump->size() + 24);
+  output.reserve(key.size() + body->size() + 24);
   output.push_back(static_cast<char>(kSelectDb));
   WriteLength(&output, db_id);
   if (value.expire_at_ms_ != 0) {
     output.push_back(static_cast<char>(kExpireTimeMs));
     PutLe64(&output, value.expire_at_ms_);
   }
-  output.push_back((*dump)[0]);
+  output.push_back((*body)[0]);
   WriteString(&output, key);
-  output.append(dump->data() + 1, dump->size() - 11);
+  output.append(*body, 1);
   return output;
 }
 

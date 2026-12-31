@@ -200,6 +200,27 @@ std::uint16_t RedisCrc16(std::string_view key) noexcept {
   return crc;
 }
 
+// CRC-64/REDIS: the Jones polynomial, reflected, with zero initial and final
+// values. Row n is again the CRC of one byte followed by n zero bytes.
+constexpr auto kRedisCrc64Tables = [] {
+  constexpr std::uint64_t kReflectedPolynomial = 0x95ac9329ac4bc9b5ULL;
+  std::array<std::array<std::uint64_t, 256>, 8> tables{};
+  for (std::size_t byte = 0; byte < tables[0].size(); ++byte) {
+    std::uint64_t crc = byte;
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      crc = (crc & 1) != 0 ? (crc >> 1) ^ kReflectedPolynomial : crc >> 1;
+    }
+    tables[0][byte] = crc;
+  }
+  for (std::size_t row = 1; row < tables.size(); ++row) {
+    for (std::size_t byte = 0; byte < tables[row].size(); ++byte) {
+      const auto prev = tables[row - 1][byte];
+      tables[row][byte] = (prev >> 8) ^ tables[0][prev & 0xff];
+    }
+  }
+  return tables;
+}();
+
 std::string_view HashTag(std::string_view key) noexcept {
   const std::size_t open = key.find('{');
   if (open == std::string_view::npos) {
@@ -400,24 +421,26 @@ bool ValidateRecordPayload(const RecordHeader& header,
          (header.no_crc_ || Crc32c(payload) == header.payload_checksum_);
 }
 
+std::uint64_t ExtendCrc64(std::uint64_t crc,
+                          std::span<const std::byte> bytes) noexcept {
+  const auto& tables = kRedisCrc64Tables;
+  while (bytes.size() >= 8) {
+    crc ^= LoadLittleEndian64(bytes.data());
+    crc = tables[7][crc & 0xff] ^ tables[6][(crc >> 8) & 0xff] ^
+          tables[5][(crc >> 16) & 0xff] ^ tables[4][(crc >> 24) & 0xff] ^
+          tables[3][(crc >> 32) & 0xff] ^ tables[2][(crc >> 40) & 0xff] ^
+          tables[1][(crc >> 48) & 0xff] ^ tables[0][crc >> 56];
+    bytes = bytes.subspan(8);
+  }
+  for (const std::byte byte : bytes) {
+    crc = (crc >> 8) ^
+          tables[0][(crc ^ std::to_integer<std::uint64_t>(byte)) & 0xff];
+  }
+  return crc;
+}
+
 std::uint64_t Crc64(std::span<const std::byte> bytes) noexcept {
-  constexpr std::uint64_t kPolynomial = 0xad93d23594c935a9ULL;
-  std::uint64_t crc = 0;
-  for (const std::byte raw : bytes) {
-    const std::uint8_t byte = std::to_integer<std::uint8_t>(raw);
-    for (unsigned mask = 1; mask <= 0x80; mask <<= 1) {
-      bool high = (crc & (std::uint64_t{1} << 63)) != 0;
-      if ((byte & mask) != 0) high = !high;
-      crc <<= 1;
-      if (high) crc ^= kPolynomial;
-    }
-  }
-  std::uint64_t reflected = crc & 1;
-  for (unsigned bit = 1; bit < 64; ++bit) {
-    crc >>= 1;
-    reflected = (reflected << 1) | (crc & 1);
-  }
-  return reflected;
+  return ExtendCrc64(0, bytes);
 }
 
 void EncodeSystemStateRoot(const SystemStateRoot& root,
