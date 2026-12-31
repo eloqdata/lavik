@@ -728,15 +728,14 @@ struct TxUndoLog {
   // exposes a stale pointer to rollback even when the allocator later reuses
   // that address.
   bool CanTrack(const RecordIndex::Entry* entry) const noexcept {
-    if (entry != nullptr &&
-        handle_by_address_.contains(reinterpret_cast<std::uintptr_t>(entry))) {
+    if (current_entries_.size() < std::numeric_limits<std::uint32_t>::max()) {
       return true;
     }
-    if (entry != nullptr &&
-        std::find(current_entries_.begin(), current_entries_.end(), entry) !=
-            current_entries_.end())
-      return true;
-    return current_entries_.size() < std::numeric_limits<std::uint32_t>::max();
+    return entry != nullptr &&
+           (handle_by_address_.contains(
+                reinterpret_cast<std::uintptr_t>(entry)) ||
+            std::find(current_entries_.begin(), current_entries_.end(),
+                      entry) != current_entries_.end());
   }
 
   // Null means the 32-bit handle namespace is full. Physical allocation
@@ -750,14 +749,17 @@ struct TxUndoLog {
     }
     // An isolated ingest can retarget a suspended prefix without allocating
     // while aborting. Its reverse-address cache is rebuilt only on this miss;
-    // the stable handle is unchanged for every earlier undo record.
-    if (auto found =
-            std::find(current_entries_.begin(), current_entries_.end(), entry);
-        found != current_entries_.end()) {
-      const auto handle =
-          static_cast<std::uint32_t>(found - current_entries_.begin());
-      handle_by_address_.emplace(address, handle);
-      return handle;
+    // the stable handle is unchanged for every earlier undo record. A cache of
+    // full size misses no entry, so new keys do not search all earlier ones.
+    if (handle_by_address_.size() != current_entries_.size()) {
+      const auto found =
+          std::find(current_entries_.begin(), current_entries_.end(), entry);
+      if (found != current_entries_.end()) {
+        const auto handle =
+            static_cast<std::uint32_t>(found - current_entries_.begin());
+        handle_by_address_.emplace(address, handle);
+        return handle;
+      }
     }
     if (current_entries_.size() >= std::numeric_limits<std::uint32_t>::max()) {
       return std::nullopt;
@@ -783,6 +785,9 @@ struct TxUndoLog {
         reinterpret_cast<std::uintptr_t>(previous);
     auto found = handle_by_address_.find(previous_address);
     if (found == handle_by_address_.end()) {
+      // As in Track, a cache of full size misses no entry. The first write of
+      // each key ends here if it replaces the entry, for example to drop a TTL.
+      if (handle_by_address_.size() == current_entries_.size()) return;
       for (auto& entry : current_entries_)
         if (entry == previous) entry = current;
       return;
