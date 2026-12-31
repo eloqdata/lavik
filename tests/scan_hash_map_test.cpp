@@ -561,33 +561,81 @@ TEST(ScanHashMapTest, ScanSurvivesAlternatingGrowthAndShrinkWithNewWrites) {
   }
 }
 
+TEST(ScanHashMapTest, SmallPagesShareOneFreeListAcrossNonconsecutiveIds) {
+  using Arena = ScanHashMapEntryArena;
+  for (auto bytes : {16u, 24u}) {
+    Arena arena(3);
+    ASSERT_TRUE(arena.PreallocateDirectory());
+    // Hold ID 2 so the new page must use two nonconsecutive IDs.
+    auto first = arena.Allocate(32);
+    auto middle = arena.Allocate(40);
+    ASSERT_NE(first.pointer_, nullptr);
+    ASSERT_NE(middle.pointer_, nullptr);
+    EXPECT_FALSE(arena.CanAllocate(bytes));
+    EXPECT_EQ(arena.Allocate(bytes).pointer_, nullptr);
+    arena.Deallocate(first.handle_);
+    EXPECT_TRUE(arena.CanAllocate(bytes));
+    const auto capacity = (Arena::kPageBytes - 64) / bytes;
+    std::vector<Arena::Allocation> entries;
+    for (std::size_t i = 0; i < capacity; ++i) {
+      const auto item = arena.Allocate(bytes, 2);
+      ASSERT_NE(item.pointer_, nullptr);
+      entries.push_back(item);
+      EXPECT_EQ(item.pointer_,
+                static_cast<std::byte*>(entries[0].pointer_) + i * bytes);
+      EXPECT_EQ(arena.HandleOf(item.pointer_), item.handle_);
+      const auto resolved = arena.ResolveWithVariant(item.handle_);
+      EXPECT_EQ(resolved.pointer_, item.pointer_);
+      EXPECT_EQ(resolved.variant_, 2);
+    }
+    EXPECT_EQ(entries[2048].handle_ >> Arena::kSlotBits, 3);
+    EXPECT_EQ(arena.allocated_pages(), 2);
+    EXPECT_FALSE(arena.CanAllocate(bytes, 2));
+    EXPECT_FALSE(arena.CanAllocate(32));
+    EXPECT_EQ(arena.Resolve(middle.handle_), middle.pointer_);
+    for (std::size_t i :
+         {std::size_t{0}, std::size_t{2047}, std::size_t{2048}, capacity - 1}) {
+      arena.Deallocate(entries[i].handle_);
+      EXPECT_EQ(arena.AllocationBytesIfNewPage(bytes, 2), 0);
+      EXPECT_EQ(arena.Allocate(bytes, 2).handle_, entries[i].handle_);
+    }
+    for (const auto& item : entries) arena.Deallocate(item.handle_);
+    ASSERT_EQ(arena.allocated_pages(), 1);
+    auto recycled = arena.Allocate(bytes);
+    ASSERT_NE(recycled.pointer_, nullptr);
+    arena.Deallocate(recycled.handle_);
+    arena.Deallocate(middle.handle_);
+    EXPECT_EQ(arena.allocated_spans(), 0);
+  }
+}
+
 TEST(ScanHashMapTest, SharedArenaReusesSlotsAndRejectsPageIdExhaustion) {
-  auto arena = std::make_shared<ScanHashMapEntryArena>(1);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(2);
   ScanHashMap<std::uint64_t> first(arena);
   ScanHashMap<std::uint64_t> second(arena);
 
-  // These short-key entries use the 32-byte class. One 64 KiB page has 2,046
+  // These short-key entries use the 16-byte class. One 64 KiB page has 4,092
   // slots after its 64-byte header; both maps must consume that same page.
-  constexpr std::size_t kSlotsPerPage = 2046;
+  constexpr std::size_t kSlotsPerPage = 4092;
   for (std::size_t i = 0; i < kSlotsPerPage; ++i) {
     const std::string key = "k" + std::to_string(i);
     auto& map = i % 2 == 0 ? first : second;
     map.InsertNew(ComputeDigest(key), key, i);
   }
   EXPECT_EQ(arena->allocated_pages(), 1);
-  EXPECT_FALSE(first.CanAllocateEntry("overflow", false));
-  EXPECT_EQ(first.InsertNew(ComputeDigest("overflow"), "overflow", 1), nullptr);
+  EXPECT_FALSE(first.CanAllocateEntry("full", false));
+  EXPECT_EQ(first.InsertNew(ComputeDigest("full"), "full", 1), nullptr);
 
   EXPECT_TRUE(first.Erase(ComputeDigest("k0"), "k0"));
-  EXPECT_TRUE(first.CanAllocateEntry("replacement", false));
-  first.InsertNew(ComputeDigest("replacement"), "replacement", 1);
+  EXPECT_TRUE(first.CanAllocateEntry("reuse", false));
+  first.InsertNew(ComputeDigest("reuse"), "reuse", 1);
   EXPECT_EQ(arena->allocated_pages(), 1);
 
   first.Clear();
   second.Clear();
   EXPECT_EQ(arena->allocated_pages(), 0);
-  EXPECT_TRUE(first.CanAllocateEntry("after-clear", false));
-  first.InsertNew(ComputeDigest("after-clear"), "after-clear", 1);
+  EXPECT_TRUE(first.CanAllocateEntry("clear", false));
+  first.InsertNew(ComputeDigest("clear"), "clear", 1);
   EXPECT_EQ(arena->allocated_pages(), 1);
 }
 
