@@ -31,8 +31,10 @@ replicas. Exactly one of three scheduling modes is configured at a time:
   while the population is unavailable is also skipped.
 
 `TOMBRAIDER ON` restores the schedule active before `OFF`.
-`TOMBRAIDER BLOCK-SLEEP <milliseconds>` changes the pause after each scanned
-block and takes effect during the current round. Zero disables the pause.
+`TOMBRAIDER BLOCK-SLEEP <milliseconds>` changes the pause after each scanned or
+rewritten block and takes effect during the current round. Zero disables the
+Tomb Raider pause. Pressure-driven relocation uses the longer of this pause
+and the defrag block pause.
 `TOMBRAIDER STATUS` reports the mode, interval, block pause, daily time,
 timezone, whether a round is running, and its current eligibility and blocking
 reason. Disabled or unavailable schedulers continue checking at most once per
@@ -52,6 +54,31 @@ After these rounds the scheduler waits for nine times their duration, and for at
 least ten seconds, before memory can start the next one. The wait doubles, up to
 one hour, while the rounds do not help. The interval restarts after every round.
 `OFF` disables these rounds too.
+
+After an allocation fails with `out of disk space`, the scheduled modes check
+for space on each worker's usable devices. While ordinary allocations remain
+blocked, the scheduler checks again at most once per second for enough
+tombstones to start a round. When all workers can allocate again, these checks
+stop until the next refusal. An early round starts when tombstones account for
+at least a quarter of the affected reserve. The estimate uses average key
+length, or the maximum inline key length if deletions are also blocked.
+
+Random deletions of small values can fill the reserve even when every block
+is too dense for ordinary defrag. If the first round removes less than half
+the tombstones and space is still exhausted, a second round can use defrag
+before the sweep. Each worker considers sealed record blocks in order of
+increasing live fraction, with limits of 90%, 95%, 97.5% and 99.5%. This can
+rewrite most of a full device. Restoring ordinary allocation capacity stops
+further pressure-driven rewrites on the affected devices after the current
+block. Pausing defrag prevents the follow-up or stops further rewrites in a
+running round. A sweep already admitted still runs to completion unless
+cancelled by shutdown or a population change.
+
+If the rounds removed at least an eighth of the tombstones, the next ones wait
+as long as they took, otherwise nine times as long, and at least ten seconds.
+If the device cannot read a block, such a round ends early and the server goes
+on. The log names the error. Any other round that cannot read an ordinary block
+still stops the server.
 
 Runtime changes are not persisted across restarts. Startup uses
 `--tomb-raider-interval-ms` and `--tomb-raider-sleep-ms`; an interval of zero
@@ -83,8 +110,8 @@ including all native flow cuts or all sources in a Redis Cluster import.
 Failed or interrupted rebuilds remain blocked. These transitions never turn
 the user configuration OFF. Shutdown drains cleanup before freezing storage;
 a fatal storage error prevents further rounds. A round that lacks memory, or
-whose read a busy device refuses (`EAGAIN`), ends early, and the next one starts
-as scheduled.
+whose read a busy device refuses (`EAGAIN`) again and again for more than a
+second, ends early, and the next one starts as scheduled.
 
 `FLUSHDB` and `FLUSHALL` may overlap cleanup. Their epoch and index-generation
 changes invalidate the current round, which finishes any committed retirement
@@ -114,6 +141,7 @@ after OFF while the round finishes. `INFO stats` exposes the same distinction:
 | `tomb_raider_blocked_reason` | The current reason a new round cannot start |
 | `tomb_raider_rounds` | Successfully completed rounds; cancelled rounds do not count |
 | `tomb_raider_memory_rounds` | Rounds started ahead of the schedule because memory was nearly full, including cancelled ones |
+| `tomb_raider_space_rounds` | Rounds started ahead of the schedule because the device was full, including cancelled ones |
 | `tomb_raider_reaped` | Tombstones actually removed, including progress before a round is cancelled |
 | `tomb_raider_refreshed` | Shielding state actually cleared |
 

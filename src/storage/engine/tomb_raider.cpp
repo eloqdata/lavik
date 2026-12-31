@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <ctime>
+#include <numeric>
 #include <optional>
+#include <vector>
 
 #include "absl/cleanup/cleanup.h"
 #include "impl.h"
@@ -30,6 +33,11 @@ namespace {
 constexpr std::size_t kSweepReadChunkBytes = 256 * 1024;
 static_assert(kStorageBlockBytes % kSweepReadChunkBytes == 0);
 static_assert(kSweepReadChunkBytes % kDirectIoAlignment == 0);
+
+// A device under heavy load refuses single reads (EAGAIN). A sweep reads the
+// whole device, so without another try it might never reach the end.
+constexpr unsigned kRefusedReadTries = 100;
+constexpr auto kRefusedReadPause = std::chrono::milliseconds(10);
 
 // Candidates copy their keys and are not charged to max-memory, so the reap
 // must not hold all of them at once: a full server can have millions.
@@ -48,6 +56,9 @@ constexpr unsigned kMemoryRoundPauseFactor = 9;
 // Above this share of live bytes, freeing one block means rewriting more than
 // seven.
 constexpr std::uint64_t kMemoryRoundMaxLivePermille = 875;
+// On a full device, a round starts when the tombstones hold this part of the
+// space that defrag and deletions keep free.
+constexpr std::uint64_t kFullDeviceTombstoneShare = 4;
 
 constexpr auto kMaxScheduleSleep = std::chrono::seconds(1);
 // Long operator-configured pacing sleeps stay cheap while replica transition
@@ -295,6 +306,30 @@ absl::Status StorageEngine::Impl::ApplyTombRaiderConfig(
   return absl::OkStatus();
 }
 
+Task<StorageEngine::Impl::TombstoneTotals>
+StorageEngine::Impl::CountTombstonesLocal(WorkerStore& store) {
+  TombstoneTotals totals;
+  std::size_t steps = 0;
+  for (auto& partition : store.partitions_) {
+    for (std::uint8_t db = 0; db < options_.database_count_; ++db) {
+      const auto* index = partition.indexes_.Get(db);
+      if (index == nullptr) continue;
+      const std::size_t tombstones =
+          index->size() - partition.live_key_count_[db];
+      if (tombstones == 0) continue;
+      totals.count_ += tombstones;
+      // Nothing keeps the sizes of the tombstones, but the full-sync estimate
+      // gives the average size of the keys.
+      const std::size_t key_bytes = AverageKeyBytes(partition, db);
+      totals.disk_bytes_ +=
+          tombstones *
+          RecordHeaderBytes(key_bytes, key_bytes > kInlineKeyMaxBytes);
+    }
+    if (++steps % 256 == 0) co_await bycorf::Yield(*store.worker_);
+  }
+  co_return totals;
+}
+
 Task<std::size_t> StorageEngine::Impl::TombstonesUnderMemoryPressure() {
   std::size_t total = 0;
   for (unsigned target = 0; target < worker_count_; ++target) {
@@ -312,17 +347,8 @@ Task<std::size_t> StorageEngine::Impl::TombstonesUnderMemoryPressure() {
     total += co_await bycorf::SubmitTaskTo(
         target, [this, target, limit]() -> Task<std::size_t> {
           if (!WouldExceedMemoryLimit(limit / 20)) co_return 0;
-          WorkerStore& store = *stores_[target];
-          std::size_t tombstones = 0;
-          std::size_t steps = 0;
-          for (auto& partition : store.partitions_) {
-            for (std::uint8_t db = 0; db < options_.database_count_; ++db) {
-              const auto* index = partition.indexes_.Get(db);
-              if (index != nullptr)
-                tombstones += index->size() - partition.live_key_count_[db];
-            }
-            if (++steps % 256 == 0) co_await bycorf::Yield(*store.worker_);
-          }
+          const std::size_t tombstones =
+              (co_await CountTombstonesLocal(*stores_[target])).count_;
           co_return tombstones >= limit / kMemoryBytesPerTombstone ? tombstones
                                                                    : 0;
         });
@@ -330,9 +356,155 @@ Task<std::size_t> StorageEngine::Impl::TombstonesUnderMemoryPressure() {
   co_return total;
 }
 
+Task<StorageEngine::Impl::FullDevices> StorageEngine::Impl::FindFullDevices() {
+  std::vector<std::size_t> free(devices_.size());
+  for (std::size_t device = 0; device < devices_.size(); ++device) {
+    free[device] = co_await bycorf::SubmitTo(
+        device_allocators_[device]->owner_,
+        [this, device] { return FreeBlocks(device); });
+  }
+  const auto refuses = [&](std::size_t device, AllocationPurpose purpose) {
+    return free[device] <= ReservedBlocks(device, purpose);
+  };
+  std::vector<std::size_t> all_devices(devices_.size());
+  std::iota(all_devices.begin(), all_devices.end(), std::size_t{0});
+  FullDevices full;
+  full.devices_.resize(devices_.size());
+  for (unsigned target = 0; target < worker_count_; ++target) {
+    // Writers try every device, so one with free blocks is enough for them. On
+    // SPDK they can use only the home devices of their worker, and startup has
+    // fixed these.
+    const std::vector<std::size_t>& usable =
+        bycorf::SpdkStorageEnabled() ? stores_[target]->home_devices_
+                                     : all_devices;
+    const auto all_refuse = [&](AllocationPurpose purpose) {
+      return std::ranges::all_of(
+          usable, [&](std::size_t device) { return refuses(device, purpose); });
+    };
+    if (!all_refuse(AllocationPurpose::kForeground)) continue;
+    full.refuses_deletions_ |= all_refuse(AllocationPurpose::kDelete);
+    full.workers_.push_back(target);
+    for (const auto device : usable) full.devices_[device] = true;
+  }
+  co_return full;
+}
+
+Task<std::optional<std::size_t>> StorageEngine::Impl::TombstonesOnFullDevice() {
+  const auto full = co_await FindFullDevices();
+  if (full.workers_.empty()) co_return std::nullopt;
+  std::uint64_t reserve = 0;
+  for (std::size_t i = 0; i < devices_.size(); ++i)
+    if (full.devices_[i]) reserve += DefragReserveForDevice(i);
+  TombstoneTotals total;
+  for (const auto target : full.workers_) {
+    const auto local = co_await bycorf::SubmitTaskTo(
+        target, [this, target]() -> Task<TombstoneTotals> {
+          co_return co_await CountTombstonesLocal(*stores_[target]);
+        });
+    total.count_ += local.count_;
+    total.disk_bytes_ += local.disk_bytes_;
+  }
+  // The estimate uses the average size of all keys, and the deleted ones can be
+  // much longer. If even deletions find no block any more, it is enough that
+  // the tombstones could have used that space.
+  const std::uint64_t most_bytes =
+      full.refuses_deletions_
+          ? total.count_ * RecordHeaderBytes(kInlineKeyMaxBytes)
+          : total.disk_bytes_;
+  const bool enough = std::max(total.disk_bytes_, most_bytes) >=
+                      reserve * kStorageBlockBytes / kFullDeviceTombstoneShare;
+  co_return enough ? total.count_ : 0;
+}
+
+void StorageEngine::Impl::NoteTombRaiderResult(WorkerStore& store,
+                                               const absl::Status& result) {
+  if (result.ok()) return;
+  spdlog::error("tomb raider round failed: {}", result.message());
+  // Memory pressure is retryable, and so is a read that a busy device refused
+  // (EAGAIN). Data/IO faults must not silently turn a failed sweep into
+  // permission to reap or repeatedly scan bad media.
+  if (!absl::IsResourceExhausted(result) && !absl::IsUnavailable(result) &&
+      !absl::IsCancelled(result))
+    LatchRuntimeFailure(store);
+}
+
+Task<bool> StorageEngine::Impl::MakeRoomOnFullDevice(
+    WorkerStore& store, FullDeviceSchedule& schedule) {
+  using std::chrono::steady_clock;
+  // A refusal during a cross-worker check must still wake the next poll.
+  const auto refused = refused_writes_.load(std::memory_order_relaxed);
+  if (refused == schedule.refused_writes_ ||
+      steady_clock::now() < schedule.next_ || TombRaiderShouldForfeit())
+    co_return false;
+  // The caller has checked the mode, but it can change at every wait below. A
+  // round that already runs goes on, and no other one may follow.
+  const auto configured =
+      tomb_raider_config_.generation_.load(std::memory_order_acquire);
+  const auto switched_off = [&] {
+    return tomb_raider_config_.generation_.load(std::memory_order_acquire) !=
+               configured &&
+           tomb_raider_config_.mode_.load(std::memory_order_relaxed) ==
+               TombRaiderMode::kOff;
+  };
+  const auto pending = co_await TombstonesOnFullDevice();
+  if (!pending) {
+    schedule.refused_writes_ = refused;
+    co_return false;
+  }
+  const auto tombstones = *pending;
+  if (tombstones == 0 || switched_off() || TombRaiderShouldForfeit()) {
+    schedule.next_ = steady_clock::now() + kMaxScheduleSleep;
+    co_return false;
+  }
+  const auto started = steady_clock::now();
+  const auto reaped =
+      [this, before = tomb_raider_reaped_.load(std::memory_order_relaxed)] {
+        return tomb_raider_reaped_.load(std::memory_order_relaxed) - before;
+      };
+  tomb_raider_space_rounds_.fetch_add(1, std::memory_order_relaxed);
+  auto result = co_await RunTombRaider();
+  // Deletions at random leave some garbage in every block, too little for
+  // defrag, and this garbage keeps the tombstones needed. Compaction costs more
+  // than a round, so it only follows one that left most of them.
+  const bool compact =
+      result.ok() && reaped() < tombstones / 2 && !switched_off() &&
+      !TombRaiderShouldForfeit() &&
+      !defrag_config_.paused_.load(std::memory_order_acquire) &&
+      !(co_await FindFullDevices()).workers_.empty() && !switched_off() &&
+      !TombRaiderShouldForfeit();
+  if (compact) {
+    tomb_raider_space_rounds_.fetch_add(1, std::memory_order_relaxed);
+    result = co_await RunTombRaider(/*compact=*/true);
+  }
+  // Clients start these rounds, so a block that the device cannot read must not
+  // stop the server. The round removes no tombstone that such a block may need.
+  if (absl::IsUnknown(result)) {
+    spdlog::warn("tomb raider: giving up a round for a full device: {}",
+                 result.message());
+  } else {
+    NoteTombRaiderResult(store, result);
+  }
+  const auto ended = steady_clock::now();
+  const auto duration = ended - started;
+  spdlog::info(
+      "tomb raider: device is full, {} of {} tombstones removed {}in {} ms",
+      reaped(), tombstones, compact ? "with compaction " : "",
+      std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+  // As long as the rounds help, they may use half of the time, because the
+  // clients cannot write without them.
+  const bool helped = result.ok() && reaped() >= tombstones / 8;
+  schedule.next_ =
+      ended + std::max<steady_clock::duration>(
+                  kMinMemoryRoundPause,
+                  helped ? duration : kMemoryRoundPauseFactor * duration);
+  schedule.refused_writes_ = refused;
+  co_return true;
+}
+
 Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
   std::uint64_t generation = 0;
   auto memory_check = std::chrono::steady_clock::now();
+  FullDeviceSchedule full_device;
   std::chrono::steady_clock::duration memory_pause = kMinMemoryRoundPause;
   std::chrono::steady_clock::duration memory_rounds_time{0};
   bool repeat_round = false;
@@ -364,6 +536,21 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
       // A blocked daily occurrence is skipped, never queued for catch-up.
       daily_due = NextDailyTime(
           tomb_raider_config_.daily_second_.load(std::memory_order_relaxed));
+    }
+    const auto restart_schedule = [&] {
+      interval_due =
+          std::chrono::steady_clock::now() +
+          std::chrono::milliseconds(
+              tomb_raider_config_.interval_ms_.load(std::memory_order_relaxed));
+      if (mode == TombRaiderMode::kDaily)
+        daily_due = NextDailyTime(
+            tomb_raider_config_.daily_second_.load(std::memory_order_relaxed));
+    };
+    // These rounds go first, because they also give back memory.
+    if (!due && mode != TombRaiderMode::kOff &&
+        co_await MakeRoomOnFullDevice(*store, full_device)) {
+      restart_schedule();
+      continue;
     }
     // Without this, a server that is full of small keys refuses writes until
     // the next scheduled round, however many keys its clients delete.
@@ -399,15 +586,7 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
         tomb_raider_memory_rounds_.fetch_add(1, std::memory_order_relaxed);
       const auto started = std::chrono::steady_clock::now();
       const auto result = co_await RunTombRaider();
-      if (!result.ok()) {
-        spdlog::error("tomb raider round failed: {}", result.message());
-        // Memory pressure is retryable, and so is a read that a busy device
-        // refused (EAGAIN). Data/IO faults must not silently turn a failed
-        // sweep into permission to reap or repeatedly scan bad media.
-        if (!absl::IsResourceExhausted(result) &&
-            !absl::IsUnavailable(result) && !absl::IsCancelled(result))
-          LatchRuntimeFailure(*store);
-      }
+      NoteTombRaiderResult(*store, result);
       if (for_memory != 0) {
         const auto ended = std::chrono::steady_clock::now();
         memory_rounds_time += ended - started;
@@ -435,13 +614,7 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
         }
         if (!repeat_round) memory_rounds_time = {};
       }
-      interval_due =
-          std::chrono::steady_clock::now() +
-          std::chrono::milliseconds(
-              tomb_raider_config_.interval_ms_.load(std::memory_order_relaxed));
-      if (mode == TombRaiderMode::kDaily)
-        daily_due = NextDailyTime(
-            tomb_raider_config_.daily_second_.load(std::memory_order_relaxed));
+      restart_schedule();
       // A configuration update while the round ran restarts its new schedule
       // at this completion on the next iteration.
       continue;
@@ -458,7 +631,7 @@ Task<absl::Status> StorageEngine::Impl::TombRaiderLoop(WorkerStore* store) {
   co_return absl::OkStatus();
 }
 
-Task<absl::Status> StorageEngine::Impl::RunTombRaider() {
+Task<absl::Status> StorageEngine::Impl::RunTombRaider(bool compact) {
   if (TombRaiderShouldForfeit()) {
     co_return absl::OkStatus();
   }
@@ -503,6 +676,22 @@ Task<absl::Status> StorageEngine::Impl::RunTombRaider() {
       return true;
     });
     if (!TombRaiderRoundValid(round)) co_return absl::OkStatus();
+  }
+
+  // Complete relocation before collecting any marks or block snapshots.
+  // Once free space returns we still need the entire sweep to prove that
+  // none of the remaining blocks requires a tombstone.
+  if (compact) {
+    for (unsigned target = 0; target < worker_count_; ++target) {
+      auto status = co_await bycorf::SubmitTaskTo(
+          target, [this, target, &round]() -> Task<absl::Status> {
+            co_return co_await DefragForSpace(*stores_[target], round);
+          });
+      if (!TombRaiderRoundValid(round)) co_return absl::OkStatus();
+      // Defrag reports its own failures. The sweep must still examine every
+      // surviving source and decide whether it is safe to reap.
+      if (!status.ok()) break;
+    }
   }
 
   // The reap must not start until every worker's sweep has finished: the
@@ -1015,24 +1204,35 @@ Task<absl::Status> StorageEngine::Impl::TombSweepLocal(WorkerStore& store,
         auto part = sweep;
         part.data_ += read_offset;
         part.size_ = std::min(kSweepReadChunkBytes, read_bytes - read_offset);
-        auto read = co_await ReadStorageBuffer(
-            *store.worker_, store.files_[file_id], part,
-            store.buffers_.workspace_registered(part),
-            block_offset + read_offset);
+        absl::StatusOr<std::size_t> read = std::size_t{0};
+        for (unsigned tries = 1;; ++tries) {
+          read = co_await ReadStorageBuffer(
+              *store.worker_, store.files_[file_id], part,
+              store.buffers_.workspace_registered(part),
+              block_offset + read_offset);
 #if LAVIK_FAULTS_ENABLED
-        if (tomb_raider_test_hook_) {
-          const auto injected = co_await tomb_raider_test_hook_(
-              snapshot.transaction_ ? TombRaiderTestPoint::kTransactionBlockRead
-                                    : TombRaiderTestPoint::kRecordBlockRead);
-          if (!injected.ok()) read = injected;
-        }
+          if (tomb_raider_test_hook_) {
+            const auto injected = co_await tomb_raider_test_hook_(
+                snapshot.transaction_
+                    ? TombRaiderTestPoint::kTransactionBlockRead
+                    : TombRaiderTestPoint::kRecordBlockRead);
+            if (!injected.ok()) read = injected;
+          }
 #endif
+          if (!absl::IsUnavailable(read.status()) || tries == kRefusedReadTries)
+            break;
+          auto waited =
+              co_await bycorf::SleepFor(*store.worker_, kRefusedReadPause);
+          if (!waited.ok()) co_return waited;
+          if (!TombRaiderRoundValid(round, &store)) co_return absl::OkStatus();
+        }
         if (!read.ok() || *read != part.size_) {
+          // The device has caused both, so both have the code of its errors.
           const absl::Status failed =
-              read.ok() ? absl::InternalError(
+              read.ok() ? absl::UnknownError(
                               "short block read during tomb raider sweep")
                         : read.status();
-          NoteReadError(snapshot.block_id_, failed);
+          if (!read.ok()) NoteReadError(snapshot.block_id_, failed);
           if (!snapshot.transaction_ || absl::IsCancelled(failed))
             co_return failed;
           // The transaction cleaner leaves an unreadable block in place and the

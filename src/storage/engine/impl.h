@@ -1154,8 +1154,8 @@ struct ReservedBlock {
 
 enum class AllocationPurpose : std::uint8_t {
   kForeground,
-  // Deletions free more space than their records need, so they may use most of
-  // the protected reserve. A full device then still accepts them.
+  // Let deletions use most of the reserve to create reclaimable space.
+  // Their tombstones can consume that space before defrag frees a block.
   kDelete,
   // A commit record is small and completes data that is already stored. Until
   // it is written, the cleaner cannot free the blocks of its transaction, so it
@@ -2997,6 +2997,8 @@ class StorageEngine::Impl {
     totals.rounds_ = tomb_raider_rounds_.load(std::memory_order_relaxed);
     totals.memory_rounds_ =
         tomb_raider_memory_rounds_.load(std::memory_order_relaxed);
+    totals.space_rounds_ =
+        tomb_raider_space_rounds_.load(std::memory_order_relaxed);
     totals.reaped_ = tomb_raider_reaped_.load(std::memory_order_relaxed);
     totals.refreshed_ = tomb_raider_refreshed_.load(std::memory_order_relaxed);
     totals.enabled_ = totals.mode_ != TombRaiderMode::kOff;
@@ -3470,6 +3472,10 @@ class StorageEngine::Impl {
 
   std::uint64_t FullSyncCoverageEntryBytes(
       std::size_t logical_key_bytes) const noexcept;
+  // Recovers the average key size from the sum of these estimates. The index
+  // of the database must have entries.
+  std::size_t AverageKeyBytes(const WorkerStore::PartitionStore& partition,
+                              std::uint8_t db_id) const noexcept;
   void AddFullSyncCoverageEntry(WorkerStore::PartitionStore& partition,
                                 std::uint8_t db_id,
                                 std::size_t logical_key_bytes) noexcept;
@@ -5342,12 +5348,39 @@ class StorageEngine::Impl {
 #endif
 
   Task<absl::Status> TombRaiderLoop(WorkerStore* store);
+  struct TombstoneTotals {
+    std::size_t count_ = 0;
+    // An estimate of their size on the device.
+    std::uint64_t disk_bytes_ = 0;
+  };
+  Task<TombstoneTotals> CountTombstonesLocal(WorkerStore& store);
   // Tombstones on workers that are close to their memory limit and have enough
   // of them for a round to make room for writes. Zero if there is no such
   // worker.
   Task<std::size_t> TombstonesUnderMemoryPressure();
+  // A free block helps only writers that can allocate on that device.
+  struct FullDevices {
+    std::vector<bool> devices_;
+    std::vector<unsigned> workers_;
+    bool refuses_deletions_ = false;
+  };
+  Task<FullDevices> FindFullDevices();
+  // No value means ordinary allocations can proceed. Zero means the device
+  // is still full but further deletes can make a sweep worthwhile.
+  Task<std::optional<std::size_t>> TombstonesOnFullDevice();
+  struct FullDeviceSchedule {
+    std::chrono::steady_clock::time_point next_{};
+    // Last refusal observed before a completed check or cleanup.
+    std::uint64_t refused_writes_ = 0;
+  };
+  // Runs rounds if writes were refused since the last ones, and tombstones and
+  // the values they guard keep the device full. Returns whether it did.
+  Task<bool> MakeRoomOnFullDevice(WorkerStore& store,
+                                  FullDeviceSchedule& schedule);
   absl::Status ApplyTombRaiderConfig(TombRaiderConfigUpdate update);
-  Task<absl::Status> RunTombRaider();
+  void NoteTombRaiderResult(WorkerStore& store, const absl::Status& result);
+  // A space-pressure follow-up lets defrag retire old copies before marking.
+  Task<absl::Status> RunTombRaider(bool compact = false);
   // Does not include user OFF: operator reconfiguration lets an admitted
   // round finish, whereas population replacement and shutdown must drain it.
   std::string_view TombRaiderBlockedReason() const noexcept;
@@ -5500,7 +5533,12 @@ class StorageEngine::Impl {
   bool DefragCanReclaim(std::span<const std::size_t> devices) const noexcept;
   unsigned PendingDefrags() const noexcept;
 
-  Task<absl::Status> DefragOne(WorkerStore* store);
+  // Pressure candidates are admitted one at a time so they cannot outlive
+  // the round or keep the ordinary queue busy after space returns.
+  Task<absl::Status> DefragForSpace(WorkerStore& store, TombRaiderRound& round);
+  Task<absl::Status> DefragOne(WorkerStore* store,
+                               TombRaiderRound* round = nullptr,
+                               std::uint64_t candidate = 0);
 
   Task<absl::Status> DefragRecordCheckpoint(WorkerStore& store);
 
@@ -5524,7 +5562,8 @@ class StorageEngine::Impl {
       const RelocationDurabilityFence& fence);
 
   Task<absl::Status> CleanBlockLocked(WorkerStore& store,
-                                      std::uint64_t block_id);
+                                      std::uint64_t block_id,
+                                      TombRaiderRound* round = nullptr);
 
   // Rewrites every record in the block that is still current, so the block ends
   // up with no reachable data and the caller can free it. Clears `defragging`
@@ -5537,7 +5576,7 @@ class StorageEngine::Impl {
       FixedBuffer block_data,
       std::shared_ptr<const absl::flat_hash_set<std::uint64_t>>
           committed_txids = nullptr,
-      bool stop_on_shutdown = false);
+      bool stop_on_shutdown = false, TombRaiderRound* round = nullptr);
 
   // Drains readers and hands the block back to the allocator. The caller must
   // have observed live_bytes == 0 under store_state_mutex and set `freeing`,
@@ -5699,6 +5738,9 @@ class StorageEngine::Impl {
       tomb_raider_population_changes_;
   std::atomic<std::uint64_t> tomb_raider_rounds_{0};
   std::atomic<std::uint64_t> tomb_raider_memory_rounds_{0};
+  std::atomic<std::uint64_t> tomb_raider_space_rounds_{0};
+  // Writes and deletions that found no free block.
+  std::atomic<std::uint64_t> refused_writes_{0};
   std::atomic<std::uint64_t> tomb_raider_reaped_{0};
   std::atomic<std::uint64_t> tomb_raider_refreshed_{0};
   std::vector<std::unique_ptr<WorkerStore>> stores_;

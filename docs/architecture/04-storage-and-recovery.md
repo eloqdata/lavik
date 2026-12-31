@@ -1259,14 +1259,14 @@ Defrag and a rollback, both its records and the extents of a large value, may us
 all of the reserve; a failed rollback stops the server. Transaction commit
 records leave one block for each relocation in progress and one more: they are
 small, and the cleaner cannot free the blocks of a transaction before its commit
-is durable. Deletions leave one block more than that, because they free more
-space than their records need; a full device therefore still accepts them. Every
-other write is limited to the blocks above the reserve. It can fill a block that was opened from the
-reserve only when the reserve is whole again, if necessary after it has put a
-normal block in its place. Growing writes therefore cannot use up the reserve
-through the append streams that they share with relocation and deletion. Active
-expiration of a key that shields no older value does not use the reserve; it has
-its own fallback for a [full device](#expiry-and-tombstones).
+is durable. Deletions leave one additional block. This lets clients delete keys
+after ordinary writes run out of space, until tombstones consume the deletion
+reserve. Every other write is limited to blocks above the reserve. To append
+to a block opened from the reserve, an ordinary writer must first restore the
+reserve, replacing that block with a normal one if necessary. This protects
+the reserve even when writes share append streams with relocation and
+deletion. Active expiration of a key that shields no older value has its own
+fallback for a [full device](#expiry-and-tombstones) and uses no reserve.
 
 Emptying a block needs up to one new block before the old one becomes free. If
 many workers did this at the same time with little space left, all of them could
@@ -1486,6 +1486,25 @@ tombstone retains its slot, while erasing the entry enables incremental bucket
 shrinking. When a worker is close to its memory limit and tombstones hold a
 relevant part of its share, the scheduler therefore starts a round ahead of the
 configured time and limits such rounds to a fraction of the elapsed time.
+
+Random deletions of small values can exhaust the deletion reserve before any
+block qualifies for ordinary defrag. A refused allocation wakes a background
+capacity check on the devices each worker can use. Once all workers have room
+for ordinary allocations, the scheduler stops checking until another refusal.
+
+If tombstones occupy enough of the reserve, the scheduler runs an early sweep.
+If it reaps too few and space is still tight, a follow-up round lets defrag
+relocate progressively denser record blocks before marking. It shares defrag's
+buffer, device permits and pacing. The worker admits one block at a time and
+rechecks free space before admitting another. Recovery stops new pressure
+relocations. The round still sweeps every surviving block on every worker
+before reaping, including sources that could not be retired. Shutdown and
+population changes can cancel relocation between records.
+
+A device read error during a client-triggered sweep ends the round without
+latching a runtime failure. The tombstones stay, and the scheduler applies
+the same backoff as for a round that reclaimed too little space.
+
 Worker-local maintenance completes pending rehashes even without
 foreground requests or expiring keys, including on replicas. It shares the
 expiration pause/drain boundary used by stable scans and shutdown checkpoints.
