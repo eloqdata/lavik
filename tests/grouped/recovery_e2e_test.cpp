@@ -562,6 +562,10 @@ class ChildServer {
     ::close(listener);
     log_ = image.path() + ".log";
     dump_ = image.path() + ".rdb";
+    if (!pause_record_write.empty()) {
+      record_write_pause_ = image.path() + ".pause";
+      Check(std::ofstream(record_write_pause_).good(), "pause file failed");
+    }
     image.CloseFile();
     pid_ = ::fork();
     Check(pid_ >= 0, "fork failed");
@@ -586,6 +590,8 @@ class ChildServer {
       if (!pause_record_write.empty()) {
         ::setenv("LAVIK_RECORD_WRITE_PAUSE_KEY",
                  std::string(pause_record_write).c_str(), 1);
+        ::setenv("LAVIK_RECORD_WRITE_PAUSE_FILE", record_write_pause_.c_str(),
+                 1);
       }
       if (!pause_root_pin.empty()) {
         ::setenv("LAVIK_GROUP_ROOT_PIN_PAUSE_KEY",
@@ -640,6 +646,11 @@ class ChildServer {
     }
     ::unlink(log_.c_str());
     ::unlink(dump_.c_str());
+    ReleaseRecordWrite();
+  }
+  // Lets the write that `pause_record_write` holds go on.
+  void ReleaseRecordWrite() const {
+    if (!record_write_pause_.empty()) ::unlink(record_write_pause_.c_str());
   }
   std::uint64_t PeakResidentKiB() const {
     std::ifstream status("/proc/" + std::to_string(pid_) + "/status");
@@ -668,7 +679,8 @@ class ChildServer {
     return false;
   }
   std::string Command(std::initializer_list<std::string_view> args,
-                      std::chrono::seconds startup_timeout = 20s) {
+                      std::chrono::seconds startup_timeout = 20s,
+                      std::chrono::seconds receive_timeout = 10s) {
     const auto until = std::chrono::steady_clock::now() + startup_timeout;
     int fd = -1;
     while (std::chrono::steady_clock::now() < until) {
@@ -691,7 +703,7 @@ class ChildServer {
     }
     if (fd < 0)
       throw std::runtime_error("server did not become ready: " + Log());
-    timeval timeout{.tv_sec = 10};
+    timeval timeout{.tv_sec = receive_timeout.count()};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     std::string command = "*" + std::to_string(args.size()) + "\r\n";
     for (const auto arg : args) {
@@ -759,6 +771,7 @@ class ChildServer {
   std::uint16_t port_ = 0;
   std::string log_;
   std::string dump_;
+  std::string record_write_pause_;
 };
 
 HashGroupSnapshot SingleGroup(std::size_t value_bytes = 128) {
@@ -2686,15 +2699,20 @@ TEST(GroupedRecoveryE2e,
   ChildServer server(image, false, {}, false, false, {}, {}, "hash");
   ASSERT_EQ(server.Command({"HLEN", "hash"}), ":1");
   auto foreground = std::async(std::launch::async, [&] {
-    return server.Command({"SET", "hash", "compact-after-gc"});
+    // Keep the client connected through both log waits and the write pause.
+    return server.Command({"SET", "hash", "compact-after-gc"},
+                          /*startup_timeout=*/20s, /*receive_timeout=*/60s);
   });
   ASSERT_TRUE(server.WaitForLog("record write publication pause armed"));
   ASSERT_EQ(server.Command({"CONFIG", "SET", "defrag-paused", "no"}), "+OK");
+  constexpr std::string_view hash_prefix =
+      "record publication test type=5 lsn=";
+  const bool relocated = server.WaitForLog(hash_prefix);
+  server.ReleaseRecordWrite();
+  EXPECT_TRUE(relocated);
   EXPECT_EQ(foreground.get(), "+OK");
   EXPECT_EQ(server.Command({"GET", "hash"}), "compact-after-gc");
   const auto log = server.Log();
-  constexpr std::string_view hash_prefix =
-      "record publication test type=5 lsn=";
   constexpr std::string_view string_prefix =
       "record publication test type=1 lsn=";
   const auto hash_position = log.find(hash_prefix);

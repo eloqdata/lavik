@@ -470,6 +470,12 @@ def run_concurrent_case(workdir, transports):
         meta.terminate()
         meta.start(bootstrap=True)
         meta.wait_leader()
+        # The restart can interrupt creation before the slot map is committed.
+        H.wait_until(
+            f"{name}: creation continues to the slot map",
+            10,
+            lambda: cluster_status(meta)["slot_ranges"],
+        )
         status = subprocess.run(
             [CTL, "cluster-status", "--socket", meta.ctl_path, "--json"],
             capture_output=True,

@@ -12,7 +12,7 @@
 
 """Large request ownership, incremental admission, and cancellation over TCP/TLS."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
 import socket
@@ -266,7 +266,10 @@ def check_query_limit_shrink(port, tls, control, baseline, prefix):
                 "second receive window before runtime limit shrink",
             )
             assert control.call("CONFIG", "SET", config, "1mb") == b"OK"
-            client.sock.sendall(b"x")
+            # The end of the payload can still be on its way. Then the server
+            # meets the new limit there and may close before this byte.
+            with suppress(OSError):
+                client.sock.sendall(b"x")
             expect_error_and_close(client, b"query buffer limit")
         wait_released(control, baseline)
         assert control.call("GET", key) is None
