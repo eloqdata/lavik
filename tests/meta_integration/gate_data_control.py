@@ -297,7 +297,7 @@ class DataProcess:
         if not self.alive():
             raise H.Failure(f"Data node {self.node_id[:8]} is not running")
         H.log(f"Data node {self.node_id[:8]}: SIGSTOP")
-        self.proc.send_signal(signal.SIGSTOP)
+        H.stop_process(self.proc)
 
     def resume(self):
         if self.alive():
@@ -571,7 +571,7 @@ def run_plaintext(meta_binary, data_binary, workdir, follower_retry_hold=None):
         # Hold this private Data process until the dead endpoint really drops
         # SYNs. Otherwise a lucky ECONNREFUSED between kill and bind would evade
         # the connect-timeout regression on the old implementation.
-        data.proc.send_signal(signal.SIGSTOP)
+        H.stop_process(data.proc)
         if follower_retry_hold is not None:
             with open(follower_retry_hold, "w") as hold:
                 hold.write("return LeaderUnknown until all candidates were visited\n")

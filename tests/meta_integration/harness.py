@@ -132,6 +132,23 @@ def wait_until(desc, timeout, fn):
     raise Failure(f"timeout ({timeout}s) waiting for: {desc}")
 
 
+def stop_process(proc):
+    """SIGSTOP a child and return when all of its threads have stopped.
+
+    The signal takes effect only when a thread returns from the kernel. On a
+    busy machine the other threads can go on for hundreds of milliseconds, and
+    a data node still acknowledges writes in that time.
+
+    WNOWAIT leaves the status for a caller that waits for the stop itself."""
+    proc.send_signal(signal.SIGSTOP)
+    flags = os.WSTOPPED | os.WNOHANG | os.WNOWAIT
+    wait_until(
+        f"process {proc.pid} stopped",
+        30,
+        lambda: os.waitid(os.P_PID, proc.pid, flags) is not None,
+    )
+
+
 def raft_args(
     snapshot_distance=30,
     heartbeat_ms=100,
@@ -593,7 +610,7 @@ class Node:
         if not self.alive():
             raise Failure(f"node {self.id} not running, cannot SIGSTOP")
         log(f"node {self.id}: SIGSTOP")
-        self.proc.send_signal(signal.SIGSTOP)
+        stop_process(self.proc)
         self.paused = True
 
     def resume(self):
