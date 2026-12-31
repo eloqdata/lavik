@@ -62,7 +62,10 @@ namespace lavik::storage {
 // reclaim-granularity cost of sharing span storage.
 //
 // Handles are runtime-only. Zero is invalid; the high 21 bits select a page
-// directory entry and the low 11 bits select a slot in that page. Page IDs may
+// directory entry and the low 11 bits select a slot within that segment.
+// The two smallest classes use two IDs for one physical page. Only the
+// first ID participates in the available-page list. Both IDs share one
+// free-slot list and live count, and need not be consecutive. Page IDs may
 // be reused only after the last live slot is gone. Callers must therefore prove
 // bucket membership before resolving an identity retained across suspension.
 // PreallocateDirectory enables concurrent address resolution of protected live
@@ -85,6 +88,10 @@ class ScanHashMapEntryArena {
   // Externally admitted arenas deliberately skip their own reservation.
   static constexpr std::size_t kSmallSpanAdmissionBytes =
       kSpanBytes + kPageBytes;
+  static constexpr std::size_t kMinSlotBytes = 16;
+  // Strides such as 24 and 40 leave odd slots only 8-byte aligned, even
+  // though the first slot starts on a 64-byte boundary.
+  static constexpr std::size_t kSlotAlignment = 8;
   static constexpr unsigned kSlotBits = 11;
   static constexpr Handle kSlotMask = (Handle{1} << kSlotBits) - 1;
   static constexpr std::uint32_t kMaximumPageId =
@@ -113,8 +120,8 @@ class ScanHashMapEntryArena {
            static_cast<std::size_t>(maximum_page_id_) + 1;
   }
 
-  // Returns false only when this allocation would need a new page and every
-  // encodable page ID is already live. Physical allocator failure is fatal.
+  // Check handle capacity only. A new physical page may need two IDs,
+  // even if all of its initial allocations use the first segment.
   // A variant is an opaque, immutable three-bit layout ID. Admission and
   // allocation must use the same variant, even if the slot sizes coincide.
   bool CanAllocate(std::size_t bytes, std::uint8_t variant = 0) const noexcept;
@@ -184,17 +191,27 @@ class ScanHashMapEntryArena {
 
  private:
   static constexpr std::size_t kPageHeaderBytes = 64;
+  static_assert(kPageHeaderBytes % kSlotAlignment == 0);
   static constexpr std::uint16_t kNoSlot =
       std::numeric_limits<std::uint16_t>::max();
   static constexpr std::uint8_t kLargeClassMarker = 0x3f;
   static constexpr std::uint8_t kFreePageMarker = 0x3e;
-  static constexpr std::size_t kSmallClassCount = 53;
+  static constexpr std::size_t kSmallClassCount = 55;
+  static constexpr std::uint64_t kSecondSegment = 1;
+  // The 16- and 24-byte classes exceed one segment's 2,048 slots.
+  static constexpr unsigned PageIdsFor(std::size_t bytes) noexcept {
+    return bytes <= 24 ? 2 : 1;
+  }
+  bool HasPageIds(unsigned count) const noexcept {
+    return count <= free_id_count_ + (maximum_page_id_ + 1 - next_page_id_);
+  }
   static constexpr std::size_t kInitialDirectoryCapacity = 4096;
 
   struct SmallSpan;
 
   struct alignas(64) PageHeader {
     std::uint32_t page_id_ = 0;
+    std::uint32_t second_page_id_ = 0;
     std::uint32_t allocation_bytes_ = 0;
     std::uint32_t block_size_ = 0;
     std::uint32_t available_previous_ = 0;
@@ -213,6 +230,13 @@ class ScanHashMapEntryArena {
   };
 
   static_assert(sizeof(PageHeader) == kPageHeaderBytes);
+
+  static Handle MakeHandle(const PageHeader* page,
+                           std::uint16_t slot) noexcept {
+    const auto id = slot <= kSlotMask ? page->page_id_ : page->second_page_id_;
+    assert(id != 0 && slot < page->capacity_);
+    return (id << kSlotBits) | (slot & kSlotMask);
+  }
 
   struct SmallSpan {
     void* storage_ = nullptr;
@@ -245,7 +269,7 @@ class ScanHashMapEntryArena {
   std::size_t NextDirectoryCapacity() const noexcept;
   bool EnsureDirectoryCapacity();
   bool ResizeDirectory(std::size_t capacity);
-  std::size_t DirectoryGrowthBytesForNextPage() const noexcept;
+  std::size_t DirectoryGrowthBytesForNextPage(unsigned ids) const noexcept;
   std::uint32_t AllocatePageId();
   void ReleasePageId(std::uint32_t page_id) noexcept;
   SmallSpan* AllocateSmallSpan();
@@ -267,7 +291,8 @@ class ScanHashMapEntryArena {
   std::size_t allocated_spans_ = 0;
   // Directory slot zero stays empty so handle zero is the null reference.
   // A normal descriptor packs the 64 KiB-aligned page address with its small
-  // block size in bits 0..12 and layout variant in bits 13..15; the large
+  // block size in bits 3..12, segment bit in bit 0 and variant in bits
+  // 13..15. Test special markers before clearing the segment bit. The large
   // marker reads its variable size from the page header. PreallocateDirectory
   // fixes this array before remote readers are admitted; private arenas can
   // instead grow on their owner. Descriptors use atomic_ref for release/acquire
@@ -282,6 +307,7 @@ class ScanHashMapEntryArena {
   std::size_t directory_capacity_ = 0;
   std::uint32_t next_page_id_ = 1;
   std::uint32_t free_page_id_head_ = 0;
+  std::uint32_t free_id_count_ = 0;
   static constexpr unsigned kVariantShift = 13;
   static constexpr unsigned kSizeMask = (1u << kVariantShift) - 1;
   static constexpr unsigned kVariantMask = (kPageBytes - 1) >> kVariantShift;
@@ -307,7 +333,7 @@ constexpr std::array<std::uint16_t, ScanHashMapEntryArena::kSmallClassCount>
 ScanHashMapEntryArena::BuildClassSizes() noexcept {
   std::array<std::uint16_t, kSmallClassCount> sizes{};
   std::size_t index = 0;
-  for (std::uint16_t size = 32; size <= 128; size += 8) {
+  for (std::uint16_t size = kMinSlotBytes; size <= 128; size += 8) {
     sizes[index++] = size;
   }
   for (std::uint16_t size = 144; size <= 256; size += 16) {
@@ -332,6 +358,9 @@ ScanHashMapEntryArena::BuildClassSizes() noexcept {
 constexpr std::array<std::uint8_t, 513>
 ScanHashMapEntryArena::BuildClassLookup() noexcept {
   constexpr auto sizes = BuildClassSizes();
+  static_assert(std::all_of(sizes.begin(), sizes.end(), [](auto size) {
+    return size % kSlotAlignment == 0;
+  }));
   std::array<std::uint8_t, 513> lookup{};
   for (std::size_t units = 0; units < lookup.size(); ++units) {
     const std::size_t bytes = units * 8;
@@ -480,10 +509,11 @@ inline bool ScanHashMapEntryArena::ResizeDirectory(std::size_t next_capacity) {
   return true;
 }
 
-inline std::size_t ScanHashMapEntryArena::DirectoryGrowthBytesForNextPage()
-    const noexcept {
-  if (free_page_id_head_ != 0 || next_page_id_ > maximum_page_id_) return 0;
-  if (next_page_id_ < directory_capacity_) return 0;
+inline std::size_t ScanHashMapEntryArena::DirectoryGrowthBytesForNextPage(
+    unsigned ids) const noexcept {
+  if (ids <= free_id_count_) return 0;
+  const auto last = next_page_id_ + (ids - free_id_count_) - 1;
+  if (last > maximum_page_id_ || last < directory_capacity_) return 0;
   const std::size_t next_capacity = NextDirectoryCapacity();
   if (next_capacity <= directory_capacity_ ||
       next_capacity >
@@ -504,6 +534,7 @@ inline std::uint32_t ScanHashMapEntryArena::AllocatePageId() {
     const std::uint64_t descriptor = DirectoryDescriptor(page_id);
     assert((descriptor & std::uint64_t{0xffff}) == kFreePageMarker);
     free_page_id_head_ = static_cast<std::uint32_t>(descriptor >> 16);
+    --free_id_count_;
     SetDirectoryDescriptor(page_id, 0);
     return page_id;
   }
@@ -523,6 +554,7 @@ inline void ScanHashMapEntryArena::ReleasePageId(
       page_id,
       (static_cast<std::uint64_t>(free_page_id_head_) << 16) | kFreePageMarker);
   free_page_id_head_ = page_id;
+  ++free_id_count_;
 }
 
 inline void ScanHashMapEntryArena::AddAvailable(PageHeader* page) {
@@ -642,14 +674,25 @@ inline void ScanHashMapEntryArena::ReleaseSmallSpan(SmallSpan* span) noexcept {
 inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::AllocatePage(
     std::uint8_t class_index, std::size_t requested_bytes,
     std::uint8_t variant) {
+  const auto ids = PageIdsFor(requested_bytes);
+  if (!HasPageIds(ids)) return nullptr;
   const std::uint32_t page_id = AllocatePageId();
   if (page_id == 0) return nullptr;
+  const std::uint32_t second_id = ids == 2 ? AllocatePageId() : 0;
+  if (ids == 2 && !second_id) {
+    ReleasePageId(page_id);
+    return nullptr;
+  }
+  auto release_ids = [&] {
+    if (second_id) ReleasePageId(second_id);
+    ReleasePageId(page_id);
+  };
   const bool large = class_index == kLargeClassMarker;
   const std::size_t block_size = large
                                      ? ((requested_bytes + 7) & ~std::size_t{7})
                                      : ClassBytes(class_index);
   if (block_size > std::numeric_limits<std::size_t>::max() - kPageHeaderBytes) {
-    ReleasePageId(page_id);
+    release_ids();
     return nullptr;
   }
   const std::size_t required = kPageHeaderBytes + block_size;
@@ -662,14 +705,14 @@ inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::AllocatePage(
     storage = TryAllocateRetainedBytes(allocation_domain_, allocation_bytes,
                                        kPageBytes);
     if (storage == nullptr) {
-      ReleasePageId(page_id);
+      release_ids();
       return nullptr;
     }
   } else {
     small_span = available_spans_head_ == nullptr ? AllocateSmallSpan()
                                                   : available_spans_head_;
     if (small_span == nullptr) {
-      ReleasePageId(page_id);
+      release_ids();
       return nullptr;
     }
     span_slot = std::countr_zero(small_span->free_page_mask_);
@@ -682,13 +725,14 @@ inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::AllocatePage(
         static_cast<std::byte*>(small_span->storage_) + span_slot * kPageBytes;
   }
   if (storage == nullptr) {
-    ReleasePageId(page_id);
+    release_ids();
     return nullptr;
   }
   auto* page = new (storage) PageHeader();
   page->page_tag_ = page_tag_;
   page->variant_ = variant;
   page->page_id_ = page_id;
+  page->second_page_id_ = second_id;
   page->allocation_bytes_ = static_cast<std::uint32_t>(allocation_bytes);
   page->block_size_ = static_cast<std::uint32_t>(block_size);
   page->class_index_ = class_index;
@@ -699,13 +743,14 @@ inline ScanHashMapEntryArena::PageHeader* ScanHashMapEntryArena::AllocatePage(
   page->capacity_ = large ? 1
                           : static_cast<std::uint16_t>(
                                 (kPageBytes - kPageHeaderBytes) / block_size);
-  assert(page->capacity_ != 0 && page->capacity_ <= (1U << kSlotBits));
+  assert(page->capacity_ != 0 && page->capacity_ <= (ids << kSlotBits));
   assert(large || block_size <= kSizeMask);
   const std::uint64_t descriptor =
       reinterpret_cast<std::uintptr_t>(page) |
       (std::uint64_t{variant} << kVariantShift) |
       static_cast<std::uint64_t>(large ? kLargeClassMarker : block_size);
   SetDirectoryDescriptor(page_id, descriptor);
+  if (second_id) SetDirectoryDescriptor(second_id, descriptor | kSecondSegment);
   ++allocated_pages_;
   if (!large) AddAvailable(page);
   return page;
@@ -729,7 +774,7 @@ inline bool ScanHashMapEntryArena::CanAllocate(
       available_page_heads_[variant][class_index].page_id_ != 0) {
     return true;
   }
-  return free_page_id_head_ != 0 || next_page_id_ <= maximum_page_id_;
+  return HasPageIds(PageIdsFor(bytes));
 }
 
 inline std::size_t ScanHashMapEntryArena::AllocationBytesIfNewPage(
@@ -740,7 +785,8 @@ inline std::size_t ScanHashMapEntryArena::AllocationBytesIfNewPage(
       available_page_heads_[variant][class_index].page_id_ != 0) {
     return 0;
   }
-  const std::size_t directory_bytes = DirectoryGrowthBytesForNextPage();
+  const std::size_t directory_bytes =
+      DirectoryGrowthBytesForNextPage(PageIdsFor(bytes));
   auto add = [](std::size_t left, std::size_t right) noexcept {
     return right > std::numeric_limits<std::size_t>::max() - left
                ? std::numeric_limits<std::size_t>::max()
@@ -800,7 +846,7 @@ inline ScanHashMapEntryArena::Allocation ScanHashMapEntryArena::Allocate(
   if (page->live_count_ == page->capacity_ && page->listed_available_) {
     RemoveAvailable(page);
   }
-  const Handle handle = (page->page_id_ << kSlotBits) | slot;
+  const Handle handle = MakeHandle(page, slot);
   assert(handle != 0);
   return {.handle_ = handle, .pointer_ = SlotAddress(page, slot)};
 }
@@ -812,6 +858,10 @@ inline void ScanHashMapEntryArena::ReleasePage(PageHeader* page) noexcept {
   SmallSpan* span = page->small_span_;
   const std::uint8_t span_slot = page->span_slot_;
   SetDirectoryDescriptor(page_id, 0);
+  if (const auto second = page->second_page_id_) {
+    SetDirectoryDescriptor(second, 0);
+    ReleasePageId(second);
+  }
   page->~PageHeader();
   if (span == nullptr) {
     DeallocateRetainedBytes(allocation_domain_, page, kPageBytes);
@@ -837,7 +887,11 @@ inline void ScanHashMapEntryArena::ReleasePage(PageHeader* page) noexcept {
 inline void ScanHashMapEntryArena::Deallocate(Handle handle) noexcept {
   PageHeader* page = PageFor(handle);
   assert(page != nullptr);
-  const std::uint16_t slot = static_cast<std::uint16_t>(handle & kSlotMask);
+  const auto id = handle >> kSlotBits;
+  assert(id == page->page_id_ || id == page->second_page_id_);
+  const std::uint16_t slot =
+      (handle & kSlotMask) |
+      (static_cast<unsigned>(id != page->page_id_) << kSlotBits);
   assert(slot < page->capacity_ && page->live_count_ != 0);
   const bool was_full = page->live_count_ == page->capacity_;
   std::memcpy(SlotAddress(page, slot), &page->free_head_, sizeof(slot));
@@ -861,19 +915,20 @@ ScanHashMapEntryArena::ResolveWithVariant(Handle handle) const noexcept {
 
   const auto* page =
       reinterpret_cast<const PageHeader*>(descriptor & ~std::uint64_t{0xffff});
-  const std::uint16_t slot = static_cast<std::uint16_t>(handle & kSlotMask);
   if (marker == kLargeClassMarker) {
-    assert(slot < page->capacity_);
-    return {const_cast<std::byte*>(SlotAddress(page, slot)), variant};
+    assert((handle & kSlotMask) == 0);
+    return {const_cast<std::byte*>(SlotAddress(page, 0)), variant};
   }
 
   // The descriptor publishes immutable layout together with the page
   // address. A live bucket handle is already known to select an allocated
   // slot, so release lookup needs neither a size-class table load nor a
   // capacity division before it can address the entry.
-  const std::size_t block_size = marker;
+  const std::size_t block_size = marker & ~kSecondSegment;
+  const auto slot =
+      (handle & kSlotMask) | ((marker & kSecondSegment) << kSlotBits);
   assert(block_size >= kClassSizes.front() &&
-         block_size <= kClassSizes.back() && block_size % 8 == 0);
+         block_size <= kClassSizes.back() && block_size % kSlotAlignment == 0);
   assert(slot < (kPageBytes - kPageHeaderBytes) / block_size);
   return {const_cast<std::byte*>(reinterpret_cast<const std::byte*>(page) +
                                  kPageHeaderBytes + slot * block_size),
@@ -898,7 +953,7 @@ inline ScanHashMapEntryArena::Handle ScanHashMapEntryArena::HandleOf(
   }
   const std::size_t slot = (address - data) / page->block_size_;
   if (slot >= page->capacity_) return 0;
-  return (page->page_id_ << kSlotBits) | static_cast<Handle>(slot);
+  return MakeHandle(page, static_cast<std::uint16_t>(slot));
 }
 
 // The default policy stores every value directly in Entry. Specialized maps
@@ -1198,6 +1253,7 @@ struct ScanHashMapReadStates<0> {
 // stripe. Mutations remain owner-only; remote readers use TryRead and const
 // lookup while holding the returned guard. Writers close and drain before
 // calling synchronous mutations; missed integration fails closed.
+// EntryPolicy's StoredValue and Extra must fit the arena's 8-byte alignment.
 template <typename Value,
           unsigned MaxBucketExponent =
               std::numeric_limits<std::uint32_t>::digits,
@@ -1535,6 +1591,9 @@ class ScanHashMap {
     ExtendedEntry(const StoredValue& value, const EntryExtra& extra)
         : Entry(value), extra_(extra) {}
   };
+  static_assert(alignof(Entry) <= ScanHashMapEntryArena::kSlotAlignment);
+  static_assert(alignof(ExtendedEntry) <=
+                ScanHashMapEntryArena::kSlotAlignment);
 
   struct InsertResult {
     Entry* entry_ = nullptr;
@@ -2672,8 +2731,8 @@ class ScanHashMap {
     auto bytes = fixed + Entry::KeyPayloadBytesFor(n);
     if constexpr (kEncodeKeys) {
       static_assert(EntryPolicy::kMaxInlineKeyBytes == kInlineKeyMaxBytes);
-      if (Entry::KeyCompleteFor(n) && bytes > 32) {
-        using Arena = ScanHashMapEntryArena;
+      using Arena = ScanHashMapEntryArena;
+      if (Entry::KeyCompleteFor(n) && bytes > Arena::kMinSlotBytes) {
         const auto raw = Arena::SlotBytes(bytes);
         const auto bcd = fixed + index_key::BcdBytes(n);
         // All other representations are at least as large as pure BCD.
@@ -2697,7 +2756,7 @@ class ScanHashMap {
           }
           // Keep either simpler encoding on ties. The varint always
           // counts the original prefix, even when that prefix is packed.
-          if (prefix >= 8 && fallback_slot > 32) {
+          if (prefix >= 8 && fallback_slot > Arena::kMinSlotBytes) {
             const auto packed = mixed - prefix + index_key::AsciiBytes(prefix);
             const auto packed_slot = Arena::SlotBytes(packed);
             if (packed_slot < fallback_slot && packed_slot < ascii_slot) {
@@ -3630,8 +3689,6 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
                 sizeof(Digest),
             0};
   }
-  static_assert(alignof(Entry) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
-  static_assert(alignof(ExtendedEntry) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
   const ScanHashMapEntryArena::Allocation allocation =
       arena.Allocate(plan.bytes, plan.variant);
   if (allocation.pointer_ == nullptr) return {};

@@ -19,6 +19,7 @@
 #include <latch>
 #include <limits>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "../src/storage/engine/impl.h"
@@ -925,13 +926,68 @@ TEST(RecordIndexTest, LongRecordsRetainBothSizesAcrossReplacement) {
   }
 }
 
+TEST(RecordIndexTest, SmallSlotsOnlyPackKeysWhenTheClassChanges) {
+  const auto layout = IndexBlockLayout::For(1, 171648);
+  auto arena = std::make_shared<ScanHashMapEntryArena>(
+      16, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+  RecordIndex index(arena);
+  for (auto [length, slot, encoding] :
+       {std::tuple{3, 16, index_key::kRaw}, std::tuple{6, 16, index_key::kBcd},
+        std::tuple{9, 24, index_key::kRaw}, std::tuple{16, 24, index_key::kBcd},
+        std::tuple{22, 24, index_key::kBcd},
+        std::tuple{23, 32, index_key::kBcd}}) {
+    const std::string key(length, '0');
+    const auto value = InlineStringLocation(key, 1024);
+    auto* entry = index.InsertNew(ComputeDigest(key), key, value);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->encoding(), encoding);
+    EXPECT_EQ(entry->CopyKey(), key);
+    std::string next = key;
+    next.back() = '1';
+    auto* other = index.InsertNew(ComputeDigest(next), next, value);
+    ASSERT_NE(other, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(other) -
+                  reinterpret_cast<std::uintptr_t>(entry),
+              slot);
+  }
+}
+
+TEST(RecordIndexTest, ShortLogicalSizeDoesNotOverwriteAdjacentEntry) {
+  const auto layout = IndexBlockLayout::For(4, 1U << 25);
+  ASSERT_EQ(layout.extra_bytes_, 2);
+  for (const auto expiry : {0ULL, 999ULL}) {
+    auto arena = std::make_shared<ScanHashMapEntryArena>(
+        2, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
+    RecordIndex first(arena);
+    RecordIndex second(arena);
+    const auto metadata = RecordLocation::PackedMetadata::Encode(
+        kBlockHeaderBytes, 128, 0, false, false, false, false, false,
+        RecordKind::kValue, ValueType::kHash, expiry != 0);
+    const auto digest = ComputeDigest("");
+    const RecordLocation value(1, 0x12345678, 1, expiry, 42, metadata);
+    auto* a = first.InsertNew(digest, "", value);
+    auto* b = second.InsertNew(digest, "", value);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_EQ(reinterpret_cast<std::uintptr_t>(b) -
+                  reinterpret_cast<std::uintptr_t>(a),
+              expiry ? 24 : 16);
+    ASSERT_TRUE(first.Erase(digest, ""));
+    a = first.InsertNew(digest, "", value);
+    ASSERT_NE(a, nullptr);
+    a->assign(value);
+    EXPECT_EQ(a->value_.logical_size(), 42);
+    EXPECT_EQ(b->value_.mutation_sequence(), value.mutation_sequence_);
+  }
+}
+
 TEST(RecordIndexTest, NineteenByteBinaryKeyFitsOneDeviceStringSlot) {
   const auto layout = IndexBlockLayout::For(1, 171648);
   auto arena = std::make_shared<ScanHashMapEntryArena>(
       1, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
   RecordIndex index(arena);
   // The seed fixes the only page at 32 B. The key length takes one byte.
-  for (unsigned length : {1, 17, 18, 19, 20}) {
+  for (unsigned length : {12, 17, 18, 19, 20}) {
     const std::string key(length, '\xff');
     const auto value = InlineStringLocation(key, 1024);
     auto* entry = index.InsertNew(ComputeDigest(key), key, value);
@@ -1025,13 +1081,13 @@ TEST(RecordIndexTest, DetachedEntriesRetainTheirOwnDeviceSplit) {
   ASSERT_EQ(split.Encode(multi_id), single.Encode(single_id));
   const auto digest = ComputeDigest("key");
   RecordIndex first(std::make_shared<ScanHashMapEntryArena>(
-      1, false, false, CurrentMemoryAccountingShard(), split.page_tag()));
+      2, false, false, CurrentMemoryAccountingShard(), split.page_tag()));
   const RecordLocation location(multi_id, 1, 2, 0, 32,
                                 RecordLocation{}.metadata_);
   ASSERT_NE(first.InsertNew(digest, "key", location), nullptr);
   auto detached = first.Detach();
   RecordIndex second(std::make_shared<ScanHashMapEntryArena>(
-      1, false, false, CurrentMemoryAccountingShard(), single.page_tag()));
+      2, false, false, CurrentMemoryAccountingShard(), single.page_tag()));
   auto* current = second.InsertNew(
       digest, "key",
       RecordLocation(single_id, 1, 2, 0, 32, RecordLocation{}.metadata_));
@@ -1124,9 +1180,9 @@ TEST(RecordIndexTest, CodecBoundariesAndBinaryProbes) {
       ASSERT_EQ(index.Find(digest, k), e);
       ASSERT_EQ(e->logical_key_size(), n);
       ASSERT_EQ(e->key_metadata_bytes(), n < 128 ? 1 : 2);
-      if (ch == char(0xff) || n <= 15)
-        EXPECT_EQ(e->encoding(), index_key::kRaw);
-      if (n >= 129 && ch == '0') EXPECT_EQ(e->encoding(), index_key::kBcd);
+      if (ch == char(0xff) || n <= 7) EXPECT_EQ(e->encoding(), index_key::kRaw);
+      if (((n >= 8 && n <= 14) || n >= 129) && ch == '0')
+        EXPECT_EQ(e->encoding(), index_key::kBcd);
       if (n) {
         k.back() ^= 1;
         EXPECT_FALSE(e->MatchesKey(digest, k));
@@ -1381,8 +1437,8 @@ TEST(RecordIndexTest, AdmissionAndPageReuseRespectKeyRepresentation) {
       RecordIndexEntryPolicy(*arena).TailBytesFor(IndexUpdate(value, false));
   // All four keys fit a 32-byte slot. With one page ID, the next encoding
   // must wait for the old page to drain, even with free slots on that page.
-  const std::string keys[] = {"0000000000123456", "user:000100000000", "raw",
-                              "user6284781860667377211"};
+  const std::string keys[] = {"0000000000123456", "user:000100000000",
+                              "rawbinary", "user6284781860667377211"};
   for (unsigned i = 0; i < std::size(keys); ++i) {
     const auto& key = keys[i];
     const auto& other = keys[(i + 1) % std::size(keys)];
@@ -1409,22 +1465,23 @@ TEST(RecordIndexTest, InlineAndPrimaryEntriesShareOneTaggedPage) {
       1, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
   ScanHashMap<std::uint64_t> ids(arena);
   RecordIndex index(arena);
-  const auto digest = ComputeDigest("user:1234567");
+  const std::string key(16, '\xff');
+  const auto digest = ComputeDigest(key);
   // An unrelated inline map allocates the only page first. Its value and
   // key must remain independent of the primary index's storage encoding.
-  auto* id = ids.InsertNew(digest, "user:1234567", UINT64_MAX);
+  auto* id = ids.InsertNew(digest, key, UINT64_MAX);
   ASSERT_NE(id, nullptr);
   const RecordLocation location(MakeBlockId(1, 171647), 1, 2, 0, 1024,
                                 RecordLocation{}.metadata_);
-  auto* entry = index.InsertNew(digest, "user:1234567", location);
+  auto* entry = index.InsertNew(digest, key, location);
   ASSERT_NE(entry, nullptr);
   EXPECT_EQ(arena->allocated_pages(), 1);
   EXPECT_EQ(entry->value_.block_id(), location.block_id());
   {
     RecordIndex::KeyScratch test_scratch;
-    EXPECT_EQ(entry->key(test_scratch), "user:1234567");
+    EXPECT_EQ(entry->key(test_scratch), key);
   }
-  EXPECT_EQ(ids.Find(digest, "user:1234567"), id);
+  EXPECT_EQ(ids.Find(digest, key), id);
   EXPECT_EQ(id->value(), UINT64_MAX);
   ASSERT_TRUE(ids.Erase(id));
   EXPECT_EQ(MaterializeForTest(*entry, 2).logical_size_, 1024);
@@ -1491,16 +1548,16 @@ TEST(RecordIndexTest, SequenceAndPinSurviveBlockExtensionUpdates) {
   }
 }
 
-TEST(RecordIndexTest, ShortBlockIdMovesSeventeenByteKeyIntoSmallestClass) {
+TEST(RecordIndexTest, ShortBlockIdMovesSeventeenByteKeyInto32ByteClass) {
   const std::string key(17, 'k');
   const RecordLocation location(1, 2, 3, 0, 1024, RecordLocation{}.metadata_);
   for (auto layout : {IndexBlockLayout{}, IndexBlockLayout::For(1, 171648)}) {
     auto arena = std::make_shared<ScanHashMapEntryArena>(
         1, false, false, CurrentMemoryAccountingShard(), layout.page_tag());
     RecordIndex index(arena);
-    // The live nine-byte key fixes the only page at the 32-byte class.
+    // The live eleven-byte key fixes the only page at the 32-byte class.
     ASSERT_NE(
-        index.InsertNew(ComputeDigest("123456789"), "123456789", location),
+        index.InsertNew(ComputeDigest("abcdefghijk"), "abcdefghijk", location),
         nullptr);
     const auto tail = RecordIndexEntryPolicy(*arena).TailBytesFor(location);
     const bool fits = layout.extra_bytes_ == 0;
@@ -1583,8 +1640,7 @@ TEST(RecordLocationTest, VariableLogicalSizeGrowthAndShrinkPreserveKey) {
   }
 }
 
-TEST(RecordIndexTest,
-     OptionalPinSlotSurvivesMaskedWritesAndNeverEntersMetadata) {
+TEST(RecordIndexTest, OptionalPinSlotSurvivesSizeWritesAndNeverEntersMetadata) {
   const std::string key = "pinned";
   const auto digest = ComputeDigest(key);
   for (const auto expiry : {0ULL, 999ULL}) {
@@ -1611,8 +1667,7 @@ TEST(RecordIndexTest,
       EXPECT_TRUE(entry->value_.has_pin_slot());
       EXPECT_FALSE(entry->value_.pin());
 
-      // Narrow logical sizes use a masked word store that overlaps the
-      // start of the slot. Even its first payload bytes must survive.
+      // Updating the logical size must preserve even the first pin byte.
       location.logical_size_ = PinSlot::kInlineMax;
       entry->assign(location);
       auto pin = PinnedString::Allocate(location.logical_size_);

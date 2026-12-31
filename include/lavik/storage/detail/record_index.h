@@ -328,10 +328,9 @@ class BasicRecordIndexPrefix {
                                             tx_tagged(), has_expiry());
       return total_disk_bytes() - header - size_code();
     }
-    if (!logical_bytes()) return 0;
-    std::uint32_t word;
-    std::memcpy(&word, logical, sizeof(word));
-    return word & logical_mask();
+    std::uint32_t word = 0;
+    CopyLogical(&word, logical, logical_bytes());
+    return word;
   }
 
   // An in-place update may retain more logical and sequence bytes than
@@ -347,14 +346,8 @@ class BasicRecordIndexPrefix {
                                    extra);
     SetBit(kPinSlotShift, slot);
     auto* logical = StoreSizes(tail, value, layout);
-    if (width) {
-      // Preserve the following sequence, pin or key when the size is narrow.
-      assert(LogicalBytesFor(value.logical_size_) <= width);
-      std::uint32_t word;
-      std::memcpy(&word, logical, sizeof(word));
-      word = (word & ~logical_mask()) | value.logical_size_;
-      std::memcpy(logical, &word, sizeof(word));
-    }
+    assert(!width || LogicalBytesFor(value.logical_size_) <= width);
+    CopyLogical(logical, &value.logical_size_, width);
     StoreSequenceHigh(logical, value.mutation_sequence_);
   }
 
@@ -418,9 +411,28 @@ class BasicRecordIndexPrefix {
   std::uint8_t type_code() const noexcept {
     return (metadata_ >> kTypeCodeShift) & 7;
   }
-  std::uint32_t logical_mask() const noexcept {
-    assert(logical_bytes() >= 1 && logical_bytes() <= 4);
-    return UINT32_MAX >> ((4 - logical_bytes()) * 8);
+  // A narrow size followed by an empty key can lie at the end of a
+  // 16- or 24-byte slot. A masked word operation would access the next
+  // entry. Keep the copy sizes constant for the compiler.
+  static void CopyLogical(void* to, const void* from, unsigned width) noexcept {
+    switch (width) {
+      case 0:
+        return;
+      case 1:
+        std::memcpy(to, from, 1);
+        return;
+      case 2:
+        std::memcpy(to, from, 2);
+        return;
+      case 3:
+        std::memcpy(to, from, 3);
+        return;
+      case 4:
+        std::memcpy(to, from, 4);
+        return;
+      default:
+        std::unreachable();
+    }
   }
   IndexBlockLayout block_layout() const noexcept {
     if constexpr (Primary) {
@@ -607,16 +619,13 @@ struct RecordIndexEntryPolicy {
            stored.FitsSizes(SizesFor(update),
                             update.location_.kind() == RecordKind::kTombstone);
   }
-  // Write the full logical word before its upper bytes can overlap the
-  // high sequence, pin or key. Even with expiry and both extensions it
-  // ends at byte 12 + 8 + 4 + 3 + 4 = 31, within the minimum 32-byte slot.
   void InitializeTail(StoredValue* stored, const IndexUpdate& update,
                       std::byte* tail) const noexcept {
     static_assert(std::endian::native == std::endian::little);
     const auto& value = update.location_;
     tail = stored->StoreSizes(tail, value, layout_);
-    if (stored->logical_bytes())
-      std::memcpy(tail, &value.logical_size_, sizeof(value.logical_size_));
+    StoredValue::CopyLogical(tail, &value.logical_size_,
+                             stored->logical_bytes());
     stored->StoreSequenceHigh(tail, value.mutation_sequence_);
     if (update.pin_slot_) {
       stored->SetBit(StoredValue::kPinSlotShift, true);
