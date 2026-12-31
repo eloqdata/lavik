@@ -25,6 +25,7 @@
 #include <optional>
 #include <type_traits>
 
+#include "absl/base/optimization.h"
 #include "lavik/memory.h"
 #include "lavik/storage/detail/pinned_string.h"
 #include "lavik/storage/detail/record_location.h"
@@ -161,9 +162,9 @@ class BasicRecordIndexPrefix {
     // TODO: Retire the extension in a future format version once writes,
     // replication and recovery guarantee that primary record lengths fit
     // in 11 bits in 8-byte units and inline String sizes are derivable.
-    const bool wide =
+    const bool wide = ABSL_PREDICT_FALSE(
         disk_bytes / kRecordAlignment >= kLengthMask ||
-        (plain_string && disk_bytes != AlignRecord(header_bytes + logical));
+        (plain_string && disk_bytes != AlignRecord(header_bytes + logical)));
     return {(!wide && plain_string) || (tombstone && !logical)
                 ? 0U
                 : LogicalBytesFor(logical),
@@ -180,7 +181,8 @@ class BasicRecordIndexPrefix {
   // Assignments cannot move the key, pin or high sequence word. An empty
   // tombstone can retain the previous logical width, including zero.
   bool FitsSizes(SizeLayout sizes, bool tombstone) const noexcept {
-    if (sizes.extended != extended_length()) return false;
+    if (sizes.extended != extended_length()) [[unlikely]]
+      return false;
     const auto width = logical_bytes();
     return sizes.logical ? sizes.logical <= width : tombstone || width == 0;
   }
@@ -267,7 +269,8 @@ class BasicRecordIndexPrefix {
 
  private:
   bool extended_length() const noexcept {
-    return Primary && (metadata_ & kLengthMask) == kLengthMask;
+    return Primary &&
+           ABSL_PREDICT_FALSE((metadata_ & kLengthMask) == kLengthMask);
   }
   unsigned length_extension() const noexcept {
     return extended_length() * kLengthExtensionBytes;
