@@ -147,7 +147,8 @@ Task<absl::Status> StorageEngine::Impl::ExecuteCompactLocked(
   const bool stored_value =
       found != nullptr && found->value_.kind() == RecordKind::kValue;
   if (now_ms == 0) now_ms = UnixTimeMillis();
-  const bool exists = stored_value && !IsExpired(*found, now_ms);
+  const bool exists =
+      stored_value && !access.replace_existing_ && !IsExpired(*found, now_ms);
   if ((value_type == ValueType::kSortedSet ||
        value_type == ValueType::kStream || value_type == ValueType::kString) &&
       !exists && found && found->value_.grouped()) {
@@ -187,7 +188,8 @@ Task<absl::Status> StorageEngine::Impl::ExecuteCompactLocked(
       CanPrepareCompactWriteUnlocked(store, partition, found, location, tx);
   const bool unlocked_create =
       value_type == ValueType::kSortedSet && prepare_unlocked && !read_only &&
-      !exists && CanPrepareCollectionCreateUnlocked(partition, tx);
+      !access.replace_existing_ && !exists &&
+      CanPrepareCollectionCreateUnlocked(partition, tx);
   std::optional<CompactWriteSnapshot> write_snapshot;
   if (unlocked_compact_write || unlocked_create)
     write_snapshot = CaptureCompactWriteSnapshot(store, partition, db_id);

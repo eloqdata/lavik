@@ -728,15 +728,14 @@ struct TxUndoLog {
   // exposes a stale pointer to rollback even when the allocator later reuses
   // that address.
   bool CanTrack(const RecordIndex::Entry* entry) const noexcept {
-    if (entry != nullptr &&
-        handle_by_address_.contains(reinterpret_cast<std::uintptr_t>(entry))) {
+    if (current_entries_.size() < std::numeric_limits<std::uint32_t>::max()) {
       return true;
     }
-    if (entry != nullptr &&
-        std::find(current_entries_.begin(), current_entries_.end(), entry) !=
-            current_entries_.end())
-      return true;
-    return current_entries_.size() < std::numeric_limits<std::uint32_t>::max();
+    return entry != nullptr &&
+           (handle_by_address_.contains(
+                reinterpret_cast<std::uintptr_t>(entry)) ||
+            std::find(current_entries_.begin(), current_entries_.end(),
+                      entry) != current_entries_.end());
   }
 
   // Null means the 32-bit handle namespace is full. Physical allocation
@@ -750,14 +749,17 @@ struct TxUndoLog {
     }
     // An isolated ingest can retarget a suspended prefix without allocating
     // while aborting. Its reverse-address cache is rebuilt only on this miss;
-    // the stable handle is unchanged for every earlier undo record.
-    if (auto found =
-            std::find(current_entries_.begin(), current_entries_.end(), entry);
-        found != current_entries_.end()) {
-      const auto handle =
-          static_cast<std::uint32_t>(found - current_entries_.begin());
-      handle_by_address_.emplace(address, handle);
-      return handle;
+    // the stable handle is unchanged for every earlier undo record. A cache of
+    // full size misses no entry, so new keys do not search all earlier ones.
+    if (handle_by_address_.size() != current_entries_.size()) {
+      const auto found =
+          std::find(current_entries_.begin(), current_entries_.end(), entry);
+      if (found != current_entries_.end()) {
+        const auto handle =
+            static_cast<std::uint32_t>(found - current_entries_.begin());
+        handle_by_address_.emplace(address, handle);
+        return handle;
+      }
     }
     if (current_entries_.size() >= std::numeric_limits<std::uint32_t>::max()) {
       return std::nullopt;
@@ -783,6 +785,9 @@ struct TxUndoLog {
         reinterpret_cast<std::uintptr_t>(previous);
     auto found = handle_by_address_.find(previous_address);
     if (found == handle_by_address_.end()) {
+      // As in Track, a cache of full size misses no entry. The first write of
+      // each key ends here if it replaces the entry, for example to drop a TTL.
+      if (handle_by_address_.size() == current_entries_.size()) return;
       for (auto& entry : current_entries_)
         if (entry == previous) entry = current;
       return;
@@ -1614,6 +1619,18 @@ class StorageEngine::Impl {
               std::chrono::nanoseconds::max()),
           std::memory_order_relaxed);
     }
+    const ActiveExpirationOptions& expiration = options_.active_expiration_;
+    active_expiration_interval_ms_.store(expiration.interval_ms_,
+                                         std::memory_order_relaxed);
+    active_expiration_map_steps_per_cycle_.store(
+        expiration.map_steps_per_cycle_, std::memory_order_relaxed);
+    active_expiration_deletes_per_cycle_.store(expiration.deletes_per_cycle_,
+                                               std::memory_order_relaxed);
+    active_expiration_index_maintenance_steps_per_cycle_.store(
+        expiration.index_maintenance_steps_per_cycle_,
+        std::memory_order_relaxed);
+    active_expiration_max_backlog_factor_.store(expiration.max_backlog_factor_,
+                                                std::memory_order_relaxed);
     const TombRaiderMode mode = options_.tomb_raider_interval_ms_ != 0
                                     ? TombRaiderMode::kInterval
                                     : TombRaiderMode::kOff;
@@ -5685,12 +5702,13 @@ class StorageEngine::Impl {
   std::atomic<std::uint32_t> expiration_pause_count_{0};
   // Independent process-wide knobs; no worker cursor or candidate queue is
   // mutated by CONFIG. A cycle keeps its sampled budgets across suspensions.
-  std::atomic<std::uint32_t> active_expiration_interval_ms_{10};
-  std::atomic<std::uint32_t> active_expiration_map_steps_per_cycle_{256};
-  std::atomic<std::uint32_t> active_expiration_deletes_per_cycle_{64};
+  // The constructor takes the initial values from options_.
+  std::atomic<std::uint32_t> active_expiration_interval_ms_;
+  std::atomic<std::uint32_t> active_expiration_map_steps_per_cycle_;
+  std::atomic<std::uint32_t> active_expiration_deletes_per_cycle_;
   std::atomic<std::uint32_t>
-      active_expiration_index_maintenance_steps_per_cycle_{256};
-  std::atomic<std::uint32_t> active_expiration_max_backlog_factor_{16};
+      active_expiration_index_maintenance_steps_per_cycle_;
+  std::atomic<std::uint32_t> active_expiration_max_backlog_factor_;
   // Background tasks that settle accounting through cross-worker hops
   // (retired-record settlement, detached-index reclaim, a tomb raider
   // round). A frame parked on such a hop is registered with the remote

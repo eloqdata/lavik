@@ -34,6 +34,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -620,6 +621,79 @@ void TestFunctionVersionsNeverGoBack(std::uint16_t port) {
          "FUNCTION DELETE version");
 }
 
+// Many keys must keep the meaning of repeated keys, of a second WATCH and of
+// UNWATCH, and must not make each new key more expensive.
+void TestWatchManyKeys(RespClient& client, std::uint16_t port) {
+  RespClient writer = Connect(port);
+  // Watches count keys twice each and returns the time for one key.
+  const auto watch = [&](const std::string& prefix, int count) {
+    std::vector<std::string> keys;
+    for (int i = 0; i < count; ++i) keys.push_back(prefix + std::to_string(i));
+    std::vector<std::string_view> command{"WATCH"};
+    command.insert(command.end(), keys.begin(), keys.end());
+    command.insert(command.end(), keys.begin(), keys.end());
+    const auto start = std::chrono::steady_clock::now();
+    Expect(client.Command(command), "+OK", "WATCH many keys");
+    return std::chrono::duration<double, std::micro>(
+               std::chrono::steady_clock::now() - start)
+               .count() /
+           count;
+  };
+  const auto exec = [&](std::string_view expected, std::string_view what) {
+    Expect(client.Command({"MULTI"}), "+OK", what);
+    Expect(client.Command({"PING"}), "+QUEUED", what);
+    Expect(client.Command({"EXEC"}), expected, what);
+  };
+
+  watch("watch-many:", 100);
+  exec("*1\r\n+PONG", "EXEC with many clean keys");
+
+  // The first observation of a key counts, so a later WATCH that sees the
+  // change must not replace it.
+  for (const std::string_view changed : {"watch-many:3", "watch-many:99"}) {
+    watch("watch-many:", 100);
+    Expect(writer.Command({"SET", changed, "v"}), "+OK", "change watched key");
+    Expect(client.Command({"WATCH", changed}), "+OK", "WATCH changed key");
+    exec("*-1", "EXEC after a change of one of many keys");
+    exec("*1\r\n+PONG", "EXEC dropped the watches");
+  }
+  watch("watch-many:", 100);
+  Expect(writer.Command({"DEL", "watch-many:3"}), ":1", "delete watched key");
+  Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH many keys");
+  Expect(client.Command({"WATCH", "watch-many:3"}), "+OK", "WATCH again");
+  exec("*1\r\n+PONG", "UNWATCH dropped many keys");
+
+  // A key of the same name in another database is another key.
+  watch("watch-many:", 100);
+  Expect(client.Command({"SELECT", "1"}), "+OK", "watch in database 1");
+  Expect(client.Command({"WATCH", "watch-many:5"}), "+OK", "WATCH in db 1");
+  Expect(client.Command({"SELECT", "0"}), "+OK", "back to database 0");
+  Expect(writer.Command({"SELECT", "1"}), "+OK", "writer in database 1");
+  Expect(writer.Command({"SET", "watch-many:5", "v"}), "+OK", "write in db 1");
+  Expect(writer.Command({"DEL", "watch-many:5"}), ":1", "cleanup in db 1");
+  exec("*-1", "EXEC sees the change in database 1");
+
+  // Comparing every key with all earlier ones makes a key of the large set
+  // more than ten times as expensive. Both sides watch 30000 keys in each run,
+  // so that a busy machine slows them down alike.
+  constexpr int kSmallSets = 30;
+  double few = std::numeric_limits<double>::max();
+  double many = few;
+  for (int run = 0; run < 5; ++run) {
+    double small_sets = 0;
+    for (int set = 0; set < kSmallSets; ++set) {
+      small_sets += watch("watch-few:", 1000);
+      Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH 1000 keys");
+    }
+    few = std::min(few, small_sets / kSmallSets);
+    many = std::min(many, watch("watch-many:", kSmallSets * 1000));
+    Expect(client.Command({"UNWATCH"}), "+OK", "UNWATCH 30000 keys");
+    if (many <= 5 * few) return;
+  }
+  Fail("WATCH took " + std::to_string(many) + " us per key for 30000 keys, " +
+       std::to_string(few) + " us per key for 1000 keys");
+}
+
 // The slow-script threshold and SCRIPT KILL must reach the script whose
 // top-level code is `body`.
 void TestScriptKill(std::uint16_t port, std::string_view body) {
@@ -776,6 +850,22 @@ void TestCommandsBelowCFunctions(RespClient& client) {
                       "return redis.call('HGET', KEYS[1], field) end))",
                       "1", "nested:gsub"}),
       Bulk("hello lavik"), "commands inside a string.gsub callback");
+}
+
+// Clients read the class of an error from its first word.
+void TestQueuedGetOfAnotherType(RespClient& client) {
+  const std::string error =
+      "-WRONGTYPE Operation against a key holding the wrong kind of value";
+  Expect(client.Command({"RPUSH", "wrong:list", "a"}), ":1", "RPUSH");
+  Expect(client.Command({"GET", "wrong:list"}), error, "GET of a list");
+  Expect(client.Command({"MULTI"}), "+OK", "MULTI");
+  Expect(client.Command({"GET", "wrong:list"}), "+QUEUED", "queued GET");
+  Expect(client.Command({"EXEC"}), "*1\r\n" + error, "queued GET of a list");
+  Expect(client.Command({"EVAL",
+                         "return redis.pcall('GET', KEYS[1]).err:match('^%u+')",
+                         "1", "wrong:list"}),
+         Bulk("WRONGTYPE"), "GET of a list in a script");
+  Expect(client.Command({"DEL", "wrong:list"}), ":1", "DEL");
 }
 
 }  // namespace
@@ -1088,6 +1178,7 @@ int main(int argc, char** argv) {
            "restore Lua time limit after pcall kill");
 
     TestCommandsBelowCFunctions(client);
+    TestQueuedGetOfAnotherType(client);
 
     // The key count of an unused database tells when the script has written.
     RespClient dirty_script = Connect(port);
@@ -1973,6 +2064,8 @@ int main(int argc, char** argv) {
     Expect(client.Command({"MULTI"}), "+OK", "MULTI unwatched");
     Expect(client.Command({"SET", "w1", "won"}), "+QUEUED", "queue unwatched");
     Expect(client.Command({"EXEC"}), "*1\r\n+OK", "UNWATCH cleared");
+
+    TestWatchManyKeys(client, port);
 
     // WATCH inside MULTI is refused without dooming the transaction.
     Expect(client.Command({"MULTI"}), "+OK", "MULTI watch-inside");

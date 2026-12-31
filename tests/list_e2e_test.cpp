@@ -4171,10 +4171,10 @@ TEST(CollectionE2eTest, ExecStoreReplacementRollbackDurably) {
   ASSERT_EQ(::close(fd), 0);
 
   const std::uint16_t port = FindFreePort();
+  // The commands replace their destination in one write, and that one fails.
   const auto fault_environment =
       std::vector<std::pair<std::string, std::string>>{
-          {"LAVIK_FAIL_TX_WRITE", "exec-store-dst"},
-          {"LAVIK_FAIL_TX_WRITE_AFTER", "1"}};
+          {"LAVIK_FAIL_TX_WRITE", "exec-store-dst"}};
   {
     ServerProcess server(g_lavik_binary, port, data_path, log_path, 3, {}, {},
                          fault_environment);
@@ -4220,6 +4220,25 @@ TEST(CollectionE2eTest, ExecStoreReplacementRollbackDurably) {
     EXPECT_EQ(client.Command({"GET", "exec-before-set-store"}), Bulk("kept"));
     EXPECT_EQ(client.Command({"GET", "exec-before-zset-store"}), Bulk("kept"));
     EXPECT_EQ(client.Command({"GET", "exec-store-dst"}), Bulk("old-zset"));
+    server.Stop();
+  }
+  // A second write to the destination would fail, but there is none.
+  const auto second_write_fails =
+      std::vector<std::pair<std::string, std::string>>{
+          {"LAVIK_FAIL_TX_WRITE", "exec-store-dst"},
+          {"LAVIK_FAIL_TX_WRITE_AFTER", "1"}};
+  for (const auto& store : std::vector<std::vector<std::string_view>>{
+           {"SINTERSTORE", "exec-store-dst", "exec-store-source"},
+           {"ZUNIONSTORE", "exec-store-dst", "1", "exec-zstore-source"}}) {
+    ServerProcess server(g_lavik_binary, port, data_path, log_path, 3, {}, {},
+                         second_write_fails);
+    RespClient client(port);
+    EXPECT_EQ(client.Command({"SET", "exec-store-dst", "old"}), "+OK");
+    EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+    EXPECT_EQ(client.Command(store), "+QUEUED");
+    EXPECT_EQ(client.Command({"EXEC"}), "*1\r\n:1") << store.front();
+    EXPECT_EQ(client.Command({"TYPE", "exec-store-dst"}),
+              store.front() == "SINTERSTORE" ? "+set" : "+zset");
     server.Stop();
   }
 #endif
@@ -4514,6 +4533,23 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
           ":100");
     }
     EXPECT_EQ(client.Command({"ZUNIONSTORE", "zout", "2", "z", "z2"}), ":4");
+    // Like Redis, with the destination and in the order of the arguments.
+    using Args = std::vector<std::string_view>;
+    for (const auto& [command, keys] : std::vector<std::pair<Args, Args>>{
+             {{"ZUNIONSTORE", "out", "2", "a", "b", "WEIGHTS", "1", "2"},
+              {"out", "a", "b"}},
+             {{"ZINTERSTORE", "out", "1", "a"}, {"out", "a"}},
+             {{"ZDIFFSTORE", "out", "2", "a", "b"}, {"out", "a", "b"}},
+             {{"ZUNION", "2", "a", "b"}, {"a", "b"}},
+             {{"GEORADIUS", "a", "1", "1", "1", "km"}, {"a"}},
+             {{"GEORADIUS", "a", "1", "1", "1", "km", "STORE", "out"},
+              {"a", "out"}},
+             {{"GEORADIUSBYMEMBER", "a", "m", "1", "km", "STOREDIST", "out"},
+              {"a", "out"}}}) {
+      Args getkeys{"COMMAND", "GETKEYS"};
+      getkeys.insert(getkeys.end(), command.begin(), command.end());
+      EXPECT_EQ(client.Command(getkeys), BulkArray(keys)) << command.front();
+    }
     EXPECT_TRUE(
         client.Command({"ZINTERCARD", "2", "z", "z2", "AGGREGATE", "MAX"})
             .starts_with("-ERR syntax error"));

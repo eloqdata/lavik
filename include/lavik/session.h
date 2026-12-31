@@ -20,8 +20,10 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "lavik/command.h"
 #include "lavik/command_args.h"
 #include "lavik/replication.h"
@@ -116,6 +118,10 @@ struct ConnectionContext {
   std::string peer_address_;
   std::string client_name_;
   std::vector<WatchedKey> watched_;
+  // First position in watched_ by digest and database. It covers all of
+  // watched_ once the connection watches many keys, and is empty before that.
+  absl::flat_hash_map<std::pair<std::uint64_t, std::uint8_t>, std::size_t>
+      watched_index_;
   std::shared_ptr<MonitorSession> monitor_session_;
   std::shared_ptr<PubSubSession> pubsub_session_;
   bool close_after_pubsub_ = false;

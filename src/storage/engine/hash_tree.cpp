@@ -917,7 +917,8 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
       found != nullptr && found->value_.kind() == RecordKind::kValue;
   const std::uint64_t now_ms =
       operation.now_ms_ == 0 ? UnixTimeMillis() : operation.now_ms_;
-  const bool exists = stored_value && !IsExpired(*found, now_ms);
+  const bool exists = stored_value && !operation.replace_existing_ &&
+                      !IsExpired(*found, now_ms);
   if (retry_exclusive &&
       (!exists || !found->key_complete() || !found->value_.grouped() ||
        found->value_.value_type() != value_type ||
@@ -1007,7 +1008,8 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
       prepare_operation && exists &&
       CanPrepareCompactWriteUnlocked(store, partition, found, location, tx);
   const bool unlocked_create =
-      !exists && !read_only && IsPointOperation(operation.kind_) &&
+      !exists && !read_only && !operation.replace_existing_ &&
+      IsPointOperation(operation.kind_) &&
       operation.kind_ != HashOperationKind::kDelete &&
       CanPrepareCollectionCreateUnlocked(partition, tx);
   // Random pops acquire their own selected leaves when using IX. Externally

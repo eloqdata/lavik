@@ -30,6 +30,7 @@
 #include "lavik/replication.h"
 #include "lavik/resp.h"
 #include "lavik/slowlog.h"
+#include "lavik/storage/expiration_options.h"
 #include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
 
@@ -136,6 +137,7 @@ struct ServerOptions {
   // Explicitly discard every configured storage device before load-rdb.
   // This is destructive and is valid only when load_rdb_file_ is set.
   bool load_rdb_replace_ = false;
+  storage::ActiveExpirationOptions active_expiration_;
   std::uint32_t tomb_raider_interval_ms_ = 86'400'000;
   std::uint32_t tomb_raider_sleep_ms_ = 10;
   unsigned defrag_max_active_per_device_ = 8;

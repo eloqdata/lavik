@@ -44,6 +44,7 @@
 #include "lavik/storage/data_file_lock.h"
 #include "lavik/storage/detail/record_location.h"
 #include "lavik/storage/detail/transaction_lease.h"
+#include "lavik/storage/expiration_options.h"
 #include "lavik/storage/flush_policy.h"
 #include "lavik/storage/format.h"
 #include "lavik/storage/packed_values.h"
@@ -117,6 +118,7 @@ struct StorageEngineOptions {
   // Runtime CONFIG changes wake any publisher waiting under the old policy.
   bool replication_backlog_backpressure_ = true;
   bool expiration_authority_ = true;
+  ActiveExpirationOptions active_expiration_;
   // Full-disk sweep retiring tombstones no surviving record needs. Zero
   // disables it.
   std::uint32_t tomb_raider_interval_ms_ = 86'400'000;
@@ -163,8 +165,6 @@ enum class ActiveExpirationConfigKey : std::uint8_t {
   kMapStepsPerCycle,
   kDeletesPerCycle,
   kIndexMaintenanceStepsPerCycle,
-  // Upper bound for the multiple of the scan and deletion budgets that a worker
-  // may use while expired keys wait. One keeps the budgets fixed.
   kMaxBacklogFactor,
 };
 
@@ -1006,6 +1006,8 @@ struct HashOperation {
   std::string_view match_ = "*";
   bool count_provided_ = false;
   bool with_values_ = false;
+  // Like ListOperation::replace_existing_, for kSet.
+  bool replace_existing_ = false;
   // Full kKeys/kValues/kGetAll projections may own packed bytes instead of
   // one string per component. Consumers must use HashResult's view accessors.
   // Other operations keep their existing representation, including kReadPage.
@@ -1232,6 +1234,8 @@ struct CompactAccessOptions {
   // Optional request observer; must outlive this awaited operation.
   OnlineLatencyTrace* diagnostics_ = nullptr;
   std::optional<std::uint32_t> stream_append_node_max_entries_ = std::nullopt;
+  // Like ListOperation::replace_existing_: the callback sees a missing key.
+  bool replace_existing_ = false;
   bool metadata_only_ = false;
   bool stream_trim_ = false;
   bool stream_header_ = false;

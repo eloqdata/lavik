@@ -904,12 +904,19 @@ void PopulateClusterSlots(CommandRequest& request) {
           storage::RedisSlot(request.args_[keys->first_]), keys->first_);
     }
     request.AddClusterSlot(request.RoutedPartitionId());
-    return;
+  } else {
+    for (std::size_t index = keys->first_; index <= keys->last_;
+         index += keys->step_) {
+      const std::uint16_t slot = storage::RedisSlot(request.args_[index]);
+      request.AddClusterSlot(slot);
+    }
   }
-  for (std::size_t index = keys->first_; index <= keys->last_;
-       index += keys->step_) {
-    const std::uint16_t slot = storage::RedisSlot(request.args_[index]);
-    request.AddClusterSlot(slot);
+  // The destination must be in the slot of the sources too. Otherwise the
+  // result would go to a key that another node owns, where no client finds it.
+  // It comes last, because the first slot is also the route of a single source.
+  if (const auto destination =
+          SeparateDestinationArg(*request.spec_, request.args_)) {
+    request.AddClusterSlot(storage::RedisSlot(request.args_[*destination]));
   }
 }
 
@@ -1177,10 +1184,19 @@ Task<CommandReply> ExecuteCommandIntrospection(const CommandRequest& request,
       co_return BuiltReply(reply_builder.AppendError(
           "ERR Invalid arguments specified for command"));
     }
-    reply_builder.AppendArrayHeader(keys->count());
+    // Redis lists all keys in the order of the arguments.
+    const std::optional<std::uint32_t> destination =
+        SeparateDestinationArg(*command, command_args);
+    reply_builder.AppendArrayHeader(keys->count() + destination.has_value());
+    if (destination.has_value() && *destination < keys->first_) {
+      reply_builder.AppendBulkString(command_args[*destination]);
+    }
     for (std::size_t index = keys->first_;
          !keys->empty() && index <= keys->last_; index += keys->step_) {
       reply_builder.AppendBulkString(command_args[index]);
+    }
+    if (destination.has_value() && *destination > keys->last_) {
+      reply_builder.AppendBulkString(command_args[*destination]);
     }
     co_return BuiltReply(reply_builder.View());
   }
@@ -5803,8 +5819,7 @@ Task<EncodedCommandReply> RunSingleKeyLocked(std::uint8_t db_id,
       }
       co_return value.status().code() == absl::StatusCode::kNotFound
           ? EncodeSemanticNull(request.resp_version_)
-          : EncodeCommandError(absl::StrCat("ERR ", value.status().message()),
-                               CommandErrorReasonForStatus(value.status()));
+          : EncodeStorageError(value.status());
     }
 
     case CommandKind::kPin:
@@ -7118,22 +7133,6 @@ bool IsExecSequentialStringMulti(CommandKind kind) {
          kind == CommandKind::kLcs || kind == CommandKind::kBitOp;
 }
 
-std::optional<std::uint32_t> GeoStoreDestinationArg(
-    const CommandRequest& command) {
-  if (command.kind_ != CommandKind::kGeoRadius &&
-      command.kind_ != CommandKind::kGeoRadiusByMember) {
-    return std::nullopt;
-  }
-  const std::size_t begin = command.kind_ == CommandKind::kGeoRadius ? 6 : 5;
-  for (std::size_t i = begin; i + 1 < command.args_.size(); ++i) {
-    if (CmpCaseInsensitive(command.args_[i], "store") ||
-        CmpCaseInsensitive(command.args_[i], "storedist")) {
-      return static_cast<std::uint32_t>(i + 1);
-    }
-  }
-  return std::nullopt;
-}
-
 bool IsExecSequentialStreamRead(CommandKind kind) {
   return kind == CommandKind::kXRead || kind == CommandKind::kXReadGroup;
 }
@@ -7766,9 +7765,8 @@ Task<EncodedCommandReply> ExecuteExecSequentialSetMulti(
       if (destination == nullptr) {
         co_return EncodeCommandError("ERR Set destination key is missing");
       }
-      const std::vector<unsigned> owners = UniqueOwners({destination->owner_});
       // All STORE vectors and canonical copies are prepared while the original
-      // destination is intact, not after DEL has entered the undo journal.
+      // destination is intact.
       storage::HashOperation add;
       add.kind_ = storage::HashOperationKind::kSet;
       add.fields_.reserve(output.size());
@@ -7798,44 +7796,22 @@ Task<EncodedCommandReply> ExecuteExecSequentialSetMulti(
       }
       auto capture_ready = prepare_capture(!output.empty());
       if (!capture_ready.ok()) co_return EncodeStorageError(capture_ready);
-      absl::Status undo =
-          co_await BeginExecCommandUndo(owners, tx_writes, &checkpoints);
-      if (!undo.ok()) co_return EncodeStorageError(undo);
-      undo_active = true;
-      auto remove_destination = [&]() {
-        return g_storage->DeleteLocked(
-            command.db_id_, args[1], destination->digest_,
-            &tx_writes[destination->owner_], nullptr, nullptr, command.now_ms_,
-            command.latency_trace_);
-      };
-      absl::StatusOr<bool> deleted;
-      if (destination->owner_ == ThisWorker().id_) {
-        deleted = co_await remove_destination();
+      // One write replaces the destination, so an error needs no rollback.
+      absl::Status written;
+      if (output.empty()) {
+        auto deleted = co_await SubmitTaskTo(destination->owner_, [&]() {
+          return g_storage->DeleteLocked(
+              command.db_id_, args[1], destination->digest_,
+              &tx_writes[destination->owner_], nullptr, nullptr,
+              command.now_ms_, command.latency_trace_);
+        });
+        written = deleted.status();
       } else {
-        deleted =
-            co_await SubmitTaskTo(destination->owner_, remove_destination);
-      }
-      if (!deleted.ok()) {
-        absl::Status rolled_back =
-            co_await FinishExecCommandUndo(checkpoints, tx_writes, true);
-        undo_active = false;
-        co_return EncodeStorageError(rolled_back.ok() ? deleted.status()
-                                                      : rolled_back);
-      }
-      if (!output.empty()) {
+        add.replace_existing_ = true;
         auto added = co_await run_set(*destination, std::move(add), true);
-        if (!added.ok()) {
-          absl::Status rolled_back =
-              co_await FinishExecCommandUndo(checkpoints, tx_writes, true);
-          undo_active = false;
-          co_return EncodeStorageError(rolled_back.ok() ? added.status()
-                                                        : rolled_back);
-        }
+        written = added.status();
       }
-      absl::Status completed =
-          co_await FinishExecCommandUndo(checkpoints, tx_writes, false);
-      undo_active = false;
-      if (!completed.ok()) co_return EncodeStorageError(completed);
+      if (!written.ok()) co_return EncodeStorageError(written);
       CaptureReplicationCommand(command, std::move(remove_effect));
       if (!output.empty()) {
         CaptureReplicationCommand(command, std::move(canonical));
@@ -9999,8 +9975,36 @@ std::vector<tx::KeyRef> DedupExecLocks(
   return refs;
 }
 
+// Up to this many watched keys, a direct comparison needs no index.
+constexpr std::size_t kLinearWatchedKeys = 32;
+
+bool IsWatched(const ConnectionContext& ctx, std::uint8_t db,
+               const storage::Digest& digest, std::string_view key) {
+  const auto same = [&](const ConnectionContext::WatchedKey& watched) {
+    return watched.db_ == db && watched.key_ == key;
+  };
+  if (!ctx.watched_index_.empty()) {
+    const auto found = ctx.watched_index_.find(std::pair(digest.value_, db));
+    if (found == ctx.watched_index_.end()) return false;
+    if (same(ctx.watched_[found->second])) return true;
+    // Another key has the same digest. Only then is a scan needed.
+  }
+  return std::any_of(ctx.watched_.begin(), ctx.watched_.end(), same);
+}
+
+void AddWatched(ConnectionContext& ctx, ConnectionContext::WatchedKey key) {
+  ctx.watched_.push_back(std::move(key));
+  if (ctx.watched_.size() <= kLinearWatchedKeys) return;
+  for (std::size_t i = ctx.watched_index_.empty() ? 0 : ctx.watched_.size() - 1;
+       i < ctx.watched_.size(); ++i) {
+    const auto& watched = ctx.watched_[i];
+    ctx.watched_index_.try_emplace(
+        std::pair(watched.digest_.value_, watched.db_), i);
+  }
+}
+
 // Registers each key on its owning shard with a liveness snapshot taken
-// there; duplicates of an already-watched (db, fp) keep the first snapshot.
+// there; duplicates of an already-watched (db, key) keep the first snapshot.
 Task<CommandReply> ExecuteWatch(ConnectionContext& ctx,
                                 const CommandRequest& request,
                                 ReplyBuilder& reply_builder) {
@@ -10042,16 +10046,7 @@ Task<CommandReply> ExecuteWatch(ConnectionContext& ctx,
     const std::uint8_t db = request.db_id_;
     const storage::Digest digest = storage::ComputeDigest(request.args_[i]);
     const tx::LockFp fp = tx::FingerprintOf(digest);
-    bool already = false;
-    for (const auto& watched : ctx.watched_) {
-      if (watched.db_ == db && watched.key_ == request.args_[i]) {
-        already = true;
-        break;
-      }
-    }
-    if (already) {
-      continue;
-    }
+    if (IsWatched(ctx, db, digest, request.args_[i])) continue;
     const std::uint16_t owner =
         static_cast<std::uint16_t>(ShardForKey(request.args_[i]));
     const bool live = co_await bycorf::SubmitTaskTo(
@@ -10061,17 +10056,17 @@ Task<CommandReply> ExecuteWatch(ConnectionContext& ctx,
           tx::CurrentTxShard().Watch(db, fp, conn);
           co_return co_await g_storage->KeyLive(db, key, digest);
         });
-    ctx.watched_.push_back(ConnectionContext::WatchedKey{
-        .key_ = std::string(request.args_[i]),
-        .digest_ = digest,
-        .fp_ = fp,
-        .owner_ = owner,
-        .db_ = db,
-        .serving_generation_ = request.serving_generation_,
-        .serving_generation_valid_ =
-            static_cast<bool>(request.serving_generation_valid_),
-        .live_ = live,
-    });
+    AddWatched(ctx, ConnectionContext::WatchedKey{
+                        .key_ = std::string(request.args_[i]),
+                        .digest_ = digest,
+                        .fp_ = fp,
+                        .owner_ = owner,
+                        .db_ = db,
+                        .serving_generation_ = request.serving_generation_,
+                        .serving_generation_valid_ = static_cast<bool>(
+                            request.serving_generation_valid_),
+                        .live_ = live,
+                    });
   }
   co_return BuiltReply(reply_builder.AppendSimpleString("OK"));
 }
@@ -10118,6 +10113,7 @@ Task<absl::Status> DropWatches(ConnectionContext& ctx) {
     });
   }
   ctx.watched_.clear();
+  ctx.watched_index_.clear();
   co_return absl::OkStatus();
 }
 
@@ -10594,15 +10590,13 @@ Task<CommandReply> ExecuteExecBody(
       }
       continue;
     }
-    const bool zset_store = cmd.kind_ == CommandKind::kZDiffStore ||
-                            cmd.kind_ == CommandKind::kZInterStore ||
-                            cmd.kind_ == CommandKind::kZUnionStore ||
-                            cmd.kind_ == CommandKind::kZRangeStore ||
+    const std::optional<std::uint32_t> separate_destination =
+        SeparateDestinationArg(*cmd.spec_, cmd.args_);
+    const bool zset_store = cmd.kind_ == CommandKind::kZRangeStore ||
                             cmd.kind_ == CommandKind::kGeoSearchStore ||
-                            GeoStoreDestinationArg(cmd).has_value();
+                            separate_destination.has_value();
     const bool bitop_store = cmd.kind_ == CommandKind::kBitOp;
-    const std::uint32_t zset_destination =
-        GeoStoreDestinationArg(cmd).value_or(1);
+    const std::uint32_t zset_destination = separate_destination.value_or(1);
     if (zset_store) {
       cmd_keys[i].push_back(ExecKey{
           .digest_ = storage::ComputeDigest(cmd.args_[zset_destination]),
@@ -13787,8 +13781,13 @@ Task<CommandReply> DispatchForContext(Context& ctx, CommandRequest& request) {
       RecordCommandResult(result_id, outcome, execution_ticks);
     }
   }
-  MaybeRecordSlowCommand(request.args_, ctx.peer_address_, ctx.client_name_,
-                         elapsed_ticks, may_block);
+  // An unknown command did no work, and nothing tells which of its arguments
+  // are passwords: ACL SETUSER, MIGRATE and SENTINEL SET all carry some. Redis
+  // does not record unknown commands either.
+  if (request.spec_ != nullptr) {
+    MaybeRecordSlowCommand(request.args_, ctx.peer_address_, ctx.client_name_,
+                           elapsed_ticks, may_block);
+  }
   co_return reply;
 }
 
