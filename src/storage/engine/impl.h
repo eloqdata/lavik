@@ -5228,8 +5228,7 @@ class StorageEngine::Impl {
 
   absl::StatusOr<RecordIndex::Entry*> ReplaceIndexLocation(
       WorkerStore& store, RecordIndex& index, RecordIndex::Entry* entry,
-      const Digest& digest, const RecordLocation& location,
-      TxUndoLog* tx_undo = nullptr, bool add_pin_slot = false,
+      const Digest& digest, IndexUpdate update, TxUndoLog* tx_undo = nullptr,
       const RecordIndex::EntryPlan* plan = nullptr);
 
   void SealAppendStream(WorkerStore& store, std::optional<ActiveBlock>& active);

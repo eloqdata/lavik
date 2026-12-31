@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 #include "lavik/memory.h"
@@ -302,15 +303,22 @@ class BasicRecordIndexPrefix {
     return layout.Decode(packed);
   }
   static std::uint32_t InlineKeyBytes(const std::byte* key) noexcept;
-  std::uint32_t LogicalSize(const std::byte* logical) const noexcept {
+  std::uint32_t LogicalSize(
+      const std::byte* logical,
+      std::uint32_t key_bytes = UINT32_MAX) const noexcept {
     if (derived_string()) {
       // The on-disk header uses the original key length, even when the
       // arena packs the key. Indirect records store a fixed-size ID.
-      const auto* key =
-          logical + sequence_extra() + has_pin_slot() * sizeof(PinSlot);
-      const auto header =
-          RecordHeaderBytes(key_indirect() ? 0 : InlineKeyBytes(key),
-                            key_indirect(), tx_tagged(), has_expiry());
+      if (key_indirect()) {
+        key_bytes = 0;
+      } else {
+        const auto* key =
+            logical + sequence_extra() + has_pin_slot() * sizeof(PinSlot);
+        if (key_bytes == UINT32_MAX) key_bytes = InlineKeyBytes(key);
+        assert(key_bytes == InlineKeyBytes(key));
+      }
+      const auto header = RecordHeaderBytes(key_bytes, key_indirect(),
+                                            tx_tagged(), has_expiry());
       return total_disk_bytes() - header - size_code();
     }
     if (!logical_bytes()) return 0;
@@ -508,8 +516,9 @@ struct IndexUpdate {
   operator const RecordLocation&() const noexcept { return location_; }
   const RecordLocation& location_;
   bool pin_slot_;
-  // Set by the map before allocation or assignment. A direct admission
-  // query supplies the same key length when the record is a String.
+  // A verified lookup can supply the original key length for replacement.
+  // Otherwise the map binds it from the key or the existing entry. Zero is
+  // a valid length and the map caps logical key lengths at 31 bits.
   std::uint32_t key_bytes_ = UINT32_MAX;
 };
 
@@ -530,6 +539,12 @@ struct RecordIndexEntryPolicy {
     assert(bytes < UINT32_MAX);
     update.key_bytes_ = static_cast<std::uint32_t>(bytes);
     return update;
+  }
+  // Only reuse a length verified against this entry by the caller.
+  static std::optional<std::uint32_t> BoundKeySize(
+      const IndexUpdate& update) noexcept {
+    if (update.key_bytes_ == UINT32_MAX) return std::nullopt;
+    return update.key_bytes_;
   }
   static StoredValue::SizeLayout SizesFor(const IndexUpdate& update) noexcept {
     const auto& loc = update.location_;
@@ -620,13 +635,15 @@ struct RecordIndexEntryPolicy {
     std::uint32_t logical_size_;
   };
   // Only use this on a live entry in the arena bound to this policy.
-  Decoded Decode(const StoredValue& value) const noexcept {
+  // A caller that has matched the key can skip rereading its length varint.
+  Decoded Decode(const StoredValue& value,
+                 std::uint32_t key_bytes = UINT32_MAX) const noexcept {
     const auto* logical =
         value.extension() + layout_.extra_bytes_ + value.length_extension();
     return {value.BlockId(layout_),
             value.sequence_extra() ? value.SequenceWithHigh(logical)
                                    : value.sequence_low_,
-            value.LogicalSize(logical)};
+            value.LogicalSize(logical, key_bytes)};
   }
   // Independent auxiliary values have a fixed-width layout and no page tag.
   template <bool Primary>

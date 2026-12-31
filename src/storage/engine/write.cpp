@@ -31,13 +31,12 @@ namespace lavik::storage {
 
 absl::StatusOr<RecordIndex::Entry*> StorageEngine::Impl::ReplaceIndexLocation(
     WorkerStore& store, RecordIndex& index, RecordIndex::Entry* entry,
-    const Digest& digest, const RecordLocation& location, TxUndoLog* tx_undo,
-    bool add_pin_slot, const RecordIndex::EntryPlan* plan) {
+    const Digest& digest, IndexUpdate update, TxUndoLog* tx_undo,
+    const RecordIndex::EntryPlan* plan) {
   RecordIndex::Entry* replaced = nullptr;
-  RecordIndex::Entry* current = index.ReplaceValue(
-      entry,
-      IndexUpdate(location, add_pin_slot || entry->value_.has_pin_slot()),
-      digest, &replaced, plan);
+  update.pin_slot_ = update.pin_slot_ || entry->value_.has_pin_slot();
+  RecordIndex::Entry* current =
+      index.ReplaceValue(entry, update, digest, &replaced, plan);
   if (current == nullptr) {
     return absl::ResourceExhaustedError(
         "record index entry capacity exhausted");
@@ -4274,7 +4273,7 @@ acquire_active_stream:
             ? std::nullopt
             : std::optional<RecordLocation>(MaterializeIndexLocation(
                   previous_entry->value_, previous_entry->optional_extra(),
-                  policy.Decode(previous_entry->value_)));
+                  policy.Decode(previous_entry->value_, request.key_.size())));
     if (previous && previous->tx_tagged() && !request.for_defrag_) {
       auto [writer, lease] = PendingTxWriterLocal(store, *previous);
       if (request.tx_ != nullptr) {
@@ -4847,8 +4846,9 @@ acquire_active_stream:
           }
         }
         auto replaced = ReplaceIndexLocation(
-            store, *index_ptr, previous_entry, request.digest_, location,
-            current_tx_undo, false, index_plan ? &*index_plan : nullptr);
+            store, *index_ptr, previous_entry, request.digest_,
+            policy.BindKeySize(location, request.key_.size()), current_tx_undo,
+            index_plan ? &*index_plan : nullptr);
         if (!replaced.ok()) {
           LatchRuntimeFailure(store);
           return replaced.status();

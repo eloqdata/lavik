@@ -837,12 +837,19 @@ TEST(RecordIndexTest, InlineStringInfersSizeAcrossPaddingAndKeyEncodings) {
       auto* entry = index.InsertNew(digest, key, IndexUpdate(initial, true));
       ASSERT_NE(entry, nullptr);
       EXPECT_EQ(entry->value_.logical_size(), 0);
+      const auto policy = RecordIndexEntryPolicy::ForStored(entry->value_);
       for (bool tagged : {false, true}) {
         for (unsigned size = 253; size <= 261; ++size) {
           auto value = InlineStringLocation(key, size, tagged, expiry);
           RecordIndex::Entry* old = nullptr;
-          ASSERT_EQ(index.ReplaceValue(entry, value, digest, &old), entry);
+          // Alternate online writes with updates that only have the entry.
+          const auto update = size % 2 ? policy.BindKeySize(value, key.size())
+                                       : IndexUpdate(value);
+          ASSERT_EQ(index.ReplaceValue(entry, update, digest, &old), entry);
           ASSERT_EQ(old, nullptr);
+          const auto matched = policy.Decode(entry->value_, key.size());
+          EXPECT_EQ(matched.logical_size_, size);
+          EXPECT_EQ(matched.sequence_, value.mutation_sequence_);
           EXPECT_EQ(entry->value_.logical_bytes(), 0);
           EXPECT_EQ(entry->value_.size_bytes(), 0);
           EXPECT_EQ(entry->value_.logical_size(), size);

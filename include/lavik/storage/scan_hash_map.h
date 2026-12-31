@@ -1403,7 +1403,7 @@ class ScanHashMap {
 
    private:
     // A policy may reconstruct a value field from the immutable key
-    // length. Only such policies need the varint on an existing entry.
+    // length. A verified update can already carry that length.
     static decltype(auto) Bind(const Value& value,
                                std::size_t key_bytes) noexcept {
       if constexpr (requires { EntryPolicy::BindKeySize(value, key_bytes); })
@@ -1413,11 +1413,18 @@ class ScanHashMap {
     }
     decltype(auto) BindExisting(const Value& value,
                                 const EntryPolicy& policy) const noexcept {
-      if constexpr (requires { EntryPolicy::BindKeySize(value, 0); })
+      if constexpr (requires { EntryPolicy::BindKeySize(value, 0); }) {
+        if constexpr (requires { EntryPolicy::BoundKeySize(value); }) {
+          if (auto bytes = EntryPolicy::BoundKeySize(value)) {
+            assert(*bytes == logical_key_size());
+            return Bind(value, *bytes);
+          }
+        }
         return Bind(value, LogicalKeySizeAt(value_tail() +
                                             policy.TailBytesFor(value_)));
-      else
+      } else {
         return (value);
+      }
     }
     bool CanAssignBound(const Value& value) const noexcept {
       return has_extra() == EntryPolicy::HasExtraValue(value) &&
@@ -3606,19 +3613,20 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
   const auto& value = Bind(update, key_bytes);
   const bool extended = EntryPolicy::HasExtraValue(value);
   const EntryPolicy policy(arena);
+  const auto value_tail_bytes = policy.TailBytesFor(value);
   Layout plan;
   if constexpr (std::is_same_v<Key, std::string_view>) {
-    plan = PlanEntry(key, extended, policy.TailBytesFor(value));
+    plan = PlanEntry(key, extended, value_tail_bytes);
   } else if constexpr (std::is_same_v<Key, const EntryPlan*>) {
     // A changed value footprint could overrun the admitted slot or select
     // a different page family. Fail before allocating in release builds too.
-    if (input->value_bytes_ != ValueBytes(extended, policy.TailBytesFor(value)))
+    if (input->value_bytes_ != ValueBytes(extended, value_tail_bytes))
       return {};
     plan = input->layout_;
   } else {
     assert(!KeyCompleteFor(logical_size));
     plan = {(extended ? sizeof(ExtendedEntry) : sizeof(Entry)) +
-                policy.TailBytesFor(value) + KeyMetadataBytesFor(logical_size) +
+                value_tail_bytes + KeyMetadataBytesFor(logical_size) +
                 sizeof(Digest),
             0};
   }
@@ -3641,10 +3649,14 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
     throw;
   }
   policy.InitializeTail(&entry->value_, value, entry->value_tail());
+  // Admission and allocation have already established the value width.
+  // Reading it back would reload the page layout and the new prefix.
+  auto* key_tail = entry->value_tail() + value_tail_bytes;
+  assert(key_tail == entry->tail());
   const std::uint8_t written_metadata =
-      EncodeKeyMetadata(entry->tail(), logical_size);
+      EncodeKeyMetadata(key_tail, logical_size);
   assert(written_metadata == KeyMetadataBytesFor(logical_size));
-  std::byte* payload = entry->tail() + written_metadata;
+  std::byte* payload = key_tail + written_metadata;
   if (!KeyCompleteFor(logical_size)) {
     std::memcpy(payload, &digest, sizeof(digest));
   } else if constexpr (kEncodeKeys) {
