@@ -972,6 +972,18 @@ TEST(CommandTableTest, ResolvesSortStoreDestination) {
   EXPECT_EQ(keys->last_, 1);
   EXPECT_EQ(keys->count(), 1);
 
+  // The operand of an option can have the name of an option.
+  const auto last_key = [&](const std::vector<std::string>& command) {
+    const auto view = DetermineKeys(*sort, command);
+    EXPECT_TRUE(view.ok()) << view.status();
+    return view.ok() ? view->last_ : 0;
+  };
+  EXPECT_EQ(last_key({"SORT", "abc", "STORE", "store", "ALPHA"}), 3u);
+  EXPECT_EQ(last_key({"SORT", "abc", "STORE", "get", "STORE", "def"}), 5u);
+  EXPECT_EQ(last_key({"SORT", "abc", "BY", "store", "ALPHA"}), 1u);
+  EXPECT_EQ(last_key({"SORT", "abc", "GET", "store", "DESC"}), 1u);
+  EXPECT_EQ(last_key({"SORT", "abc", "LIMIT", "0", "1", "STORE", "def"}), 6u);
+
   const CommandSpec* sort_ro = FindCommand("sort_ro");
   ASSERT_NE(sort_ro, nullptr);
   keys = DetermineKeys(*sort_ro,
@@ -1059,6 +1071,32 @@ TEST(CommandTableTest, ResolvesSortedSetAndGeoStoreKeys) {
   ASSERT_TRUE(keys.ok()) << keys.status();
   EXPECT_EQ(keys->first_, 1);
   EXPECT_EQ(keys->last_, 1);
+}
+
+TEST(CommandTableTest, FindsDestinationsOutsideTheKeyView) {
+  const auto destination = [](const std::vector<std::string>& args) {
+    const CommandSpec* spec = FindCommand(args.front());
+    EXPECT_NE(spec, nullptr) << args.front();
+    EXPECT_TRUE(DetermineKeys(*spec, args).ok()) << args.front();
+    return SeparateDestinationArg(*spec, args);
+  };
+  for (const char* name : {"ZDIFFSTORE", "zinterstore", "ZUNIONSTORE"}) {
+    EXPECT_EQ(destination({name, "out", "1", "store"}), 1u) << name;
+  }
+  EXPECT_EQ(destination({"GEORADIUS", "source", "0", "0", "1", "km", "ASC",
+                         "store", "out"}),
+            8u);
+  EXPECT_EQ(destination({"GEORADIUSBYMEMBER", "source", "store", "1", "km",
+                         "STOREDIST", "out"}),
+            6u);
+  EXPECT_EQ(destination({"GEORADIUSBYMEMBER", "store", "store", "1", "km"}),
+            std::nullopt);
+  EXPECT_EQ(destination({"GEORADIUS", "source", "0", "0", "1", "km", "STORE"}),
+            std::nullopt);
+  // The key views of these commands already have the destination.
+  EXPECT_EQ(destination({"SORT", "source", "STORE", "out"}), std::nullopt);
+  EXPECT_EQ(destination({"ZRANGESTORE", "out", "source", "0", "-1"}),
+            std::nullopt);
 }
 
 TEST(CommandTableTest, ResolvesMovableListPopKeys) {
