@@ -426,32 +426,43 @@ StorageEngine::Impl::AllocateFromDeviceLocal(std::size_t device_index,
                                              AllocationPurpose purpose) {
   DeviceAllocator& allocator = *device_allocators_[device_index];
   assert(bycorf::ThisWorker().id_ == allocator.owner_);
-  co_await allocator.mutex_.Lock();
-  UnlockGuard unlock(&allocator.mutex_, stores_[allocator.owner_]->worker_);
-  if (allocator.failed_.has_value()) {
-    co_return *allocator.failed_;
-  }
-  const std::size_t protected_blocks = DefragReserveForDevice(device_index);
   // Activation changes which blocks are ready, not the total free space.
   // Recheck both after each suspension as relocation demand can change.
   const auto can_allocate = [&] {
     return !allocator.ready_blocks_.empty() &&
            FreeBlocks(device_index) > ReservedBlocks(device_index, purpose);
   };
-  if (allocator.ready_blocks_.empty()) {
-    absl::Status refill =
-        co_await RefillReadyBlocksLocal(device_index, allocator);
-    if (!refill.ok()) {
-      co_return refill;
+  const auto needs_epoch_reserve = [&] {
+    return options_.archive_ &&
+           allocator.next_allocation_epoch_ > allocator.reserved_epoch_end_;
+  };
+  // A ready block needs no lock: taking it does not suspend, and the pool only
+  // holds blocks whose metadata is durable. The background refill keeps the
+  // lock during its writes, which can take seconds on a busy device.
+  std::optional<UnlockGuard> unlock;
+  if (!allocator.failed_.has_value() &&
+      (!can_allocate() || needs_epoch_reserve())) {
+    co_await allocator.mutex_.Lock();
+    unlock.emplace(&allocator.mutex_, stores_[allocator.owner_]->worker_);
+    if (!allocator.failed_.has_value() && allocator.ready_blocks_.empty()) {
+      absl::Status refill =
+          co_await RefillReadyBlocksLocal(device_index, allocator);
+      if (!refill.ok()) {
+        co_return refill;
+      }
     }
   }
+  if (allocator.failed_.has_value()) {
+    co_return *allocator.failed_;
+  }
+  const std::size_t protected_blocks = DefragReserveForDevice(device_index);
   if (!can_allocate()) [[unlikely]] {
     allocator.comfortable_.store(false, std::memory_order_release);
     co_return absl::Status(absl::StatusCode::kResourceExhausted,
                            "device has no allocatable blocks");
   }
-  if (options_.archive_ &&
-      allocator.next_allocation_epoch_ > allocator.reserved_epoch_end_) {
+  if (needs_epoch_reserve()) {
+    assert(unlock.has_value());
     auto range = co_await options_.archive_->ReserveEpochs(
         device_index, allocator.next_allocation_epoch_);
     if (!range.ok()) {
