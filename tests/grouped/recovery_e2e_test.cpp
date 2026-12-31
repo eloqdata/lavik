@@ -679,7 +679,8 @@ class ChildServer {
     return false;
   }
   std::string Command(std::initializer_list<std::string_view> args,
-                      std::chrono::seconds startup_timeout = 20s) {
+                      std::chrono::seconds startup_timeout = 20s,
+                      std::chrono::seconds receive_timeout = 10s) {
     const auto until = std::chrono::steady_clock::now() + startup_timeout;
     int fd = -1;
     while (std::chrono::steady_clock::now() < until) {
@@ -702,7 +703,7 @@ class ChildServer {
     }
     if (fd < 0)
       throw std::runtime_error("server did not become ready: " + Log());
-    timeval timeout{.tv_sec = 10};
+    timeval timeout{.tv_sec = receive_timeout.count()};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     std::string command = "*" + std::to_string(args.size()) + "\r\n";
     for (const auto arg : args) {
@@ -2698,7 +2699,9 @@ TEST(GroupedRecoveryE2e,
   ChildServer server(image, false, {}, false, false, {}, {}, "hash");
   ASSERT_EQ(server.Command({"HLEN", "hash"}), ":1");
   auto foreground = std::async(std::launch::async, [&] {
-    return server.Command({"SET", "hash", "compact-after-gc"});
+    // Keep the client connected through both log waits and the write pause.
+    return server.Command({"SET", "hash", "compact-after-gc"},
+                          /*startup_timeout=*/20s, /*receive_timeout=*/60s);
   });
   ASSERT_TRUE(server.WaitForLog("record write publication pause armed"));
   ASSERT_EQ(server.Command({"CONFIG", "SET", "defrag-paused", "no"}), "+OK");
