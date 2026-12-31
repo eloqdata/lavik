@@ -135,6 +135,12 @@ Task<absl::Status> StorageEngine::Impl::RecoverGroupedObjects(
     // Detach this root's scratch before any failure path can erase the
     // index entry.
     auto* entry = it->first;
+    // All roots for this digest have arrived. Never construct a graph
+    // using the compact placeholder for an unsupported final deadline.
+    if (!store.recovery_.oversized_expiries_.empty() &&
+        store.recovery_.oversized_expiries_.contains(entry)) [[unlikely]]
+      co_return absl::FailedPreconditionError(
+          "record expiration exceeds 48-bit millisecond limit");
     auto state = std::move(it->second);
     roots.erase(it++);
     const auto* root = &state.root_;

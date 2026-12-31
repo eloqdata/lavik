@@ -816,6 +816,62 @@ TEST(GroupedRecoveryE2e, TaggedWinnersFitWithoutPerKeyTxidStorage) {
   CheckUniqueInlineKeyBudget(true);
 }
 
+TEST(GroupedRecoveryE2e, SupersededOversizedExpiriesDoNotBlockStartup) {
+  RecordImage image;
+  constexpr auto legacy = kMaxExpireAtMs + 1;
+  // Keep versions in one records block so the obsolete version is
+  // encountered first. Include both an in-place change to the maximum
+  // supported deadline and replacements that drop the expiry field.
+  image.InlineValue("corrected", 1, legacy);
+  image.InlineValue("corrected", 2, kMaxExpireAtMs);
+  image.InlineValue("persistent", 3, legacy);
+  image.InlineValue("persistent", 4, 0);
+  image.InlineValue("deleted", 5, legacy);
+  image.Tombstone("deleted", 6);
+  image.InlineValue("tie", 7, legacy);
+  image.InlineValue("tie", 7, 4102444800123ULL);
+  image.InlineValue("newer-first", 9, 0);
+  image.InlineValue("newer-first", 8, legacy);
+  // A grouped root only competes after the ordinary scan has finished.
+  image.InlineValue("hash", 10, legacy);
+  image.Group("hash", SingleGroup(), 11);
+  image.Root("hash", {.incarnation_ = 17, .field_count_ = 1, .group_count_ = 1},
+             11);
+  image.Finish();
+  ChildServer server(image);
+  EXPECT_EQ(server.Command({"PEXPIRETIME", "corrected"}),
+            ":" + std::to_string(kMaxExpireAtMs));
+  EXPECT_EQ(server.Command({"PEXPIRETIME", "persistent"}), ":-1");
+  EXPECT_EQ(server.Command({"EXISTS", "deleted"}), ":0");
+  EXPECT_EQ(server.Command({"PEXPIRETIME", "tie"}), ":4102444800123");
+  EXPECT_EQ(server.Command({"GET", "newer-first"}), "v");
+  EXPECT_EQ(server.Command({"HGET", "hash", "field"}), std::string(128, 'v'));
+  EXPECT_EQ(server.Command({"DBSIZE"}), ":5");
+}
+
+TEST(GroupedRecoveryE2e, OversizedWinningExpiryStillBlocksStartup) {
+  for (const bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped);
+    RecordImage image;
+    image.InlineValue("winner", 1, kMaxExpireAtMs);
+    if (grouped) {
+      image.Group("winner", SingleGroup(), 2);
+      image.Root("winner",
+                 {.incarnation_ = 17, .field_count_ = 1, .group_count_ = 1}, 2,
+                 0, kMaxExpireAtMs + 1);
+    } else {
+      image.InlineValue("winner", 2, kMaxExpireAtMs + 1);
+    }
+    image.Finish();
+    ChildServer server(image);
+    EXPECT_NE(server.Wait(), 0) << server.Log();
+    EXPECT_NE(
+        server.Log().find("record expiration exceeds 48-bit millisecond limit"),
+        std::string::npos)
+        << server.Log();
+  }
+}
+
 TEST(GroupedRecoveryE2e, EqualSequenceUsesPhysicalLsnAcrossPagesAndScanners) {
   RecordImage image;
   // Place the first winner's header across a direct I/O boundary. Distinct

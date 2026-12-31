@@ -648,6 +648,15 @@ Task<absl::Status> StorageEngine::Impl::InitializeWorker(Worker& worker) {
     }
     window.begin_ = window.end_;
   }
+  // A grouped overwrite can supersede an ordinary record in the last
+  // digest window. Only now are all remaining ordinary winners final.
+  if (!store.recovery_.oversized_expiries_.empty()) [[unlikely]] {
+    status = absl::FailedPreconditionError(
+        "record expiration exceeds 48-bit millisecond limit");
+    Fail(status);
+    co_return status;
+  }
+  store.recovery_.oversized_expiries_.rehash(0);
   fallback_views.clear();
   RecoveryVector<RecoveryGroupBlock>().swap(group_blocks);
   status = co_await recovery_groups_barrier_->Wait(worker);

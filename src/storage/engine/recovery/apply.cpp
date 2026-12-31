@@ -322,10 +322,13 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         candidate_newer = recovered.lsn_ > header.lsn_;
       }
     }
+    auto& oversized = store.recovery_.oversized_expiries_;
+    auto previous_expiry = found ? ExpireAt(*found) : 0;
+    if (previous_expiry == kMaxExpireAtMs) [[unlikely]] {
+      const auto it = oversized.find(found);
+      if (it != oversized.end()) previous_expiry = it->second;
+    }
     if (candidate_newer) {
-      if (recovered.location_.expire_at_ms_ > kMaxExpireAtMs) [[unlikely]]
-        return absl::FailedPreconditionError(
-            "record expiration exceeds 48-bit millisecond limit");
       if (recovered.location_.grouped() !=
           (recovered.grouped_root_ != nullptr)) {
         return absl::DataLossError(
@@ -334,22 +337,30 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
       const bool was_live =
           found != nullptr && found->value_.kind() == RecordKind::kValue;
       const bool is_live = recovered.location_.kind() == RecordKind::kValue;
-      const bool was_expiring = was_live && ExpireAt(*found) != 0;
+      const bool was_expiring = was_live && previous_expiry != 0;
       const bool is_expiring =
           is_live && recovered.location_.expire_at_ms_ != 0;
       RecordLocation winner = recovered.location_;
+      // A later batch or grouped root can still supersede this record.
+      // Preserve its expiring layout and keep the full timestamp separately.
+      if (winner.expire_at_ms_ > kMaxExpireAtMs) [[unlikely]]
+        winner.expire_at_ms_ = kMaxExpireAtMs;
       if (found != nullptr) {
         winner.set_shielding(
             found->value_.shielding() ||
             (found->value_.kind() == RecordKind::kValue &&
              found->value_.mutation_sequence() <=
                  recovered.location_.mutation_sequence_ &&
-             (ExpireAt(*found) == 0 ||
-              ExpireAt(*found) > std::max(recovered.location_.expire_at_ms_,
-                                          UnixTimeMillis()))));
+             (previous_expiry == 0 ||
+              previous_expiry > std::max(recovered.location_.expire_at_ms_,
+                                         UnixTimeMillis()))));
       }
       RecordIndex::Entry* winner_entry = found;
       if (winner_entry != nullptr) {
+        // Replacement may free this address or update it in place. A failed
+        // replacement aborts recovery, so neither path needs the old mapping.
+        if (previous_expiry > kMaxExpireAtMs) [[unlikely]]
+          oversized.erase(found);
         auto replaced = ReplaceIndexLocation(store, index, winner_entry,
                                              recovered.digest_, winner);
         if (!replaced.ok()) return replaced.status();
@@ -372,6 +383,8 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
         }
         AddFullSyncCoverageEntry(partition, recovered.db_id_, key_bytes);
       }
+      if (recovered.location_.expire_at_ms_ > kMaxExpireAtMs) [[unlikely]]
+        oversized.emplace(winner_entry, recovered.location_.expire_at_ms_);
       if (recovered.grouped_root_ != nullptr &&
           !recovered.checkpoint_snapshot_) {
         store.recovery_.grouped_roots_.insert_or_assign(
@@ -414,7 +427,7 @@ absl::Status StorageEngine::Impl::ApplyRecoveredRecord(
                    found->value_.mutation_sequence() &&
                (recovered.location_.expire_at_ms_ == 0 ||
                 recovered.location_.expire_at_ms_ >
-                    std::max(ExpireAt(*found), UnixTimeMillis()))) {
+                    std::max(previous_expiry, UnixTimeMillis()))) {
       found->value_.set_shielding(true);
     }
   }

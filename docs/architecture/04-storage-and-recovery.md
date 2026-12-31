@@ -723,8 +723,10 @@ key ID, transaction tag and expiry. Grouped and external values and records
 using the length extension retain an explicit logical size.
 The optional index expiry stores absolute Unix milliseconds in a fixed
 48-bit field, independent of process uptime. Disk and replication still
-carry 64 bits. Writes and recovery reject deadlines above 2^48 − 1 ms to
-avoid wrapping a distant expiration into an earlier one.
+carry 64 bits. Writes reject deadlines above 2^48 − 1 ms. An oversized
+checkpoint deadline triggers a cold scan. The key owner keeps oversized
+candidate deadlines in recovery scratch until ordinary and grouped versions
+have competed. Only a final winner outside the range prevents startup.
 Auxiliary arrays own fixed-width values independent of the arena.
 
 A primary index page has one immutable key representation, published with its

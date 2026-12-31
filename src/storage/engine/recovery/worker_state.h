@@ -25,9 +25,13 @@
 
 namespace lavik::storage {
 
-// The key owner retains this scratch across scanner submissions. Index entry
-// replacements must transfer both pointer-keyed maps until the group pass ends.
+// The key owner retains this scratch across scanner submissions.
 struct RecoveryWorkerState {
+  // Only provisional winners from older storage can exceed the index limit.
+  // Keep the exact deadline for shielding comparisons. The compact entry
+  // carries kMaxExpireAtMs until another version wins or recovery fails.
+  RecoveryMap<const RecordIndex::Entry*, std::uint64_t> oversized_expiries_;
+
   // Keep only fixed-size identities across the cold scan. Different UUIDs
   // can represent equal bytes. Only ambiguous digest buckets need aliases.
   RecoveryMap<const RecordIndex::Entry*, IndirectKeyId> external_keys_;

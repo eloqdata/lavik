@@ -2341,6 +2341,9 @@ Task<absl::Status> StorageEngine::Impl::LoadCheckpoint(
         store.record_index_entry_arena_);
     if (!decoded.ok()) return decoded.status();
     auto& object = *decoded;
+    if (object.location.expire_at_ms_ > kMaxExpireAtMs)
+      return absl::FailedPreconditionError(
+          "checkpoint expiration exceeds 48-bit millisecond limit");
     auto& partition = PartitionFor(store, object.header.partition);
     // The published view owns root metadata through global validation.
     // Only a failed checkpoint needs it again during the cold merge.
