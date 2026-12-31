@@ -711,10 +711,16 @@ At startup the primary index sizes block IDs for the device count and the
 largest labeled block capacity. The shared arena preserves an opaque page tag
 for the lifetime of its entries, including detached entries. Only the primary
 index interprets the tag to restore the standard device and local block
-coordinates. Each primary entry independently encodes its mutation
-sequence and logical size at variable width. A flag beside the block ID
-indicates whether the entry retains the high sequence word in its tail.
-Both representations preserve the sequence value for 64-bit comparisons.
+coordinates. A flag beside the block ID indicates whether the entry
+retains the high mutation sequence word in its tail. Both representations
+preserve the sequence value for 64-bit comparisons.
+
+The primary index stores the aligned record length in the prefix, with a
+tail extension for large records. For ordinary inline Strings it reconstructs
+the logical size from the record length, the disk header size and the
+alignment padding. Header size depends on the original key length or indirect
+key ID, transaction tag and expiry. Grouped and external values and records
+using the length extension retain an explicit logical size.
 Auxiliary arrays own fixed-width values independent of the arena.
 
 A primary index page has one immutable key representation, published with its
@@ -726,8 +732,8 @@ keep caller-owned decode buffers alive while borrowing unpacked views. Neither
 records nor checkpoints depend on the in-memory encoding.
 
 An update keeps its entry identity while the existing representation has
-room. Growth of the sequence or logical size beyond its allocated width,
-or an expiry subtype change, requires replacement. The append path admits
+room. Changes to the size encoding, growth beyond a retained width and
+expiry subtype changes can require replacement. The append path admits
 replacement memory and handle capacity before publishing the write.
 Pointer-keyed side state follows the replacement. A primary entry can also
 reserve a slot at the end of its value tail for a resident String. It holds
