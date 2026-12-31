@@ -186,6 +186,18 @@ class WriteBufferTestPeer {
     second.defrag_starved_since_.store(starved);
     EXPECT_FALSE(impl.DefragCanReclaim(both));
     second.defrag_starved_since_.store(0);
+    // Repeated read refusals starve only their own device, while a single
+    // refusal followed by a slow pass keeps writers waiting.
+    const auto now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    second.defrag_refused_since_.store(starved);
+    second.defrag_refused_until_.store(starved);
+    EXPECT_TRUE(impl.DefragCanReclaim(only_second));
+    second.defrag_refused_until_.store(now);
+    EXPECT_FALSE(impl.DefragCanReclaim(only_second));
+    EXPECT_FALSE(impl.DefragCanReclaim(both));
+    second.NoteDefragProgress();
+    EXPECT_TRUE(impl.DefragCanReclaim(only_second));
     second.pending_defrags_.store(1);
     impl.ReleaseDefragPermit(1);
     EXPECT_TRUE(impl.DefragCanReclaim(both));

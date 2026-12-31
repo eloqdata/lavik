@@ -504,7 +504,6 @@ unsigned StorageEngine::Impl::PendingDefrags() const noexcept {
 
 bool StorageEngine::Impl::DefragCanReclaim(
     std::span<const std::size_t> devices) const noexcept {
-  constexpr auto kPatience = std::chrono::milliseconds(100);
   const bool paused = defrag_config_.paused_.load(std::memory_order_acquire);
   for (const auto index : devices) {
     const auto& device = *device_allocators_[index];
@@ -518,13 +517,9 @@ bool StorageEngine::Impl::DefragCanReclaim(
     const bool active =
         device.active_defrags_.load(std::memory_order_acquire) != 0;
     if (!pending && !candidate && !active) continue;
-    // A pass that keeps retrying without output space must not prevent FULL.
-    const std::chrono::steady_clock::duration since{
-        device.defrag_starved_since_.load(std::memory_order_acquire)};
-    if (since.count() != 0 &&
-        std::chrono::steady_clock::now().time_since_epoch() - since >=
-            kPatience)
-      continue;
+    // A pass that keeps retrying without output space, or whose reads the
+    // device keeps refusing, must not prevent FULL.
+    if (device.DefragStarved()) continue;
     return true;
   }
   return false;
@@ -568,17 +563,28 @@ Task<absl::Status> StorageEngine::Impl::DefragOne(WorkerStore* store) {
     spdlog::error("worker[{}] defrag block {} failed: {}", store->worker_->id(),
                   candidate, status.message());
   }
-  const bool starved = status.code() == absl::StatusCode::kResourceExhausted;
+  // A busy device can refuse a read (EAGAIN). Neither this pass nor one without
+  // a free block has made room, and nothing else might queue the block again,
+  // because its remaining records may never change.
+  auto& device = *device_allocators_[store->active_defrag_device_];
+  const bool refused = absl::IsUnavailable(status);
+  const bool starved =
+      refused || status.code() == absl::StatusCode::kResourceExhausted;
   std::uint32_t block_sleep_ms =
       defrag_config_.block_sleep_ms_.load(std::memory_order_acquire);
+  if (status.ok())
+    device.defrag_refused_since_.store(0, std::memory_order_release);
   if (starved) {
+    const std::chrono::steady_clock::rep now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     std::chrono::steady_clock::rep not_starved = 0;
-    device_allocators_[store->active_defrag_device_]
-        ->defrag_starved_since_.compare_exchange_strong(
-            not_starved,
-            std::chrono::steady_clock::now().time_since_epoch().count(),
-            std::memory_order_acq_rel);
-    MaybeQueueDefrag(*store, candidate);
+    (refused ? device.defrag_refused_since_ : device.defrag_starved_since_)
+        .compare_exchange_strong(not_starved, now, std::memory_order_acq_rel);
+    if (refused)
+      device.defrag_refused_until_.store(now, std::memory_order_release);
+    // The block may have come from QueueDefragUpTo, which takes fuller blocks
+    // than the current limit. Only a rollback can have made it fuller since.
+    MaybeQueueDefrag(*store, candidate, kDefragLiveLimits.back());
     // Each attempt reads the whole block again.
     constexpr std::uint32_t kStarvedSleepMs = 10;
     block_sleep_ms = std::max(block_sleep_ms, kStarvedSleepMs);
@@ -1038,7 +1044,12 @@ Task<absl::Status> StorageEngine::Impl::CleanBlockLocked(
   // blocks at once, which is where this dominates.
   if (source.live_bytes_ != 0) {
     absl::Status salvaged;
-    if (source.kind_ == BlockKind::kIndirectKeys)
+#if LAVIK_FAULTS_ENABLED
+    if (defrag_scan_for_test_)
+      salvaged = co_await defrag_scan_for_test_();
+    else
+#endif
+        if (source.kind_ == BlockKind::kIndirectKeys)
       salvaged = co_await SalvageIndirectKeys(store, block_id);
     else
       salvaged = co_await SalvageBlockRecords(

@@ -1341,12 +1341,39 @@ struct DeviceAllocator {
   // behind a different device's scheduled pass. Pending counts only workers.
   std::atomic<std::uint64_t> queued_defrag_blocks_{0};
   std::atomic<std::chrono::steady_clock::rep> defrag_starved_since_{0};
+  // The first and the last time that a busy device refused a read of a defrag
+  // pass. A pass that succeeds and any returned block reset the first to zero.
+  std::atomic<std::chrono::steady_clock::rep> defrag_refused_since_{0};
+  std::atomic<std::chrono::steady_clock::rep> defrag_refused_until_{0};
+
+  // Only a returned block can help a pass that found none. Writers must not
+  // wait for such passes, nor for those whose reads the device keeps refusing:
+  // without a free block, the device would never refuse a write.
+  bool DefragStarved() const noexcept {
+    using std::chrono::steady_clock;
+    constexpr steady_clock::duration kPatience = std::chrono::milliseconds(100);
+    const steady_clock::duration since{
+        defrag_starved_since_.load(std::memory_order_acquire)};
+    if (since.count() != 0 &&
+        steady_clock::now().time_since_epoch() - since >= kPatience)
+      return true;
+    // The pass after a refusal can read its block and take longer than this, so
+    // the time since the last refusal does not count.
+    const steady_clock::duration refused_since{
+        defrag_refused_since_.load(std::memory_order_acquire)};
+    const steady_clock::duration refused_until{
+        defrag_refused_until_.load(std::memory_order_acquire)};
+    return refused_since.count() != 0 &&
+           refused_until - refused_since >= kPatience;
+  }
 
   // A successful copy can use output space on another device. Invalidate
   // the source's stall observation before waiting for destination durability.
   void NoteDefragProgress() noexcept {
     if (defrag_starved_since_.load(std::memory_order_relaxed) != 0) [[unlikely]]
       defrag_starved_since_.store(0, std::memory_order_release);
+    if (defrag_refused_since_.load(std::memory_order_relaxed) != 0) [[unlikely]]
+      defrag_refused_since_.store(0, std::memory_order_release);
   }
   std::vector<std::byte> scan_bitmap_;
   std::vector<MetadataPageState> bitmap_pages_;
@@ -5495,7 +5522,8 @@ class StorageEngine::Impl {
                             std::uint16_t worker_id);
   void RequestDefrag(WorkerStore& store);
 
-  // `starved`: the pass found no free block for its output.
+  // `starved`: the pass found no free block for its output, or a busy device
+  // refused a read.
   void FinishDefragPass(WorkerStore& store, bool starved = false);
   // Whether a runnable pass can still free a block for this allocation.
   bool DefragCanReclaim(std::span<const std::size_t> devices) const noexcept;
@@ -5818,6 +5846,8 @@ class StorageEngine::Impl {
   // Replace only the physical scan, retaining promotion validation, progress
   // tracking and destination durability waits in deterministic runtime tests.
   std::function<Task<absl::Status>()> tx_promotion_scan_for_test_;
+  // The same for a defrag pass over a block with live records.
+  std::function<Task<absl::Status>()> defrag_scan_for_test_;
 #endif
   std::atomic<std::int64_t> tx_cleaner_next_run_ms_{0};
   std::atomic<bool> tx_cleaner_dirty_{true};
