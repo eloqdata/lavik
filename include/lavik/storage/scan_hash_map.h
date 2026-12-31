@@ -89,6 +89,9 @@ class ScanHashMapEntryArena {
   static constexpr std::size_t kSmallSpanAdmissionBytes =
       kSpanBytes + kPageBytes;
   static constexpr std::size_t kMinSlotBytes = 16;
+  // Strides such as 24 and 40 leave odd slots only 8-byte aligned, even
+  // though the first slot starts on a 64-byte boundary.
+  static constexpr std::size_t kSlotAlignment = 8;
   static constexpr unsigned kSlotBits = 11;
   static constexpr Handle kSlotMask = (Handle{1} << kSlotBits) - 1;
   static constexpr std::uint32_t kMaximumPageId =
@@ -188,6 +191,7 @@ class ScanHashMapEntryArena {
 
  private:
   static constexpr std::size_t kPageHeaderBytes = 64;
+  static_assert(kPageHeaderBytes % kSlotAlignment == 0);
   static constexpr std::uint16_t kNoSlot =
       std::numeric_limits<std::uint16_t>::max();
   static constexpr std::uint8_t kLargeClassMarker = 0x3f;
@@ -354,6 +358,9 @@ ScanHashMapEntryArena::BuildClassSizes() noexcept {
 constexpr std::array<std::uint8_t, 513>
 ScanHashMapEntryArena::BuildClassLookup() noexcept {
   constexpr auto sizes = BuildClassSizes();
+  static_assert(std::all_of(sizes.begin(), sizes.end(), [](auto size) {
+    return size % kSlotAlignment == 0;
+  }));
   std::array<std::uint8_t, 513> lookup{};
   for (std::size_t units = 0; units < lookup.size(); ++units) {
     const std::size_t bytes = units * 8;
@@ -921,7 +928,7 @@ ScanHashMapEntryArena::ResolveWithVariant(Handle handle) const noexcept {
   const auto slot =
       (handle & kSlotMask) | ((marker & kSecondSegment) << kSlotBits);
   assert(block_size >= kClassSizes.front() &&
-         block_size <= kClassSizes.back() && block_size % 8 == 0);
+         block_size <= kClassSizes.back() && block_size % kSlotAlignment == 0);
   assert(slot < (kPageBytes - kPageHeaderBytes) / block_size);
   return {const_cast<std::byte*>(reinterpret_cast<const std::byte*>(page) +
                                  kPageHeaderBytes + slot * block_size),
@@ -1246,6 +1253,7 @@ struct ScanHashMapReadStates<0> {
 // stripe. Mutations remain owner-only; remote readers use TryRead and const
 // lookup while holding the returned guard. Writers close and drain before
 // calling synchronous mutations; missed integration fails closed.
+// EntryPolicy's StoredValue and Extra must fit the arena's 8-byte alignment.
 template <typename Value,
           unsigned MaxBucketExponent =
               std::numeric_limits<std::uint32_t>::digits,
@@ -1583,6 +1591,9 @@ class ScanHashMap {
     ExtendedEntry(const StoredValue& value, const EntryExtra& extra)
         : Entry(value), extra_(extra) {}
   };
+  static_assert(alignof(Entry) <= ScanHashMapEntryArena::kSlotAlignment);
+  static_assert(alignof(ExtendedEntry) <=
+                ScanHashMapEntryArena::kSlotAlignment);
 
   struct InsertResult {
     Entry* entry_ = nullptr;
@@ -3678,8 +3689,6 @@ ScanHashMap<Value, MaxBucketExponent, EntryPolicy,
                 sizeof(Digest),
             0};
   }
-  static_assert(alignof(Entry) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
-  static_assert(alignof(ExtendedEntry) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
   const ScanHashMapEntryArena::Allocation allocation =
       arena.Allocate(plan.bytes, plan.variant);
   if (allocation.pointer_ == nullptr) return {};
