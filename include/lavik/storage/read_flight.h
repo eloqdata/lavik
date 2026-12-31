@@ -78,6 +78,9 @@ struct ReadFlightStats {
 // All access is confined to the actual submitting worker. An accepted producer
 // owns its pin, mutable DMA lease and stable completion tag independently of
 // every waiter. Completed results are never kept in this index.
+// A producer whose read a busy device refuses keeps all of that and its place
+// in the index while it repeats the read, so requests can still join, and each
+// joined request gets the one final result.
 // A stop request alone does not close admission. The runtime drains I/O and
 // destroys all request frames before finalization; TryJoin and Start must not
 // be called after that barrier.

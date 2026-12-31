@@ -30,8 +30,10 @@ inline constexpr std::uint64_t kDeviceStallMs = 2000;
 // age of a request shows it.
 class PendingDeviceWrites {
  public:
-  // One request, from submission to completion. The awaiting coroutine or
-  // I/O completion state owns the scope on the submitting worker.
+  // One request, from submission to completion. A request that a busy device
+  // refuses and that is repeated (see storage_io.h) stays one request. The
+  // awaiting coroutine or I/O completion state owns the scope on the
+  // submitting worker.
   class Scope {
    public:
     explicit Scope(PendingDeviceWrites& pending) noexcept;
