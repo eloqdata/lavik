@@ -682,7 +682,7 @@ Task<absl::Status> StorageEngine::Impl::ActiveExpiration(WorkerStore* store) {
           });
           auto key = co_await LoadOutOfIndexKey(*store, candidate.location_,
                                                 candidate.key_bytes_);
-          if (!key.ok()) {
+          if (!key.ok()) [[unlikely]] {
             // The record moved and its old block is gone. Do not terminate this
             // worker's lifetime expiration coroutine; a later pass finds the
             // new record.
