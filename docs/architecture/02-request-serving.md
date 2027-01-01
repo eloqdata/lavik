@@ -90,6 +90,9 @@ a TLS connection is closed without plaintext output or handshake work. Pending
 TLS and replication handshakes consume slots because their eventual role is not
 known before protocol negotiation. Every session owns its slot through TLS
 setup and serving, so handshake failures and all disconnect paths release it.
+An admitted socket gets TCP keepalive with a first probe after 300 idle seconds
+and a close after three unanswered ones, so a client host that vanished cannot
+keep its slot.
 `CONFIG SET maxclients` changes admission immediately; lowering it below the
 active count leaves existing connections intact and rejects new ones until the
 count falls below the new limit. Lavik keeps 256 file descriptors outside the
@@ -227,6 +230,14 @@ racing closure is either rejected or remains visible to the drain.
    owned composite fragments, or bounded chunks. Composite MGET and finite
    client EXEC replies retain independently encoded frames through bounded
    vectored writes. Small contiguous pipeline replies are coalesced up to 64 KiB.
+   On ordinary request/reply connections, the serve loop reads no further
+   commands while a reply waits for the socket, so a peer that does not read
+   holds at most one non-transactional command batch and its current reply;
+   commands queued inside `MULTI` remain retained in `ctx.queued_` under
+   `maxmemory-clients` accounting across batches. Subscribed RESP3 connections
+   use separate reader and writer coroutines, so command reads continue while
+   replies are queued. On ordinary connections, non-streamed replies have
+   no write stall deadline.
 
 ## Command metadata and routing
 
@@ -416,8 +427,11 @@ joins it before the storage flush.
 - The reply builder is connection-owned and valid only until the current
   socket write. Direct disk replies keep their read lease; composite replies
   own their fragments until all writes finish, and unbounded replies use a
-  chunk source. A 30-second no-progress watchdog closes a connection that
-  stalls during a streamed reply, releasing any database gate or snapshot.
+  chunk source. On ordinary connections, the watchdog for a streamed reply
+  resets its timer only when a full write segment completes. Partial writes
+  within a segment do not reset it. After 30 seconds without a completed
+  segment, Lavik logs a warning and shuts down the connection so teardown
+  releases any database gate or snapshot.
   Negative-count random replies retain a charged, immutable command-time
   snapshot (including inside `EXEC`), without retaining DB/key locks during
   socket backpressure. Their encoder limits each output chunk to 1 MiB and

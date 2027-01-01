@@ -32,10 +32,10 @@
 #include <utility>
 #include <vector>
 
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "bycorf/runtime/cross_core.h"
 #include "bycorf/runtime/cycle_clock.h"
+#include "command_credentials.h"
 
 namespace lavik {
 namespace {
@@ -140,25 +140,6 @@ SlowLogShard* LocalShard() noexcept {
   return &g_slowlog_shards[worker];
 }
 
-bool ShouldRedactArgument(CommandArgsView args, std::size_t index) {
-  if (args.empty() || index == 0) return false;
-  if (absl::EqualsIgnoreCase(args.front(), "AUTH")) return true;
-  if (absl::EqualsIgnoreCase(args.front(), "HELLO")) {
-    for (std::size_t option = 1; option < args.size(); ++option) {
-      if (absl::EqualsIgnoreCase(args[option], "AUTH")) {
-        return index == option + 1 || index == option + 2;
-      }
-    }
-  }
-  if (absl::EqualsIgnoreCase(args.front(), "CONFIG") && args.size() >= 4 &&
-      absl::EqualsIgnoreCase(args[1], "SET") &&
-      (absl::EqualsIgnoreCase(args[2], "requirepass") ||
-       absl::EqualsIgnoreCase(args[2], "masterauth"))) {
-    return index == 3;
-  }
-  return false;
-}
-
 std::string TruncateArgument(std::string_view argument) {
   if (argument.size() <= kMaximumArgumentLength) return std::string(argument);
   const std::size_t omitted = argument.size() - kMaximumArgumentLength;
@@ -176,7 +157,7 @@ std::vector<std::string> CopyArguments(CommandArgsView args) {
       truncated ? kMaximumArgumentCount - 1 : args.size();
   result.reserve(copied + static_cast<std::size_t>(truncated));
   for (std::size_t index = 0; index < copied; ++index) {
-    result.push_back(ShouldRedactArgument(args, index)
+    result.push_back(IsCredentialArgument(args, index)
                          ? "(redacted)"
                          : TruncateArgument(args[index]));
   }

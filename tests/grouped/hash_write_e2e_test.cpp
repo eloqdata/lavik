@@ -1740,6 +1740,114 @@ TEST(GroupedHashWriteE2e,
             std::string(128, 's'));
 }
 
+// Keys above the index's inline limit are read from disk while a scan or an
+// expiration pass runs, and the record can move during that read. Holding the
+// reader just before it makes the move deterministic.
+class LongKeyMoveE2e : public ::testing::Test {
+ protected:
+  static constexpr int kFillers = 1500;
+
+  void SetUp() override {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+    GTEST_SKIP() << "requires the key load pauses";
+#endif
+  }
+  void TearDown() override { ::unlink(gate_.c_str()); }
+
+  // Seals the block that holds the key before the test moves it. The values
+  // stay below the grouped threshold, so no transaction cleaner is involved.
+  void Fill(Client& client) {
+    const std::string value(8000, 'f');
+    for (int i = 0; i < kFillers; ++i) {
+      ASSERT_EQ(
+          client.Command({"SET", "filler:" + std::to_string(i), value}).text_,
+          "OK");
+    }
+  }
+
+  void WaitUntilHeld(const Server& server, const char* variable) {
+    for (unsigned i = 0; i < 400; ++i) {
+      if (server.Log().find(variable) != std::string::npos) return;
+      std::this_thread::sleep_for(25ms);
+    }
+    FAIL() << server.Log();
+  }
+
+  // Replaces the key's record. With `reclaim`, nothing live stays in its old
+  // block, so defrag frees the block before the held read starts.
+  void Move(Client& client, bool reclaim) {
+    ASSERT_EQ(client.Command({"SET", key_, "after"}).text_, "OK");
+    if (!reclaim) return;
+    ASSERT_EQ(client.Command({"CONFIG", "SET", "defrag-paused", "no"}).text_,
+              "OK");
+    for (int round = 0; round < 3; ++round) {
+      ASSERT_NO_FATAL_FAILURE(Fill(client));
+      std::this_thread::sleep_for(500ms);
+    }
+  }
+
+  PrivateDisk disk_;
+  const std::string gate_ = disk_.path() + ".key-load-gate";
+  const std::string key_ = std::string(3000, 'k');
+};
+
+TEST_F(LongKeyMoveE2e, ScanReturnsAKeyThatMovesDuringItsRead) {
+  constexpr const char* kPause = "LAVIK_SCAN_BEFORE_KEY_LOAD_HOLD_FILE";
+  ScopedEnvironment hold(kPause, gate_.c_str());
+  for (const bool reclaim : {false, true}) {
+    SCOPED_TRACE(reclaim);
+    Server server(disk_);
+    Client writer(server.port());
+    ASSERT_EQ(writer.Command({"SET", key_, "before"}).text_, "OK");
+    ASSERT_NO_FATAL_FAILURE(Fill(writer));
+    std::ofstream(gate_).put('1');
+    auto scan = std::async(std::launch::async, [&] {
+      Client client(server.port());
+      std::size_t found = 0;
+      std::string cursor = "0";
+      do {
+        const auto reply = client.Command({"SCAN", cursor, "COUNT", "1000"});
+        Check(reply.items_.size() == 2, reply.text_);
+        for (const auto& key : reply.items_[1].items_)
+          found += key.text_ == key_;
+        cursor = reply.items_[0].text_;
+      } while (cursor != "0");
+      return found;
+    });
+    WaitUntilHeld(server, kPause);
+    if (!HasFatalFailure()) Move(writer, reclaim);
+    ::unlink(gate_.c_str());
+    EXPECT_EQ(scan.get(), 1u);
+  }
+}
+
+TEST_F(LongKeyMoveE2e, ExpirationKeepsRunningAfterAKeyMovesDuringItsRead) {
+  constexpr const char* kPause = "LAVIK_EXPIRY_BEFORE_KEY_LOAD_HOLD_FILE";
+  ScopedEnvironment hold(kPause, gate_.c_str());
+  Server server(disk_, 1);
+  Client client(server.port());
+  // One pass over the empty maps then takes well under a second.
+  ASSERT_EQ(
+      client.Command({"CONFIG", "SET", "active-expiration-interval-ms", "1"})
+          .text_,
+      "OK");
+  std::ofstream(gate_).put('1');
+  ASSERT_EQ(client.Command({"SET", key_, "before", "PX", "300"}).text_, "OK");
+  ASSERT_NO_FATAL_FAILURE(Fill(client));
+  ASSERT_NO_FATAL_FAILURE(WaitUntilHeld(server, kPause));
+  ASSERT_NO_FATAL_FAILURE(Move(client, true));
+  ::unlink(gate_.c_str());
+  ASSERT_EQ(client.Command({"SET", "later", "v", "PX", "1"}).text_, "OK");
+  // The fillers and the replaced key.
+  const auto kept = std::to_string(kFillers + 1);
+  std::string keys;
+  for (unsigned i = 0; i < 800 && keys != kept; ++i) {
+    std::this_thread::sleep_for(25ms);
+    keys = client.Command({"DBSIZE"}).text_;
+  }
+  EXPECT_EQ(keys, kept) << server.Log();
+}
+
 TEST(StorageReadFallbackE2e, LongKeysAndIndivisibleGroupsWithoutOverflow) {
 #if !LAVIK_TEST_FAULTS_AVAILABLE
   GTEST_SKIP() << "requires read buffer allocation failure injection";
@@ -1945,6 +2053,55 @@ TEST(GroupedHashWriteE2e, SetUsesSameGroupedLifecycleWithSetType) {
     const auto reply = client.Command({"SMISMEMBER", "set", member});
     ASSERT_EQ(reply.items_.size(), 1);
     EXPECT_EQ(reply.items_[0].text_, member == prefix + "0" ? "0" : "1");
+  }
+}
+
+// A restart gives the process a new digest seed while grouped roots keep the
+// one they were written with. The deletes shrink the value to its compact form
+// in the middle of the scan, so the cursor crosses from one seed to the other.
+TEST(GroupedHashWriteE2e, ScanCursorSurvivesDemotionAfterRestart) {
+  PrivateDisk disk;
+  constexpr unsigned kOld = 2000, kKept = 60;
+  {
+    Server server(disk);
+    Client client(server.port());
+    std::vector<std::string> hset{"HSET", "hash"}, sadd{"SADD", "set"};
+    for (unsigned i = 0; i < kOld + kKept; ++i) {
+      const auto member =
+          i < kOld ? "old:" + std::to_string(i) : "new:" + std::to_string(i);
+      hset.insert(hset.end(), {member, "v"});
+      sadd.push_back(member);
+    }
+    const auto total = std::to_string(kOld + kKept);
+    ASSERT_EQ(client.Command(hset).text_, total);
+    ASSERT_EQ(client.Command(sadd).text_, total);
+    client.Durable();
+    // Without a shutdown checkpoint, the next process draws its own seed.
+  }
+  Server recovered(disk, 3);
+  Client client(recovered.port());
+  for (const bool hash : {true, false}) {
+    const std::string key = hash ? "hash" : "set";
+    std::string cursor = "0";
+    unsigned calls = 0;
+    do {
+      const auto reply = client.Command({hash ? "HSCAN" : "SSCAN", key, cursor,
+                                         "MATCH", "old:*", "COUNT", "100"});
+      ASSERT_EQ(reply.items_.size(), 2U) << reply.text_ << recovered.Log();
+      std::vector<std::string> remove{hash ? "HDEL" : "SREM", key};
+      const auto& found = reply.items_[1].items_;
+      for (std::size_t i = 0; i < found.size(); i += hash ? 2 : 1)
+        remove.push_back(found[i].text_);
+      if (remove.size() > 2) {
+        ASSERT_EQ(client.Command(remove).text_,
+                  std::to_string(remove.size() - 2));
+      }
+      cursor = reply.items_[0].text_;
+      ASSERT_LT(++calls, 1024U);
+    } while (cursor != "0");
+    // Only the members the pattern excludes are left.
+    EXPECT_EQ(client.Command({hash ? "HLEN" : "SCARD", key}).text_,
+              std::to_string(kKept));
   }
 }
 

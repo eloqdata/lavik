@@ -330,6 +330,14 @@ Lavik 支持 RESP2/RESP3 客户端及[核心特性](#highlights)中描述的 Red
 
 - 写入成功不代表已完成同步 `fsync` 持久化屏障；选择故障语义前，请阅读
   [存储架构](docs/architecture/04-storage-and-recovery.md)。
+- 发送大型 pipeline 时，客户端应边发送边读取回复。在普通请求/回复连接上，
+  Lavik 等待写出回复时会暂停读取后续命令。如果客户端先发完所有命令再读取回复，
+  双方的 socket 缓冲区都写满后，就可能互相等待。如果客户端必须先发后读，
+  请根据请求和预期回复的字节数分批发送。仅限制每批的命令条数无法避免阻塞。
+  RESP3 订阅连接使用独立的读写协程。
+  在普通连接上，非流式回复的写入没有单独的超时限制。对于 `KEYS` 等命令的流式回复，
+  如果连续 30 秒未写完一个分段，Lavik 会记录警告并关闭连接。
+  只写出分段中的部分数据不会重置计时器。
 - Redis 风格配置文件可通过 `save <seconds> <changes>` 参数对启用自动 RDB 快照；
   `save ""` 会将其禁用。没有 `save` 指令时，Lavik 保持自动快照关闭。
 - Lavik Meta 管理原生复制和自动故障转移。参见[集群部署指南](docs/operations/cluster-deployment.md)。

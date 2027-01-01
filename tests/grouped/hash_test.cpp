@@ -1379,38 +1379,37 @@ TEST_F(HashLookupMemoryTest, CompactSetMembershipSkipsUnvisitedTail) {
   }
 }
 
-TEST_F(HashLookupMemoryTest, CompactScanRetainsCursorOrderAndOwnedMatches) {
+// The cursor can come from the grouped form that the value was demoted from,
+// so no cursor may hide an entry, and COUNT does not split the reply.
+TEST_F(HashLookupMemoryTest, CompactScanReturnsAllOwnedMatchesForAnyCursor) {
   const auto value = Value(16, 128);
   auto encoded = EncodeHashValue(value);
   ASSERT_TRUE(encoded.ok());
-  auto ordered = value.entries_;
-  std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
-    return a.digest_ != b.digest_ ? a.digest_.value_ < b.digest_.value_
-                                  : a.field_ < b.field_;
-  });
   for (const auto type : {ValueType::kHash, ValueType::kSet}) {
-    HashOperation operation{.kind_ = HashOperationKind::kScan,
-                            .scan_count_ = 3,
-                            .match_ = "field-1*"};
     std::vector<std::string> expected;
-    for (const auto& entry : ordered) {
+    for (const auto& entry : value.entries_) {
       if (!entry.field_.starts_with("field-1")) continue;
       expected.push_back(entry.field_);
       if (type == ValueType::kHash) expected.push_back(entry.value_);
     }
-    std::vector<std::string> observed;
-    do {
+    for (const std::uint64_t cursor :
+         {std::uint64_t{0}, std::uint64_t{1} << 40,
+          std::numeric_limits<std::uint64_t>::max()}) {
+      const HashOperation operation{.kind_ = HashOperationKind::kScan,
+                                    .cursor_ = cursor,
+                                    .scan_count_ = 3,
+                                    .match_ = "field-1*"};
       auto bytes = *encoded;
       CompactReadResult input = std::optional<CompactValueView>{
           CompactValueView{.encoded_ = bytes, .logical_size_ = 16}};
       auto result = ReadCompactHash(input, operation, type);
       ASSERT_TRUE(result.ok()) << result.status();
       bytes.assign(bytes.size(), '!');
+      std::vector<std::string> observed;
       for (const auto& field : result->values_) observed.push_back(*field);
-      EXPECT_TRUE(result->cursor_ == 0 || result->cursor_ > operation.cursor_);
-      operation.cursor_ = result->cursor_;
-    } while (operation.cursor_ != 0);
-    EXPECT_EQ(observed, expected);
+      EXPECT_EQ(observed, expected);
+      EXPECT_EQ(result->cursor_, 0);
+    }
   }
 }
 

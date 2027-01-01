@@ -17,6 +17,8 @@
 #include "lavik/server.h"
 
 #include <mimalloc.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
@@ -587,12 +589,27 @@ class RedisService final : public TcpService, public ClientLimit {
   Server* server_ = nullptr;
 };
 
+// Closes the connection of a client whose host vanished without FIN or RST.
+// These are the timings of Redis with its default tcp-keepalive of 300: the
+// first probe after 300 idle seconds, then two more 100 seconds apart.
+void EnableKeepalive(int fd) noexcept {
+  const auto set = [fd](int level, int option, int value) {
+    return ::setsockopt(fd, level, option, &value, sizeof(value)) == 0;
+  };
+  // Without keepalive the client is still served, as it is over a transport
+  // that has no host socket.
+  (void)(set(IPPROTO_TCP, TCP_KEEPIDLE, 300) &&
+         set(IPPROTO_TCP, TCP_KEEPINTVL, 100) &&
+         set(IPPROTO_TCP, TCP_KEEPCNT, 3) && set(SOL_SOCKET, SO_KEEPALIVE, 1));
+}
+
 bool RedisService::AdmitConnection(int fd, bool tls_endpoint) noexcept {
   std::uint64_t active = active_clients_.load(std::memory_order_relaxed);
   while (active < max_clients_.load(std::memory_order_acquire)) {
     if (active_clients_.compare_exchange_weak(active, active + 1,
                                               std::memory_order_acq_rel,
                                               std::memory_order_relaxed)) {
+      EnableKeepalive(fd);
       return true;
     }
   }
@@ -1330,10 +1347,8 @@ Task<absl::Status> RedisService::Serve(TcpStream stream) {
 
 // A gate-holding streamed reply (KEYS) is paced by the peer: a client that
 // stops reading parks the chunk write in io_uring indefinitely while the
-// database gate stays closed and graceful shutdown cannot drain. Redis
-// bounds the analogous exposure with client output-buffer limits that
-// disconnect the offender; the streaming equivalent is a stall deadline —
-// no forward progress on the socket for this long ends the connection.
+// database gate stays closed and graceful shutdown cannot drain. Close the
+// connection if no write segment completes within this interval.
 constexpr auto kStreamStallLimit = std::chrono::seconds(30);
 
 struct StreamStallState {
@@ -1397,12 +1412,20 @@ class StreamStallRef {
 // Watchdog for one streamed reply. shutdown() rather than close: it fails
 // the parked write immediately without releasing the descriptor out from
 // under the pending io_uring operation, and the serve loop's normal
-// teardown then reopens the gate and closes the socket.
-Task<absl::Status> BreakStalledStream(StreamStallRef state, int fd) {
+// teardown then reopens the gate and closes the socket. Copy connection
+// metadata by value so the detached coroutine never holds a reference to the
+// serving frame.
+Task<absl::Status> BreakStalledStream(StreamStallRef state,
+                                      std::uint64_t conn_id,
+                                      std::string peer_address, int fd) {
   while (!state->done_) {
     const auto deadline = state->last_progress_ + kStreamStallLimit;
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
+      spdlog::warn(
+          "closing client id={} addr={}: a large reply made no progress for {} "
+          "seconds; the client must read replies while it sends commands",
+          conn_id, peer_address, kStreamStallLimit.count());
       ::shutdown(fd, SHUT_RDWR);
       co_return absl::OkStatus();
     }
@@ -1419,7 +1442,8 @@ Task<absl::Status> BreakStalledStream(StreamStallRef state, int fd) {
 
 // The reply owns every fragment and the builder owns the header until this
 // await finishes. Bound both iovec count and bytes per write so large replies
-// remain below transport limits and the watchdog observes partial progress.
+// remain below transport limits. Each successful WriteAll or WriteAllV
+// resets the watchdog once, even if it took several partial writes.
 Task<absl::Status> WriteReplyContinuation(
     TcpStream& stream, std::string_view header, ReplyContinuation& continuation,
     StreamStallRef stall, OnlineLatencyTrace* diagnostics = nullptr) {
@@ -1982,7 +2006,8 @@ Task<absl::Status> RedisService::Serve(TcpStream& stream,
       stall = StreamStallRef::Make();
       stall->last_progress_ = std::chrono::steady_clock::now();
       retire_stall.state_ = stall;
-      ThisWorker().self_->Spawn(BreakStalledStream(stall, stream.NativeFd()));
+      ThisWorker().self_->Spawn(BreakStalledStream(
+          stall, ctx.conn_id_, ctx.peer_address_, stream.NativeFd()));
     }
 
     absl::Status write_status;

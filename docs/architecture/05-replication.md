@@ -1092,8 +1092,10 @@ by the database currently being scanned.
 
 Baseline scans tolerate index growth and shrinking: continuously present keys
 remain enumerable, and per-key capture state suppresses repeated bucket visits
-while preserving concurrent after-images. Baseline values are captured under
-the key-ordering boundary. Native FULL baselines and after-images carry
+while preserving concurrent after-images. A key too long for the index is read
+from disk; if an overwrite or defrag moves its record during that read, the scan
+finds the new record instead of skipping the key. Baseline values are captured
+under the key-ordering boundary. Native FULL baselines and after-images carry
 indexed values with their absolute deadlines until the Owner removes them.
 Readers hide expired values immediately. Keeping the same physical version
 on both nodes lets a new Owner publish the pending deletion after failover.
