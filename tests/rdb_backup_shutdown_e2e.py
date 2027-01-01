@@ -39,7 +39,9 @@ def main():
         hold = root / "hold"
         os.environ["LAVIK_RDB_OUTPUT_HOLD_FILE"] = str(hold)
         directory = root / "data"
-        with process(binary, directory, "first") as (client, _, log):
+        with process(
+            binary, directory, "first", extra=("--rdb-read-concurrency", "4")
+        ) as (client, _, log):
             for index in range(100):
                 assert client.call("SET", f"key:{index}", "old") == "OK"
             assert client.call("SAVE") == "OK"

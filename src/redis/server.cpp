@@ -2449,7 +2449,7 @@ int RunServer(ServerOptions options) {
       &storage,
       absl::StrCat(options.rdb_dir_, options.rdb_dir_.ends_with('/') ? "" : "/",
                    options.dbfilename_),
-      std::move(options.rdb_save_rules_));
+      std::move(options.rdb_save_rules_), options.rdb_read_concurrency_);
   InitWorkerMetrics(options.shard_count_);
   InitLatencyDiagnostics(options.shard_count_, &options.logging_);
   InitSlowLog(options.shard_count_, options.slowlog_log_slower_than_us_,

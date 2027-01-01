@@ -106,6 +106,7 @@ truncate -s 1G "${case_dir}/source.data"
 LAVIK_RDB_CAPTURE_PAUSE_MS=500 \
 "${lavik_bin}" --logtostderr --port "${source_port}" --threads 4 --no-pin-workers \
   --recv-buffers-per-worker 0 --data-file "${case_dir}/source.data" \
+  --storage-write-buffers-per-worker 2 --rdb-read-concurrency 8 \
   --rdb-dir "${case_dir}" --dbfilename dump.rdb \
   >"${case_dir}/source.log" 2>&1 &
 source_pid=$!
@@ -115,6 +116,12 @@ function_code=$'#!lua name=rdb_library\nredis.register_function{function_name="r
 [[ $("${redis_cli}" -p "${source_port}" function load "${function_code}") == rdb_library ]]
 
 emit_sets key: 1 5000 OLD | "${redis_cli}" -p "${source_port}" --pipe >/dev/null
+# Keep small Strings and a collection in one slot. A batch of 32 such
+# Strings exceeds the payload budget and must resume without skipping keys.
+batch_value=$(head -c 49152 /dev/zero | tr '\0' B)
+emit_sets '{batch}:' 1 64 "${batch_value}" |
+  "${redis_cli}" -p "${source_port}" --pipe >/dev/null
+"${redis_cli}" -p "${source_port}" hset '{batch}:hash' field OLD >/dev/null
 head -c 10485760 /dev/zero | tr '\0' A |
   "${redis_cli}" -p "${source_port}" -x set external-big >/dev/null
 # Large Hashes and an indivisible extent-backed field participate in the same
@@ -155,6 +162,8 @@ sleep 0.05
 emit_named_sets "${race_value}" "${race_keys[@]}" |
   "${redis_cli}" -p "${source_port}" --pipe >/dev/null
 wait "${race_trigger_pid}"
+"${redis_cli}" -p "${source_port}" set '{batch}:hash' NEW >/dev/null
+emit_sets '{batch}:' 1 64 NEW | "${redis_cli}" -p "${source_port}" --pipe >/dev/null
 emit_sets key: 1 5000 NEW | "${redis_cli}" -p "${source_port}" --pipe >/dev/null
 emit_sets after: 1 1000 AFTER | "${redis_cli}" -p "${source_port}" --pipe >/dev/null
 "${redis_cli}" -p "${source_port}" del key:1 key:2 key:3 >/dev/null
@@ -194,7 +203,12 @@ import_dirty=$("${redis_cli}" -p "${import_port}" info persistence |
   awk -F: '/^rdb_changes_since_last_save:/ {gsub("\r", "", $2); print $2}')
 [[ ${import_dirty} == 0 ]]
 
-[[ $("${redis_cli}" -p "${import_port}" dbsize) == 5018 ]]
+[[ $("${redis_cli}" -p "${import_port}" dbsize) == 5083 ]]
+[[ $("${redis_cli}" -p "${import_port}" hget '{batch}:hash' field) == OLD ]]
+batch_keys=()
+for i in {1..64}; do batch_keys+=("{batch}:${i}"); done
+"${redis_cli}" -p "${import_port}" --raw mget "${batch_keys[@]}" |
+  cmp - <(for i in {1..64}; do echo "${batch_value}"; done)
 [[ $("${redis_cli}" -p "${import_port}" --scan --pattern 'after:*' | wc -l) == 0 ]]
 values=$("${redis_cli}" -p "${import_port}" --scan --pattern 'key:*' |
   xargs -r -n 200 "${redis_cli}" -p "${import_port}" mget | sort | uniq -c)

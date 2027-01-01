@@ -340,6 +340,10 @@ inline std::int64_t SteadyNanos() noexcept {
 // write buffer. Only active or still-staged blocks need it; keeping it in a
 // side table avoids charging every allocated block for this state.
 struct StagingSlot {
+  // Snapshot references retain the allocation, never the staging bytes. The
+  // slot is itself protected from reclaim while active or awaiting flush.
+  // Move these references to BlockState before detaching the sealed slot.
+  std::uint32_t snapshot_pins_ = 0;
   std::uint16_t write_buffer_id_ = 0;
   // A rebound buffer contains only this tail, not the durable prefix on disk.
   std::uint32_t buffer_begin_ = kBlockHeaderBytes;
@@ -3504,7 +3508,7 @@ class StorageEngine::Impl {
                                 std::uint64_t snapshot_time_ms);
   Task<absl::StatusOr<RdbSnapshotBatch>> ReadRdbSnapshotBatch(
       std::uint64_t session_id, RdbSnapshotCursor cursor, std::size_t count,
-      std::size_t max_bytes);
+      std::size_t max_bytes, unsigned read_concurrency);
   Task<absl::Status> EndRdbSnapshot(std::uint64_t session_id);
   Task<absl::StatusOr<CollectionPage>> ReadRdbCollectionPage(
       std::uint64_t session_id, std::uint64_t token, std::uint64_t cursor);
@@ -3835,7 +3839,36 @@ class StorageEngine::Impl {
   static absl::StatusOr<DurableSystemState> DecodeSystemStateManifest(
       std::string_view encoded);
 
-  struct SnapshotReadJoin;
+  // Single waiter on the owner worker. Snapshot lanes must all finish before
+  // their parent can discard the batch, even if a sibling read failed.
+  struct SnapshotReadJoin {
+    std::size_t pending_ = 0;
+    std::coroutine_handle<> waiter_;
+    absl::Status error_;
+
+    void Complete(absl::Status status) {
+      if (!status.ok() && error_.ok()) {
+        error_ = std::move(status);
+      }
+      assert(pending_ != 0);
+      if (--pending_ == 0 && waiter_) {
+        const auto waiter = std::exchange(waiter_, {});
+        bycorf::ThisWorker().self_->Enqueue(waiter);
+      }
+    }
+
+    auto Join() {
+      struct Awaiter {
+        SnapshotReadJoin* join_;
+        bool await_ready() const noexcept { return join_->pending_ == 0; }
+        void await_suspend(std::coroutine_handle<> waiter) const noexcept {
+          join_->waiter_ = waiter;
+        }
+        void await_resume() const noexcept {}
+      };
+      return Awaiter{this};
+    }
+  };
   Task<absl::Status> ReadSnapshotRecord(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       RecordIndex& index, std::uint8_t db_id, const std::string* key,
@@ -4823,6 +4856,11 @@ class StorageEngine::Impl {
   Task<absl::Status> CaptureRdbSnapshotBeforeWriteLocked(
       WorkerStore& store, WorkerStore::PartitionStore& partition,
       std::uint8_t db_id, std::string_view key, const Digest& digest);
+  // These run without suspension on the physical owner. Extents have no
+  // staging slot and always use the ordinary block pin count.
+  static bool TryPinSnapshotBlock(WorkerStore& store, BlockState& state);
+  void UnpinSnapshotBlock(WorkerStore& store, BlockState& state,
+                          std::uint64_t block_id);
   Task<absl::Status> PinRdbSnapshotValue(
       WorkerStore::PartitionStore::RdbSnapshotValue* value);
   // Capture compact child epochs before suspension while the view is current.
@@ -4837,11 +4875,12 @@ class StorageEngine::Impl {
       std::size_t first_page, std::size_t end_page);
   Task<absl::Status> ReleaseRdbSnapshotValue(
       WorkerStore::PartitionStore::RdbSnapshotValue* value);
+  struct RdbBatchBudget;
   Task<absl::StatusOr<std::optional<storage::RdbSnapshotValue>>>
   MaterializeRdbSnapshotKey(WorkerStore& store,
                             WorkerStore::PartitionStore& partition,
                             std::uint64_t session_id, std::uint8_t db_id,
-                            std::string key);
+                            std::string key, RdbBatchBudget* budget);
 
   // Whether a full sync still takes the writes to this partition. A session
   // whose queue is final keeps its subscribers only for the values they pin.
