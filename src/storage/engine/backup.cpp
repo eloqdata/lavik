@@ -231,6 +231,32 @@ absl::Status StorageEngine::Impl::BeginRdbSnapshot(
   return absl::OkStatus();
 }
 
+bool StorageEngine::Impl::TryPinSnapshotBlock(WorkerStore& store,
+                                              BlockState& state) {
+  auto* slot = StagingFor(store, state);
+  const auto retained = slot ? slot->snapshot_pins_ : 0;
+  if (state.pin_count() >= BlockState::kPinMask - retained) return false;
+  // A foreground writer can hold the very key lock the scanner needs while
+  // waiting for a write buffer. Never make the return of a flushed buffer
+  // depend on a future scan. Actual reads still acquire their own I/O pins.
+  if (slot)
+    ++slot->snapshot_pins_;
+  else
+    state.PinLocal();
+  return true;
+}
+
+void StorageEngine::Impl::UnpinSnapshotBlock(WorkerStore& store,
+                                             BlockState& state,
+                                             std::uint64_t block_id) {
+  if (auto* slot = StagingFor(store, state)) {
+    assert(slot->snapshot_pins_ != 0);
+    --slot->snapshot_pins_;
+  } else {
+    UnpinBlock(store, state, block_id);
+  }
+}
+
 Task<absl::Status> StorageEngine::Impl::PinRdbSnapshotValue(
     WorkerStore::PartitionStore::RdbSnapshotValue* value) {
   if (value == nullptr || value->pins_held_) {
@@ -265,10 +291,9 @@ Task<absl::Status> StorageEngine::Impl::PinRdbSnapshotValue(
           state->allocation_epoch_ != pin.allocation_epoch_ ||
           (pin.extent_ && state->kind_ != BlockKind::kPayloadExtent) ||
           (!pin.extent_ && state->kind_ == BlockKind::kPayloadExtent) ||
-          state->pin_count() == BlockState::kPinMask) {
+          !TryPinSnapshotBlock(block_store, *state)) {
         co_return absl::AbortedError("stale RDB snapshot block");
       }
-      state->PinLocal();
       co_return absl::OkStatus();
     };
     absl::Status status;
@@ -289,9 +314,8 @@ Task<absl::Status> StorageEngine::Impl::PinRdbSnapshotValue(
       UnlockGuard unlock(&block_store.store_state_mutex_, block_store.worker_);
       BlockState* state = FindBlockState(block_store, pin.block_id_);
       if (state != nullptr && state->allocated_ &&
-          state->allocation_epoch_ == pin.allocation_epoch_ &&
-          state->pin_count() != 0) {
-        UnpinBlock(block_store, *state, pin.block_id_);
+          state->allocation_epoch_ == pin.allocation_epoch_) {
+        UnpinSnapshotBlock(block_store, *state, pin.block_id_);
       }
       co_return absl::OkStatus();
     };
@@ -337,9 +361,8 @@ Task<absl::Status> StorageEngine::Impl::ReleaseRdbSnapshotValue(
       UnlockGuard unlock(&block_store.store_state_mutex_, block_store.worker_);
       BlockState* state = FindBlockState(block_store, pin.block_id_);
       if (state != nullptr && state->allocated_ &&
-          state->allocation_epoch_ == pin.allocation_epoch_ &&
-          state->pin_count() != 0) {
-        UnpinBlock(block_store, *state, pin.block_id_);
+          state->allocation_epoch_ == pin.allocation_epoch_) {
+        UnpinSnapshotBlock(block_store, *state, pin.block_id_);
       }
       co_return absl::OkStatus();
     };
@@ -549,10 +572,44 @@ Task<absl::Status> StorageEngine::Impl::CaptureRdbSnapshotBeforeWriteLocked(
   }
 }
 
+// Worker-local. Reserve against the snapshot version under the key lock:
+// the live index's type and size can already describe a post-cut overwrite.
+// A rejected key stays untouched and will be retried from the same scan cursor.
+struct StorageEngine::Impl::RdbBatchBudget {
+  std::size_t remaining_keys;
+  std::size_t remaining_bytes;
+  bool empty = true;
+  bool deferred = false;
+
+  bool Admit(const RecordLocation& location, std::size_t key_bytes) {
+    constexpr std::size_t kSmallStringBytes = 64 * 1024;
+    const bool shareable =
+        location.value_type() == ValueType::kString && !location.grouped() &&
+        !location.external() && location.logical_size_ <= kSmallStringBytes &&
+        key_bytes <= remaining_bytes &&
+        location.logical_size_ <= remaining_bytes - key_bytes;
+    if (!remaining_keys || (!empty && !shareable)) {
+      deferred = true;
+      return false;
+    }
+    empty = false;
+    if (shareable) {
+      --remaining_keys;
+      remaining_bytes -= key_bytes + location.logical_size_;
+    } else {
+      // A stream owns the only collection token. Large values likewise run
+      // alone, allowing one oversized value to make progress.
+      remaining_keys = 0;
+    }
+    return true;
+  }
+};
+
 Task<absl::StatusOr<std::optional<RdbSnapshotValue>>>
 StorageEngine::Impl::MaterializeRdbSnapshotKey(
     WorkerStore& store, WorkerStore::PartitionStore& partition,
-    std::uint64_t session_id, std::uint8_t db_id, std::string key) {
+    std::uint64_t session_id, std::uint8_t db_id, std::string key,
+    RdbBatchBudget* budget) {
   using SavedValue = WorkerStore::PartitionStore::RdbSnapshotValue;
   using Phase = SavedValue::Phase;
   const Digest digest = ComputeDigest(key);
@@ -582,6 +639,7 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
     if (!partition.indexes_.Get(db_id))
       co_return std::optional<RdbSnapshotValue>{};
     auto& index = partition.indexes_[db_id];
+    bool admitted = false;
     while (true) {
       auto resolved = co_await FindVerifiedEntry(store, index, digest, key);
       if (!resolved.ok()) {
@@ -626,6 +684,12 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
           .block_pins_ = nullptr,
           .phase_ = Phase::kInflight,
       };
+      // Relocation retries keep the shared lock and the same logical value.
+      if (budget && !admitted) {
+        if (!budget->Admit(candidate.location_, key.size()))
+          co_return std::optional<RdbSnapshotValue>{};
+        admitted = true;
+      }
       if (candidate.location_.grouped()) {
         auto grouped = partition.grouped_objects_[db_id].Lookup(
             key, GroupedObjectVersion{
@@ -693,6 +757,8 @@ StorageEngine::Impl::MaterializeRdbSnapshotKey(
   } else {
     assert(saved->value_.phase_ == Phase::kOldValue);
     assert(saved->value_.pins_held_);
+    if (budget && !budget->Admit(saved->value_.location_, key.size()))
+      co_return std::optional<RdbSnapshotValue>{};
     saved->value_.phase_ = Phase::kInflight;
   }
 
@@ -769,8 +835,10 @@ Task<absl::StatusOr<RdbSnapshotBatch>>
 StorageEngine::Impl::ReadRdbSnapshotBatch(std::uint64_t session_id,
                                           RdbSnapshotCursor cursor,
                                           std::size_t count,
-                                          std::size_t max_bytes) {
-  if (session_id == 0 || count == 0 || max_bytes == 0) {
+                                          std::size_t max_bytes,
+                                          unsigned read_concurrency) {
+  if (session_id == 0 || count == 0 || max_bytes == 0 ||
+      read_concurrency == 0 || read_concurrency > kMaxRdbReadConcurrency) {
     co_return absl::InvalidArgumentError("invalid RDB snapshot batch request");
   }
   WorkerStore& store = CurrentStore();
@@ -805,20 +873,13 @@ StorageEngine::Impl::ReadRdbSnapshotBatch(std::uint64_t session_id,
     co_return absl::FailedPreconditionError(
         "finish the outstanding RDB stream before scanning");
   SnapshotReadGuard read_guard(&store.rdb_snapshot_->readers_);
-  // A batch is allowed to contain fewer values than requested. Keeping one
-  // outstanding key avoids retaining multiple graphs and makes cancellation
-  // and file-entry output ownership bounded independently of key count.
-  count = 1;
-
   RdbSnapshotBatch result{
       .cursor_ = cursor,
       .values_ = {},
   };
-  std::size_t logical_bytes = 0;
   std::size_t partitions_visited = 0;
   constexpr std::size_t kMaxEmptyPartitionsPerBatch = 64;
-  while (result.values_.size() < count && logical_bytes < max_bytes &&
-         result.cursor_.partition_index_ < store.partitions_.size()) {
+  while (result.cursor_.partition_index_ < store.partitions_.size()) {
     auto& partition = store.partitions_[result.cursor_.partition_index_];
     auto* capture =
         partition.rdb_snapshot_ ? &*partition.rdb_snapshot_ : nullptr;
@@ -829,36 +890,75 @@ StorageEngine::Impl::ReadRdbSnapshotBatch(std::uint64_t session_id,
 
     if (!result.cursor_.finalizing_) {
       if (result.cursor_.db_id_ < options_.database_count_) {
-        const std::size_t remaining = count - result.values_.size();
         const auto scan_start = result.cursor_.index_cursor_;
-        auto scanned = co_await ScanPartition(
-            partition.id_, result.cursor_.db_id_, result.cursor_.index_cursor_,
-            std::max<std::size_t>(remaining, 1), capture->snapshot_time_ms_,
-            max_bytes - logical_bytes);
+        // Bound work between cancellation checks, even for an unbounded
+        // caller. Scan can overshoot its target by a whole index bucket.
+        auto scanned =
+            co_await ScanPartition(partition.id_, result.cursor_.db_id_,
+                                   scan_start, std::min<std::size_t>(count, 32),
+                                   capture->snapshot_time_ms_, max_bytes);
         if (!scanned.ok()) co_return scanned.status();
-        result.cursor_.index_cursor_ = scanned->cursor_;
-        for (std::string& key : scanned->keys_) {
-          auto value = co_await MaterializeRdbSnapshotKey(
-              store, partition, session_id, result.cursor_.db_id_,
-              std::move(key));
-          if (!value.ok()) co_return value.status();
-          if (value->has_value()) {
-            logical_bytes += (**value).key_.size();
-            logical_bytes += (**value).value_.encoded_.size();
+        if (count == 1) {
+          // A scan can return several keys from the last bucket. Revisit
+          // that bucket until all visible keys have a Done marker.
+          for (auto& key : scanned->keys_) {
+            auto value = co_await MaterializeRdbSnapshotKey(
+                store, partition, session_id, result.cursor_.db_id_,
+                std::move(key), nullptr);
+            if (!value.ok()) co_return value.status();
+            if (!value->has_value()) continue;
             result.values_.push_back(std::move(**value));
-            // RecordIndex::Scan visits a whole bucket and may exceed count.
-            // Resume that bucket on the next batch; the dirty-map Done or
-            // Inflight markers skip already emitted keys. Advancing past it
-            // here would silently lose its other keys, while materializing
-            // them all would violate the one-stream-per-worker contract.
-            result.cursor_.index_cursor_ = scan_start;
             break;
           }
+          if (!result.values_.empty()) break;
+          result.cursor_.index_cursor_ = scanned->cursor_;
+          if (scanned->cursor_ == 0) ++result.cursor_.db_id_;
+          continue;
+        }
+        RdbBatchBudget budget{count, max_bytes};
+        std::size_t next = 0;
+        auto& keys = scanned->keys_;
+        const auto lanes =
+            std::min<std::size_t>({read_concurrency, count, keys.size()});
+        SnapshotReadJoin join;
+        join.pending_ = lanes;
+        // All lanes run on the owner worker and hold at most one key lock
+        // each. Drain them even on failure before the snapshot read guard
+        // or any borrowed scan state can be destroyed.
+        auto read_keys = [&]() -> Task<absl::Status> {
+          while (join.error_.ok() && !budget.deferred && next < keys.size()) {
+            if (!budget.remaining_keys) {
+              budget.deferred = true;
+              break;
+            }
+            auto value = co_await MaterializeRdbSnapshotKey(
+                store, partition, session_id, result.cursor_.db_id_,
+                std::move(keys[next++]), &budget);
+            if (!value.ok()) {
+              join.Complete(value.status());
+              co_return absl::OkStatus();
+            }
+            if (value->has_value())
+              result.values_.push_back(std::move(**value));
+          }
+          join.Complete(absl::OkStatus());
+          co_return absl::OkStatus();
+        };
+        if (lanes == 1) {
+          co_await read_keys();
+        } else if (lanes > 1) {
+          for (std::size_t n = 0; n < lanes; ++n)
+            store.worker_->SpawnBackground(read_keys());
+          co_await join.Join();
+        }
+        if (!join.error_.ok()) co_return join.error_;
+        // Done markers suppress duplicates on a partial bucket. Only cross
+        // the database boundary after every scanned key has been accounted for.
+        if (!budget.deferred) {
+          result.cursor_.index_cursor_ = scanned->cursor_;
+          if (scanned->cursor_ == 0) ++result.cursor_.db_id_;
         }
         if (!result.values_.empty()) break;
-        if (result.cursor_.index_cursor_ == 0) {
-          ++result.cursor_.db_id_;
-        }
         continue;
       }
       capture->accepting_ = false;
@@ -877,8 +977,9 @@ StorageEngine::Impl::ReadRdbSnapshotBatch(std::uint64_t session_id,
       std::uint8_t db_id_ = 0;
       std::string key_;
     };
-    std::vector<DirtyKey> old_keys;
-    const std::size_t remaining = count - result.values_.size();
+    std::optional<DirtyKey> old_key;
+    // The final pass can contain arbitrary retained graphs. Drain one at a
+    // time.
     result.cursor_.dirty_cursor_ = capture->dirty_keys_.Scan(
         result.cursor_.dirty_cursor_, [&](auto& entry) {
           if (entry.value_.phase_ ==
@@ -888,23 +989,22 @@ StorageEngine::Impl::ReadRdbSnapshotBatch(std::uint64_t session_id,
           } else if (entry.value_.phase_ ==
                          WorkerStore::PartitionStore::RdbSnapshotValue::Phase::
                              kOldValue &&
-                     old_keys.size() < remaining) {
+                     !old_key) {
             const std::string_view composite = entry.key();
             if (!composite.empty()) {
-              old_keys.push_back(DirtyKey{
+              old_key.emplace(DirtyKey{
                   .db_id_ = static_cast<std::uint8_t>(composite.front()),
                   .key_ = std::string(composite.substr(1)),
               });
             }
           }
         });
-    for (DirtyKey& key : old_keys) {
+    if (old_key) {
       auto value = co_await MaterializeRdbSnapshotKey(
-          store, partition, session_id, key.db_id_, std::move(key.key_));
+          store, partition, session_id, old_key->db_id_,
+          std::move(old_key->key_), nullptr);
       if (!value.ok()) co_return value.status();
       if (value->has_value()) {
-        logical_bytes += (**value).key_.size();
-        logical_bytes += (**value).value_.encoded_.size();
         result.values_.push_back(std::move(**value));
       }
     }
@@ -1193,10 +1293,11 @@ Task<absl::StatusOr<CollectionPage>> StorageEngine::Impl::ReadRdbCollectionPage(
             co_await physical.store_state_mutex_.Lock();
             UnlockGuard unlock(&physical.store_state_mutex_, physical.worker_);
             const auto* block = engine->FindBlockState(physical, pin.block_id_);
-            co_return block != nullptr && block->allocated_ &&
-                    block->allocation_epoch_ == pin.allocation_epoch_
-                ? block->pin_count()
-                : 0;
+            if (!block || !block->allocated_ ||
+                block->allocation_epoch_ != pin.allocation_epoch_)
+              co_return 0;
+            const auto* slot = StagingFor(physical, *block);
+            co_return block->pin_count() + (slot ? slot->snapshot_pins_ : 0);
           };
           // if/else, not ?:, to keep the two co_awaits in separate full
           // expressions. GCC 13 can reuse the wrong coroutine-frame slot

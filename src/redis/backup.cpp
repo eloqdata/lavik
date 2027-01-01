@@ -16,6 +16,7 @@
 
 #include "backup.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -184,7 +185,7 @@ class RdbOutputQueue {
   std::condition_variable condition_;
   std::deque<std::string> queue_;
   std::size_t queued_bytes_ = 0;
-  // A lease covers one complete RDB key, not one queue fragment. Other
+  // A lease spans all fragments of a large entry or batch. Other
   // producers cannot occupy the bounded queue while the lease owner loads
   // its next page, so backpressure cannot strand a partially emitted key.
   unsigned entry_owner_ = UINT_MAX;
@@ -220,6 +221,9 @@ BackupRequestContext CaptureRequestContext(const CommandRequest& request) {
 
 // Set by an orderly shutdown before it waits for the active save.
 std::atomic<bool> g_automatic_backups_stopped{false};
+
+// Set once during server initialization, before any backup can run.
+unsigned g_rdb_read_concurrency = 1;
 
 class BackupJob : public std::enable_shared_from_this<BackupJob> {
  public:
@@ -528,63 +532,103 @@ class BackupJob : public std::enable_shared_from_this<BackupJob> {
                                                      value.collection_token_);
   }
 
+  static constexpr std::size_t kBatchBytes = 1024 * 1024;
+
+  // The storage layer returns a collection or oversized entry alone. Keep
+  // those on the streaming path even when parallel reads are enabled.
+  static bool CanPack(const storage::RdbSnapshotBatch& batch) {
+    if (batch.values_.empty()) return false;
+    const auto& first = batch.values_.front();
+    return first.collection_token_ == 0 &&
+           first.value_.value_type_ == storage::ValueType::kString &&
+           first.key_.size() + first.value_.encoded_.size() <= kBatchBytes;
+  }
+
+  Task<absl::Status> PushStrings(storage::RdbSnapshotBatch& batch) {
+    std::string bytes;
+    for (auto& value : batch.values_) {
+      assert(value.collection_token_ == 0 &&
+             value.value_.value_type_ == storage::ValueType::kString);
+      auto entry = rdb::EncodeFileEntry(value.db_id_, value.key_, value.value_);
+      if (!entry.ok()) co_return entry.status();
+      if (bytes.empty()) {
+        bytes = std::move(*entry);
+      } else {
+        bytes.append(*entry);
+      }
+    }
+    batch.values_.clear();
+    // Complete entries go into the queue atomically. TryPush without an
+    // owner waits for an active multi-fragment entry to finish.
+    while (!output_.TryPush(&bytes)) {
+      if (output_.failed())
+        co_return absl::InternalError("RDB output writer failed");
+      auto running = CheckShutdown();
+      if (!running.ok()) co_return running;
+      auto status = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
+                                              std::chrono::milliseconds(1));
+      if (!status.ok()) co_return status;
+    }
+    co_return absl::OkStatus();
+  }
+
+  Task<absl::Status> WriteEntry(unsigned worker_id,
+                                storage::RdbSnapshotValue& value) {
+    while (!output_.TryBeginEntry(worker_id)) {
+      if (output_.failed())
+        co_return absl::InternalError("RDB output writer failed");
+      auto running = CheckShutdown();
+      if (!running.ok()) co_return running;
+      auto status = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
+                                              std::chrono::milliseconds(1));
+      if (!status.ok()) co_return status;
+    }
+    struct EntryLease {
+      RdbOutputQueue* queue;
+      unsigned owner;
+      ~EntryLease() { queue->EndEntry(owner); }
+    } lease{&output_, worker_id};
+    if (value.collection_token_ != 0)
+      co_return co_await WriteCollection(worker_id, value);
+    auto fragment =
+        rdb::EncodeFileEntry(value.db_id_, value.key_, value.value_);
+    // Release transient data before a full output queue can suspend us.
+    std::string().swap(value.value_.encoded_);
+    std::string().swap(value.key_);
+    if (!fragment.ok()) co_return fragment.status();
+    co_return co_await PushEntrySpan(worker_id, *fragment);
+  }
+
   Task<absl::Status> ScanWorker(unsigned worker_id) {
     absl::Status status = absl::OkStatus();
     storage::RdbSnapshotCursor cursor;
-    unsigned reads_since_yield = 0;
+    std::size_t keys_since_yield = 0;
     {
       while (status.ok()) {
         status = CheckShutdown();
         if (!status.ok()) break;
-        // Grouped keys carry only a retained-view token; pages are loaded after
-        // this producer acquires exclusive ownership of the file-entry stream.
+        // Even with serial reads, batching shortens the gaps between I/Os
+        // and can displace foreground traffic. Keep both optimizations opt-in.
+        const bool parallel = g_rdb_read_concurrency > 1;
         auto batch = co_await storage_->ReadRdbSnapshotBatch(
-            session_id_, cursor, 1, 8ULL * 1024 * 1024);
+            session_id_, cursor, parallel ? 64 : 1,
+            parallel ? kBatchBytes : 8 * kBatchBytes, g_rdb_read_concurrency);
         if (!batch.ok()) {
           status = batch.status();
           break;
         }
         cursor = batch->cursor_;
-        for (storage::RdbSnapshotValue& value : batch->values_) {
-          while (!output_.TryBeginEntry(worker_id)) {
-            if (output_.failed()) {
-              status = absl::InternalError("RDB output writer failed");
-              break;
-            }
-            status = CheckShutdown();
-            if (!status.ok()) break;
-            status = co_await bycorf::SleepFor(*bycorf::ThisWorker().self_,
-                                               std::chrono::milliseconds(1));
-            if (!status.ok()) break;
-          }
-          if (!status.ok()) break;
-          struct EntryLease {
-            RdbOutputQueue* queue;
-            unsigned owner;
-            ~EntryLease() { queue->EndEntry(owner); }
-          } lease{&output_, worker_id};
-          if (value.collection_token_ != 0) {
-            status = co_await WriteCollection(worker_id, value);
-            if (!status.ok()) break;
-            continue;
-          }
-          auto fragment =
-              rdb::EncodeFileEntry(value.db_id_, value.key_, value.value_);
-          // Dirty tracking holds only pinned physical locations. Drop this
-          // transient materialization as soon as its RDB bytes exist, before a
-          // full output queue can suspend this worker.
-          std::string().swap(value.value_.encoded_);
-          std::string().swap(value.key_);
-          if (!fragment.ok()) {
-            status = fragment.status();
-            break;
-          }
-          status = co_await PushEntrySpan(worker_id, *fragment);
-          if (!status.ok()) break;
+        keys_since_yield += std::max<std::size_t>(1, batch->values_.size());
+        if (parallel && CanPack(*batch)) {
+          status = co_await PushStrings(*batch);
+        } else if (!batch->values_.empty()) {
+          assert(batch->values_.size() == 1);
+          auto& value = batch->values_.front();
+          status = co_await WriteEntry(worker_id, value);
         }
         if (!status.ok() || batch->done_) break;
-        if (++reads_since_yield == 64) {
-          reads_since_yield = 0;
+        if (keys_since_yield >= 64) {
+          keys_since_yield = 0;
           co_await bycorf::Yield(*bycorf::ThisWorker().self_);
         }
       }
@@ -748,10 +792,12 @@ CommandReply Reply(std::string_view encoded) {
 }  // namespace
 
 void InitRdbBackup(storage::StorageEngine* storage, std::string target_path,
-                   std::vector<RdbSaveRule> save_rules) {
+                   std::vector<RdbSaveRule> save_rules,
+                   unsigned read_concurrency) {
   g_backup_storage = storage;
   g_backup_target_path = std::move(target_path);
   g_save_rules = std::move(save_rules);
+  g_rdb_read_concurrency = read_concurrency;
   g_scheduled_backup.reset();
   g_scheduled_active.store(false, std::memory_order_relaxed);
   g_synchronous_save.store(false, std::memory_order_relaxed);

@@ -582,6 +582,15 @@ void StorageEngine::Impl::ReleaseStagingBuffer(WorkerStore& store,
       // the last possible append, even when the buffer is already gone.
       if (slot->archive_dirty_)
         store.engine_->QueueArchiveClear(store, block_id);
+      // Reclaim checks the physical pin count once a block leaves staging.
+      // Transfer exactly once on seal, not when an active stream only yields
+      // its buffer. This owner-local transition cannot suspend.
+      if (slot->snapshot_pins_ != 0) [[unlikely]] {
+        [[maybe_unused]] const auto prior = state.pins_.fetch_add(
+            slot->snapshot_pins_, std::memory_order_relaxed);
+        assert((prior & BlockState::kPinMask) <=
+               BlockState::kPinMask - slot->snapshot_pins_);
+      }
       *slot = StagingSlot{};
       slot->next_free_ = store.free_staging_slot_;
       store.free_staging_slot_ = state.staging_slot_;

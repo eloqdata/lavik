@@ -356,6 +356,16 @@ active backup fans snapshot capture and scanning back out to every data worker.
 SAVE keeps ordinary clients suspended until the RDB finishes; workers continue
 servicing control and replication tasks. BGSAVE releases database gates after
 snapshot capture and reports completion through LASTSAVE and INFO persistence.
+
+The startup option `rdb-read-concurrency` (1–32, default 1) limits in-flight
+small String reads per worker during file backups. It does not reserve IOPS
+for clients. The default processes one key at a time. Higher limits enable
+batched scans, concurrent reads, and a single queue insertion for multiple
+complete entries. Each worker checks the snapshot version's type and size
+under the key lock and drains all reads before releasing the batch. Large
+entries and streamed collections retain exclusive output ownership across
+fragments so other workers cannot interleave their bytes.
+
 Concurrent RDB saves are rejected, including BGSAVE SCHEDULE, following Redis
 7.2.14. BGSAVE in EXEC schedules one immutable request context behind the
 transaction's completion, so its snapshot includes later transaction writes.

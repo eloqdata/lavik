@@ -166,9 +166,40 @@ class RemoteGetTestPeer : public testing::Test {
     }
   }
 
+  void CheckSnapshotAcrossBufferYield() {
+    auto& engine = *storage_.impl_;
+    auto& store = *engine.stores_[0];
+    const auto available = Pool().available_write_buffers();
+    block_.Reset(0, 7);
+    block_.allocated_ = true;
+    block_.committed_bytes_ = kBlockHeaderBytes + 4096;
+    block_.live_bytes_ = 4096;
+    store.active_block_ = ActiveBlock{.block_id_ = 1, .allocation_epoch_ = 7};
+    block_.staging_slot_ = store.staging_slots_.size();
+    auto& slot = store.staging_slots_.emplace_back();
+    ASSERT_TRUE(Pool().TryAcquireWriteBuffer(&slot.write_buffer_id_));
+    ASSERT_TRUE(engine.TryPinSnapshotBlock(store, block_));
+
+    engine.ReleaseFlushedStagingBuffer(store, block_, 1);
+    EXPECT_EQ(Pool().available_write_buffers(), available);
+    ASSERT_NE(block_.staging_slot_, 0);
+    EXPECT_EQ(slot.snapshot_pins_, 1);
+    EXPECT_EQ(block_.pin_count(), 0);
+
+    // A second return must not transfer the same reference twice.
+    ASSERT_TRUE(Pool().TryAcquireWriteBuffer(&slot.write_buffer_id_));
+    engine.ReleaseFlushedStagingBuffer(store, block_, 1);
+    engine.SealAppendStream(store, store.active_block_);
+    EXPECT_EQ(block_.staging_slot_, 0);
+    ASSERT_EQ(block_.pin_count(), 1);
+    engine.UnpinSnapshotBlock(store, block_, 1);
+    EXPECT_EQ(block_.pin_count(), 0);
+    EXPECT_EQ(Pool().available_write_buffers(), available);
+  }
+
   enum class UnpinPoint { kBeforeRelease, kAfterCount, kAfterRelease };
 
-  void CheckFlushedBufferRelease(UnpinPoint point) {
+  void CheckFlushedBufferRelease(UnpinPoint point, bool snapshot = false) {
     auto& engine = *storage_.impl_;
     auto& store = *engine.stores_[0];
     const auto available = Pool().available_write_buffers();
@@ -182,6 +213,15 @@ class RemoteGetTestPeer : public testing::Test {
     ASSERT_TRUE(Pool().TryAcquireWriteBuffer(
         &store.staging_slots_.back().write_buffer_id_));
     ASSERT_EQ(Pool().available_write_buffers(), available - 1);
+    if (snapshot) {
+      // Logical references must survive sealing even if the last actual
+      // reader releases its pin from another worker.
+      ASSERT_TRUE(engine.TryPinSnapshotBlock(store, block_));
+      ASSERT_TRUE(engine.TryPinSnapshotBlock(store, block_));
+      ASSERT_TRUE(engine.TryPinSnapshotBlock(store, block_));
+      engine.UnpinSnapshotBlock(store, block_, 1);
+      EXPECT_EQ(store.staging_slots_.back().snapshot_pins_, 2);
+    }
     ASSERT_TRUE(block_.TryRemotePin());
     auto unpin = [&] {
       bycorf::SetThisWorker(1, &cross_core_, &owner_);
@@ -218,6 +258,14 @@ class RemoteGetTestPeer : public testing::Test {
       while (block_.release_pending_ &&
              std::chrono::steady_clock::now() < until)
         worker_.RunOnce(false);
+    }
+    if (snapshot) {
+      ASSERT_EQ(Pool().available_write_buffers(), available);
+      ASSERT_EQ(block_.staging_slot_, 0);
+      ASSERT_EQ(block_.pin_count(), 2);
+      engine.UnpinSnapshotBlock(store, block_, 1);
+      EXPECT_EQ(block_.pin_count(), 1);
+      engine.UnpinSnapshotBlock(store, block_, 1);
     }
     EXPECT_EQ(block_.pin_count(), 0);
     EXPECT_FALSE(block_.release_pending_);
@@ -849,6 +897,21 @@ TEST_F(RemoteGetTestPeer, ReadsRecordWithoutCrc) {
   }
   EXPECT_EQ(block_.pin_count(), 0);
   EXPECT_EQ(Pool().available_read_buffers(), 1);
+}
+
+TEST_F(RemoteGetTestPeer, SnapshotPinTransfersOnlyWhenTheSlotIsDetached) {
+  CheckSnapshotAcrossBufferYield();
+}
+
+TEST_F(RemoteGetTestPeer, SnapshotRetainsAllocationButReturnsFlushedBuffer) {
+  ASSERT_NO_FATAL_FAILURE(
+      CheckFlushedBufferRelease(UnpinPoint::kBeforeRelease, true));
+  ASSERT_NO_FATAL_FAILURE(
+      CheckFlushedBufferRelease(UnpinPoint::kAfterRelease, true));
+#if LAVIK_FAULTS_ENABLED
+  ASSERT_NO_FATAL_FAILURE(
+      CheckFlushedBufferRelease(UnpinPoint::kAfterCount, true));
+#endif
 }
 
 TEST_F(RemoteGetTestPeer, FlushReturnsStagingBufferAcrossLastRemoteUnpin) {

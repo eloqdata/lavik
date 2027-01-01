@@ -18,35 +18,6 @@
 
 namespace lavik::storage {
 
-struct StorageEngine::Impl::SnapshotReadJoin {
-  std::size_t pending_ = 0;
-  std::coroutine_handle<> waiter_;
-  absl::Status error_;
-
-  void Complete(absl::Status status) {
-    if (!status.ok() && error_.ok()) {
-      error_ = std::move(status);
-    }
-    assert(pending_ != 0);
-    if (--pending_ == 0 && waiter_) {
-      const auto waiter = std::exchange(waiter_, {});
-      bycorf::ThisWorker().self_->Enqueue(waiter);
-    }
-  }
-
-  auto Join() {
-    struct Awaiter {
-      SnapshotReadJoin* join_;
-      bool await_ready() const noexcept { return join_->pending_ == 0; }
-      void await_suspend(std::coroutine_handle<> waiter) const noexcept {
-        join_->waiter_ = waiter;
-      }
-      void await_resume() const noexcept {}
-    };
-    return Awaiter{this};
-  }
-};
-
 Task<absl::Status> StorageEngine::Impl::PinFullSyncExtents(
     ExtentManifest extents) {
   if (extents == nullptr) {

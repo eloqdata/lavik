@@ -442,6 +442,10 @@ int main(int argc, char** argv) {
   app.add_option("--rdb-dir", options.rdb_dir_,
                  "Filesystem directory for Redis-compatible RDB backups")
       ->capture_default_str();
+  app.add_option("--rdb-read-concurrency", options.rdb_read_concurrency_,
+                 "Maximum concurrent small String reads per worker during "
+                 "SAVE/BGSAVE (1-32, values above 1 enable batching)")
+      ->capture_default_str();
   app.add_option("--dbfilename", options.dbfilename_,
                  "Filename written by SAVE/BGSAVE inside --rdb-dir")
       ->capture_default_str();

@@ -42,6 +42,7 @@
 #include "bycorf/runtime/cross_core.h"
 #include "lavik/numeric_endpoint.h"
 #include "lavik/storage/buffer_pool.h"
+#include "lavik/storage/engine.h"
 
 namespace lavik {
 namespace {
@@ -163,6 +164,7 @@ constexpr ConfigOption kScalarOptions[] = {
     ScalarOption<&ServerOptions::load_rdb_file_>("load-rdb"),
     ScalarOption<&ServerOptions::rdb_dir_>("rdb-dir"),
     ScalarOption<&ServerOptions::rdb_dir_>("dir"),
+    ScalarOption<&ServerOptions::rdb_read_concurrency_>("rdb-read-concurrency"),
     ScalarOption<&ServerOptions::dbfilename_>("dbfilename"),
     ScalarOption<&ServerOptions::tls_replication_>("tls-replication"),
     ScalarOption<&ServerOptions::load_rdb_replace_>("load-rdb-replace"),
@@ -863,6 +865,12 @@ absl::Status ValidateServerOptions(const ServerOptions& options) {
   if (options.load_rdb_replace_ && options.load_rdb_file_.empty()) {
     return absl::InvalidArgumentError(
         "load-rdb-replace requires load-rdb to be configured");
+  }
+  if (options.rdb_read_concurrency_ == 0 ||
+      options.rdb_read_concurrency_ > storage::kMaxRdbReadConcurrency) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("rdb-read-concurrency must be between 1 and ",
+                     storage::kMaxRdbReadConcurrency));
   }
   if (options.rdb_dir_.empty()) {
     return absl::InvalidArgumentError("rdb-dir must not be empty");

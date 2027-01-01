@@ -937,6 +937,14 @@ borrow any returned buffer and resume beyond its durable prefix; old pages
 stay on disk and are neither copied nor rewritten. Reads use staging only for
 the tail present in the currently attached buffer.
 
+An RDB snapshot retains the physical allocation independently of readers
+using the current write buffer. While a block has a staging slot, the owner
+tracks these references on the slot. A temporary buffer return preserves
+the slot and its references. Before detaching a sealed slot the owner adds
+those references to the block pin count without suspending. This lets a
+writer obtain a flushed buffer even if a scanner needs a key lock that the
+writer holds. Readers using the buffer itself must still drain first.
+
 Foreground and relocation writers release worker store state and join the same
 owner-local FIFO; a returned slot transfers directly to its oldest waiter.
 Writers recheck outstanding buffer demand on exit. Capacity does

@@ -27,8 +27,11 @@
 
 namespace lavik {
 
+// Configure file backups before starting workers. The read limit applies
+// independently to each worker, including during policy-triggered saves.
 void InitRdbBackup(storage::StorageEngine* storage, std::string target_path,
-                   std::vector<RdbSaveRule> save_rules);
+                   std::vector<RdbSaveRule> save_rules,
+                   unsigned read_concurrency);
 // True after initialization only when at least one automatic save policy was
 // configured. Callers use this to avoid creating an idle timer coroutine.
 bool AutomaticRdbBackupsConfigured() noexcept;

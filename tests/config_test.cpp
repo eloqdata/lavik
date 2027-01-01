@@ -714,6 +714,21 @@ TEST(RedisConfigTest, RejectsLoadRdbReplaceWithoutSource) {
       ApplyRedisConfigDirective({"load-rdb-replace", "maybe"}, &options).ok());
 }
 
+TEST(RedisConfigTest, BoundsRdbReadConcurrencyPerWorker) {
+  ServerOptions options;
+  EXPECT_EQ(options.rdb_read_concurrency_, 1u);
+  EXPECT_FALSE(
+      ApplyRedisConfigDirective({"rdb-read-concurrency", "0"}, &options).ok());
+  ASSERT_TRUE(
+      ApplyRedisConfigDirective({"rdb-read-concurrency", "32"}, &options).ok());
+  EXPECT_EQ(options.rdb_read_concurrency_, 32u);
+  EXPECT_TRUE(ValidateServerOptions(options).ok());
+  options.rdb_read_concurrency_ = 33;
+  EXPECT_FALSE(ValidateServerOptions(options).ok());
+  options.rdb_read_concurrency_ = 0;
+  EXPECT_FALSE(ValidateServerOptions(options).ok());
+}
+
 TEST(RedisConfigTest, RejectsInvalidRdbOutputNames) {
   ServerOptions options;
   options.rdb_dir_.clear();

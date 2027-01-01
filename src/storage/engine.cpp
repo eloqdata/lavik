@@ -156,8 +156,9 @@ absl::Status StorageEngine::BeginRdbSnapshot(std::uint64_t session_id,
 
 Task<absl::StatusOr<RdbSnapshotBatch>> StorageEngine::ReadRdbSnapshotBatch(
     std::uint64_t session_id, RdbSnapshotCursor cursor, std::size_t count,
-    std::size_t max_bytes) {
-  return impl_->ReadRdbSnapshotBatch(session_id, cursor, count, max_bytes);
+    std::size_t max_bytes, unsigned read_concurrency) {
+  return impl_->ReadRdbSnapshotBatch(session_id, cursor, count, max_bytes,
+                                     read_concurrency);
 }
 
 Task<absl::Status> StorageEngine::EndRdbSnapshot(std::uint64_t session_id) {

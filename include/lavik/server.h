@@ -127,6 +127,9 @@ struct ServerOptions {
   // RDB output always uses a normal filesystem directory, independently of
   // whether data_files_ names regular files, block devices, or SPDK devices.
   std::string rdb_dir_{"."};
+  // Per-worker limit on concurrent small String reads during RDB saves.
+  // This bounds outstanding work, not the device's aggregate IOPS.
+  unsigned rdb_read_concurrency_ = 1;
   std::string dbfilename_{"dump.rdb"};
   // Empty preserves Lavik's historical opt-in persistence behavior. Redis
   // configuration files can add one or more automatic RDB save policies.

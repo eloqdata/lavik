@@ -1319,6 +1319,9 @@ struct RdbSnapshotCursor {
   bool finalizing_ = false;
 };
 
+// Upper bound on concurrently materialized snapshot keys per worker.
+inline constexpr unsigned kMaxRdbReadConcurrency = 32;
+
 struct RdbSnapshotBatch {
   RdbSnapshotCursor cursor_;
   std::vector<RdbSnapshotValue> values_;
@@ -1651,9 +1654,12 @@ class StorageEngine {
   // pins its old physical record in a partition-local ScanHashMap.
   absl::Status BeginRdbSnapshot(std::uint64_t session_id,
                                 std::uint64_t snapshot_time_ms);
+  // Read up to count keys on the owning worker. Compact Strings can share a
+  // byte-bounded batch with at most read_concurrency loads in flight. A single
+  // oversized key or streaming collection is returned alone to ensure progress.
   bycorf::Task<absl::StatusOr<RdbSnapshotBatch>> ReadRdbSnapshotBatch(
       std::uint64_t session_id, RdbSnapshotCursor cursor, std::size_t count,
-      std::size_t max_bytes);
+      std::size_t max_bytes, unsigned read_concurrency = 1);
   // Run on the snapshot's owning worker. Only one collection stream may be
   // outstanding per worker; finish it before requesting another batch. Cursor
   // starts at zero and must equal the preceding page's next_cursor_. A page
