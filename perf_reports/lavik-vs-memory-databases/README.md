@@ -1,35 +1,35 @@
-# Lavik v0.4.0 and in-memory databases on String workloads
+# Lavik and in-memory databases on String workloads
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-On December 7, 2026 (UTC), we measured 110 configurations across 330 one-minute windows in Azure East US. Each cell gives the arithmetic mean throughput (ops/s) and the mean of the three per-window p99.9 latencies (ms).
+In Azure East US, we measured 70 configurations across 210 one-minute windows on 2 vCPUs on January 1, 2027 (UTC). The 16-vCPU results cover 40 configurations across 120 one-minute windows on December 7, 2026 (UTC). Each cell gives the arithmetic mean throughput (ops/s) and the mean of the three per-window p99.9 latencies (ms).
 
-Lavik v0.4.0 (commit `2e801173430688d4298748d502c193f413556569`) used local NVMe. Redis, Valkey and Dragonfly kept their datasets in RAM. Compare products at equal key counts. The larger Lavik datasets show how its performance changes with capacity.
+The 2-vCPU server ran Lavik v0.9.0 (commit `ac9975ccc6218369cfae1ea87664f0a3ab704ed4`). The 16-vCPU server ran Lavik v0.4.0 (commit `2e801173430688d4298748d502c193f413556569`). Lavik used local NVMe. Redis, Valkey and Dragonfly kept their datasets in RAM. Compare products at equal key counts. The larger Lavik datasets show how its performance changes with capacity.
 
 ## 2 vCPU
 
-At 1M keys, Dragonfly reached the highest GET throughput (230,876 ops/s at 160 connections). Lavik reached the highest SET throughput (229,327 ops/s at 320 connections).
+At 1M keys, Dragonfly reached the highest GET throughput (232,893 ops/s at 160 connections). Lavik reached the highest SET throughput (240,034 ops/s at 320 connections).
 
 ![GET / SET, ops/s and p99.9 (ms)](2vcpu-combined.svg)
 
 The chart shows 16, 32, 80, 160 and 320 connections. The table also includes 640 and 1,280.
 
-| Operation | Connections | Lavik 0.4.0 / 1M | Lavik 0.4.0 / 100M | Redis 8.12.1 / 1M | Valkey 9.2.1 / 1M | Dragonfly 2.1 / 1M |
+| Operation | Connections | Lavik 0.9.0 / 1M | Lavik 0.9.0 / 100M | Redis 8.12.2 / 1M | Valkey 9.2.2 / 1M | Dragonfly 2.2.3 / 1M |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | 16 | 104,179 / 0.324 | 113,307 / 0.242 | 143,651 / 0.215 | 145,296 / 0.228 | 148,640 / 0.220 |
-| GET | 32 | 185,692 / 0.391 | 193,912 / 0.298 | 177,966 / 0.311 | 210,434 / 0.271 | 215,838 / 0.300 |
-| GET | 80 | 215,628 / 0.687 | 215,613 / 0.626 | 189,192 / 0.631 | 221,663 / 0.516 | 229,597 / 0.735 |
-| GET | 160 | 215,642 / 1.159 | 215,644 / 1.103 | 190,163 / 1.450 | 213,046 / 1.194 | 230,876 / 1.626 |
-| GET | 320 | 215,608 / 3.002 | 215,638 / 2.676 | 197,838 / 3.322 | 212,486 / 3.007 | 226,920 / 3.423 |
-| GET | 640 | 215,713 / 5.972 | 215,640 / 6.356 | 199,817 / 8.138 | 213,304 / 7.466 | 224,368 / 9.940 |
-| GET | 1280 | 216,188 / 13.972 | 218,648 / 12.244 | 194,365 / 18.218 | 213,415 / 13.994 | 205,170 / 24.362 |
-| SET | 16 | 143,463 / 0.236 | 156,084 / 0.212 | 136,151 / 0.228 | 148,782 / 0.231 | 149,322 / 0.226 |
-| SET | 32 | 191,699 / 0.332 | 192,295 / 0.327 | 170,384 / 0.319 | 191,800 / 0.295 | 211,064 / 0.306 |
-| SET | 80 | 219,565 / 0.695 | 212,044 / 0.810 | 171,498 / 0.802 | 192,212 / 0.820 | 224,093 / 0.791 |
-| SET | 160 | 228,108 / 1.596 | 218,449 / 1.748 | 170,378 / 1.954 | 192,433 / 1.314 | 224,900 / 1.668 |
-| SET | 320 | 229,327 / 3.951 | 221,514 / 3.108 | 171,244 / 4.175 | 183,770 / 3.508 | 224,190 / 3.226 |
-| SET | 640 | 228,464 / 6.794 | 220,499 / 5.567 | 170,311 / 11.199 | 179,601 / 8.255 | 220,888 / 10.751 |
-| SET | 1280 | 224,856 / 13.268 | 214,426 / 14.612 | 171,178 / 23.338 | 178,280 / 16.831 | 198,850 / 24.575 |
+| GET | 16 | 106,861 / 0.327 | 107,448 / 0.239 | 133,489 / 0.252 | 163,697 / 0.220 | 152,754 / 0.231 |
+| GET | 32 | 194,298 / 0.394 | 195,072 / 0.287 | 169,924 / 0.362 | 212,290 / 0.306 | 217,550 / 0.308 |
+| GET | 80 | 216,294 / 0.759 | 212,218 / 0.684 | 185,558 / 0.692 | 214,813 / 0.602 | 230,982 / 0.676 |
+| GET | 160 | 212,947 / 1.439 | 212,953 / 1.476 | 190,683 / 1.540 | 206,475 / 1.450 | 232,893 / 1.626 |
+| GET | 320 | 215,067 / 3.178 | 215,381 / 3.140 | 191,253 / 3.620 | 202,106 / 3.594 | 226,977 / 3.316 |
+| GET | 640 | 216,463 / 6.356 | 215,158 / 6.463 | 202,363 / 6.900 | 203,252 / 9.023 | 221,931 / 7.284 |
+| GET | 1280 | 216,498 / 11.690 | 215,440 / 11.988 | 186,031 / 17.407 | 201,937 / 17.194 | 208,079 / 13.610 |
+| SET | 16 | 152,825 / 0.226 | 154,035 / 0.239 | 131,783 / 0.244 | 164,992 / 0.236 | 149,379 / 0.242 |
+| SET | 32 | 205,353 / 0.327 | 202,817 / 0.300 | 164,942 / 0.340 | 198,175 / 0.306 | 208,954 / 0.322 |
+| SET | 80 | 231,374 / 0.666 | 224,992 / 0.668 | 167,256 / 0.807 | 202,972 / 0.820 | 216,941 / 0.748 |
+| SET | 160 | 237,971 / 1.572 | 232,523 / 1.602 | 164,726 / 2.028 | 194,732 / 1.991 | 217,914 / 1.735 |
+| SET | 320 | 240,034 / 3.167 | 234,776 / 3.215 | 161,614 / 4.330 | 193,325 / 3.679 | 217,451 / 3.471 |
+| SET | 640 | 229,834 / 6.196 | 232,706 / 6.335 | 160,084 / 10.388 | 188,993 / 9.023 | 217,522 / 6.975 |
+| SET | 1280 | 226,486 / 11.540 | 230,105 / 11.775 | 157,089 / 19.882 | 186,572 / 17.620 | 203,623 / 13.930 |
 
 ## 16 vCPU
 
@@ -50,11 +50,11 @@ At 1,280 connections and 10M keys, Lavik reached 1,221,399 GET and 1,042,194 SET
 
 ## Method and raw measurements
 
-The 2-vCPU server used a separate 16-thread client. The 16-vCPU server used a separate 32-vCPU, 32-thread client. Redis and Valkey I/O threads and Dragonfly proactor threads matched the server vCPU count. memtier ran GET and overwrite SET separately with 1 KiB values and pipeline depth 1. All measured windows recorded zero connection errors.
+The 2-vCPU server used a separate 16-thread memtier_benchmark 2.5.1 client. The 16-vCPU server used a separate 32-vCPU, 32-thread client. Redis and Valkey I/O threads and Dragonfly proactor threads matched the server vCPU count. memtier ran GET and overwrite SET separately with 1 KiB values. All measured windows recorded zero connection errors.
 
 Each sweep began with a full dataset load. The in-memory peers and smaller Lavik datasets then ran a 10-second GET warmup before the sweep. The 1B-key Lavik sweep proceeded directly from load and validation to measurement.
 
-[Raw windows, commands, validation and summary tables](https://github.com/eloqdata/lavik-agent/tree/2a7ab7fae6b3d1c6dca73fc7bda3d856b9f73300/perf_reports/lavik-v0.4.0-memory-2026-12-07)
+Raw windows, commands, validation and summary tables for [2 vCPUs](https://github.com/eloqdata/lavik-agent/tree/1d3f2de6a2b400648c20accd00b8ae295746742c/perf_reports/lavik-v0.9.0-memory-2027-01-01) and [16 vCPUs](https://github.com/eloqdata/lavik-agent/tree/2a7ab7fae6b3d1c6dca73fc7bda3d856b9f73300/perf_reports/lavik-v0.4.0-memory-2026-12-07).
 
 ## Resource usage
 
@@ -62,11 +62,11 @@ RSS spans process resident memory at the end of each measured window. Client CPU
 
 | Server vCPUs | System | RSS (MiB) | Client CPU (cores) | Max server steal (%) |
 | --- | --- | --- | --- | --- |
-| 2 | Dragonfly | 952–956 | 2.07 | 0.000 |
-| 2 | Lavik / 1000000 | 190–200 | 2.17 | 0.000 |
-| 2 | Lavik / 100000000 | 4,273–4,284 | 2.08 | 0.000 |
-| 2 | Redis | 1,285–1,668 | 1.76 | 0.000 |
-| 2 | Valkey | 1,288–1,949 | 1.76 | 0.000 |
+| 2 | Dragonfly | 950–954 | 3.53 | 0.000 |
+| 2 | Lavik / 1000000 | 189–191 | 3.79 | 0.000 |
+| 2 | Lavik / 100000000 | 3,515–3,518 | 3.74 | 0.000 |
+| 2 | Redis | 1,285–2,273 | 2.96 | 0.000 |
+| 2 | Valkey | 1,288–1,871 | 2.81 | 0.000 |
 | 16 | Dragonfly | 9,217–9,222 | 10.73 | 0.000 |
 | 16 | Lavik / 10000000 | 953–977 | 12.17 | 0.000 |
 | 16 | Lavik / 1000000000 | 39,867–39,887 | 11.60 | 0.000 |
@@ -77,9 +77,9 @@ All 2-vCPU sweeps and the 16-vCPU 1B-key sweep used distinct client seeds. The 1
 
 ## Prepare the server and client
 
-1. Provision separate Ubuntu 24.04 server and client VMs in the same Azure East US availability zone. For 2 vCPUs, use a Standard_L2aos_v5 server and Standard_L16aos_v5 client. For 16 vCPUs, use a Standard_L16aos_v4 server and Standard_L32aos_v5 client. Install memtier_benchmark and redis-cli on the client and connect to port 6379 over the private network.
-2. Run one product at a time using the standard Lavik v0.4.0 Linux x86_64 release, Redis 8.12.1, Valkey 9.2.1 or Dragonfly 2.1. Disable transparent hugepages on the server and set vm.overcommit_memory=1. For Lavik, follow the [SPDK setup guide](../../docs/operations/spdk-storage.md) with dedicated empty NVMe devices and VFIO. Reserve 2 GiB of hugepages on 2 vCPUs and 8 GiB on 16 vCPUs. Bind the benchmark devices using their local PCI addresses and namespace IDs.
-3. Download formal-small.tgz or formal-large.tgz from the pinned raw measurements above. Extract it and select the matching dataset directory. Use its server-command.json arguments, substituting local binary paths, private addresses and output directories. For Lavik, also apply eal-environment.json with the local PCI addresses. For Redis and Valkey, fill and SAVE with the load configuration, then restart from that RDB. Use the in-memory configuration for Dragonfly.
+1. Provision separate Ubuntu 24.04 server and client VMs in the same Azure East US availability zone. For 2 vCPUs, use a Standard_L2aos_v5 server and Standard_D16as_v7 client in the same proximity placement group. For 16 vCPUs, use a Standard_L16aos_v4 server and Standard_L32aos_v5 client. Install memtier_benchmark and redis-cli on the client and connect to port 6379 over the private network.
+2. Run one product at a time using the versions in the corresponding table and the standard Lavik Linux x86_64 release. Disable transparent hugepages on the server and set vm.overcommit_memory=1. For Lavik, follow the [SPDK setup guide](../../docs/operations/spdk-storage.md) with dedicated empty NVMe devices and VFIO. Reserve 2 GiB of hugepages on 2 vCPUs and 8 GiB on 16 vCPUs. Bind the benchmark devices using their local PCI addresses and namespace IDs.
+3. Download formal-small.tgz or formal-large.tgz from the pinned raw measurements above. Extract it and select the matching dataset directory. Use its server-command.json arguments, substituting local binary paths, private addresses and output directories. For Lavik, also apply server-env.json (2 vCPUs) or eal-environment.json (16 vCPUs) with the local PCI addresses. For Redis and Valkey, fill and SAVE with the load configuration, then restart from that RDB. Use the in-memory configuration for Dragonfly.
 4. For Lavik and Dragonfly, fill the empty database from the separate client using the archived fill.command.json. For Redis and Valkey, start this step with the dataset restored from the RDB in step 3. In all four cases, verify the key count and sampled value lengths before warmup. Apply the warmup described above, then sweep GET followed by overwrite SET with three runs at each connection count. Use the matching command.json arguments and a separate output path for each run. Average throughput and per-window p99.9 separately.
 
 ## Reproduce the 16-vCPU GET measurement at 1B keys
