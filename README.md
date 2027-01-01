@@ -367,16 +367,17 @@ for the command suites exercised by the project. Operational differences include
 - A successful write is not a synchronous `fsync` fence; see the
   [storage architecture](docs/architecture/04-storage-and-recovery.md) before
   selecting failure semantics.
-- A client must read replies while it sends a large pipeline. On ordinary
-  request/reply connections (outside RESP3 subscribed mode, which uses separate
-  reader and writer coroutines), Lavik reads no further commands while a reply
-  waits for the client, so the server never collects unsent replies without a
-  limit as Redis does. A client that first sends the whole pipeline and then
-  reads, as many libraries do, gets stuck once the socket buffers on both sides
-  are full, which takes a few megabytes. Split such a pipeline, for example
-  into 10,000 commands each. On ordinary request/reply connections, Lavik
-  closes the connection only if a streamed reply, such as that of `KEYS`, makes
-  no progress for 30 seconds, and logs a warning.
+- Read replies while sending a large pipeline. On ordinary request/reply
+  connections, Lavik pauses command reads while it waits to write a reply.
+  If the client sends the entire pipeline before reading, both sides can
+  block when their socket buffers fill. If your client must send first,
+  split the pipeline into batches based on request and expected reply sizes
+  in bytes. A command count alone cannot prevent a stall. RESP3 subscribed
+  connections use separate reader and writer coroutines.
+  On ordinary connections, non-streamed replies have no write timeout of
+  their own. For streamed replies such as `KEYS`, Lavik logs a
+  warning and closes the connection if 30 seconds pass without completing
+  a write segment. Partial writes within a segment do not reset the timer.
 - Redis-style configuration files may enable automatic RDB snapshots with
   `save <seconds> <changes>` pairs; `save ""` disables them. Lavik keeps
   automatic snapshots disabled when no `save` directive is present.

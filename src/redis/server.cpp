@@ -1347,10 +1347,8 @@ Task<absl::Status> RedisService::Serve(TcpStream stream) {
 
 // A gate-holding streamed reply (KEYS) is paced by the peer: a client that
 // stops reading parks the chunk write in io_uring indefinitely while the
-// database gate stays closed and graceful shutdown cannot drain. Redis
-// bounds the analogous exposure with client output-buffer limits that
-// disconnect the offender; the streaming equivalent is a stall deadline —
-// no forward progress on the socket for this long ends the connection.
+// database gate stays closed and graceful shutdown cannot drain. Close the
+// connection if no write segment completes within this interval.
 constexpr auto kStreamStallLimit = std::chrono::seconds(30);
 
 struct StreamStallState {
@@ -1444,7 +1442,8 @@ Task<absl::Status> BreakStalledStream(StreamStallRef state,
 
 // The reply owns every fragment and the builder owns the header until this
 // await finishes. Bound both iovec count and bytes per write so large replies
-// remain below transport limits and the watchdog observes partial progress.
+// remain below transport limits. Each successful WriteAll or WriteAllV
+// resets the watchdog once, even if it took several partial writes.
 Task<absl::Status> WriteReplyContinuation(
     TcpStream& stream, std::string_view header, ReplyContinuation& continuation,
     StreamStallRef stall, OnlineLatencyTrace* diagnostics = nullptr) {

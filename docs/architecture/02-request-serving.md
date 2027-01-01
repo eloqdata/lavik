@@ -236,9 +236,8 @@ racing closure is either rejected or remains visible to the drain.
    commands queued inside `MULTI` remain retained in `ctx.queued_` under
    `maxmemory-clients` accounting across batches. Subscribed RESP3 connections
    use separate reader and writer coroutines, so command reads continue while
-   replies are queued. That ordinary reply wait has no limit of its own. Only a
-   chunked reply, which can retain a snapshot, ends the connection after 30
-   seconds without progress.
+   replies are queued. On ordinary connections, non-streamed replies have
+   no write stall deadline.
 
 ## Command metadata and routing
 
@@ -418,8 +417,11 @@ joins it before the storage flush.
 - The reply builder is connection-owned and valid only until the current
   socket write. Direct disk replies keep their read lease; composite replies
   own their fragments until all writes finish, and unbounded replies use a
-  chunk source. A 30-second no-progress watchdog closes a connection that
-  stalls during a streamed reply, releasing any database gate or snapshot.
+  chunk source. On ordinary connections, the watchdog for a streamed reply
+  resets its timer only when a full write segment completes. Partial writes
+  within a segment do not reset it. After 30 seconds without a completed
+  segment, Lavik logs a warning and shuts down the connection so teardown
+  releases any database gate or snapshot.
   Negative-count random replies retain a charged, immutable command-time
   snapshot (including inside `EXEC`), without retaining DB/key locks during
   socket backpressure. Their encoder limits each output chunk to 1 MiB and
