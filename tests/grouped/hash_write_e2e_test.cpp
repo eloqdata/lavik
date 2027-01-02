@@ -2167,6 +2167,9 @@ TEST(GroupedHashWriteE2e, ScanSurvivesDemotionAndRepromotionBetweenCalls) {
       client.Durable();
       ASSERT_EQ(disk.LatestRootGrouped(key), false);
       ASSERT_EQ(client.Command(grow).text_, "240");
+      // A compact scan would return all survivors and hide a failed promotion.
+      client.Durable();
+      ASSERT_EQ(disk.LatestRootGrouped(key), true);
       while (cursor != "0") {
         page = client.Command(
             {scan, key, cursor, "MATCH", "keep:*", "COUNT", "1"});
@@ -2177,7 +2180,6 @@ TEST(GroupedHashWriteE2e, ScanSurvivesDemotionAndRepromotionBetweenCalls) {
         cursor = next;
       }
       EXPECT_EQ(seen, kept);
-      client.Durable();
       EXPECT_EQ(InspectHashLayout(disk, key).root_.seed_, before.root_.seed_);
       remove.resize(2);
       for (std::size_t i = 2; i < grow.size(); i += hash ? 2 : 1)
@@ -2192,6 +2194,7 @@ TEST(GroupedHashWriteE2e, ScanSurvivesDemotionAndRepromotionBetweenCalls) {
       Client client(server.port());
       ASSERT_EQ(client.Command(grow).text_, "240");
       client.Durable();
+      ASSERT_EQ(disk.LatestRootGrouped(key), true);
       ASSERT_EQ(server.Wait(true), 0) << server.Log();
     }
     EXPECT_EQ(InspectHashLayout(disk, key).root_.seed_, before.root_.seed_);
