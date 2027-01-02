@@ -97,7 +97,8 @@ bool NeedsGroupedHash(const HashValue& value) {
   // Small hashes keep the compact path. Crossing the threshold publishes a
   // complete grouped graph atomically; grouped publication separately decides
   // whether a shrinking after-image can return to compact storage.
-  std::uint64_t bytes = kHashValueHeaderBytes;
+  std::uint64_t bytes =
+      value.seed_ ? kSeededHashValueHeaderBytes : kHashValueHeaderBytes;
   for (const auto& entry : value.entries_) {
     bytes += 8 + entry.field_.size() + entry.value_.size();
     if (bytes >= kCollectionPromotionBytes) return true;
@@ -183,7 +184,6 @@ absl::StatusOr<HashResult> ReadHashScanResult(std::string_view payload,
                                               std::size_t count,
                                               const HashOperation& operation,
                                               ValueType type,
-                                              const DigestSeed* seed = nullptr,
                                               std::uint64_t next_cursor = 0) {
   HashResult result;
   result.key_exists_ = true;
@@ -195,62 +195,23 @@ absl::StatusOr<HashResult> ReadHashScanResult(std::string_view payload,
   if (reader->size() != count)
     return absl::DataLossError(
         "Hash element count does not match record metadata");
-  struct ScanEntry {
-    Digest digest_;
-    HashEntryView entry_;
-  };
-  if (count > SIZE_MAX / sizeof(ScanEntry))
-    return MemoryLimitError("OOM Hash scan index is too large");
-  auto scratch = TryReserveMemory(count * sizeof(ScanEntry));
-  if (!scratch) {
-    RecordMemoryRejection();
-    return MemoryLimitError("OOM Hash scan index");
-  }
-  // The cursor needs digest order, not owned fields. Keep only views under
-  // this page's lease and copy the matched reply after selecting its range.
-  std::vector<ScanEntry> entries;
-  entries.reserve(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    auto entry = reader->Next();
-    if (!entry.ok()) return entry.status();
-    entries.push_back(
-        {seed ? ComputeDigest(entry->field_, *seed) : Digest{}, *entry});
-  }
-  std::size_t begin = 0;
-  std::size_t end = count;
-  // A compact value has no seed of its own and is returned whole, which ends
-  // the scan. Its cursor can come from the grouped form it was demoted from,
-  // whose persisted seed may predate this process, so the cursor's position
-  // says nothing about the entries here. The promotion threshold bounds the
-  // reply.
-  if (seed != nullptr) {
-    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-      return a.digest_ != b.digest_ ? a.digest_.value_ < b.digest_.value_
-                                    : a.entry_.field_ < b.entry_.field_;
-    });
-    const auto first =
-        std::lower_bound(entries.begin(), entries.end(), operation.cursor_,
-                         [](const auto& entry, std::uint64_t cursor) {
-                           return ScanCursorPrefix(entry.digest_) < cursor;
-                         });
-    begin = static_cast<std::size_t>(first - entries.begin());
-    end = begin + std::min<std::uint64_t>(operation.scan_count_, count - begin);
-    while (end < count && end != begin &&
-           entries[end].digest_ == entries[end - 1].digest_)
-      ++end;
-    if (end < count) result.cursor_ = ScanCursorPrefix(entries[end].digest_);
-  }
+  // COUNT is a hint. A whole routing leaf (or an entire compact value)
+  // needs no per-field digest order. Inspect once for admission, then copy
+  // only matches while the read lease is still held.
   const std::size_t width = type == ValueType::kHash ? 2 : 1;
   std::size_t matched = 0;
   std::size_t retained = sizeof(HashResult);
-  const auto matches = [&](const ScanEntry& entry) {
+  const auto matches = [&](const HashEntryView& entry) {
     return operation.match_ == "*" ||
-           lavik::RedisGlobMatch(operation.match_, entry.entry_.field_);
+           lavik::RedisGlobMatch(operation.match_, entry.field_);
   };
-  for (auto i = begin; i < end; ++i) {
-    if (!matches(entries[i])) continue;
-    entries[begin + matched] = entries[i];
-    const auto& entry = entries[begin + matched++].entry_;
+  auto inspect = *reader;
+  for (std::size_t i = 0; i < count; ++i) {
+    auto item = inspect.Next();
+    if (!item.ok()) return item.status();
+    const auto& entry = *item;
+    if (!matches(entry)) continue;
+    ++matched;
     for (const auto bytes :
          {width * sizeof(std::optional<std::string>),
           std::max(entry.field_.size(), std::string{}.capacity()) + 1,
@@ -268,10 +229,12 @@ absl::StatusOr<HashResult> ReadHashScanResult(std::string_view payload,
     return MemoryLimitError("OOM Hash scan output");
   }
   result.values_.reserve(matched * width);
-  for (auto i = begin; i < begin + matched; ++i) {
-    result.values_.emplace_back(std::in_place, entries[i].entry_.field_);
-    if (width == 2)
-      result.values_.emplace_back(std::in_place, entries[i].entry_.value_);
+  for (std::size_t i = 0; i < count; ++i) {
+    auto entry = reader->Next();
+    if (!entry.ok()) return entry.status();
+    if (!matches(*entry)) continue;
+    result.values_.emplace_back(std::in_place, entry->field_);
+    if (width == 2) result.values_.emplace_back(std::in_place, entry->value_);
   }
   retained = sizeof(HashResult) +
              result.values_.capacity() * sizeof(result.values_[0]);
@@ -1157,10 +1120,9 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
   }
   if (grouped != nullptr && (operation.kind_ == HashOperationKind::kScan ||
                              operation.kind_ == HashOperationKind::kReadPage)) {
-    // Public SCAN cursors are field digests under the persisted routing seed,
-    // so deletes and splits cannot shift a field behind its cursor. Internal
-    // page projections keep key intent for the entire traversal and need only
-    // the next immutable routing prefix, without rebuilding digest order.
+    // A cursor names the next unvisited hash range. After re-promotion
+    // its boundary (or a legacy field digest) may be inside a larger leaf.
+    // Floor revisits that leaf rather than skipping its unvisited suffix.
     const auto& groups = grouped->directory().groups();
     const auto* route = groups.Floor(operation.cursor_);
     if (route == nullptr)
@@ -1200,7 +1162,6 @@ Task<absl::StatusOr<HashResult>> StorageEngine::Impl::ExecuteHashLikeLocked(
         loaded->field_count_ == 0 ? std::string_view{}
                                   : payload.substr(kHashGroupHeaderBytes),
         loaded->field_count_, operation, value_type,
-        &grouped->directory().root().seed_,
         next != groups.end() ? next->first : 0);
     if (!scanned.ok() && absl::IsInternal(scanned.status()))
       co_return absl::DataLossError(scanned.status().message());

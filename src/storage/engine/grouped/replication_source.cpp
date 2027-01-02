@@ -355,7 +355,7 @@ StorageEngine::Impl::MeasureFullSyncCollection(
   std::uint64_t bytes = location.value_type() == ValueType::kString ? 0
                         : location.value_type() == ValueType::kHash ||
                                 location.value_type() == ValueType::kSet
-                            ? 32
+                            ? kLegacyHashValueHeaderBytes
                             : 8;
   while (!stream->pages_done_) {
     auto page = co_await NextFullSyncCollectionPage(stream);

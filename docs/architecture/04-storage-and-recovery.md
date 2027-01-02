@@ -329,6 +329,15 @@ header CRC. Device labels, block headers, fixed metadata, shutdown checkpoints,
 system-state/catalog extents and replication frames always retain their CRCs.
 Readers predating these flags cannot consume no-CRC objects.
 
+Compact Hash and Set values and nonempty hash-routed leaf bodies use
+`LHVALUE2`. The 16-byte little-endian header contains the eight-byte magic,
+a 32-bit entry count and a 32-bit total byte length including the header.
+The length's high bit marks an additional 16-byte routing seed carried by
+demoted compact values. Leaves use their root's seed. Readers also accept
+`LHVALUE1` with a fixed 32-byte header and no seed. Re-encoding a value or
+leaf writes the current format. Untouched leaves can retain the older format
+in the same collection. Older binaries cannot read the new payloads.
+
 The compact Stream payload uses the current `LXS1` layout, including persisted
 macro-node entry counts that preserve approximate-trim boundaries across
 restart and RDB export/import. It does not reconstruct those boundaries from
@@ -746,9 +755,10 @@ workers and do not affect Redis-slot routing. A cold recovery chooses a fresh
 seed; a successful shutdown-checkpoint recovery restores the checkpoint seed
 before hashing any key so its serialized top-level digests remain valid.
 External keys and decoded Hash or Set fields retain or reconstruct a digest
-only as a lookup aid, and collisions are verified against complete keys. The
-seed and top-level digests appear only in the one-use checkpoint, never in
-authoritative records or replication protocols.
+only as a lookup aid, and collisions are verified against complete keys.
+Only the one-use checkpoint restores top-level digests and their seed.
+Persisted collection routing seeds remain local to the collection and never
+determine top-level lookup after recovery.
 
 All partition and logical-database indexes on a worker allocate entries from a
 shared arena, so sparse indexes share capacity instead of stranding it at

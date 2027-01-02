@@ -1099,6 +1099,9 @@ under the key-ordering boundary. Native FULL baselines and after-images carry
 indexed values with their absolute deadlines until the Owner removes them.
 Readers hide expired values immediately. Keeping the same physical version
 on both nodes lets a new Owner publish the pending deletion after failover.
+Hash and Set FULL payloads use the seed-free `LHVALUE1` framing with a
+64-bit logical byte length for both compact and grouped sources. The receiver
+encodes local values and chooses its own routing seed on promotion.
 Large external values pin immutable extents and
 stream bounded value chunks between `begin`
 and `commit` frames. Grouped sources pin an immutable root and its complete

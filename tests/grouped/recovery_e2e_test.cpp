@@ -1140,14 +1140,24 @@ TEST(GroupedRecoveryE2e, LegacyCompactAboveEightKiBReadsMutatesAndRecovers) {
     mutations.emplace(std::move(key), std::move(mutation));
   };
   add("string", ValueType::kString, large, {"APPEND", "string", "tail"});
+  // The old compact format shares the native FULL header. Exercise cold
+  // recovery of actual LHVALUE1 bytes before promotion to current leaves.
+  auto legacy = [](std::string_view encoded) {
+    const auto body = encoded.substr(kHashValueHeaderBytes);
+    std::string result;
+    AppendHashWireHeader(result, 1, kLegacyHashValueHeaderBytes + body.size());
+    result.append(body);
+    return result;
+  };
   auto hash = EncodeHashValue(SingleGroup(large.size()).value_);
   ASSERT_TRUE(hash.ok());
-  add("hash", ValueType::kHash, *hash, {"HSET", "hash", "tail", "added"});
+  add("hash", ValueType::kHash, legacy(*hash),
+      {"HSET", "hash", "tail", "added"});
   HashValue set;
   set.entries_.push_back({.field_ = large});
   auto encoded_set = EncodeHashValue(set);
   ASSERT_TRUE(encoded_set.ok());
-  add("set", ValueType::kSet, *encoded_set, {"SADD", "set", "tail"});
+  add("set", ValueType::kSet, legacy(*encoded_set), {"SADD", "set", "tail"});
   const std::vector<OrderedCollectionEntry> entries{{large}};
   for (const std::uint16_t version : {1, 2}) {
     const auto list_key = "list-v" + std::to_string(version);

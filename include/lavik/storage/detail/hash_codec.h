@@ -29,7 +29,37 @@
 
 namespace lavik::storage {
 
-inline constexpr std::size_t kHashValueHeaderBytes = 32;
+// LHVALUE2 uses the high bit of the little-endian total length to signal a
+// routing seed immediately after the fixed header. Only a demoted root needs
+// one. The seed is never inferred from its bytes (all zeroes is valid).
+inline constexpr std::size_t kLegacyHashValueHeaderBytes = 32;
+inline constexpr std::size_t kHashValueHeaderBytes = 16;
+inline constexpr std::size_t kSeededHashValueHeaderBytes =
+    kHashValueHeaderBytes + sizeof(DigestSeed);
+inline constexpr std::uint32_t kHashValueHasSeed = 1U << 31;
+inline constexpr std::uint32_t kHashValueSizeMask = ~kHashValueHasSeed;
+static_assert(kMaxRecordPayloadBytes <= kHashValueSizeMask);
+
+// Prefix validation is shared by whole-value readers and chunked native
+// snapshot senders that only have the first bytes of an external value.
+struct HashValueHeader {
+  std::uint32_t count_;
+  std::uint8_t header_bytes_;
+  bool has_seed_;
+};
+
+absl::StatusOr<HashValueHeader> DecodeHashValueHeader(std::string_view prefix,
+                                                      std::size_t total_bytes);
+
+// Append the fixed portion of a local LHVALUE2 header. The caller supplies
+// a checked size including the optional seed and appends those bytes next.
+void AppendHashValueHeader(std::string& output, std::uint32_t count,
+                           std::uint32_t bytes, bool has_seed);
+
+// Native FULL uses LHVALUE1 independently of the local storage format.
+// A receiver rebuilds its own routing and never needs the source seed.
+void AppendHashWireHeader(std::string& output, std::uint32_t count,
+                          std::uint64_t bytes);
 
 struct HashEntry {
   Digest digest_{};
@@ -39,6 +69,8 @@ struct HashEntry {
 
 struct HashValue {
   std::vector<HashEntry> entries_;
+  // Persists across compact edits until the next promotion restores routing.
+  std::optional<DigestSeed> seed_ = std::nullopt;
 };
 
 struct HashEntryView {
@@ -57,6 +89,11 @@ class HashValueReader {
  public:
   static absl::StatusOr<HashValueReader> Open(std::string_view payload);
   std::size_t size() const { return size_; }
+  // Input framing may differ from the new encoding on the first edit.
+  std::size_t header_bytes() const { return header_bytes_; }
+  bool has_seed() const { return has_seed_; }
+  // Copy only when a writer needs the routing seed.
+  std::optional<DigestSeed> seed() const;
   // Failure does not advance the reader. Calling past the last entry fails.
   absl::StatusOr<HashEntryView> Next();
   // Consumes through the first matching remaining field; the unused tail is
@@ -66,12 +103,20 @@ class HashValueReader {
   absl::StatusOr<std::optional<std::string_view>> Find(std::string_view field);
 
  private:
-  HashValueReader(std::string_view payload, std::size_t count)
-      : payload_(payload), size_(count), remaining_(count) {}
+  HashValueReader(std::string_view payload, std::uint32_t count,
+                  std::uint8_t header_bytes, bool has_seed)
+      : payload_(payload),
+        offset_(header_bytes),
+        size_(count),
+        remaining_(count),
+        header_bytes_(header_bytes),
+        has_seed_(has_seed) {}
   std::string_view payload_;
-  std::size_t size_;
-  std::size_t remaining_;
-  std::size_t offset_ = kHashValueHeaderBytes;
+  std::size_t offset_;
+  std::uint32_t size_;
+  std::uint32_t remaining_;
+  std::uint8_t header_bytes_;
+  bool has_seed_;
 };
 
 // The compact encoding contains complete field/value pairs, never a mutation

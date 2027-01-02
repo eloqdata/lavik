@@ -30,6 +30,7 @@
 #include "absl/strings/strip.h"
 #include "lavik/error_detail.h"
 #include "lavik/memory.h"
+#include "lavik/storage/detail/hash_codec.h"
 #include "lavik/storage/detail/ordered_compact_codec.h"
 #include "lavik/storage/detail/stream_records.h"
 #include "lavik/storage/format.h"
@@ -2042,29 +2043,16 @@ absl::StatusOr<LogicalValue> DecodeRaw(const storage::RawValue& raw) {
   }
   if (raw.value_type_ == storage::ValueType::kSet ||
       raw.value_type_ == storage::ValueType::kHash) {
-    if (input.size() < 32) return Bad("invalid Lavik Hash");
-    Reader reader(input);
-    std::uint64_t magic = 0, bytes = 0;
-    std::uint32_t version = 0, header = 0, count = 0, reserved = 0;
-    if (!reader.Le64(&magic) || !reader.Le32(&version) ||
-        !reader.Le32(&header) || !reader.Le32(&count) ||
-        !reader.Le32(&reserved) || !reader.Le64(&bytes) ||
-        magic != storage::kHashValueMagic ||
-        version != storage::kCommonFormatVersion || header != 32 ||
-        reserved != 0 || bytes != input.size() || count == 0 ||
-        count != raw.logical_size_)
+    auto reader = storage::HashValueReader::Open(input);
+    if (!reader.ok() || reader->size() != raw.logical_size_)
       return Bad("invalid Lavik Hash header");
     Pairs pairs;
-    pairs.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-      std::string_view field, value;
-      std::uint32_t fs = 0, vs = 0;
-      if (!reader.Le32(&fs) || !reader.Le32(&vs) || !reader.View(fs, &field) ||
-          !reader.View(vs, &value))
-        return Bad("truncated Lavik Hash");
-      pairs.emplace_back(std::string(field), std::string(value));
+    pairs.reserve(reader->size());
+    for (std::size_t i = 0; i < reader->size(); ++i) {
+      auto entry = reader->Next();
+      if (!entry.ok()) return Bad(entry.status().message());
+      pairs.emplace_back(entry->field_, entry->value_);
     }
-    if (!reader.done()) return Bad("trailing Lavik Hash data");
     if (raw.value_type_ == storage::ValueType::kSet) {
       Strings values;
       values.reserve(pairs.size());
@@ -2167,15 +2155,10 @@ absl::StatusOr<LogicalValue> DecodeRaw(const storage::RawValue& raw) {
 }
 
 void AppendHashRaw(std::string* output, const Pairs& pairs) {
-  std::uint64_t bytes = 32;
+  std::uint64_t bytes = storage::kHashValueHeaderBytes;
   for (const auto& [field, value] : pairs)
     bytes += 8 + field.size() + value.size();
-  PutLe64(output, storage::kHashValueMagic);
-  PutLe32(output, storage::kCommonFormatVersion);
-  PutLe32(output, 32);
-  PutLe32(output, static_cast<std::uint32_t>(pairs.size()));
-  PutLe32(output, 0);
-  PutLe64(output, bytes);
+  storage::AppendHashValueHeader(*output, pairs.size(), bytes, false);
   for (const auto& [field, value] : pairs) {
     PutLe32(output, static_cast<std::uint32_t>(field.size()));
     PutLe32(output, static_cast<std::uint32_t>(value.size()));
@@ -2219,7 +2202,7 @@ absl::StatusOr<storage::RawValue> EncodeRaw(LogicalValue logical) {
     Pairs pairs;
     for (auto& value : values)
       pairs.emplace_back(std::move(value), std::string());
-    std::uint64_t bytes = 32;
+    std::uint64_t bytes = storage::kHashValueHeaderBytes;
     for (const auto& [field, value] : pairs) {
       if (!add_size(&bytes, 8) || !add_size(&bytes, field.size()) ||
           !add_size(&bytes, value.size()) || field.size() > UINT32_MAX ||
@@ -2232,7 +2215,7 @@ absl::StatusOr<storage::RawValue> EncodeRaw(LogicalValue logical) {
   } else if (logical.type == storage::ValueType::kHash) {
     auto pairs = std::move(std::get<Pairs>(logical.value));
     std::sort(pairs.begin(), pairs.end());
-    std::uint64_t bytes = 32;
+    std::uint64_t bytes = storage::kHashValueHeaderBytes;
     for (const auto& [field, value] : pairs) {
       if (!add_size(&bytes, 8) || !add_size(&bytes, field.size()) ||
           !add_size(&bytes, value.size()) || field.size() > UINT32_MAX ||

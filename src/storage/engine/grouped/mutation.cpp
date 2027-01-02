@@ -61,7 +61,9 @@ StorageEngine::Impl::PrepareGroupedHashMutation(
     // Private pages need an incarnation for validation. Commit stamps their
     // durable identity only after the complete logical plan is ready.
     plan.root_.incarnation_ = 1;
-    plan.root_.seed_ = CurrentDigestSeed();
+    // Re-promotion can happen between two SCAN calls without a compact
+    // read. Keep every surviving field in the original cursor space.
+    plan.root_.seed_ = after_image.seed_.value_or(CurrentDigestSeed());
     auto groups = GroupHashValue(std::move(after_image),
                                  plan.root_.incarnation_, plan.root_.seed_);
     if (!groups.ok()) return groups.status();
@@ -440,6 +442,7 @@ Task<absl::Status> StorageEngine::Impl::CommitGroupedHashMutationLocked(
         }
         if (compact.entries_.size() != field_count)
           co_return absl::DataLossError("Hash demotion cardinality mismatch");
+        compact.seed_ = previous->directory().root().seed_;
         auto encoded = EncodeHashValue(compact);
         if (!encoded.ok()) co_return encoded.status();
         if (encoded->size() >= kCollectionDemotionBytes)

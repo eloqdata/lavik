@@ -34,7 +34,9 @@ bool HashWire(ValueType type) {
 }
 
 std::size_t HeaderBytes(ValueType type) {
-  return type == ValueType::kString ? 0 : HashWire(type) ? 32 : 8;
+  return type == ValueType::kString ? 0
+         : HashWire(type)           ? kLegacyHashValueHeaderBytes
+                                    : 8;
 }
 
 std::size_t EntryFraming(ValueType type) {
@@ -124,9 +126,9 @@ absl::StatusOr<CollectionCompactEncoder> CollectionCompactEncoder::Create(
     std::memcpy(out, "LSR1", 4);
     Put(out + 4, count, 4);
   } else if (HashWire(type)) {
-    Put(out, kHashValueMagic, 8);
+    Put(out, kLegacyHashValueMagic, 8);
     Put(out + 8, kCommonFormatVersion, 4);
-    Put(out + 12, kHashValueHeaderBytes, 4);
+    Put(out + 12, kLegacyHashValueHeaderBytes, 4);
     Put(out + 16, count, 4);
     Put(out + 24, bytes, 8);
   } else if (type != ValueType::kString) {
@@ -293,9 +295,9 @@ absl::Status CollectionCompactDecoder::ReadHeader() {
       return absl::DataLossError("invalid logical Stream wire header");
     total_count_ = Get(in + 4, 4);
   } else if (HashWire(type_)) {
-    if (Get(in, 8) != kHashValueMagic ||
+    if (Get(in, 8) != kLegacyHashValueMagic ||
         Get(in + 8, 4) != kCommonFormatVersion ||
-        Get(in + 12, 4) != kHashValueHeaderBytes ||
+        Get(in + 12, 4) != kLegacyHashValueHeaderBytes ||
         Get(in + 16, 4) != total_count_ || Get(in + 20, 4) != 0 ||
         Get(in + 24, 8) != total_bytes_)
       return absl::DataLossError("invalid compact Hash/Set stream header");

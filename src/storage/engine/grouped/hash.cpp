@@ -60,6 +60,15 @@ void Store(std::span<char> bytes, std::size_t offset, std::uint64_t value,
   }
 }
 
+// The root owns routing for all its leaves. New leaf bodies always use the
+// fixed, unseeded LHVALUE2 header, including point rewrites of legacy leaves.
+void EncodeLeafHeader(std::span<char> body, std::uint32_t count,
+                      std::size_t bytes) {
+  Store(body, 0, kHashValueMagic, 8);
+  Store(body, 8, count, 4);
+  Store(body, 12, bytes, 4);
+}
+
 void EncodeGroupHeader(std::span<char> bytes, const HashGroupSnapshot& group,
                        std::uint32_t count, std::size_t payload_bytes) {
   Store(bytes, 0, kGroupMagic, 8);
@@ -208,11 +217,8 @@ absl::StatusOr<HashGroupEncoder> HashGroupEncoder::Create(
   auto& bytes = cursor.header_;
   EncodeGroupHeader(bytes, group, group.field_count(), *size);
   if (!group.value_.entries_.empty()) {
-    Store(bytes, 48, kHashValueMagic, 8);
-    Store(bytes, 56, kCommonFormatVersion, 4);
-    Store(bytes, 60, kHashValueHeaderBytes, 4);
-    Store(bytes, 64, group.value_.entries_.size(), 4);
-    Store(bytes, 72, *size, 8);
+    EncodeLeafHeader(std::span<char>(bytes).subspan(kGroupHeaderBytes),
+                     group.field_count(), *size);
   }
   return cursor;
 }
@@ -300,7 +306,9 @@ absl::StatusOr<HashGroupSnapshot> DecodeHashGroup(std::string_view bytes) {
     // Page admission is based on the outer count. The compact payload has
     // its own count: compare them before DecodeHashValue reserves a vector,
     // so a corrupt inner header cannot exceed that admitted metadata budget.
-    if (Load(bytes, kGroupHeaderBytes + 16, 4) != metadata->field_count_) {
+    auto reader = HashValueReader::Open(bytes.substr(kGroupHeaderBytes));
+    if (!reader.ok() || reader->has_seed() ||
+        reader->size() != metadata->field_count_) {
       return absl::DataLossError(
           "Hash group inner count disagrees with envelope");
     }
@@ -323,7 +331,7 @@ absl::Status VisitHashGroupFields(
   if (field_count == 0) return absl::OkStatus();
   auto reader = HashValueReader::Open(payload.substr(kGroupHeaderBytes));
   if (!reader.ok()) return absl::DataLossError(reader.status().message());
-  if (reader->size() != field_count)
+  if (reader->has_seed() || reader->size() != field_count)
     return absl::DataLossError(
         "Hash group inner count disagrees with envelope");
   absl::flat_hash_set<FieldKey, FieldHash> fields;
@@ -351,7 +359,7 @@ absl::Status VisitPersistedHashGroupFields(
   if (field_count == 0) return absl::OkStatus();
   auto reader = HashValueReader::Open(payload.substr(kGroupHeaderBytes));
   if (!reader.ok()) return absl::DataLossError(reader.status().message());
-  if (reader->size() != field_count)
+  if (reader->has_seed() || reader->size() != field_count)
     return absl::DataLossError(
         "Hash group inner count disagrees with envelope");
   for (std::size_t i = 0; i < reader->size(); ++i) {
@@ -378,7 +386,7 @@ absl::StatusOr<std::optional<HashGroupPointProbe>> HashGroupPointProbe::Create(
   // checks every field before certifying bytes.
   auto reader = HashValueReader::Open(payload.substr(kGroupHeaderBytes));
   if (!reader.ok()) return absl::DataLossError(reader.status().message());
-  if (reader->size() != metadata->field_count_)
+  if (reader->has_seed() || reader->size() != metadata->field_count_)
     return absl::DataLossError(
         "Hash group inner count disagrees with envelope");
   std::optional<HashEntryView> matched;
@@ -395,10 +403,22 @@ absl::StatusOr<std::optional<HashGroupPointProbe>> HashGroupPointProbe::Create(
       payload, metadata->field_count_, metadata->id_, seed,
       [](const HashEntryView&) { return absl::OkStatus(); });
   if (!valid.ok()) return valid;
-  const auto entry_offset = matched->field_.data() - payload.data() - 8;
-  const auto value_offset = matched->value_.data() - payload.data();
+  auto entry_offset = matched->field_.data() - payload.data() - 8;
+  auto value_offset = matched->value_.data() - payload.data();
+  std::string owned(payload);
+  if (reader->header_bytes() != kCompactHeaderBytes) [[unlikely]] {
+    // Normalize before retaining offsets, so Apply always edits LHVALUE2.
+    constexpr auto shrink = kLegacyHashValueHeaderBytes - kCompactHeaderBytes;
+    owned.erase(kGroupHeaderBytes, shrink);
+    entry_offset -= shrink;
+    value_offset -= shrink;
+    std::span<char> body(owned.data() + kGroupHeaderBytes,
+                         owned.size() - kGroupHeaderBytes);
+    EncodeLeafHeader(body, metadata->field_count_, body.size());
+    Store(std::span<char>(owned), 36, body.size(), 4);
+  }
   return HashGroupPointProbe(
-      PreparedHashGroupPayload(std::string(payload), metadata->field_count_,
+      PreparedHashGroupPayload(std::move(owned), metadata->field_count_,
                                metadata->id_, metadata->incarnation_),
       entry_offset, value_offset, matched->value_.size());
 }
@@ -425,8 +445,7 @@ absl::StatusOr<HashGroupSnapshot> HashGroupPointProbe::Apply(
       bytes.erase(entry_offset_, value_offset_ + value_bytes_ - entry_offset_);
       std::span<char> compact(bytes.data() + kGroupHeaderBytes,
                               bytes.size() - kGroupHeaderBytes);
-      Store(compact, 16, payload_.count_, 4);
-      Store(compact, 24, compact.size(), 8);
+      EncodeLeafHeader(compact, payload_.count_, compact.size());
     }
     EncodeGroupHeader({bytes.data(), kGroupHeaderBytes}, result,
                       payload_.count_, bytes.size() - kGroupHeaderBytes);
@@ -470,14 +489,19 @@ absl::StatusOr<HashGroupEdit> ApplyHashGroupEdits(
         std::uint64_t{metadata->field_count_} + result.added_ - result.removed_;
     if (count > UINT32_MAX)
       return absl::OutOfRangeError("Hash edit cardinality overflow");
-    const auto old_bytes = payload.size() - kGroupHeaderBytes;
+    const auto body = payload.substr(kGroupHeaderBytes);
+    const auto old_bytes = body.size();
+    // VisitHashGroupFields already validated the source framing.
+    std::size_t old_header = old_bytes == 0 ? 0 : kCompactHeaderBytes;
+    if (old_bytes && Load(body, 0, 8) == kLegacyHashValueMagic) [[unlikely]]
+      old_header = kLegacyHashValueHeaderBytes;
     const auto removed_bytes =
         current ? 8 + current->field_.size() + current->value_.size() : 0;
     const auto added_bytes = remove ? 0 : *size - kCompactHeaderBytes;
-    const auto bytes =
-        count == 0 ? 0
-                   : (old_bytes == 0 ? kCompactHeaderBytes : old_bytes) -
-                         removed_bytes + added_bytes;
+    const auto bytes = count == 0
+                           ? 0
+                           : kCompactHeaderBytes + (old_bytes - old_header) -
+                                 removed_bytes + added_bytes;
     HashGroupSnapshot replacement{.incarnation_ = metadata->incarnation_,
                                   .id_ = metadata->id_,
                                   .value_ = {}};
@@ -494,23 +518,17 @@ absl::StatusOr<HashGroupEdit> ApplyHashGroupEdits(
                               bytes);
             if (count == 0) return total;
             std::span<char> compact(output + kGroupHeaderBytes, bytes);
-            Store(compact, 0, kHashValueMagic, 8);
-            Store(compact, 8, kCommonFormatVersion, 4);
-            Store(compact, 12, kCompactHeaderBytes, 4);
-            Store(compact, 16, count, 4);
-            Store(compact, 20, 0, 4);
-            Store(compact, 24, bytes, 8);
-            const auto body = payload.substr(kGroupHeaderBytes);
+            EncodeLeafHeader(compact, count, bytes);
             const std::size_t at =
                 current ? static_cast<std::size_t>(current->field_.data() -
                                                    body.data()) -
                               8
                         : old_bytes;
             std::size_t offset = kCompactHeaderBytes;
-            if (at > kCompactHeaderBytes) {
-              const auto prefix = at - kCompactHeaderBytes;
-              std::memcpy(compact.data() + offset,
-                          body.data() + kCompactHeaderBytes, prefix);
+            if (at > old_header) {
+              const auto prefix = at - old_header;
+              std::memcpy(compact.data() + offset, body.data() + old_header,
+                          prefix);
               offset += prefix;
             }
             if (!remove) {
@@ -578,7 +596,7 @@ absl::StatusOr<HashGroupEdit> ApplyHashGroupEdits(
   if (metadata->field_count_ != 0) {
     auto reader = HashValueReader::Open(payload.substr(kGroupHeaderBytes));
     if (!reader.ok()) return absl::DataLossError(reader.status().message());
-    if (reader->size() != metadata->field_count_)
+    if (reader->has_seed() || reader->size() != metadata->field_count_)
       return absl::DataLossError(
           "Hash group inner count disagrees with envelope");
     for (std::size_t i = 0; i < reader->size(); ++i) {
@@ -639,12 +657,7 @@ absl::StatusOr<HashGroupEdit> ApplyHashGroupEdits(
       EncodeGroupHeader({output, kGroupHeaderBytes}, replacement, count, bytes);
       if (count == 0) return encoded_bytes;
       std::span<char> compact(output + kGroupHeaderBytes, bytes);
-      Store(compact, 0, kHashValueMagic, 8);
-      Store(compact, 8, kCommonFormatVersion, 4);
-      Store(compact, 12, kCompactHeaderBytes, 4);
-      Store(compact, 16, count, 4);
-      Store(compact, 20, 0, 4);
-      Store(compact, 24, bytes, 8);
+      EncodeLeafHeader(compact, count, bytes);
       std::size_t offset = kCompactHeaderBytes;
       for (const auto& entry : entries) {
         if (entry.removed) continue;
