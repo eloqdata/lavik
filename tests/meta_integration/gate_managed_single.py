@@ -18,6 +18,7 @@
 import os
 import concurrent.futures
 from pathlib import Path
+import select
 import socket
 import sys
 import tempfile
@@ -746,10 +747,11 @@ def keys_holds_population_until_disconnect(root):
     with pair(
         root,
         "keys-drain",
+        source_faults={"LAVIK_TRACE_DB_ADMISSION": "1"},
         client_mode="single",
         seed=seed,
         require_seed_before_full=True,
-    ) as (meta, source, target, _writer):
+    ) as (meta, source, target, writer):
         ready(meta)
         # COPY needs both DB gates even when its source is missing. Hold the
         # destination with KEYS and prove COPY waits until KEYS disconnects.
@@ -759,17 +761,28 @@ def keys_holds_population_until_disconnect(root):
             owner_scan.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
             owner_scan.socket.sendall(F.encode_resp(["KEYS", "slow:*"]))
             assert owner_scan.reader.readline() == f"*{count}\r\n".encode()
-            _writer.call("SELECT", 1)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                pending = pool.submit(
-                    _writer.call, "COPY", "missing", "gate-target", "DB", 15
+            writer.call("SELECT", 1)
+            # Send directly so the check never races a queued client task.
+            # Fault builds also confirm the server hit this gate before we
+            # check for an early reply, even on a busy runner.
+            trace = C.has_fault(C.DATA, b"LAVIK_TRACE_DB_ADMISSION")
+            log = Path(source.log_path)
+            start = len(log.read_text()) if trace else 0
+            writer.socket.sendall(
+                F.encode_resp(["COPY", "missing", "gate-target", "DB", "15"])
+            )
+            if trace:
+                H.wait_until(
+                    "COPY reached the closed destination database",
+                    10,
+                    lambda: "waiting for database gate" in log.read_text()[start:],
                 )
-                time.sleep(0.3)
-                assert not pending.done(), "COPY bypassed closed destination DB gate"
-                owner_scan.socket.shutdown(socket.SHUT_RDWR)
-                owner_scan.close()
-                owner_scan = None
-                assert pending.result(timeout=10) == 0
+            readable, _, _ = select.select([writer.socket], [], [], 0.3)
+            assert not readable, "COPY bypassed closed destination DB gate"
+            owner_scan.socket.shutdown(socket.SHUT_RDWR)
+            owner_scan.close()
+            owner_scan = None
+            assert C.read_resp(writer.reader) == 0
         finally:
             if owner_scan is not None:
                 owner_scan.socket.shutdown(socket.SHUT_RDWR)

@@ -261,6 +261,8 @@ def injected(binary, path, checkpoint, failure=None):
                 refused = error.args[0]
             else:
                 raise AssertionError(f"GET unexpectedly succeeded: {reply!r}")
+            # The client raises AssertionError for both RESP errors and truncated lines.
+            assert refused.startswith(b"-") and refused.endswith(b"\r\n"), refused
             assert b"stopped serving after a storage failure" in refused, refused
             assert b"restart" in refused, refused
             port = next(

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cctype>
 #include <cerrno>
@@ -3138,6 +3139,26 @@ constexpr std::string_view kDatabaseHeld =
 // their database, such as a flush, KEYS or a backup cut.
 constexpr std::chrono::seconds kDbCloseLimit{5};
 
+// A test must observe the first failed admission before timing contention.
+// A submitted client task alone may still be waiting to run on its worker.
+class DbGateRetry {
+ public:
+  bycorf::TimeoutAwaitable Wait() {
+#if LAVIK_FAULTS_ENABLED
+    if (!std::exchange(reported_, true) &&
+        std::getenv("LAVIK_TRACE_DB_ADMISSION") != nullptr) {
+      spdlog::warn("waiting for database gate");
+    }
+#endif
+    return bycorf::SleepFor(*ThisWorker().self_, std::chrono::milliseconds(1));
+  }
+
+ private:
+#if LAVIK_FAULTS_ENABLED
+  bool reported_ = false;
+#endif
+};
+
 class DbCloseGuard {
  public:
   explicit DbCloseGuard(std::uint8_t db_id) : db_id_(db_id) {}
@@ -3228,6 +3249,7 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
     // therefore has one exclusion window across all databases rather than
     // allowing writes into an already-detached database while it advances the
     // remaining epochs.
+    DbGateRetry retry;
     MultiDbCloseGuard reopen;
     const auto deadline = std::chrono::steady_clock::now() + kDbCloseLimit;
 #if LAVIK_FAULTS_ENABLED
@@ -3272,8 +3294,7 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
         co_return BuiltReply(reply_builder.AppendRejectedError(
             CommandErrorReason::kBusy, absl::StrCat("BUSY ", kDatabaseHeld)));
       }
-      absl::Status waited = co_await bycorf::SleepFor(
-          *ThisWorker().self_, std::chrono::milliseconds(1));
+      absl::Status waited = co_await retry.Wait();
       if (!waited.ok()) {
         co_return BuiltReply(reply_builder.AppendRejectedError(
             CommandErrorReasonForStatus(waited),
@@ -3718,13 +3739,13 @@ Task<CommandReply> ExecuteKeys(const CommandRequest& request,
       });
   const std::uint8_t db = request.db_id_;
   const auto deadline = std::chrono::steady_clock::now() + kDbCloseLimit;
+  DbGateRetry retry;
   while (!CloseDbGate(db)) {
     if (std::chrono::steady_clock::now() >= deadline) {
       co_return BuiltReply(reply_builder.AppendRejectedError(
           CommandErrorReason::kBusy, absl::StrCat("BUSY ", kDatabaseHeld)));
     }
-    absl::Status waited = co_await bycorf::SleepFor(
-        *ThisWorker().self_, std::chrono::milliseconds(1));
+    absl::Status waited = co_await retry.Wait();
     if (!waited.ok()) {
       co_return BuiltReply(reply_builder.AppendRejectedError(
           CommandErrorReasonForStatus(waited),
@@ -4128,9 +4149,9 @@ Task<CommandReply> ExecuteNegativeRandomStream(
   auto state = std::make_shared<NegativeRandomStreamState>(
       db, std::move(options), std::string(request.args_[1]), owner);
   state->state_charge_.Adopt(&*admission, state_bytes);
+  DbGateRetry retry;
   while (!TryBeginDbOperation(db)) {
-    absl::Status waited = co_await bycorf::SleepFor(
-        *ThisWorker().self_, std::chrono::milliseconds(1));
+    absl::Status waited = co_await retry.Wait();
     if (!waited.ok()) {
       co_return BuiltReply(reply_builder.AppendRejectedError(
           CommandErrorReasonForStatus(waited),
@@ -6604,23 +6625,36 @@ absl::StatusOr<CopyOptions> ParseCopyRequest(const CommandRequest& request) {
   return options;
 }
 
-// Waits while KEYS, a backup cut or a flush has closed a database that one of
-// `requests` enters. EXEC and COPY enter all their databases at once and cannot
-// wait there: they own transaction gates and cluster in-flight guards by then,
-// which other operations drain. They wait here first, before taking any of
-// them, and only report a database that closes again in between.
+// EXEC and COPY must wait before taking transaction gates and cluster guards
+// that other operations drain. Final admission can still fail if a DB closes
+// again between this check and acquiring the full set.
 Task<absl::Status> WaitForOpenDatabases(
-    std::span<const CommandRequest> requests) {
-  const auto closed = [](const CommandRequest& request) {
-    if (!request.serving_generation_valid_) return false;
-    if (DbGateClosed(request.db_id_)) return true;
-    if (request.kind_ != CommandKind::kCopy) return false;
-    const auto options = ParseCopyRequest(request);
-    return options.ok() && DbGateClosed(options->destination_db_);
+    std::span<const CommandRequest> requests,
+    std::span<const ConnectionContext::WatchedKey> watched = {}) {
+  // WATCH can name databases absent from the queue. Collapse repeated keys
+  // once so a long hold never rescans a large watch list on each retry.
+  static_assert(storage::kLogicalDatabaseCount <= 32);
+  std::uint32_t databases = 0;
+  for (const auto& key : watched) databases |= 1U << key.db_;
+  for (const auto& request : requests) {
+    if (!request.serving_generation_valid_ &&
+        request.kind_ != CommandKind::kRandomKey)
+      continue;
+    databases |= 1U << request.db_id_;
+    if (request.kind_ == CommandKind::kCopy) {
+      const auto options = ParseCopyRequest(request);
+      if (options.ok()) databases |= 1U << options->destination_db_;
+    }
+  }
+  const auto any_closed = [databases] {
+    for (auto remaining = databases; remaining; remaining &= remaining - 1) {
+      if (DbGateClosed(std::countr_zero(remaining))) return true;
+    }
+    return false;
   };
-  while (std::any_of(requests.begin(), requests.end(), closed)) {
-    absl::Status waited = co_await bycorf::SleepFor(
-        *ThisWorker().self_, std::chrono::milliseconds(1));
+  DbGateRetry retry;
+  while (any_closed()) {
+    absl::Status waited = co_await retry.Wait();
     if (!waited.ok()) co_return waited;
   }
   co_return absl::OkStatus();
@@ -12015,7 +12049,8 @@ Task<CommandReply> ExecuteExec(ConnectionContext& ctx,
     co_return absl::OkStatus();
   };
   if (!needs_pattern_cut && !ctx.multi_dirty_) {
-    absl::Status opened = co_await WaitForOpenDatabases(ctx.queued_);
+    absl::Status opened =
+        co_await WaitForOpenDatabases(ctx.queued_, ctx.watched_);
     if (!opened.ok()) {
       ctx.ResetMulti();
       co_await DropWatches(ctx);
