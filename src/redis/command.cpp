@@ -3230,6 +3230,11 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
     // remaining epochs.
     MultiDbCloseGuard reopen;
     const auto deadline = std::chrono::steady_clock::now() + kDbCloseLimit;
+#if LAVIK_FAULTS_ENABLED
+    bool trace_wait =
+        request.replication_origin_ &&
+        std::getenv("LAVIK_TRACE_REPLICATION_ADMISSION") != nullptr;
+#endif
     for (;;) {
       bool order_acquired = true;
       if (!request.replication_origin_ && g_storage->ReplicationLogActive()) {
@@ -3256,6 +3261,12 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
       // replicated FLUSH has no client to try again, so it waits as long as it
       // takes.
       replication_order.Release();
+      // Let the fixture measure contention from the first failed admission,
+      // independent of when the primary sent the command.
+      LAVIK_FAULT_INJECT(if (trace_wait) {
+        spdlog::warn("replicated {} waiting for database", command_name);
+        trace_wait = false;
+      });
       if (!request.replication_origin_ &&
           std::chrono::steady_clock::now() >= deadline) {
         co_return BuiltReply(reply_builder.AppendRejectedError(

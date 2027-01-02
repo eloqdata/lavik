@@ -495,6 +495,81 @@ def slow_role_change(lavik, redis, root):
         reader.close()
 
 
+def replicated_flush_during_keys(lavik, redis, root):
+    """A closed follower DB delays Redis FLUSH without breaking the PSYNC link."""
+    hold = root / "hold-keys"
+    with (
+        process(redis, root / "flush-redis", "source", redis=True) as (source, port, _),
+        mock.patch.dict(
+            os.environ,
+            LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE=str(hold),
+            LAVIK_TRACE_REPLICATION_ADMISSION="1",
+        ),
+        process(lavik, root / "flush-target", "target") as (target, _, log),
+    ):
+
+        def replica_id():
+            # A reconnect can replay the same FLUSH and leave correct data.
+            # Redis assigns a new client ID even for partial resynchronization.
+            replicas = source.call("CLIENT", "LIST", "TYPE", "REPLICA").splitlines()
+            assert len(replicas) == 1, replicas
+            return dict(field.split("=", 1) for field in replicas[0].split())["id"]
+
+        source.call("SET", "other-db", "keep")
+        target.call("REPLICAOF", "127.0.0.1", port)
+        H.wait_until(
+            "initial sync", 20, lambda: target.call("GET", "other-db") == "keep"
+        )
+        link = replica_id()
+        source.call("SELECT", 1)
+        for command in ("FLUSHDB", "FLUSHALL"):
+            target.call("SELECT", 1)
+            source.call("SET", "before", command)
+            H.wait_until(
+                f"write before {command}",
+                10,
+                lambda: target.call("GET", "before") == command,
+            )
+            start = len(log.read_text())
+            hold.touch()
+            try:
+                target.socket.sendall(F.encode_resp(["KEYS", "before"]))
+                H.wait_until(
+                    "KEYS closed the follower database",
+                    10,
+                    lambda: "fault pause reached: LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE"
+                    in log.read_text()[start:],
+                )
+                assert source.call(command) == "OK"
+
+                def waiting_for_gate():
+                    text = log.read_text()[start:]
+                    assert "failed to apply Redis command" not in text, text
+                    return f"replicated {command.lower()} waiting for database" in text
+
+                H.wait_until(
+                    f"replicated {command} reached the closed gate",
+                    10,
+                    waiting_for_gate,
+                )
+                # Outlast the five-second client admission deadline. The
+                # follower must neither acknowledge the flush nor reconnect.
+                assert source.call("WAIT", 1, 5500) == 0
+                assert replica_id() == link
+                source.call("SET", "after", command)
+            finally:
+                hold.unlink()
+            assert F.read_resp(target.reader) == ["before"]
+            assert source.call("WAIT", 1, 10000) == 1
+            assert replica_id() == link
+            assert target.call("GET", "before") is None
+            assert target.call("GET", "after") == command
+            target.call("SELECT", 0)
+            assert target.call("GET", "other-db") == (
+                "keep" if command == "FLUSHDB" else None
+            )
+
+
 def acknowledge_while_busy(lavik, redis, root):
     """The follower reports its offset without a PING from the source."""
     with (
@@ -669,8 +744,6 @@ def unavailable_startup(lavik, redis, root):
 
 
 def exercise(lavik, redis, root):
-    from gate_cluster_create import has_fault
-
     def tomb_stats(client):
         return dict(
             line.split(":", 1)
@@ -954,12 +1027,13 @@ if __name__ == "__main__":
         # Direct script invocations may not have CTest's build setting.
         faults = os.environ.get("LAVIK_TEST_FAULTS_AVAILABLE")
         if faults == "1" or (faults is None and has_fault(sys.argv[1], SLOW_IMPORT)):
+            replicated_flush_during_keys(sys.argv[1], sys.argv[2], Path(directory))
             slow_import(sys.argv[1], sys.argv[2], Path(directory))
             slow_imports_of_a_cluster(sys.argv[1], sys.argv[2], Path(directory))
             slow_role_change(sys.argv[1], sys.argv[2], Path(directory))
         else:
             print(
-                "SKIP: slow Redis imports and role change require test faults",
+                "SKIP: Redis FLUSH contention, slow imports and role change require test faults",
                 flush=True,
             )
         acknowledge_while_busy(sys.argv[1], sys.argv[2], Path(directory))
