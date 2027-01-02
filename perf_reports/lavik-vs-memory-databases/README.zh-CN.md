@@ -2,9 +2,9 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-Azure East US 的 2 vCPU 组于 2027 年 1 月 1 日（UTC）测量，共 70 个配置点、210 个一分钟窗口。16 vCPU 组保留 2026 年 12 月 7 日（UTC）的 40 个配置点、120 个一分钟窗口。每格给出三轮吞吐量（ops/s）和三轮 P99.9（ms）的算术平均值。
+Azure East US 的 2 vCPU 组于 2027 年 1 月 1 日（UTC）测量，共 70 个配置点、210 个一分钟窗口。16 vCPU 测试于同日完成，共 40 个配置点、120 个一分钟窗口。每格给出三轮吞吐量（ops/s）和三轮 P99.9（ms）的算术平均值。
 
-2 vCPU 组使用 Lavik v0.9.0（提交 `ac9975ccc6218369cfae1ea87664f0a3ab704ed4`），16 vCPU 组使用 Lavik v0.4.0（提交 `2e801173430688d4298748d502c193f413556569`）。Lavik 使用本地 NVMe。Redis、Valkey、Dragonfly 的数据全部在内存中。相同键数的列可直接比较，Lavik 的大数据集用来观察容量变化。
+各组使用 Lavik v0.9.0（提交 `ac9975ccc6218369cfae1ea87664f0a3ab704ed4`）。Lavik 使用本地 NVMe。Redis、Valkey、Dragonfly 的数据全部在内存中。相同键数的列可直接比较，Lavik 的大数据集用来观察容量变化。
 
 ## 2 vCPU
 
@@ -33,20 +33,20 @@ Azure East US 的 2 vCPU 组于 2027 年 1 月 1 日（UTC）测量，共 70 个
 
 ## 16 vCPU
 
-在 1,280 连接、1,000 万键下，Lavik 的 GET 和 SET 分别达到 1,221,399 和 1,042,194 ops/s。键数扩大到 10 亿后，相同连接数下分别下降 6.5% 和 9.7%，SET P99.9 从 6.890 ms 升至 7.786 ms。
+在 1,280 连接、1,000 万键下，Lavik 的 GET 和 SET 分别达到 1,126,007 和 887,871 ops/s。键数扩大到 10 亿后，相同连接数下吞吐量分别变化 -6.3% 和 -10.3%，SET P99.9 从 49.130 ms 变为 72.618 ms。
 
 ![GET / SET, ops/s and p99.9 (ms)](16vcpu-combined.svg)
 
-| 命令 | 连接数 | Lavik 0.4.0 / 1B | Lavik 0.4.0 / 10M | Redis 8.12.1 / 10M | Valkey 9.2.1 / 10M | Dragonfly 2.1 / 10M |
+| 命令 | 连接数 | Lavik 0.9.0 / 1B | Lavik 0.9.0 / 10M | Redis 8.12.2 / 10M | Valkey 9.2.2 / 10M | Dragonfly 2.2.3 / 10M |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | 160 | 364,953 / 0.620 | 365,545 / 0.660 | 363,809 / 0.898 | 426,372 / 0.852 | 401,850 / 0.575 |
-| GET | 320 | 661,470 / 0.724 | 666,298 / 0.818 | 640,885 / 1.004 | 692,985 / 1.060 | 708,174 / 0.948 |
-| GET | 640 | 1,109,686 / 1.428 | 1,143,232 / 1.522 | 953,694 / 1.786 | 877,780 / 2.124 | 1,022,626 / 1.652 |
-| GET | 1280 | 1,141,903 / 5.492 | 1,221,399 / 5.364 | 1,099,294 / 5.919 | 947,905 / 6.495 | 1,048,820 / 6.186 |
-| SET | 160 | 406,602 / 0.588 | 411,896 / 0.660 | 367,869 / 0.810 | 420,934 / 0.884 | 397,197 / 0.586 |
-| SET | 320 | 679,447 / 0.786 | 718,132 / 0.719 | 609,268 / 1.052 | 632,253 / 1.138 | 682,758 / 0.756 |
-| SET | 640 | 909,017 / 1.903 | 986,319 / 1.740 | 833,859 / 2.068 | 729,677 / 2.266 | 971,208 / 1.751 |
-| SET | 1280 | 941,271 / 7.786 | 1,042,194 / 6.890 | 954,026 / 6.634 | 739,567 / 7.402 | 993,350 / 6.506 |
+| GET | 160 | 647,408 / 0.476 | 671,870 / 0.487 | 604,531 / 0.623 | 694,855 / 0.700 | 701,964 / 0.546 |
+| GET | 320 | 872,042 / 1.055 | 877,758 / 1.103 | 799,229 / 1.111 | 807,767 / 1.084 | 879,737 / 1.151 |
+| GET | 640 | 980,117 / 5.098 | 992,663 / 6.292 | 931,655 / 2.527 | 861,489 / 2.580 | 979,604 / 5.023 |
+| GET | 1280 | 1,054,769 / 9.940 | 1,126,007 / 10.026 | 972,522 / 9.450 | 937,700 / 8.404 | 995,680 / 9.919 |
+| SET | 160 | 550,626 / 1.015 | 674,859 / 0.591 | 576,041 / 0.650 | 652,620 / 0.735 | 679,150 / 0.543 |
+| SET | 320 | 809,905 / 1.530 | 837,671 / 1.130 | 744,358 / 1.135 | 697,192 / 1.122 | 855,648 / 1.127 |
+| SET | 640 | 829,155 / 33.364 | 935,958 / 3.583 | 880,937 / 2.410 | 749,801 / 3.092 | 945,331 / 3.039 |
+| SET | 1280 | 796,823 / 72.618 | 887,871 / 49.130 | 926,477 / 8.362 | 742,043 / 9.514 | 949,074 / 9.023 |
 
 ## 方法与原始结果
 
@@ -54,7 +54,7 @@ Azure East US 的 2 vCPU 组于 2027 年 1 月 1 日（UTC）测量，共 70 个
 
 每组先写满数据集。内存对照组和 Lavik 的较小数据集在扫描各并发点前做 10 秒 GET 预热；Lavik 的 10 亿键组直接从装载和校验进入正式测试。
 
-三轮原始结果、命令、校验与统计表见 [2 vCPU](https://github.com/eloqdata/lavik-agent/tree/1d3f2de6a2b400648c20accd00b8ae295746742c/perf_reports/lavik-v0.9.0-memory-2027-01-01) 和 [16 vCPU](https://github.com/eloqdata/lavik-agent/tree/2a7ab7fae6b3d1c6dca73fc7bda3d856b9f73300/perf_reports/lavik-v0.4.0-memory-2026-12-07)。
+三轮原始结果、命令、校验与统计表见 [2 vCPU](https://github.com/eloqdata/lavik-agent/tree/1d3f2de6a2b400648c20accd00b8ae295746742c/perf_reports/lavik-v0.9.0-memory-2027-01-01) 和 [16 vCPU](https://github.com/eloqdata/lavik-agent/tree/9a75d542c9c3f53019a471d8ae1afd514ed0d4a8/perf_reports/lavik-v0.9.0-memory-16c-v4-2027-01-01)。
 
 ## 资源占用
 
@@ -67,19 +67,19 @@ RSS 是各正式窗口结束后的进程常驻内存范围。客户端 CPU 是�
 | 2 | Lavik / 100000000 | 3,515–3,518 | 3.74 | 0.000 |
 | 2 | Redis | 1,285–2,273 | 2.96 | 0.000 |
 | 2 | Valkey | 1,288–1,871 | 2.81 | 0.000 |
-| 16 | Dragonfly | 9,217–9,222 | 10.73 | 0.000 |
-| 16 | Lavik / 10000000 | 953–977 | 12.17 | 0.000 |
-| 16 | Lavik / 1000000000 | 39,867–39,887 | 11.60 | 0.000 |
-| 16 | Redis | 12,814–12,946 | 11.02 | 0.000 |
-| 16 | Valkey | 12,778–13,067 | 9.12 | 0.000 |
+| 16 | Dragonfly | 9,204–9,211 | 16.24 | 0.000 |
+| 16 | Lavik / 10000000 | 1,009–1,020 | 19.37 | 0.000 |
+| 16 | Lavik / 1000000000 | 32,330–32,348 | 17.55 | 0.000 |
+| 16 | Redis | 12,803–12,917 | 15.96 | 0.000 |
+| 16 | Valkey | 12,778–13,222 | 15.04 | 0.000 |
 
 所有 2 vCPU 组和 16 vCPU 的 10 亿键组都用了独立客户端随机种子。16 vCPU 的 1,000 万键组使用 memtier 默认种子策略，键数和访问序列都随这两组而变化。
 
 ## 准备服务端和客户端
 
-1. 在 Azure East US 的同一可用区部署 Ubuntu 24.04 服务端和独立客户端。2 vCPU 组使用 Standard_L2aos_v5 服务端和 Standard_D16as_v7 客户端，两台机器在同一个邻近放置组内。16 vCPU 组使用 Standard_L16aos_v4 服务端和 Standard_L32aos_v5 客户端。客户端安装 memtier_benchmark 和 redis-cli，通过私网访问 6379 端口。
+1. 在 Azure East US 的同一可用区部署 Ubuntu 24.04 服务端和独立客户端。2 vCPU 组使用 Standard_L2aos_v5 服务端和 Standard_D16as_v7 客户端，两台机器在同一个邻近放置组内。16 vCPU 组使用 Standard_L16aos_v4 服务端和同一邻近放置组内的 Standard_D32as_v7 客户端。客户端安装 memtier_benchmark 和 redis-cli，通过私网访问 6379 端口。
 2. 按上表中对应的版本逐个启动各系统，Lavik 使用标准 Linux x86_64 发布包。关闭服务端透明大页，设置 vm.overcommit_memory=1。Lavik 按 [SPDK 配置指南](../../docs/operations/spdk-storage.md) 准备专用空 NVMe 和 VFIO，2c 和 16c 分别预留 2 GiB 和 8 GiB 大页。绑定本机测试盘的 PCI 地址和命名空间。
-3. 下载上方固定提交中的 formal-small.tgz 或 formal-large.tgz，解压后进入对应数据集目录。从 server-command.json 读取实际启动参数，替换二进制路径、私网地址及输出目录。Lavik 同时使用 2 vCPU 归档的 server-env.json 或 16 vCPU 归档的 eal-environment.json 中的环境变量，并替换其中的 PCI 地址。Redis 和 Valkey 先按 load 目录的命令填充并 SAVE，再从同一 RDB 重启。Dragonfly 使用纯内存配置。
+3. 下载上方固定提交中的 formal-small.tgz 或 formal.tgz，解压后进入对应数据集目录。从 server-command.json 读取实际启动参数，替换二进制路径、私网地址及输出目录。Lavik 同时使用 归档的 server-env.json 中的环境变量，并替换其中的 PCI 地址。Redis 和 Valkey 先按 load 目录的命令填充并 SAVE，再从同一 RDB 重启。Dragonfly 使用纯内存配置。
 4. 对 Lavik 和 Dragonfly，在独立客户端按归档中的 fill.command.json 填充空库。对 Redis 和 Valkey，直接使用第 3 步从 RDB 恢复的数据集。四个系统都在预热前校验键数和抽样值长度。按上文方法预热，然后依次测 GET 和覆盖 SET，每个连接数运行三轮。每轮使用对应的 command.json 参数和独立输出目录。吞吐量和 P99.9 各自取三轮算术平均。
 
 ## 复现 16 vCPU 的 10 亿键 GET 测试
@@ -98,7 +98,7 @@ for key in 1 2 500000000 999999999 1000000000; do
 done
 for rep in 1 2 3; do
   taskset -c 0-31 memtier_benchmark "${common[@]}" --clients=10 \
-    --test-time=60 --command='GET __key__' --command-key-pattern=R \
+    --test-time=60 --command='GET __key__' \
     --command-is-read --distinct-client-seed --hide-histogram \
     --print-percentiles=50,99,99.9,99.99 --show-config \
     --json-out-file="get-c320-r$rep.json"

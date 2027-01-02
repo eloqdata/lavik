@@ -2,27 +2,29 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-Each system loaded one billion 1 KiB values. A 16-vCPU server used a separate 32-vCPU, 32-thread memtier client. Each peer loaded a fresh directory on XFS over the same six-disk RAID0. Each GET or overwrite SET window used a 10-second warmup at the measured concurrency and a 60-second measurement, repeated three times. Lavik reuses its existing three SPDK measurements.
+Each system loaded one billion 1 KiB values. A 16-vCPU server used a separate 32-vCPU, 32-thread memtier client. Each peer loaded a fresh directory on XFS over six-disk RAID0. Each peer GET or overwrite SET window used a 10-second warmup at the measured concurrency and a 60-second measurement, repeated three times. Lavik reused the three SPDK windows from the 1B-key sweep, with no separate warmup.
+
+Measurement dates (UTC) · 2027-01-01, 2027-01-02 · Lavik v0.9.0 (`ac9975ccc6218369cfae1ea87664f0a3ab704ed4`)
 
 ![Throughput and tail latency](combined.svg)
 
 ## GET
 
-| Connections | Dragonfly 2.1 | Garnet 2.2.14 | Kvrocks 2.17.0 | PikiwiDB v4.0.4 (binary 4.0.5) | Tendis 2.8.4 | Lavik 0.4.0 |
+| Connections | Dragonfly 2.2.3 | Garnet 2.2.15 | Kvrocks 2.17.0 | PikiwiDB v4.0.4 (binary 4.0.5) | Tendis 2.8.4 | Lavik 0.9.0 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 160 | 325,038 / 1.874 / 6.815 | 313,406 / 2.780 / 4.767 | 89,686 / 3.855 / 4.756 | 199,427 / 1.850 / 2.511 | 131,708 / 2.359 / 23.410 | 364,953 / 0.559 / 0.620 |
-| 320 | 505,214 / 3.468 / 12.330 | 465,744 / 3.636 / 6.324 | 110,358 / 5.930 / 7.498 | 358,829 / 2.922 / 4.026 | 209,475 / 2.500 / 3.722 | 661,470 / 0.618 / 0.724 |
-| 640 | 556,899 / 12.628 / 27.391 | 476,349 / 5.364 / 10.516 | 108,557 / 12.906 / 16.618 | 339,159 / 6.708 / 7.978 | 210,755 / 4.810 / 8.596 | 1,109,686 / 0.823 / 1.428 |
-| 1280 | 522,987 / 31.999 / 57.855 | 538,040 / 6.004 / 12.330 | 106,443 / 22.058 / 27.775 | 329,850 / 13.908 / 16.575 | 205,547 / 11.114 / 17.492 | 1,141,903 / 1.975 / 5.492 |
+| 160 | 458,439 / 2.436 / 8.831 | 394,730 / 3.012 / 6.079 | 187,149 / 2.183 / 2.527 | 220,344 / 1.834 / 2.463 | 128,540 / 5.300 / 14.108 | 647,408 / 0.386 / 0.476 |
+| 320 | 538,318 / 6.516 / 16.276 | 452,143 / 4.122 / 7.626 | 317,706 / 2.036 / 2.666 | 391,214 / 3.679 / 5.204 | 214,174 / 2.500 / 3.823 | 872,042 / 0.748 / 1.055 |
+| 640 | 505,835 / 17.748 / 30.378 | 465,760 / 5.716 / 14.207 | 317,302 / 4.820 / 7.914 | 310,366 / 6.890 / 8.362 | 214,401 / 4.831 / 8.586 | 980,117 / 3.295 / 5.098 |
+| 1280 | 521,082 / 32.980 / 51.626 | 507,861 / 7.892 / 19.178 | 310,015 / 8.564 / 12.927 | 343,604 / 13.652 / 16.340 | 210,016 / 11.050 / 17.386 | 1,054,769 / 6.772 / 9.940 |
 
 ## SET
 
-| Connections | Dragonfly 2.1 | Garnet 2.2.14 | Kvrocks 2.17.0 | PikiwiDB v4.0.4 (binary 4.0.5) | Tendis 2.8.4 | Lavik 0.4.0 |
+| Connections | Dragonfly 2.2.3 | Garnet 2.2.15 | Kvrocks 2.17.0 | PikiwiDB v4.0.4 (binary 4.0.5) | Tendis 2.8.4 | Lavik 0.9.0 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 160 | 318,300 / 3.108 / 7.466 | 387,387 / 1.426 / 2.564 | 124,201 / 2.495 / 3.514 | 120,778 / 4.084 / 6.676 | 162,605 / 2.895 / 4.692 | 406,602 / 0.519 / 0.588 |
-| 320 | 429,792 / 6.751 / 16.831 | 644,026 / 1.639 / 3.060 | 129,213 / 4.404 / 7.146 | 123,275 / 5.812 / 8.628 | 169,341 / 4.442 / 6.324 | 679,447 / 0.650 / 0.786 |
-| 640 | 533,765 / 12.884 / 29.098 | 747,240 / 2.868 / 6.730 | 124,962 / 9.855 / 29.908 | 121,058 / 10.964 / 15.594 | 174,239 / 8.191 / 11.380 | 909,017 / 1.002 / 1.903 |
-| 1280 | 532,363 / 26.794 / 61.951 | 755,318 / 4.628 / 10.495 | 126,523 / 18.644 / 36.692 | 120,171 / 19.199 / 24.447 | 151,474 / 16.916 / 21.247 | 941,271 / 1.983 / 7.786 |
+| 160 | 402,944 / 4.788 / 10.175 | 753,568 / 0.572 / 1.066 | 157,003 / 2.140 / 2.692 | 118,563 / 4.404 / 6.890 | 168,834 / 2.874 / 4.628 | 550,626 / 0.436 / 1.015 |
+| 320 | 455,076 / 8.980 / 17.066 | 728,139 / 1.922 / 4.426 | 121,794 / 4.404 / 6.612 | 123,713 / 5.290 / 7.636 | 176,171 / 4.388 / 5.983 | 809,905 / 0.791 / 1.530 |
+| 640 | 517,640 / 15.743 / 34.559 | 775,836 / 3.668 / 8.159 | 117,513 / 9.642 / 30.207 | 122,260 / 10.111 / 13.439 | 159,932 / 9.279 / 13.460 | 829,155 / 1.650 / 33.364 |
+| 1280 | 520,400 / 30.079 / 51.540 | 762,228 / 4.244 / 11.199 | 118,274 / 17.663 / 37.204 | 121,078 / 18.986 / 23.978 | 168,053 / 15.743 / 20.116 | 796,823 / 11.210 / 72.618 |
 
 Cells give ops/s, p99 and p99.9 (ms). Dragonfly and Garnet also ran a 180-second GET warmup before the sweep. Load receipts and sampled value lengths verify the dataset.
 
@@ -34,30 +36,30 @@ In the raw archive, each product includes server-command.json, server.conf where
 
 ## Run parameters
 
-The Azure server was a Standard_L16aos_v4 and the client was a Standard_L32aos_v5. Replace the recorded installation paths, private IP and PCI addresses with your local values. Lavik used six dedicated NVMe devices through SPDK. The five peers ran one at a time on XFS over the six-disk RAID0.
+The Azure Standard_L16aos_v4 server shared a proximity placement group with the Standard_D32as_v7 client. Lavik used the dedicated local NVMe devices through SPDK. The five peers ran one at a time on XFS. Replace the paths, private IP and PCI addresses with local values.
 
 <details>
-<summary>Lavik 0.4.0</summary>
+<summary>Lavik 0.9.0</summary>
 
 ```bash
-export BYCORF_EAL_ARGS='-a 8fac:00:00.0 -a 88cc:00:00.0 -a 0f84:00:00.0 -a 9025:00:00.0 -a 4a8f:00:00.0 -a 6ee4:00:00.0'
+export BYCORF_EAL_ARGS='-a b54d:00:00.0 -a a860:00:00.0 -a 3ac2:00:00.0 -a c918:00:00.0 -a afdc:00:00.0 -a d466:00:00.0'
 export BYCORF_DPDK_MEMORY_MB=8192
-taskset -c 0-15 /opt/bench020/refresh/lavik-v040/lavik --storage=spdk --bind=10.96.0.4 \
+taskset -c 0-15 /opt/ab/lavik --storage=spdk --bind=10.73.1.10 \
   --tomb-raider-interval-ms=0 --spdk-max-completions-per-poll=16 \
-  --log-dir=/opt/bench020/refresh/results/large/storage/lavik-v0.4.0-1000000000/logs \
-  --data-file=spdk://8fac:00:00.0/1 --data-file=spdk://88cc:00:00.0/1 \
-  --data-file=spdk://0f84:00:00.0/1 --data-file=spdk://9025:00:00.0/1 \
-  --data-file=spdk://4a8f:00:00.0/1 --data-file=spdk://6ee4:00:00.0/1 --shutdown-checkpoint
+  --log-dir=/opt/bench020/refresh/results/large/storage/lavik-v0.9.0-1000000000/logs \
+  --data-file=spdk://b54d:00:00.0/1 --data-file=spdk://a860:00:00.0/1 \
+  --data-file=spdk://3ac2:00:00.0/1 --data-file=spdk://c918:00:00.0/1 \
+  --data-file=spdk://afdc:00:00.0/1 --data-file=spdk://d466:00:00.0/1 --shutdown-checkpoint
 ```
 
 </details>
 
 <details>
-<summary>Dragonfly 2.1</summary>
+<summary>Dragonfly 2.2.3</summary>
 
 ```bash
 taskset -c 0-15 /opt/bench020/peers/downloads/dragonfly/dragonfly-x86_64 --logtostderr \
-  --bind=10.96.0.4 --proactor_threads=16 --maxmemory=96GB --dir=/mnt/bench020/data/dragonfly \
+  --bind=10.73.1.10 --proactor_threads=16 --maxmemory=96GB --dir=/mnt/bench020/data/dragonfly \
   --dbfilename= --tiered_prefix=/mnt/bench020/data/dragonfly/tier \
   --tiering_disk_storage_initial_size=64GB --tiered_max_file_size=2TB \
   --backing_file_direct=false --tiered_offload_threshold=1.0 \
@@ -67,13 +69,13 @@ taskset -c 0-15 /opt/bench020/peers/downloads/dragonfly/dragonfly-x86_64 --logto
 </details>
 
 <details>
-<summary>Garnet 2.2.14</summary>
+<summary>Garnet 2.2.15</summary>
 
 ```bash
 export DOTNET_ROOT=/opt/bench020/peers/dotnet
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 export LD_LIBRARY_PATH=/opt/bench020/peers/downloads/garnet/net10.0
-taskset -c 0-15 /opt/bench020/peers/downloads/garnet/net10.0/GarnetServer --bind 10.96.0.4 \
+taskset -c 0-15 /opt/bench020/peers/downloads/garnet/net10.0/GarnetServer --bind 10.73.1.10 \
   --protected-mode false --memory 64g --page 4m --segment 1g --index 16g --index-max-size 16g \
   --storage-tier --logdir /mnt/bench020/data/garnet/log --checkpointdir \
   /mnt/bench020/data/garnet/checkpoints --readcache --readcache-memory 32g --readcache-page 4m \
@@ -96,7 +98,7 @@ taskset -c 0-15 /opt/bench020/peers/sources/kvrocks/build/kvrocks -c \
 `server.conf`
 
 ```text
-bind 10.96.0.4
+bind 10.73.1.10
 port 6379
 workers 16
 daemonize no
@@ -287,7 +289,7 @@ taskset -c 0-15 \
 `server.conf`
 
 ```text
-bind 10.96.0.4
+bind 10.73.1.10
 port 6379
 daemon off
 logLevel warning
@@ -348,36 +350,35 @@ The fill used 32 threads and 20 connections per thread, with 1,562,500 sequentia
 
 ```bash
 taskset -c 0-31 memtier_benchmark \
-  --server=10.96.0.4 --port=6379 --protocol=redis \
-  --threads=32 --clients=20 --pipeline=1 \
+  --server=10.73.1.10 \
+  --threads=32 --clients=20 \
   --key-minimum=1 --key-maximum=1000000000 --key-prefix= \
   --data-size=1024 --hide-histogram --print-percentiles=50,99,99.9,99.99 \
-  --show-config --json-out-file=/opt/bench020/client-results/disk-040/results/dragonfly/fill.json --requests=1562500 \
+  --show-config --json-out-file=/opt/bench020/client-results/disk-090-repeat/results/dragonfly/fill.json --requests=1562500 \
   --ratio=1:0 --key-pattern=P:P
 ```
 
 ```bash
 taskset -c 0-31 memtier_benchmark \
-  --server=10.96.0.4 --port=6379 --protocol=redis \
-  --threads=32 --clients=10 --pipeline=1 \
+  --server=10.73.1.10 \
+  --threads=32 --clients=10 \
   --key-minimum=1 --key-maximum=1000000000 --key-prefix= \
   --data-size=1024 --hide-histogram --print-percentiles=50,99,99.9,99.99 \
-  --show-config --json-out-file=/opt/bench020/client-results/disk-040/results/dragonfly/get-c320-r1-warmup.json --test-time=10 \
-  '--command=GET __key__' --command-key-pattern=R --command-is-read \
+  --show-config --json-out-file=/opt/bench020/client-results/disk-090-repeat/results/dragonfly/get-c320-r1-warmup.json --test-time=10 \
+  '--command=GET __key__' --command-is-read \
   --distinct-client-seed
 ```
 
 ```bash
 taskset -c 0-31 memtier_benchmark \
-  --server=10.96.0.4 --port=6379 --protocol=redis \
-  --threads=32 --clients=10 --pipeline=1 \
+  --server=10.73.1.10 \
+  --threads=32 --clients=10 \
   --key-minimum=1 --key-maximum=1000000000 --key-prefix= \
   --data-size=1024 --hide-histogram --print-percentiles=50,99,99.9,99.99 \
-  --show-config --json-out-file=/opt/bench020/client-results/disk-040/results/dragonfly/get-c320-r1.json --test-time=60 \
-  '--command=GET __key__' --command-key-pattern=R --command-is-read \
+  --show-config --json-out-file=/opt/bench020/client-results/disk-090-repeat/results/dragonfly/get-c320-r1.json --test-time=60 \
+  '--command=GET __key__' --command-is-read \
   --distinct-client-seed
 ```
+During the first sweep, four of six devices showed elevated I/O latency. The tables use complete reruns with fresh loads for Dragonfly, Garnet and Kvrocks and the original PikiwiDB and Tendis runs.
 
-[Raw data, individual windows, arithmetic means and commands](https://github.com/eloqdata/lavik-agent/tree/c5e5e3f51ffdcded349d4dade60dd42891237ee4/perf_reports/lavik-v0.4.0-storage-2026-12-07)
-
-[Lavik 1B-key raw measurements](https://github.com/eloqdata/lavik-agent/tree/2a7ab7fae6b3d1c6dca73fc7bda3d856b9f73300/perf_reports/lavik-v0.4.0-memory-2026-12-07)
+[Individual windows, means and commands](https://github.com/eloqdata/lavik-agent/tree/0476bcdd890de8e08e4a1170af83aab3bded2419/perf_reports/lavik-v0.9.0-storage-16c-v4-recheck-2027-01-02) · [Lavik 1B-key raw measurements](https://github.com/eloqdata/lavik-agent/tree/9a75d542c9c3f53019a471d8ae1afd514ed0d4a8/perf_reports/lavik-v0.9.0-memory-16c-v4-2027-01-01)
