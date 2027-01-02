@@ -59,6 +59,9 @@ replacements, and splits publish their neighbour links and retirement evidence
 with the root. The existing grouped transaction decision, undo, recovery winner
 selection, TTL, population-reset and garbage-collection rules apply to Streams.
 An append or delivery wakes blocked readers only after successful publication.
+A delete, an expiration or an overwrite with another type wakes every blocked
+`XREADGROUP` on the key, which then ends with `NOGROUP` or `WRONGTYPE`, as in
+Redis 7.2. A blocked `XREAD` keeps waiting for a new stream.
 
 ## Access and mutation
 
@@ -108,6 +111,15 @@ complete graph;
 a command changing many PEL rows retains its admitted mutation metadata until
 atomic publication. Consumer-filtered PEL operations scan the group's ID index,
 which has no separate persistent owner index.
+
+Each multi-stream read attempt holds one lock set across all requested keys.
+`XREAD` uses shared locks to observe a transaction's appends together.
+`XREADGROUP` uses exclusive locks and one expiry timestamp for validation
+and delivery. Every group is checked before the first delivery, so concurrent
+removal cannot discard an earlier `NOACK` result. Deliveries still publish
+individually in argument order. A later storage or authority failure can
+leave earlier deliveries committed. Both commands release their own locks
+before sleeping or streaming a pinned reply.
 
 Range, XREAD and XREADGROUP replies pin the command-position root and selected
 pages, then drain admitted decoded pages under network backpressure. Continuous

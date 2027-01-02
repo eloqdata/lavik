@@ -533,8 +533,15 @@ def lua_partial_stream(root, mode):
         first = "xa" if mode == "single" else "{partial}a"
         second = "{b}k" if mode == "single" else "{partial}b"
         assert writer.call("XADD", first, "1-0", "v", "one") == "1-0"
+        assert writer.call("XADD", first, "2-0", "v", "two") == "2-0"
         assert writer.call("XGROUP", "CREATE", first, "g", 0) == "OK"
-        script = "redis.pcall('XREADGROUP','GROUP','g','partial','STREAMS',KEYS[1],KEYS[2],'>','>'); return redis.call('SET',KEYS[3],'caught')"
+        # The second read fails because the second stream does not exist. It must
+        # deliver nothing, and the delta of the first read must survive.
+        script = (
+            "redis.call('XREADGROUP','GROUP','g','partial','COUNT',1,'STREAMS',KEYS[1],'>'); "
+            "redis.pcall('XREADGROUP','GROUP','g','partial','STREAMS',KEYS[1],KEYS[2],'>','>'); "
+            "return redis.call('SET',KEYS[3],'caught')"
+        )
         probe = "{xa}probe" if mode == "single" else "{partial}probe"
         assert writer.call("EVAL", script, 3, first, second, probe) == "OK"
         assert writer.call("XPENDING", first, "g")[0] == 1

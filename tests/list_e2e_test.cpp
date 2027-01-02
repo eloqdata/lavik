@@ -1476,6 +1476,79 @@ TEST(ListE2eTest, StreamBlockingRegistryBroadcastsAndKeepsGroupFifo) {
   ASSERT_EQ(rewound_group.wait_for(1s), std::future_status::ready);
   EXPECT_TRUE(rewound_group.get().starts_with("*1\r\n"));
 
+  // A group read cannot succeed without its stream, so losing the stream ends
+  // the wait of every consumer. A plain XREAD waits for the key to come back.
+  struct Removal {
+    std::vector<std::vector<std::string_view>> commands_;
+    std::string_view error_ = "-NOGROUP ";
+  };
+  const std::vector<Removal> removals = {
+      {{{"DEL", "gone"}}},
+      {{{"UNLINK", "gone"}}},
+      {{{"PEXPIRE", "gone", "1"}}},
+      {{{"PEXPIRE", "gone", "0"}}},
+      {{{"RENAME", "gone", "elsewhere"}}},
+      {{{"SET", "gone", "text"}}, "-WRONGTYPE "},
+      {{{"MULTI"}, {"DEL", "gone"}, {"RPUSH", "gone", "a"}, {"EXEC"}},
+       "-WRONGTYPE "},
+      {{{"EVAL", "return redis.call('DEL', KEYS[1])", "1", "gone"}}},
+  };
+  for (const Removal& removal : removals) {
+    SCOPED_TRACE(removal.commands_.front().front());
+    ASSERT_EQ(client.Command({"FLUSHALL"}), "+OK");
+    ASSERT_EQ(
+        client.Command({"XGROUP", "CREATE", "gone", "g", "$", "MKSTREAM"}),
+        "+OK");
+    std::vector<std::future<std::string>> consumers;
+    for (const std::string consumer : {"first", "second"}) {
+      consumers.push_back(std::async(std::launch::async, [port, consumer] {
+        RespClient waiting(port);
+        return waiting.Command({"XREADGROUP", "GROUP", "g", consumer, "BLOCK",
+                                "20000", "STREAMS", "gone", ">"});
+      }));
+    }
+    auto reader = std::async(std::launch::async, [port] {
+      RespClient waiting(port);
+      return waiting.Command(
+          {"XREAD", "BLOCK", "20000", "STREAMS", "gone", "$"});
+    });
+    ASSERT_TRUE(wait_for_blocked_clients(3));
+    for (const auto& command : removal.commands_) {
+      EXPECT_FALSE(client.Command(command).starts_with("-"));
+    }
+    for (auto& consumer : consumers) {
+      ASSERT_EQ(consumer.wait_for(15s), std::future_status::ready);
+      const std::string reply = consumer.get();
+      EXPECT_TRUE(reply.starts_with(removal.error_)) << reply;
+    }
+    EXPECT_TRUE(wait_for_blocked_clients(1));
+    EXPECT_FALSE(client.Command({"DEL", "gone"}).starts_with("-"));
+    EXPECT_EQ(client.Command({"XADD", "gone", "9-0", "f", "back"}),
+              Bulk("9-0"));
+    ASSERT_EQ(reader.wait_for(15s), std::future_status::ready);
+    EXPECT_NE(reader.get().find("back"), std::string::npos);
+  }
+
+  // A transaction that puts the group back leaves nothing to report.
+  ASSERT_EQ(client.Command({"FLUSHALL"}), "+OK");
+  ASSERT_EQ(client.Command({"XGROUP", "CREATE", "kept", "g", "$", "MKSTREAM"}),
+            "+OK");
+  auto kept = std::async(std::launch::async, [port] {
+    RespClient waiting(port);
+    return waiting.Command({"XREADGROUP", "GROUP", "g", "c", "BLOCK", "20000",
+                            "STREAMS", "kept", ">"});
+  });
+  ASSERT_TRUE(wait_for_blocked_clients(1));
+  EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+  EXPECT_EQ(client.Command({"DEL", "kept"}), "+QUEUED");
+  EXPECT_EQ(client.Command({"XGROUP", "CREATE", "kept", "g", "$", "MKSTREAM"}),
+            "+QUEUED");
+  EXPECT_FALSE(client.Command({"EXEC"}).starts_with("-"));
+  EXPECT_EQ(kept.wait_for(200ms), std::future_status::timeout);
+  EXPECT_EQ(client.Command({"XADD", "kept", "1-0", "f", "v"}), Bulk("1-0"));
+  ASSERT_EQ(kept.wait_for(15s), std::future_status::ready);
+  EXPECT_TRUE(kept.get().starts_with("*1\r\n"));
+
   server.Stop();
 }
 
@@ -4895,6 +4968,29 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
         "+QUEUED");
     EXPECT_EQ(client.Command({"EXEC"}), "*2\r\n:1\r\n:2");
 
+    // One transaction reads a GEO key on each worker, so whichever worker
+    // coordinates EXEC, one of the reads has to run on the other.
+    const std::string geo_a = KeyForWorker("exec-geo-a", 0, 2);
+    const std::string geo_b = KeyForWorker("exec-geo-b", 1, 2);
+    for (const std::string& key : {geo_a, geo_b}) {
+      EXPECT_EQ(
+          client.Command({"GEOADD", key, "13.361389", "38.115556", "Palermo",
+                          "15.087269", "37.502669", "Catania"}),
+          ":2");
+    }
+    EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+    for (const std::string& key : {geo_a, geo_b}) {
+      EXPECT_EQ(client.Command(
+                    {"GEORADIUS", key, "15", "37", "200", "km", "COUNT", "1"}),
+                "+QUEUED");
+      EXPECT_EQ(
+          client.Command({"GEORADIUSBYMEMBER", key, "Palermo", "1", "km"}),
+          "+QUEUED");
+    }
+    const std::string geo_reads =
+        "\r\n*1\r\n" + Bulk("Catania") + "\r\n*1\r\n" + Bulk("Palermo");
+    EXPECT_EQ(client.Command({"EXEC"}), "*4" + geo_reads + geo_reads);
+
     EXPECT_EQ(client.Command({"SET", "", "empty-key-value"}), "+OK");
     bool saw_empty_key = false;
     std::string scan_cursor = "0";
@@ -5227,6 +5323,47 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
         client.Command({"XREADGROUP", "GROUP", "mixed", "reader", "STREAMS",
                         "history-empty", "history-data", "0", "0"}),
         mixed_history);
+
+    // A stream that cannot be read must fail the command before an earlier
+    // stream delivers: with NOACK those messages would be gone for good.
+    EXPECT_EQ(client.Command({"XADD", "history-data", "2-0", "f", "next"}),
+              Bulk("2-0"));
+    EXPECT_EQ(client.Command({"XADD", "no-group-stream", "1-0", "f", "v"}),
+              Bulk("1-0"));
+    for (const std::string bad :
+         {"no-group-stream", "missing-stream", "type-list"}) {
+      SCOPED_TRACE(bad);
+      const std::string error =
+          bad == "type-list" ? "-WRONGTYPE" : "-NOGROUP No such";
+      EXPECT_TRUE(
+          client
+              .Command({"XREADGROUP", "GROUP", "mixed", "reader", "NOACK",
+                        "STREAMS", "history-data", bad, ">", ">"})
+              .starts_with(error));
+      EXPECT_TRUE(client
+                      .Command({"XREADGROUP", "GROUP", "mixed", "reader",
+                                "BLOCK", "1000", "NOACK", "STREAMS",
+                                "history-data", bad, ">", ">"})
+                      .starts_with(error));
+      EXPECT_TRUE(
+          client
+              .Command({"EVAL",
+                        "return redis.call('XREADGROUP','GROUP','mixed',"
+                        "'reader','NOACK','STREAMS',KEYS[1],KEYS[2],'>','>')",
+                        "2", "history-data", bad})
+              .starts_with(error));
+      EXPECT_EQ(client.Command({"MULTI"}), "+OK");
+      EXPECT_EQ(
+          client.Command({"XREADGROUP", "GROUP", "mixed", "reader", "NOACK",
+                          "STREAMS", "history-data", bad, ">", ">"}),
+          "+QUEUED");
+      EXPECT_TRUE(client.Command({"EXEC"}).starts_with("*1\r\n" + error));
+    }
+    EXPECT_EQ(client.Command({"XREADGROUP", "GROUP", "mixed", "reader", "NOACK",
+                              "STREAMS", "history-data", ">"}),
+              "*1\r\n*2\r\n" + Bulk("history-data") + "\r\n*1\r\n*2\r\n" +
+                  Bulk("2-0") + "\r\n*2\r\n" + Bulk("f") + "\r\n" +
+                  Bulk("next"));
     const auto mixed_started = std::chrono::steady_clock::now();
     EXPECT_EQ(client.Command({"XREADGROUP", "GROUP", "mixed", "reader", "BLOCK",
                               "1000", "STREAMS", "history-empty",
@@ -5257,6 +5394,15 @@ TEST(CollectionE2eTest, SortedSetGeoAndStreamCommandsRecover) {
     EXPECT_TRUE(ordered_summary.starts_with("*4\r\n:3\r\n" + Bulk("1-0") +
                                             "\r\n" + Bulk("3-0")))
         << ordered_summary;
+    // Consumers are listed by name, each with its count as a string.
+    EXPECT_EQ(client.Command({"XCLAIM", "claim-order", "ordered", "a-third",
+                              "0", "3-0", "JUSTID"}),
+              "*1\r\n" + Bulk("3-0"));
+    EXPECT_EQ(client.Command({"XPENDING", "claim-order", "ordered"}),
+              "*4\r\n:3\r\n" + Bulk("1-0") + "\r\n" + Bulk("3-0") +
+                  "\r\n*3\r\n*2\r\n" + Bulk("a-third") + "\r\n" + Bulk("1") +
+                  "\r\n*2\r\n" + Bulk("first") + "\r\n" + Bulk("1") +
+                  "\r\n*2\r\n" + Bulk("second") + "\r\n" + Bulk("1"));
     EXPECT_TRUE(
         client
             .Command({"XPENDING", "claim-order", "ordered", "(1-0", "+", "10"})
@@ -5603,6 +5749,18 @@ TEST(CollectionE2eTest, StringCommandsRecover) {
     EXPECT_EQ(client.Command({"BITFIELD", "field", "OVERFLOW", "SAT", "INCRBY",
                               "u4", "0", "1"}),
               "*1\r\n:15");
+    // Redis reads an unsigned SET operand as unsigned: a negative one is above
+    // the range, not below it.
+    EXPECT_EQ(
+        client.Command({"BITFIELD", "field-sat", "OVERFLOW", "SAT", "SET", "u8",
+                        "0",        "-1",        "SET",      "u63", "8",   "-1",
+                        "GET",      "u8",        "0",        "GET", "u63", "8",
+                        "INCRBY",   "u8",        "0",        "-256"}),
+        "*5\r\n:0\r\n:0\r\n:255\r\n:9223372036854775807\r\n:0");
+    EXPECT_EQ(client.Command({"BITFIELD", "field-sat", "OVERFLOW", "FAIL",
+                              "SET", "u8", "0", "-1", "OVERFLOW", "WRAP", "SET",
+                              "u8", "0", "-2", "GET", "u8", "0"}),
+              "*3\r\n$-1\r\n:0\r\n:254");
     EXPECT_EQ(client.Command({"BITFIELD", "field", "SET", "i12", "4", "-2",
                               "GET", "i12", "4"}),
               "*2\r\n:0\r\n:-2");

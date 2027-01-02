@@ -41,6 +41,7 @@
 #include "lavik/memory.h"
 #include "lavik/resp.h"
 #include "lavik/storage/detail/stream_records.h"
+#include "lavik/tx/transaction.h"
 #include "lavik/tx/tx_shard.h"
 
 namespace lavik {
@@ -1660,6 +1661,123 @@ Task<absl::StatusOr<ReadOneResult>> ReadOneLocal(
   co_return result;
 }
 
+// Fails like a delivery from `key` would when the key has another type or lacks
+// the group, without touching the group.
+Task<absl::Status> CheckReadGroupLocal(std::uint8_t db_id, std::string_view key,
+                                       std::string_view group_name,
+                                       const storage::Digest& locked_digest,
+                                       std::uint64_t now_ms,
+                                       OnlineLatencyTrace* diagnostics) {
+  auto callback = [&](std::optional<storage::CompactValueView> value)
+      -> absl::StatusOr<storage::CompactValueUpdate> {
+    if (!value)
+      return absl::NotFoundError("NOGROUP No such key or consumer group");
+    auto stream = Decode(value);
+    if (!stream.ok()) return stream.status();
+    if (!FindGroup(&*stream, group_name))
+      return absl::NotFoundError("NOGROUP No such consumer group");
+    return NoChange();
+  };
+  storage::CompactAccessOptions access;
+  access.diagnostics_ = diagnostics;
+  access.stream_group_ =
+      storage::StreamGroupAccess{.group_ = std::string(group_name)};
+  co_return co_await g_storage->ExecuteCompactLocked(
+      db_id, key, locked_digest, storage::ValueType::kStream,
+      /*read_only=*/true, callback, nullptr, now_ms, nullptr, nullptr,
+      std::move(access));
+}
+
+// One XREAD attempt over several streams, borrowed by the shard callbacks.
+// Each stream has its own slot in every vector.
+struct ReadStreamsContext {
+  const CommandRequest* request_ = nullptr;
+  std::size_t first_key_ = 0;
+  std::uint64_t count_ = 0;
+  const std::vector<Id>* cursors_ = nullptr;
+  // Streams whose cursor is still "$"; null once the cursors are resolved.
+  const std::vector<bool>* unresolved_ = nullptr;
+  std::vector<ReadOneResult> results_;
+};
+
+Task<absl::Status> ReadStreamsShard(void* opaque, const tx::ShardSlice& slice) {
+  auto* context = static_cast<ReadStreamsContext*>(opaque);
+  const CommandRequest& request = *context->request_;
+  for (const tx::TxKey& key : slice.keys_) {
+    const std::size_t k = key.arg_index_ - context->first_key_;
+    auto one = co_await ReadOneLocal(
+        request.db_id_, std::string(request.args_[key.arg_index_]),
+        (*context->cursors_)[k],
+        context->unresolved_ != nullptr && (*context->unresolved_)[k],
+        /*group_read=*/false, {}, {}, /*new_messages=*/false, /*noack=*/false,
+        context->count_, &key.digest_, nullptr, &request, slice.now_ms_);
+    if (!one.ok()) co_return one.status();
+    context->results_[k] = std::move(*one);
+  }
+  co_return absl::OkStatus();
+}
+
+void AddStreamKeys(tx::Transaction& transaction, const CommandRequest& request,
+                   std::size_t first_key, std::size_t key_count,
+                   tx::LockMode mode,
+                   std::vector<StreamExecKey>* keys = nullptr) {
+  if (keys) keys->reserve(key_count);
+  for (std::size_t k = 0; k < key_count; ++k) {
+    const auto arg = static_cast<std::uint32_t>(first_key + k);
+    const std::string_view key = request.args_[arg];
+    const auto owner = g_storage->OwnerForKey(key);
+    const auto digest = storage::ComputeDigest(key);
+    transaction.AddKey(owner, request.db_id_, digest, arg, mode,
+                       storage::RedisSlot(key));
+    if (keys) {
+      keys->push_back({.digest_ = digest,
+                       .owner_ = static_cast<std::uint16_t>(owner),
+                       .arg_ = arg});
+    }
+  }
+  transaction.Seal();
+}
+
+// Reads all streams under one set of shared key locks. Without it a
+// transaction that appends to two streams could show up in only one of them.
+// The replies pin their own snapshots, so the locks end with the hop.
+Task<absl::Status> ReadStreams(ReadStreamsContext* context) {
+  const CommandRequest& request = *context->request_;
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
+  AddStreamKeys(transaction, request, context->first_key_,
+                context->results_.size(), tx::LockMode::kShared);
+  absl::Status status = co_await transaction.Schedule();
+  if (!status.ok()) co_return status;
+  co_return co_await transaction.Execute(&ReadStreamsShard, context,
+                                         /*release=*/true);
+}
+
+// Keep every stream stable through validation and ordered delivery. Otherwise
+// deleting a later stream or group can discard an earlier NOACK delivery.
+// The exclusive locks span this attempt only. Each mutation still publishes
+// on its owner, and pinned replies outlive the locks.
+template <class Read>
+Task<absl::Status> WithReadGroupLocks(const CommandRequest& request,
+                                      std::size_t first_key,
+                                      std::size_t key_count, Read& read) {
+  tx::Transaction transaction(request.now_ms_, request.latency_trace_);
+  std::vector<StreamExecKey> keys;
+  AddStreamKeys(transaction, request, first_key, key_count,
+                tx::LockMode::kExclusive, &keys);
+  absl::Status status = co_await transaction.Schedule();
+  if (!status.ok()) co_return status;
+  // Schedule reserves queue positions. A non-releasing hop acquires all
+  // holds, including the single-owner fast path, before the first check.
+  status = co_await transaction.Execute(
+      [](void*, const tx::ShardSlice&) -> Task<absl::Status> {
+        co_return absl::OkStatus();
+      },
+      nullptr, /*release=*/false);
+  if (status.ok()) status = co_await read(keys, transaction.NowMs());
+  absl::Status released = co_await transaction.Release();
+  co_return status.ok() ? released : status;
+}
+
 Task<CommandReply> ExecuteRead(
     const CommandRequest& request, ReplyBuilder& builder,
     std::span<const StreamExecKey> locked_keys = {},
@@ -1803,6 +1921,65 @@ Task<CommandReply> ExecuteRead(
     std::vector<std::pair<std::string, ReadOneResult>> found;
     std::optional<CommandReply> attempt_reply;
     bool db_gate_closed = false;
+    auto read_keys = [&](std::span<const StreamExecKey> keys,
+                         std::uint64_t now_ms) -> Task<absl::Status> {
+      // Validate in argument order so the first invalid stream determines
+      // the error before any consumer or group state changes.
+      for (std::size_t k = 0; group_read && key_count > 1 && k < key_count;
+           ++k) {
+        const auto* locked = FindExecKey(keys, first_key + k);
+        if (!locked) co_return absl::InternalError("Stream key is missing");
+        auto check = [&] {
+          return CheckReadGroupLocal(request.db_id_, a[first_key + k],
+                                     group_name, locked->digest_, now_ms,
+                                     request.latency_trace_);
+        };
+        absl::Status checked;
+        if (locked->owner_ == bycorf::ThisWorker().id_) {
+          checked = co_await check();
+        } else {
+          checked = co_await bycorf::SubmitTaskTo(locked->owner_, check);
+        }
+        if (!checked.ok()) co_return checked;
+      }
+      for (std::size_t k = 0; k < key_count; ++k) {
+        const std::string_view key = a[first_key + k];
+        const auto* locked = FindExecKey(keys, first_key + k);
+        if (!locked && !keys.empty()) {
+          co_return absl::InternalError("Stream key is missing");
+        }
+        const unsigned owner =
+            locked ? locked->owner_ : g_storage->OwnerForKey(key);
+        storage::TxShardWrites* local_tx =
+            locked && tx_writes ? &(*tx_writes)[owner] : nullptr;
+        auto read = [&] {
+          return ReadOneLocal(request.db_id_, std::string(key), cursors[k],
+                              dollar[k] && !initialized_dollars, group_read,
+                              group_name, consumer_name, new_messages[k], noack,
+                              count, locked ? &locked->digest_ : nullptr,
+                              local_tx, &attempt_request, now_ms);
+        };
+        absl::StatusOr<ReadOneResult> one;
+        if (owner == bycorf::ThisWorker().id_) {
+          one = co_await read();
+        } else {
+          one = co_await bycorf::SubmitTaskTo(owner, read);
+        }
+        if (!one.ok()) co_return one.status();
+        LAVIK_FAULT_INJECT(if (group_read && locked_keys.empty() && k == 0) {
+          auto paused = co_await fault_injection::PauseWhileFileExists(
+              "LAVIK_STREAM_AFTER_FIRST_KEY_HOLD_FILE");
+          if (!paused.ok()) co_return paused;
+        });
+        cursors[k] = one->cursor_;
+        if (!one->entries_.empty() ||
+            (one->stream_ && one->stream_->remaining_) ||
+            (group_read && !new_messages[k])) {
+          found.emplace_back(a[first_key + k], std::move(*one));
+        }
+      }
+      co_return absl::OkStatus();
+    };
     auto attempt = [&]() -> Task<absl::Status> {
       const bool owns_attempt_gate = locked_keys.empty();
       if (owns_attempt_gate && !TryBeginCommandDbOperation(request.db_id_)) {
@@ -1843,64 +2020,33 @@ Task<CommandReply> ExecuteRead(
           if (!paused.ok()) co_return paused;
         });
       }
-      for (std::size_t k = 0; k < key_count; ++k) {
-        std::string key(a[first_key + k]);
-        const StreamExecKey* locked_key =
-            FindExecKey(locked_keys, first_key + k);
-        if (locked_key == nullptr && !locked_keys.empty()) {
-          co_return absl::InternalError("Stream key is missing");
+      if (!group_read && owns_attempt_gate && key_count > 1) {
+        ReadStreamsContext context{
+            .request_ = &request,
+            .first_key_ = first_key,
+            .count_ = count,
+            .cursors_ = &cursors,
+            .unresolved_ = initialized_dollars ? nullptr : &dollar,
+            .results_ = std::vector<ReadOneResult>(key_count),
+        };
+        const absl::Status read = co_await ReadStreams(&context);
+        if (!read.ok()) co_return read;
+        for (std::size_t k = 0; k < key_count; ++k) {
+          ReadOneResult& one = context.results_[k];
+          cursors[k] = one.cursor_;
+          if (one.stream_ && one.stream_->remaining_ != 0) {
+            found.emplace_back(a[first_key + k], std::move(one));
+          }
         }
-        const unsigned owner = locked_key == nullptr
-                                   ? g_storage->OwnerForKey(key)
-                                   : locked_key->owner_;
-        const bool initialize = dollar[k] && !initialized_dollars;
-        // The local/remote owner branches are exhaustive. Avoid allocating an
-        // error message that is overwritten once for every stream key.
-        absl::StatusOr<ReadOneResult> one;
-        const std::optional<storage::Digest> locked_digest =
-            locked_key == nullptr
-                ? std::optional<storage::Digest>{}
-                : std::optional<storage::Digest>{locked_key->digest_};
-        storage::TxShardWrites* local_tx =
-            locked_key == nullptr || tx_writes == nullptr
-                ? nullptr
-                : &(*tx_writes)[owner];
-        if (owner == bycorf::ThisWorker().id_) {
-          one = co_await ReadOneLocal(
-              request.db_id_, key, cursors[k], initialize, group_read,
-              group_name, consumer_name, new_messages[k], noack, count,
-              locked_digest ? &*locked_digest : nullptr, local_tx,
-              &attempt_request, attempt_request.now_ms_);
-        } else {
-          one = co_await bycorf::SubmitTaskTo(
-              owner,
-              [db = request.db_id_, key = std::move(key), cursor = cursors[k],
-               initialize, group_read, group_name, consumer_name,
-               is_new = new_messages[k], noack, count, locked_digest, local_tx,
-               request_ptr = &attempt_request]() mutable
-                  -> Task<absl::StatusOr<ReadOneResult>> {
-                co_return co_await ReadOneLocal(
-                    db, std::move(key), cursor, initialize, group_read,
-                    std::move(group_name), std::move(consumer_name), is_new,
-                    noack, count, locked_digest ? &*locked_digest : nullptr,
-                    local_tx, request_ptr, request_ptr->now_ms_);
-              });
-        }
-        if (!one.ok()) co_return one.status();
-        LAVIK_FAULT_INJECT(if (group_read && owns_attempt_gate && k == 0) {
-          auto paused = co_await fault_injection::PauseWhileFileExists(
-              "LAVIK_STREAM_AFTER_FIRST_KEY_HOLD_FILE");
-          if (!paused.ok()) co_return paused;
-        });
-        cursors[k] = one->cursor_;
-        if (!one->entries_.empty() ||
-            (one->stream_ && one->stream_->remaining_) ||
-            (group_read && !new_messages[k])) {
-          found.emplace_back(a[first_key + k], std::move(*one));
-        }
+        co_return absl::OkStatus();
       }
-      // DB and authority guards end here, before publisher release and sleep.
-      co_return absl::OkStatus();
+      if (group_read && owns_attempt_gate && key_count > 1) {
+        co_return co_await WithReadGroupLocks(attempt_request, first_key,
+                                              key_count, read_keys);
+      }
+      // EXEC and scripts already hold their keys. Single-stream commands
+      // acquire just the local key in ReadOneLocal.
+      co_return co_await read_keys(locked_keys, attempt_request.now_ms_);
     };
     absl::Status attempted;
     if (group_read && locked_keys.empty()) {
@@ -3226,20 +3372,14 @@ Task<CommandReply> ExecuteImpl(
             out.AppendBulkString(FormatId(info_group.pending_.front().id_));
             out.AppendBulkString(FormatId(info_group.pending_.back().id_));
           }
-          std::vector<std::pair<std::string, std::uint64_t>> counts;
+          // Redis lists the consumers by name.
+          std::map<std::string_view, std::uint64_t> counts;
           if (info_group.summary_)
-            for (const auto& item : info_group.summary_->consumer_pending_)
-              if (item.second != 0) counts.push_back(item);
+            for (const auto& [name, count] :
+                 info_group.summary_->consumer_pending_)
+              if (count != 0) counts.emplace(name, count);
           if (!info_group.summary_)
-            for (const Pending& p : info_group.pending_) {
-              auto it = std::find_if(
-                  counts.begin(), counts.end(),
-                  [&](const auto& x) { return x.first == p.consumer_; });
-              if (it == counts.end())
-                counts.emplace_back(p.consumer_, 1);
-              else
-                ++it->second;
-            }
+            for (const Pending& p : info_group.pending_) ++counts[p.consumer_];
           if (counts.empty()) {
             out.AppendNullArray();
           } else {
@@ -3247,7 +3387,9 @@ Task<CommandReply> ExecuteImpl(
             for (const auto& [name, count] : counts) {
               out.AppendArrayHeader(2);
               out.AppendBulkString(name);
-              out.AppendInteger(count);
+              // The total is an integer, but the count of a consumer is a
+              // string.
+              out.AppendBulkString(absl::StrCat(count));
             }
           }
         } else {

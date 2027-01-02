@@ -569,6 +569,17 @@ class CommandResultsE2eTest : public ::testing::Test {
     (void)::unlink(data_path_.c_str());
     if (!HasFailure()) (void)::unlink(log_path_.c_str());
   }
+  bool WaitForLog(std::streampos start, std::string_view marker) const {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      std::ifstream log(log_path_);
+      log.seekg(start);
+      const std::string text((std::istreambuf_iterator<char>(log)), {});
+      if (text.find(marker) != std::string::npos) return true;
+      std::this_thread::sleep_for(5ms);
+    }
+    return false;
+  }
   std::string Stats(std::string_view command) {
     const auto info = client_->Command({"INFO", "commandstats"});
     const auto begin = info.find("cmdstat_" + std::string(command) + ":");
@@ -960,19 +971,6 @@ TEST_F(CommandResultsE2eTest, ExclusiveCommandsExcludeDatabaseDrainAdmission) {
   const std::string held = data_path_ + ".held";
   const std::string marker = data_path_ + ".marker";
   FileCleanup held_cleanup(held), marker_cleanup(marker);
-  auto reached = [&](std::streampos log_start, const char* variable) {
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (std::chrono::steady_clock::now() < deadline) {
-      std::ifstream log(log_path_);
-      log.seekg(log_start);
-      const std::string text((std::istreambuf_iterator<char>(log)), {});
-      if (text.find(std::string("fault pause reached: ") + variable) !=
-          std::string::npos)
-        return true;
-      std::this_thread::sleep_for(5ms);
-    }
-    return false;
-  };
   for (const bool keys : {false, true}) {
     SCOPED_TRACE(keys ? "KEYS" : "FLUSHDB");
     ASSERT_EQ(client_->Command({"SET", "held:key", "value"}), "+OK");
@@ -1008,13 +1006,15 @@ TEST_F(CommandResultsE2eTest, ExclusiveCommandsExcludeDatabaseDrainAdmission) {
       RespClient client(port_);
       return client.Command({"GET", "held:key"});
     });
-    EXPECT_TRUE(reached(log_start, "LAVIK_DB_OPERATION_HOLD_FILE"));
+    EXPECT_TRUE(WaitForLog(
+        log_start, "fault pause reached: LAVIK_DB_OPERATION_HOLD_FILE"));
     auto exclusive = std::async(std::launch::async, [&] {
       RespClient client(port_);
       return keys ? client.RawCommand({"KEYS", "*"})
                   : client.RawCommand({"FLUSHDB"});
     });
-    EXPECT_TRUE(reached(log_start, boundary));
+    EXPECT_TRUE(
+        WaitForLog(log_start, std::string("fault pause reached: ") + boundary));
     ::unlink(marker.c_str());
     // The exclusive command has entered its real DB-drain loop while GET owns
     // an active operation. That admission wait must not become execution time.
@@ -1028,6 +1028,150 @@ TEST_F(CommandResultsE2eTest, ExclusiveCommandsExcludeDatabaseDrainAdmission) {
     const auto usec = stats.find(",usec=");
     ASSERT_NE(usec, std::string::npos) << stats;
     EXPECT_LT(std::stoull(stats.substr(usec + 6)), 150000) << stats;
+  }
+}
+
+TEST_F(CommandResultsE2eTest, HeldDatabaseDelaysTransactions) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires database gate hold hooks";
+#endif
+  client_.reset();
+  server_->Stop();
+  const std::string marker = data_path_ + ".marker";
+  FileCleanup marker_cleanup(marker);
+  constexpr const char* kBoundary = "LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE";
+  ASSERT_EQ(::setenv(kBoundary, marker.c_str(), 1), 0);
+  ASSERT_EQ(::setenv("LAVIK_TRACE_DB_ADMISSION", "1", 1), 0);
+  server_ = std::make_unique<ServerProcess>(
+      g_lavik_binary, port_, metrics_port_, data_path_, log_path_);
+  ::unsetenv("LAVIK_TRACE_DB_ADMISSION");
+  ::unsetenv(kBoundary);
+  client_ = std::make_unique<RespClient>(port_);
+  ASSERT_EQ(client_->Command({"HSET", "hash", "f", "v"}), ":1");
+
+  // Returns the reply to `args`, sent while KEYS holds the database for `hold`.
+  auto while_held = [&](std::chrono::milliseconds hold,
+                        const std::vector<std::string_view>& args) {
+    const auto log_start = std::ifstream(log_path_, std::ios::ate).tellg();
+    {
+      std::ofstream file(marker);
+    }
+    auto keys = std::async(std::launch::async, [&] {
+      RespClient client(port_);
+      return client.RawCommand({"KEYS", "none"});
+    });
+    EXPECT_TRUE(WaitForLog(log_start, kBoundary));
+    auto pending = std::async(std::launch::async,
+                              [&] { return client_->RawCommand(args); });
+    EXPECT_TRUE(WaitForLog(log_start, "waiting for database gate"));
+    EXPECT_EQ(pending.wait_for(hold), std::future_status::timeout);
+    ::unlink(marker.c_str());
+    std::string reply = pending.get();
+    EXPECT_EQ(keys.get(), "*0\r\n");
+    return reply;
+  };
+
+  EXPECT_EQ(while_held(300ms, {"COPY", "hash", "copy"}), ":1\r\n");
+  EXPECT_TRUE(while_held(300ms, {"HRANDFIELD", "hash", "-5000"})
+                  .starts_with("*5000\r\n$1\r\nf\r\n"));
+  ASSERT_EQ(client_->Command({"MULTI"}), "+OK");
+  ASSERT_EQ(client_->Command({"HLEN", "copy"}), "+QUEUED");
+  EXPECT_EQ(while_held(300ms, {"EXEC"}), "*1\r\n:1\r\n");
+  // Only WATCH references DB 0. EXEC must wait for it before validating
+  // the watch, even though all queued operations run in DB 1.
+  for (const bool changed : {false, true}) {
+    SCOPED_TRACE(changed);
+    ASSERT_EQ(client_->Command({"WATCH", "watched"}), "+OK");
+    if (changed) {
+      RespClient writer(port_);
+      ASSERT_EQ(writer.Command({"SET", "watched", "changed"}), "+OK");
+    }
+    ASSERT_EQ(client_->Command({"SELECT", "1"}), "+OK");
+    ASSERT_EQ(client_->Command({"MULTI"}), "+OK");
+    ASSERT_EQ(client_->Command({"EXISTS", "hash"}), "+QUEUED");
+    EXPECT_EQ(while_held(300ms, {"EXEC"}),
+              changed ? "*-1\r\n" : "*1\r\n:0\r\n");
+    ASSERT_EQ(client_->Command({"SELECT", "0"}), "+OK");
+  }
+  EXPECT_EQ(while_held(300ms, {"FLUSHDB"}), "+OK\r\n");
+  EXPECT_EQ(client_->Command({"HLEN", "hash"}), ":0");
+}
+
+TEST_F(CommandResultsE2eTest, FlushAndKeysWaitForTheirDatabase) {
+#if !LAVIK_TEST_FAULTS_AVAILABLE
+  GTEST_SKIP() << "requires database gate hold hooks";
+#endif
+  client_.reset();
+  server_->Stop();
+  const std::string marker = data_path_ + ".marker";
+  FileCleanup marker_cleanup(marker);
+  constexpr const char* kKeysHold = "LAVIK_KEYS_AFTER_DB_CLOSE_HOLD_FILE";
+  constexpr const char* kFlushHold = "LAVIK_FLUSH_BEFORE_DRAIN_HOLD_FILE";
+  ASSERT_EQ(::setenv(kKeysHold, marker.c_str(), 1), 0);
+  ASSERT_EQ(::setenv(kFlushHold, marker.c_str(), 1), 0);
+  ASSERT_EQ(::setenv("LAVIK_TRACE_DB_ADMISSION", "1", 1), 0);
+  server_ = std::make_unique<ServerProcess>(
+      g_lavik_binary, port_, metrics_port_, data_path_, log_path_);
+  ::unsetenv("LAVIK_TRACE_DB_ADMISSION");
+  ::unsetenv(kKeysHold);
+  ::unsetenv(kFlushHold);
+  client_ = std::make_unique<RespClient>(port_);
+
+  struct Round {
+    std::vector<std::string_view> holder_;
+    std::vector<std::string_view> waiter_;
+    std::chrono::milliseconds hold_;
+    std::string_view reply_;
+  };
+  constexpr std::string_view kHeld =
+      "-BUSY another operation is holding the database\r\n";
+  const std::vector<Round> rounds = {
+      {{"KEYS", "*"}, {"FLUSHDB"}, 300ms, "+OK\r\n"},
+      {{"KEYS", "*"}, {"FLUSHALL"}, 300ms, "+OK\r\n"},
+      {{"FLUSHDB"}, {"FLUSHDB"}, 300ms, "+OK\r\n"},
+      {{"FLUSHDB"}, {"FLUSHALL"}, 300ms, "+OK\r\n"},
+      {{"FLUSHALL"}, {"FLUSHDB"}, 300ms, "+OK\r\n"},
+      {{"FLUSHALL"}, {"KEYS", "*"}, 300ms, "*0\r\n"},
+      {{"KEYS", "*"}, {"FLUSHALL"}, 6500ms, kHeld},
+      {{"FLUSHDB"}, {"KEYS", "*"}, 6500ms, kHeld},
+  };
+  for (const Round& round : rounds) {
+    SCOPED_TRACE(std::string(round.waiter_[0]) + " during " +
+                 std::string(round.holder_[0]));
+    ASSERT_EQ(client_->Command({"SET", "key", "value"}), "+OK");
+    const auto log_start = std::ifstream(log_path_, std::ios::ate).tellg();
+    {
+      std::ofstream file(marker);
+    }
+    auto holder = std::async(std::launch::async, [&] {
+      RespClient client(port_);
+      return client.RawCommand(round.holder_);
+    });
+    EXPECT_TRUE(WaitForLog(log_start, "fault pause reached: "));
+    auto pending = std::async(
+        std::launch::async, [&] { return client_->RawCommand(round.waiter_); });
+    EXPECT_TRUE(WaitForLog(log_start, "waiting for database gate"));
+    // Start the contention window only once the server has seen the waiter.
+    const auto until = std::chrono::steady_clock::now() + round.hold_;
+    // Another database stays usable, also while FLUSHALL waits for this one.
+    std::future<void> other;
+    if (round.holder_[0] != "FLUSHALL") {
+      other = std::async(std::launch::async, [&] {
+        RespClient client(port_);
+        EXPECT_EQ(client.Command({"SELECT", "1"}), "+OK");
+        const auto start = std::chrono::steady_clock::now();
+        do {
+          EXPECT_EQ(client.Command({"SET", "other", "value"}), "+OK");
+        } while (std::chrono::steady_clock::now() - start < 200ms);
+      });
+    }
+    EXPECT_EQ(pending.wait_until(until), round.reply_ == kHeld
+                                             ? std::future_status::ready
+                                             : std::future_status::timeout);
+    ::unlink(marker.c_str());
+    if (other.valid()) other.get();
+    EXPECT_EQ(pending.get(), round.reply_);
+    EXPECT_FALSE(holder.get().starts_with('-'));
   }
 }
 
