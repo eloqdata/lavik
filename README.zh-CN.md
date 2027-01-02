@@ -42,8 +42,8 @@ Lavik 是面向 Linux、使用 C++23 编写的键值服务器，支持 RESP2 和
 
 - **突破内存容量限制。** 内存中仅保留紧凑的键索引，值存储在 NVMe 上；
   通过文件、裸设备或 SPDK 存储承载数亿个键。
-- **内存级吞吐量。** 在 1000 万个键的测试中，Lavik v0.4.0 达到
-  **122 万 GET QPS** 和 **104 万 SET QPS**，超过该测试中 Redis、Valkey 和 Dragonfly 的峰值吞吐量。
+- **内存级吞吐量。** 在 1000 万个键的测试中，Lavik v0.9.0 达到
+  **162 万 GET QPS** 和 **150 万 SET QPS**，超过该测试中 Redis、Valkey 和 Dragonfly 的峰值吞吐量。
   参见[完整结果](#in-memory-redis-and-valkey)。
 - **继续使用 Redis 工具。** 支持 RESP2/RESP3、熟悉的数据结构、Lua、事务、
   Pub/Sub、身份认证、TLS 和 RDB 导入/导出。
@@ -64,7 +64,7 @@ Lavik 是面向 Linux、使用 C++23 编写的键值服务器，支持 RESP2 和
 
 #### 2 vCPU
 
-Lavik v0.4.0 在 2 vCPU 机器上从 NVMe 提供 1 亿个 1 KiB 值，GET 和 SET 的峰值分别为 **218,648 和 221,514 ops/s**。同机还测试了 100 万键的 Lavik、Redis 8.12.1、Valkey 9.2.1 和纯内存 Dragonfly 2.1。每点取三轮 60 秒测量的算术平均。
+Lavik v0.9.0 在 2 vCPU 机器上从 NVMe 提供 1 亿个 1 KiB 值，GET 和 SET 的峰值分别为 **215,440 和 234,776 ops/s**。同机还测试了 100 万键的 Lavik、Redis 8.12.2、Valkey 9.2.2 和纯内存 Dragonfly 2.2.3。每点取三轮 60 秒测量的算术平均。
 
 <img src="perf_reports/lavik-vs-memory-databases/2vcpu-combined.svg" alt="2 vCPU：Lavik 在 100 万和 1 亿个键下，以及 Redis、Valkey 和 Dragonfly 在 100 万个键下的 GET、SET 吞吐量和 p99.9 延迟" width="800">
 
@@ -80,14 +80,14 @@ Lavik v0.4.0 在 2 vCPU 机器上从 NVMe 提供 1 亿个 1 KiB 值，GET 和 SE
 
 <img src="perf_reports/lavik-vs-memory-databases/16vcpu-combined.svg" alt="16 vCPU：Lavik 在 1000 万和 10 亿个键下，以及 Redis、Valkey 和 Dragonfly 在 1000 万个键下的 GET、SET 吞吐量和 p99.9 延迟" width="800">
 
-1,280 个连接下，Lavik 在 1,000 万键时达到 **1,221,399 GET 和 1,042,194 SET ops/s**，在 10 亿键时达到 **1,141,903 GET 和 941,271 SET ops/s**。
+1,280 个连接下，Lavik 在 1,000 万键时达到 **1,621,390 GET 和 1,502,212 SET ops/s**，在 10 亿键时达到 **1,543,655 GET 和 1,374,990 SET ops/s**。
 
 <a id="disk-backed-kv-systems"></a>
 
 ### 磁盘型 KV 系统
 
 [1TB 存储对比测试](perf_reports/lavik-storage-peers-1tb/README.md)在 Azure
-Standard_L16aos_v4 VM 上，以 **10 亿个键、每个值 1 KiB** 测试了 Lavik、
+Standard_L16aos_v5 VM 上，以 **10 亿个键、每个值 1 KiB** 测试了 Lavik、
 Dragonfly、Garnet、Apache Kvrocks、Pika 和 Tendis。
 下图使用 **320 个连接**、**32 个客户端线程**，每个测试点运行三轮 60 秒并取平均，
 各命令的结果按 QPS 排序。QPS 条形从左向右延伸，同一行的 p99.9 延迟条形从右向左延伸。

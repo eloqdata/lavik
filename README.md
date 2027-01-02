@@ -44,8 +44,8 @@ and run commands in-process without a separate server.
 
 - **Grow beyond RAM.** Keep a compact key index in memory and values on NVMe;
   serve hundreds of millions of keys from files, raw devices, or SPDK storage.
-- **In-memory-class throughput.** With 10M keys, Lavik v0.4.0 reached
-  **1.22M GET QPS** and **1.04M SET QPS**, exceeding the three in-memory peers’ peak
+- **In-memory-class throughput.** With 10M keys, Lavik v0.9.0 reached
+  **1.62M GET QPS** and **1.50M SET QPS**, exceeding the three in-memory peers’ peak
   throughput in that test. See [full results](#in-memory-redis-and-valkey).
 - **Keep your Redis tools.** RESP2/RESP3, familiar data structures, Lua,
   transactions, Pub/Sub, authentication, TLS, and RDB import/export.
@@ -68,7 +68,7 @@ test configurations, and methodology.
 
 #### 2 vCPUs
 
-On 2 vCPUs, Lavik v0.4.0 served 100M 1 KiB values from NVMe, peaking at **218,648 GET and 221,514 SET ops/s**. The same server also ran Lavik, Redis 8.12.1, Valkey 9.2.1 and in-memory Dragonfly 2.1 at 1M keys. Each point averages three 60-second windows.
+On 2 vCPUs, Lavik v0.9.0 served 100M 1 KiB values from NVMe, peaking at **215,440 GET and 234,776 SET ops/s**. The same server also ran Lavik, Redis 8.12.2, Valkey 9.2.2 and in-memory Dragonfly 2.2.3 at 1M keys. Each point averages three 60-second windows.
 
 <img src="perf_reports/lavik-vs-memory-databases/2vcpu-combined.svg" alt="2 vCPUs: GET and SET throughput and p99.9 latency for Lavik with 1M and 100M keys and Redis, Valkey and Dragonfly with 1M keys" width="800">
 
@@ -82,13 +82,13 @@ On 16 vCPUs, a separate 32-vCPU client ran 32 threads at 160, 320, 640 and 1,280
 
 <img src="perf_reports/lavik-vs-memory-databases/16vcpu-combined.svg" alt="16 vCPUs: GET and SET throughput and p99.9 latency for Lavik with 10M and 1B keys and Redis, Valkey and Dragonfly with 10M keys" width="800">
 
-At 1,280 connections, Lavik reached **1,221,399 GET and 1,042,194 SET ops/s** at 10M keys, and **1,141,903 GET and 941,271 SET ops/s** at 1B keys.
+At 1,280 connections, Lavik reached **1,621,390 GET and 1,502,212 SET ops/s** at 10M keys, and **1,543,655 GET and 1,374,990 SET ops/s** at 1B keys.
 
 ### Disk-backed KV systems
 
 The [1TB storage comparison](perf_reports/lavik-storage-peers-1tb/README.md) tests
 Lavik, Dragonfly, Garnet, Apache Kvrocks, Pika and Tendis on an Azure
-Standard_L16aos_v4 VM with **1 billion keys and 1 KiB values**.
+Standard_L16aos_v5 VM with **1 billion keys and 1 KiB values**.
 Results below use **320 connections** and **32 client threads**, with three 60-second
 windows averaged per point, sorted by QPS for each command. QPS bars grow from left to right;
 p99.9 latency bars grow from right to left on the same row. The full
