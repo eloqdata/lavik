@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <future>
 #include <tuple>
 
@@ -203,11 +204,19 @@ TEST(GroupedListWriteE2e, SuspendedReadersReleaseWorkerState) {
 
 TEST(GroupedPromotionE2e, AllTypesPromoteAtEightKiBAndRecover) {
   PrivateDisk disk;
+  // Fresh Hash and Set values have no routing seed. Both encode the field
+  // and value lengths, even though a Set member has an empty value.
+  constexpr std::size_t kHashEntryFraming =
+      kHashValueHeaderBytes + 2 * sizeof(std::uint32_t);
   // One-entry compact framing: raw String, Hash with field "f", Set,
   // indexed List/Sorted Set, and Stream with one message and logical node.
   const std::vector<std::pair<std::vector<std::string>, std::size_t>> cases{
-      {{"SET"}, 0},    {{"HSET", "f"}, 41}, {{"SADD"}, 40},
-      {{"RPUSH"}, 16}, {{"ZADD", "1"}, 24}, {{"XADD", "1-0", "f"}, 89}};
+      {{"SET"}, 0},
+      {{"HSET", "f"}, kHashEntryFraming + 1},
+      {{"SADD"}, kHashEntryFraming},
+      {{"RPUSH"}, 16},
+      {{"ZADD", "1"}, 24},
+      {{"XADD", "1-0", "f"}, 89}};
   std::map<std::string, std::string> dumps;
   std::map<std::string, bool> layouts;
   {
