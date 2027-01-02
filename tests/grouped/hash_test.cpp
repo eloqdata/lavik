@@ -111,7 +111,7 @@ TEST(HashGroupPointProbe, RejectsUnrelatedCorruptionBeforeCertifyingMatch) {
   duplicate.replace(duplicate.find("field-2"), 7, "field-1");
   reject(duplicate);
   auto count = *payload;
-  count[kHashGroupHeaderBytes + 16] = 1;
+  count[kHashGroupHeaderBytes + 8] = 1;
   reject(count);
   auto route = *payload;
   route[40] = 64;
@@ -533,7 +533,7 @@ TEST(HashGroupEdits, RejectsCorruptionBeforeApplyingEvenANoop) {
   duplicate.replace(duplicate.find("field-1"), 7, "field-0");
   reject(duplicate);
   auto count = *payload;
-  count[kHashGroupHeaderBytes + 16] = 1;
+  count[kHashGroupHeaderBytes + 8] = 1;
   reject(count);
   auto route = *payload;
   route[40] = 64;  // Canonical prefix zero; these fields do not hash to zero.
@@ -659,11 +659,88 @@ TEST(GroupedHashTest, CompactPayloadHasAnExplicitLittleEndianHeader) {
   EXPECT_EQ(value->entries_[0].value_, "v");
   auto encoded = EncodeHashValue(*value);
   ASSERT_TRUE(encoded.ok()) << encoded.status();
-  EXPECT_EQ(*encoded, bytes);
+  constexpr std::array<unsigned char, 26> current{
+      'L', 'H', 'V', 'A', 'L', 'U', 'E', '2', 1, 0, 0, 0,   26,
+      0,   0,   0,   1,   0,   0,   0,   1,   0, 0, 0, 'f', 'v'};
+  EXPECT_EQ(*encoded, std::string(current.begin(), current.end()));
   for (std::size_t offset : {8, 12, 16, 20, 24, 32, 36}) {
     auto broken = bytes;
     broken[offset] = static_cast<char>(0xff);
     EXPECT_FALSE(DecodeHashValue(broken).ok());
+  }
+}
+
+TEST(CompactHashEdit, RewritesLegacyAndRetainsDemotedSeedIncludingZero) {
+  auto value = Value(2, 8);
+  auto bytes = EncodeHashValue(value);
+  ASSERT_TRUE(bytes.ok());
+  std::string legacy;
+  AppendHashWireHeader(legacy, 2, bytes->size() + 16);
+  legacy.append(*bytes, kHashValueHeaderBytes);
+  const std::array<std::string_view, 1> field{"field-0"}, data{"replaced"};
+  auto edit = EditCompactHash(legacy, 2, field, data, bytes->size());
+  ASSERT_TRUE(edit.ok() && edit->has_value());
+  value.entries_[0].value_ = data.front();
+  EXPECT_EQ((**edit).payload_, *EncodeHashValue(value));
+
+  for (const auto seed : {DigestSeed{}, Seed()}) {
+    value.seed_ = seed;
+    auto seeded = EncodeHashValue(value);
+    ASSERT_TRUE(seeded.ok());
+    ASSERT_EQ(seeded->size(), bytes->size() + sizeof(seed));
+    EXPECT_EQ(seeded->substr(0, 8), "LHVALUE2");
+    EXPECT_EQ(static_cast<unsigned char>((*seeded)[15]), 0x80);
+    EXPECT_EQ(seeded->substr(16, 16),
+              std::string_view(reinterpret_cast<const char*>(seed.data()),
+                               seed.size()));
+    auto decoded = DecodeHashValue(*seeded);
+    ASSERT_TRUE(decoded.ok());
+    EXPECT_EQ(decoded->seed_, seed);
+    const std::array<std::string_view, 1> changed{"new"};
+    auto updated = EditCompactHash(*seeded, 2, field, changed, seeded->size());
+    ASSERT_TRUE(updated.ok() && updated->has_value());
+    auto after = DecodeHashValue((**updated).payload_);
+    ASSERT_TRUE(after.ok());
+    EXPECT_EQ(after->seed_, seed);
+    EXPECT_EQ(after->entries_[0].value_, "new");
+    for (std::size_t length = 16; length < 32; ++length) {
+      auto truncated = seeded->substr(0, length);
+      truncated[12] = static_cast<char>(length);
+      EXPECT_FALSE(HashValueReader::Open(truncated).ok());
+    }
+  }
+}
+
+TEST(HashGroupEdits, LegacyPointEditsRewriteOnlyTheTouchedLeaf) {
+  HashGroupSnapshot group{.incarnation_ = 17, .value_ = Value(3, 8)};
+  auto current = EncodeHashGroup(group);
+  ASSERT_TRUE(current.ok());
+  auto legacy = current->substr(0, kHashGroupHeaderBytes);
+  const auto body =
+      current->substr(kHashGroupHeaderBytes + kHashValueHeaderBytes);
+  const auto size = body.size() + kLegacyHashValueHeaderBytes;
+  for (unsigned i = 0; i < 4; ++i)
+    legacy[36 + i] = static_cast<char>(size >> (8 * i));
+  AppendHashWireHeader(legacy, 3, size);
+  legacy += body;
+  ASSERT_TRUE(DecodeHashGroup(legacy).ok());
+  const HashEntryView change{"field-1", "12345678"};
+  auto edit = ApplyHashGroupEdits(legacy, Seed(), HashGroupEditKind::kSet,
+                                  {&change, 1});
+  ASSERT_TRUE(edit.ok()) << edit.status();
+  ASSERT_EQ(edit->leaves_.size(), 1);
+  group.value_.entries_[1].value_ = change.value_;
+  auto expected = EncodeHashGroup(group);
+  ASSERT_TRUE(expected.ok());
+  EXPECT_EQ(*EncodeHashGroup(edit->leaves_.front()), *expected);
+  for (bool remove : {false, true}) {
+    auto probe = HashGroupPointProbe::Create(legacy, Seed(), change.field_);
+    ASSERT_TRUE(probe.ok() && probe->has_value());
+    auto result = std::move(**probe).Apply(
+        remove ? std::nullopt : std::optional(change.value_));
+    ASSERT_TRUE(result.ok()) << result.status();
+    if (remove) group.value_.entries_.erase(group.value_.entries_.begin() + 1);
+    EXPECT_EQ(*EncodeHashGroup(*result), *EncodeHashGroup(group));
   }
 }
 
@@ -691,11 +768,8 @@ TEST(GroupedHashTest, CompactEncodingMatchesAppendReferenceAtUnalignedLengths) {
       reference.push_back(static_cast<char>(number >> (8 * i)));
   };
   append_integer(kHashValueMagic, 8);
-  append_integer(kCommonFormatVersion, 4);
-  append_integer(kHashValueHeaderBytes, 4);
   append_integer(value.entries_.size(), 4);
-  append_integer(0, 4);
-  append_integer(bytes, 8);
+  append_integer(bytes, 4);
   for (const auto& entry : value.entries_) {
     append_integer(entry.field_.size(), 4);
     append_integer(entry.value_.size(), 4);
@@ -789,8 +863,8 @@ TEST(GroupedHashTest, CompactReaderRejectsMalformedUnselectedBytes) {
     return absl::OkStatus();
   };
   auto set_size = [](std::string& payload) {
-    for (std::size_t i = 0; i < 8; ++i)
-      payload[24 + i] = static_cast<char>(payload.size() >> (8 * i));
+    for (std::size_t i = 0; i < 4; ++i)
+      payload[12 + i] = static_cast<char>(payload.size() >> (8 * i));
   };
   for (std::size_t length = 0; length < encoded->size(); ++length) {
     auto broken = encoded->substr(0, length);
@@ -803,7 +877,7 @@ TEST(GroupedHashTest, CompactReaderRejectsMalformedUnselectedBytes) {
   auto trailing = *encoded + "x";
   set_size(trailing);
   EXPECT_EQ(check(trailing).message(), "Hash value has trailing bytes");
-  for (std::size_t offset : {0, 8, 12, 16, 20, 24, 32, 36}) {
+  for (std::size_t offset : {0, 8, 12, 16, 20}) {
     auto broken = *encoded;
     for (std::size_t i = 0; i < 4; ++i) broken[offset + i] = '\xff';
     EXPECT_FALSE(check(broken).ok()) << offset;
@@ -811,7 +885,7 @@ TEST(GroupedHashTest, CompactReaderRejectsMalformedUnselectedBytes) {
   // Lowering the count can leave a syntactically valid first pair: the final
   // Next must still reject the omitted pair, even for HKEYS/HVALS selection.
   auto wrong_count = *encoded;
-  wrong_count[16] = 1;
+  wrong_count[8] = 1;
   EXPECT_EQ(check(wrong_count).message(), "Hash value has trailing bytes");
 }
 
@@ -846,7 +920,7 @@ TEST(GroupedHashTest, RejectsInnerCountBeforeDecodingEntryStorage) {
   ASSERT_TRUE(encoded.ok()) << encoded.status();
   // Still plausible relative to the payload length, but greater than the
   // captured outer count used to admit the decoded page's vector capacity.
-  (*encoded)[kHashGroupHeaderBytes + 16] = static_cast<char>(128);
+  (*encoded)[kHashGroupHeaderBytes + 8] = static_cast<char>(128);
   auto metadata = DecodeHashGroupMetadata(*encoded, encoded->size());
   ASSERT_TRUE(metadata.ok()) << metadata.status();
   ASSERT_EQ(metadata->field_count_, 1);
@@ -1053,7 +1127,7 @@ TEST(GroupedHashTest, PointLookupStopsAtMatchAndChecksTraversedEncoding) {
     EXPECT_EQ(find(broken, "field-0").status().message(),
               "invalid Hash value header");
     broken = *encoded;
-    broken[kHashGroupHeaderBytes + 16] = 1;
+    broken[kHashGroupHeaderBytes + 8] = 1;
     EXPECT_EQ(find(broken, "field-0").status().message(),
               "Hash element count does not match record metadata");
 
@@ -1061,8 +1135,8 @@ TEST(GroupedHashTest, PointLookupStopsAtMatchAndChecksTraversedEncoding) {
     const auto compact_bytes = broken.size() - kHashGroupHeaderBytes;
     for (std::size_t i = 0; i < 4; ++i)
       broken[36 + i] = static_cast<char>(compact_bytes >> (8 * i));
-    for (std::size_t i = 0; i < 8; ++i)
-      broken[kHashGroupHeaderBytes + 24 + i] =
+    for (std::size_t i = 0; i < 4; ++i)
+      broken[kHashGroupHeaderBytes + 12 + i] =
           static_cast<char>(compact_bytes >> (8 * i));
     EXPECT_TRUE(find(broken, "field-0").ok());
     EXPECT_EQ(find(broken, "absent").status().message(),
@@ -1119,7 +1193,7 @@ TEST(GroupedHashTest, PersistedVisitorKeepsFramingChecksAndVisitorErrors) {
   EXPECT_TRUE(absl::IsDataLoss(status));
   EXPECT_EQ(status.message(), "invalid Hash value header");
   broken = *encoded;
-  broken[kHashGroupHeaderBytes + 16] = 1;
+  broken[kHashGroupHeaderBytes + 8] = 1;
   status = check(broken);
   EXPECT_TRUE(absl::IsDataLoss(status));
   EXPECT_EQ(status.message(), "Hash group inner count disagrees with envelope");
@@ -1127,8 +1201,8 @@ TEST(GroupedHashTest, PersistedVisitorKeepsFramingChecksAndVisitorErrors) {
   const auto compact_bytes = broken.size() - kHashGroupHeaderBytes;
   for (std::size_t i = 0; i < 4; ++i)
     broken[36 + i] = static_cast<char>(compact_bytes >> (8 * i));
-  for (std::size_t i = 0; i < 8; ++i)
-    broken[kHashGroupHeaderBytes + 24 + i] =
+  for (std::size_t i = 0; i < 4; ++i)
+    broken[kHashGroupHeaderBytes + 12 + i] =
         static_cast<char>(compact_bytes >> (8 * i));
   status = check(broken);
   EXPECT_TRUE(absl::IsDataLoss(status));
@@ -1267,7 +1341,7 @@ TEST(GroupedHashTest,
     EXPECT_EQ(requests[2].value_, std::string(128, 'b'));
     EXPECT_EQ(requests[2].value_, requests[3].value_);
     broken = *encoded;
-    broken[kHashGroupHeaderBytes + 16] = 2;
+    broken[kHashGroupHeaderBytes + 8] = 2;
     EXPECT_EQ(find(broken, 3, requests).message(),
               "Hash element count does not match record metadata");
 

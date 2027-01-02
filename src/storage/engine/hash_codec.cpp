@@ -16,6 +16,8 @@
 
 #include "lavik/storage/detail/hash_codec.h"
 
+#include <cassert>
+#include <cstring>
 #include <limits>
 
 #include "absl/container/flat_hash_map.h"
@@ -102,40 +104,75 @@ absl::StatusOr<std::size_t> AppendHashEntrySize(std::size_t encoded_bytes,
   return encoded_bytes + 8 + field_bytes + value_bytes;
 }
 
+absl::StatusOr<HashValueHeader> DecodeHashValueHeader(std::string_view payload,
+                                                      std::size_t total_bytes) {
+  std::size_t offset = 0;
+  std::uint64_t magic;
+  std::uint32_t count;
+  bool seeded = false;
+  if (!ReadU64(payload, &offset, &magic))
+    return absl::InternalError("Hash value is truncated");
+  if (magic != kHashValueMagic) [[unlikely]] {
+    // LHVALUE1 is also the logical replication framing. Its 64-bit length
+    // can describe a collection much larger than a physical group.
+    std::uint32_t version, header_bytes, reserved;
+    std::uint64_t bytes;
+    if (magic != kLegacyHashValueMagic ||
+        !ReadU32(payload, &offset, &version) ||
+        !ReadU32(payload, &offset, &header_bytes) ||
+        !ReadU32(payload, &offset, &count) ||
+        !ReadU32(payload, &offset, &reserved) ||
+        !ReadU64(payload, &offset, &bytes) || version != kCommonFormatVersion ||
+        header_bytes != kLegacyHashValueHeaderBytes || reserved != 0 ||
+        bytes != total_bytes)
+      return absl::InternalError("invalid Hash value header");
+  } else {
+    std::uint32_t size_and_flags;
+    if (!ReadU32(payload, &offset, &count) ||
+        !ReadU32(payload, &offset, &size_and_flags) ||
+        (size_and_flags & kHashValueSizeMask) != total_bytes)
+      return absl::InternalError("invalid Hash value header");
+    seeded = (size_and_flags & kHashValueHasSeed) != 0;
+    if (seeded) offset += sizeof(DigestSeed);
+  }
+  if (count == 0 || offset > total_bytes || offset > payload.size() ||
+      count > (total_bytes - offset) / (2 * sizeof(std::uint32_t)))
+    return absl::InternalError("invalid Hash element count");
+  return HashValueHeader{count, static_cast<std::uint8_t>(offset), seeded};
+}
+
 absl::StatusOr<HashValueReader> HashValueReader::Open(
     std::string_view payload) {
-  if (payload.size() < kHashValueHeaderBytes) {
-    return absl::InternalError("Hash value is truncated");
-  }
-  // Do not memcpy a C++ header into durable group snapshots. Routing and
-  // payload interpretation must survive a process restart independently of
-  // compiler padding and host byte order.
-  std::size_t offset = 0;
-  std::uint64_t magic = 0;
-  std::uint32_t version = 0;
-  std::uint32_t header_bytes = 0;
-  std::uint32_t element_count = 0;
-  std::uint32_t reserved = 0;
-  std::uint64_t encoded_bytes = 0;
-  if (!ReadU64(payload, &offset, &magic) ||
-      !ReadU32(payload, &offset, &version) ||
-      !ReadU32(payload, &offset, &header_bytes) ||
-      !ReadU32(payload, &offset, &element_count) ||
-      !ReadU32(payload, &offset, &reserved) ||
-      !ReadU64(payload, &offset, &encoded_bytes) || magic != kHashValueMagic ||
-      version != kCommonFormatVersion ||
-      header_bytes != kHashValueHeaderBytes || element_count == 0 ||
-      reserved != 0 || encoded_bytes != payload.size()) {
-    return absl::InternalError("invalid Hash value header");
-  }
-  constexpr std::size_t kMinimumEntryBytes = 2 * sizeof(std::uint32_t);
-  const std::size_t encoded_entries_bytes =
-      payload.size() - kHashValueHeaderBytes;
-  if (element_count > encoded_entries_bytes / kMinimumEntryBytes) {
-    return absl::InternalError("Hash element count exceeds encoded payload");
-  }
+  auto header = DecodeHashValueHeader(payload, payload.size());
+  if (!header.ok()) return header.status();
+  return HashValueReader(payload, header->count_, header->header_bytes_,
+                         header->has_seed_);
+}
 
-  return HashValueReader(payload, element_count);
+void AppendHashValueHeader(std::string& output, std::uint32_t count,
+                           std::uint32_t bytes, bool has_seed) {
+  assert(bytes <= kHashValueSizeMask);
+  AppendU64(&output, kHashValueMagic);
+  AppendU32(&output, count);
+  AppendU32(&output, bytes | (has_seed ? kHashValueHasSeed : 0));
+}
+
+void AppendHashWireHeader(std::string& output, std::uint32_t count,
+                          std::uint64_t bytes) {
+  AppendU64(&output, kLegacyHashValueMagic);
+  AppendU32(&output, kCommonFormatVersion);
+  AppendU32(&output, kLegacyHashValueHeaderBytes);
+  AppendU32(&output, count);
+  AppendU32(&output, 0);
+  AppendU64(&output, bytes);
+}
+
+std::optional<DigestSeed> HashValueReader::seed() const {
+  if (!has_seed_) return std::nullopt;
+  DigestSeed seed;
+  std::memcpy(seed.data(), payload_.data() + kHashValueHeaderBytes,
+              seed.size());
+  return seed;
 }
 
 absl::StatusOr<HashEntryView> HashValueReader::Next() {
@@ -182,6 +219,7 @@ absl::StatusOr<HashValue> DecodeHashValue(std::string_view payload) {
   auto reader = HashValueReader::Open(payload);
   if (!reader.ok()) return reader.status();
   HashValue value;
+  value.seed_ = reader->seed();
   value.entries_.reserve(reader->size());
   for (std::size_t index = 0; index < reader->size(); ++index) {
     auto view = reader->Next();
@@ -247,7 +285,11 @@ absl::StatusOr<std::optional<CompactHashEditPlan>> PlanCompactHashEdit(
     edits.push_back({fields[i], value});
   }
   CompactHashEditPlan result{.count_ = expected_count, .payload_ = {}};
-  std::size_t bytes = payload.size();
+  // Splices address the input header, but promotion must use the output
+  // size. A legacy edit drops 16 bytes even if all entry lengths are equal.
+  std::size_t bytes = payload.size() - reader->header_bytes() +
+                      (reader->has_seed() ? kSeededHashValueHeaderBytes
+                                          : kHashValueHeaderBytes);
   for (std::size_t i = 0; i < reader->size(); ++i) {
     auto entry = reader->Next();
     if (!entry.ok()) return entry.status();
@@ -293,23 +335,24 @@ absl::StatusOr<std::optional<CompactHashEditPlan>> PlanCompactHashEdit(
   result.count_ += result.added_;
   result.count_ -= result.removed_;
   result.changed_ |= result.added_ != 0;
-  if (bytes > max_bytes) return std::nullopt;
+  if (bytes > max_bytes || bytes > kHashValueSizeMask) return std::nullopt;
   if (!result.changed_ || result.count_ == 0) return result;
 
   auto& output = result.payload_;
   output.AppendUnsigned(kHashValueMagic, 8);
-  output.AppendUnsigned(kCommonFormatVersion, 4);
-  output.AppendUnsigned(kHashValueHeaderBytes, 4);
   output.AppendUnsigned(result.count_, 4);
-  output.AppendUnsigned(0, 4);
-  output.AppendUnsigned(bytes, 8);
+  output.AppendUnsigned(bytes | (reader->has_seed() ? kHashValueHasSeed : 0),
+                        4);
+  if (reader->has_seed())
+    output.AppendBytes(
+        payload.substr(kHashValueHeaderBytes, sizeof(DigestSeed)));
   auto append = [&](const Edit& edit) {
     output.AppendUnsigned(edit.field.size(), 4);
     output.AppendUnsigned(edit.value.size(), 4);
     output.AppendBytes(edit.field);
     output.AppendBytes(edit.value);
   };
-  std::size_t offset = kHashValueHeaderBytes;
+  std::size_t offset = reader->header_bytes();
   for (const auto& splice : splices) {
     output.AppendBytes(payload.substr(offset, splice.begin - offset));
     if (!erase) append(edits[splice.edit]);
@@ -344,7 +387,8 @@ absl::StatusOr<std::string> EncodeHashValue(const HashValue& value) {
     return absl::OutOfRangeError("invalid Hash element count");
   }
   std::string output;
-  std::size_t bytes = kHashValueHeaderBytes;
+  std::size_t bytes =
+      value.seed_ ? kSeededHashValueHeaderBytes : kHashValueHeaderBytes;
   for (const HashEntry& entry : value.entries_) {
     auto next = AppendHashEntrySize(bytes, entry.field_.size(),
                                     entry.value_.size(), output.max_size());
@@ -352,13 +396,23 @@ absl::StatusOr<std::string> EncodeHashValue(const HashValue& value) {
     bytes = *next;
   }
 
-  output.reserve(bytes);
-  AppendU64(&output, kHashValueMagic);
-  AppendU32(&output, kCommonFormatVersion);
-  AppendU32(&output, kHashValueHeaderBytes);
-  AppendU32(&output, static_cast<std::uint32_t>(value.entries_.size()));
-  AppendU32(&output, 0);
-  AppendU64(&output, bytes);
+  if (bytes > kHashValueSizeMask) [[unlikely]] {
+    // Only whole logical exports can exceed the physical length field.
+    if (value.seed_ ||
+        bytes > output.max_size() -
+                    (kLegacyHashValueHeaderBytes - kHashValueHeaderBytes))
+      return absl::OutOfRangeError("Hash value exceeds encoding limits");
+    bytes += kLegacyHashValueHeaderBytes - kHashValueHeaderBytes;
+    output.reserve(bytes);
+    AppendHashWireHeader(output, value.entries_.size(), bytes);
+  } else {
+    output.reserve(bytes);
+    AppendHashValueHeader(output, value.entries_.size(), bytes,
+                          value.seed_.has_value());
+    if (value.seed_)
+      output.append(reinterpret_cast<const char*>(value.seed_->data()),
+                    value.seed_->size());
+  }
   for (const HashEntry& entry : value.entries_) {
     AppendU32(&output, static_cast<std::uint32_t>(entry.field_.size()));
     AppendU32(&output, static_cast<std::uint32_t>(entry.value_.size()));

@@ -974,6 +974,8 @@ enum class HashOperationKind : std::uint8_t {
   kIncrementInteger,
   kIncrementFloat,
   kRandomFields,
+  // One complete routing leaf per call, or the entire compact value. The
+  // returned cursor is the next hash prefix, zero at the end. COUNT is a hint.
   kScan,
   kPopRandom,
   // Capture immutable projected bytes for replies that outlive the key hold.

@@ -16,8 +16,33 @@
 
 #include "impl.h"
 #include "lavik/fault_pause.h"
+#include "lavik/storage/detail/hash_codec.h"
 
 namespace lavik::storage {
+namespace {
+
+// Never forward local compact framing (including a demoted root's seed)
+// through the native baseline or its queued after-images.
+absl::StatusOr<std::string> FullSyncPayload(RecordLocation location,
+                                            std::span<const std::byte> value) {
+  std::string_view bytes(reinterpret_cast<const char*>(value.data()),
+                         value.size());
+  if (location.value_type() != ValueType::kHash &&
+      location.value_type() != ValueType::kSet)
+    return std::string(bytes);
+  auto header = DecodeHashValueHeader(bytes, bytes.size());
+  if (!header.ok() || header->count_ != location.logical_size_)
+    return absl::DataLossError("invalid full-sync Hash header");
+  bytes.remove_prefix(header->header_bytes_);
+  const auto size = kLegacyHashValueHeaderBytes + bytes.size();
+  std::string output;
+  output.reserve(size);
+  AppendHashWireHeader(output, header->count_, size);
+  output.append(bytes);
+  return output;
+}
+
+}  // namespace
 
 Task<absl::Status> StorageEngine::Impl::PinFullSyncExtents(
     ExtentManifest extents) {
@@ -137,6 +162,33 @@ Task<absl::StatusOr<std::uint64_t>> StorageEngine::Impl::PinFullSyncValue(
     co_return absl::InternalError("duplicate full-sync pinned value id");
   }
   ++capture->second.next_pinned_value_id_;
+  if (location.value_type() == ValueType::kHash ||
+      location.value_type() == ValueType::kSet) {
+    // Read the raw prefix before installing the wire translation. Re-resolve
+    // the pin after suspension, since the capture may already have ended.
+    auto prefix = co_await ReadFullSyncValueChunk(
+        session_id, partition.id_, id, 0, kLegacyHashValueHeaderBytes);
+    if (!prefix.ok()) {
+      ReleaseFullSyncValue(session_id, partition.id_, id);
+      co_return prefix.status();
+    }
+    auto header = DecodeHashValueHeader(*prefix, extent_bytes);
+    if (!header.ok() || header->count_ != location.logical_size_) {
+      ReleaseFullSyncValue(session_id, partition.id_, id);
+      co_return absl::DataLossError("invalid external full-sync Hash header");
+    }
+    capture = partition.fullsync_subscribers_.find(session_id);
+    if (capture == partition.fullsync_subscribers_.end())
+      co_return absl::CancelledError("full-sync Hash capture ended");
+    auto pinned_value = capture->second.pinned_values_.find(id);
+    if (pinned_value == capture->second.pinned_values_.end())
+      co_return absl::CancelledError("full-sync Hash pin released");
+    auto& source = pinned_value->second;
+    source.hash_header_bytes_ = header->header_bytes_;
+    source.hash_count_ = header->count_;
+    source.value_bytes_ =
+        extent_bytes - header->header_bytes_ + kLegacyHashValueHeaderBytes;
+  }
   co_return id;
 }
 
@@ -264,21 +316,23 @@ Task<absl::Status> StorageEngine::Impl::ReadSnapshotRecord(
                   status = loaded.status();
                 }
               } else {
-                const std::span<const std::byte> value = loaded->value();
-                output->emplace(SnapshotRecord{
-                    .kind_ = SnapshotRecord::Kind::kValue,
-                    .db_id_ = db_id,
-                    .db_epoch_ = DbEpoch(db_id),
-                    .mutation_sequence_ = baseline_version,
-                    .expire_at_ms_ = location.expire_at_ms_,
-                    .value_type_ = location.value_type(),
-                    .logical_size_ = location.logical_size_,
-                    .key_digest_ = digest,
-                    .key_ = *key,
-                    .value_ =
-                        std::string(reinterpret_cast<const char*>(value.data()),
-                                    value.size()),
-                });
+                auto value = FullSyncPayload(location, loaded->value());
+                if (!value.ok()) {
+                  status = value.status();
+                } else {
+                  output->emplace(SnapshotRecord{
+                      .kind_ = SnapshotRecord::Kind::kValue,
+                      .db_id_ = db_id,
+                      .db_epoch_ = DbEpoch(db_id),
+                      .mutation_sequence_ = baseline_version,
+                      .expire_at_ms_ = location.expire_at_ms_,
+                      .value_type_ = location.value_type(),
+                      .logical_size_ = location.logical_size_,
+                      .key_digest_ = digest,
+                      .key_ = *key,
+                      .value_ = std::move(*value),
+                  });
+                }
               }
             }
           }
@@ -390,7 +444,8 @@ StorageEngine::Impl::ReadFullSyncOverrideRecord(
   auto loaded = co_await LoadValue(store, partition, requested.db_id_,
                                    requested.key_, digest, location, extents);
   if (!loaded.ok()) co_return loaded.status();
-  const std::span<const std::byte> value = loaded->value();
+  auto value = FullSyncPayload(location, loaded->value());
+  if (!value.ok()) co_return value.status();
   SnapshotRecord result{
       .kind_ = SnapshotRecord::Kind::kValue,
       .db_id_ = requested.db_id_,
@@ -401,8 +456,7 @@ StorageEngine::Impl::ReadFullSyncOverrideRecord(
       .value_type_ = location.value_type(),
       .logical_size_ = location.logical_size_,
       .key_ = requested.key_,
-      .value_ = std::string(reinterpret_cast<const char*>(value.data()),
-                            value.size()),
+      .value_ = std::move(*value),
   };
   key_lock.Reset();
   co_return result;
@@ -1244,6 +1298,18 @@ Task<absl::StatusOr<std::string>> StorageEngine::Impl::ReadFullSyncValueChunk(
   std::string result(count, '\0');
   std::uint64_t absolute = offset;
   std::size_t written = 0;
+  if (pinned->second.hash_header_bytes_) {
+    // Chunks can start or end inside the substituted wire header.
+    if (offset < kLegacyHashValueHeaderBytes) {
+      std::string header;
+      AppendHashWireHeader(header, pinned->second.hash_count_,
+                           pinned->second.value_bytes_);
+      written = header.copy(result.data(), count, offset);
+      if (written == count) co_return result;
+    }
+    absolute = offset + written - kLegacyHashValueHeaderBytes +
+               pinned->second.hash_header_bytes_;
+  }
   std::uint64_t extent_start = 0;
   for (std::size_t index = 0; index < extents->size() && written < count;
        ++index) {
@@ -2193,16 +2259,33 @@ Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecordsLocked(
         .replication_epoch_ = sync->replication_epoch_,
         .db_epoch_ = sync->local_db_epochs_[applied.db_id_],
     };
+    // FULL uses the stable LHVALUE1 wire header, including on new nodes.
+    // Only the sender's entries are logical data. Store them without any
+    // inherited routing metadata on this newly installed key.
+    std::string local_hash;
+    std::string_view payload = applied.value_;
+    if (value_type == ValueType::kHash || value_type == ValueType::kSet) {
+      auto header = DecodeHashValueHeader(payload, payload.size());
+      if (!header.ok() || header->count_ != applied.logical_size_ ||
+          payload.size() > kMaxRecordPayloadBytes)
+        co_return absl::DataLossError("invalid replicated Hash header");
+      const auto body = payload.substr(header->header_bytes_);
+      const auto bytes = kHashValueHeaderBytes + body.size();
+      local_hash.reserve(bytes);
+      AppendHashValueHeader(local_hash, header->count_, bytes, false);
+      local_hash.append(body);
+      payload = local_hash;
+    }
     const bool key_indirect = applied.key_.size() > kInlineKeyMaxBytes;
     const std::uint64_t logical_payload_bytes =
-        static_cast<std::uint64_t>(applied.value_.size());
+        static_cast<std::uint64_t>(payload.size());
     const std::size_t inline_bytes =
         AlignRecord(RecordHeaderBytes(applied.key_.size(), key_indirect, false,
                                       applied.expire_at_ms_ != 0) +
                     static_cast<std::size_t>(logical_payload_bytes));
     if (inline_bytes > kStorageBlockBytes - kBlockHeaderBytes) [[unlikely]] {
-      auto extents = co_await WriteExtentValueLocked(store, std::string_view{},
-                                                     applied.value_);
+      auto extents =
+          co_await WriteExtentValueLocked(store, std::string_view{}, payload);
       if (!extents.ok()) {
         co_return extents.status();
       }
@@ -2223,14 +2306,14 @@ Task<absl::Status> StorageEngine::Impl::ApplyReplicaRecordsLocked(
       };
       written =
           co_await WriteRecordLocked(store, record_write, *extents, nullptr,
-                                     nullptr, nullptr, nullptr, applied.value_);
+                                     nullptr, nullptr, nullptr, payload);
       if (!written.ok()) {
         SpawnExtentReclaim(store, *extents);
       }
     } else {
       const RecordWriteRequest record_write{
           .key_ = applied.key_,
-          .value_ = applied.value_,
+          .value_ = payload,
           .digest_ = digest,
           .expire_at_ms_ =
               kind == RecordKind::kValue ? applied.expire_at_ms_ : 0,

@@ -1879,6 +1879,10 @@ class StorageEngine::Impl {
         ExtentManifest extents_;
         std::shared_ptr<FullSyncCollection> collection_;
         std::uint64_t value_bytes_ = 0;
+        // Oversized compact Hash/Set values can span extents. Their wire
+        // header replaces the local prefix without materializing the body.
+        std::uint32_t hash_count_ = 0;
+        std::uint8_t hash_header_bytes_ = 0;
       };
       // Native grouped-source map capacity survives individual source ACKs.
       // Return its admission only when the capture releases the table itself.

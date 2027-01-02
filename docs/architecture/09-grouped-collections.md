@@ -116,8 +116,11 @@ does not retain field names or values.
 
 A root's incarnation distinguishes deletion/recreation from updates. The
 persisted hash seed determines field routing independently of the process's
-top-level lookup seed. Hash and Set share prefix routing, with Set members
-represented by fields with empty values. Split parents remain indexed as
+top-level lookup seed. Demotion carries that seed into the compact value.
+Compact edits preserve it and re-promotion restores it, even after a cold
+restart. A first promotion without a saved seed uses the current process
+seed. Hash and Set share prefix routing, with Set members represented by
+fields with empty values. Split parents remain indexed as
 retirement records until the incarnation disappears; losing this evidence
 could revive an older parent during cold recovery.
 
@@ -608,17 +611,18 @@ Small replacements retain checked encoded bytes until publication; splits and
 oversized entries use owned fields and the bounded-state encoder. Other point
 writes decode affected groups. All paths replace only changed groups and any
 split-parent retirement records, without retaining user payloads in the index.
-HSCAN/SSCAN consume one routing leaf per call and use field digests under the
-persisted seed as cursors. Their temporary index borrows fields and values from
-the retained payload; only returned entries become owned strings.
-COUNT is a hint; equal-digest fields remain in one
-response, and empty routing leaves still advance the cursor. Deleting earlier
-fields does not shift later fields behind a rank-based cursor. A compact value
-has no persisted seed: HSCAN/SSCAN return it whole and end the scan, so a cursor
-taken before demotion cannot skip fields. Random field
-and member reads sample global ranks using directory counts and load only
-selected leaves, retaining draw order and duplicate draws. Only selected entries
-are copied. Large negative-count random replies release key intent before
+
+HSCAN/SSCAN visit the entire leaf containing the cursor and return the next
+leaf's starting prefix, or zero at the end. COUNT is a hint. Empty leaves
+and leaves with no MATCH results still advance the cursor. With stable routing
+digests, a split preserves the unvisited range. If re-promotion puts the
+cursor inside a wider leaf, revisiting that leaf from its start can repeat
+fields while covering every continuously present field. A scan that observes
+a compact value visits the entire value and ends, regardless of the cursor.
+
+Random field and member reads sample global ranks using directory counts and
+load only selected leaves, retaining draw order and duplicate draws. Only
+selected entries are copied. Large negative-count random replies release key intent before
 streaming and retain an admitted immutable snapshot of the requested projection
 as packed bytes and offsets. Random Set pops
 retain and replace only selected complete pages and replicate the chosen
@@ -637,8 +641,8 @@ Set multi-key aggregation holds all source keys and one command-time expiration
 clock. Intersection and difference validate all input types and lengths before
 an empty-result decision. Intersection scans the smallest source and probes
 membership in the others; difference scans its first source.
-Internal page projections traverse immutable routing prefixes in stored order,
-without rebuilding public SCAN digest order. Only the current page, membership replies and surviving output remain owned
+Internal page projections traverse immutable routing prefixes in stored order.
+Only the current page, membership replies and surviving output remain owned
 across coordinator hops. Union validates types while consuming each distinct
 source and retains unique output members. SINTERCARD retains
 only its count and stops at LIMIT after validating all input types. SORT retains

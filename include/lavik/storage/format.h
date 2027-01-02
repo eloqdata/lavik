@@ -62,8 +62,10 @@ inline constexpr std::uint64_t kReplicationFrameMagic =
     0x314c504552564cULL;  // LVREPL1
 inline constexpr std::uint64_t kExtentManifestMagic =
     0x3154464e4d564cULL;  // LVMNFT1
-inline constexpr std::uint64_t kHashValueMagic =
+inline constexpr std::uint64_t kLegacyHashValueMagic =
     0x3145554c4156484cULL;  // LHVALUE1
+inline constexpr std::uint64_t kHashValueMagic =
+    0x3245554c4156484cULL;  // LHVALUE2
 inline constexpr std::uint64_t kMaxStringBytes = 512ULL * 1024 * 1024;
 // BITFIELD bounds the starting bit like Redis 7.2. A 64-bit field beginning
 // at the final legal offset can extend through eight additional bytes.

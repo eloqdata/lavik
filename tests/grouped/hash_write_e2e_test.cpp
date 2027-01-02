@@ -990,9 +990,10 @@ TEST(GroupedHashWriteE2e,
     ASSERT_EQ(server.Wait(true), 0) << server.Log();
   }
   ASSERT_EQ(disk.LatestRootGrouped("demote-hash"), true);
-  // One Hash page is 48-byte group envelope, 32-byte compact header,
-  // 8-byte entry framing, one field byte and the value bytes.
-  constexpr auto boundary_value_bytes = kCollectionDemotionBytes - 89;
+  // Include the group envelope, inner header, entry framing and field byte.
+  constexpr auto boundary_value_bytes = kCollectionDemotionBytes -
+                                        kHashGroupHeaderBytes -
+                                        kHashValueHeaderBytes - 9;
   {
     Server server(disk);
     Client client(server.port());
@@ -2102,6 +2103,98 @@ TEST(GroupedHashWriteE2e, ScanCursorSurvivesDemotionAfterRestart) {
     // Only the members the pattern excludes are left.
     EXPECT_EQ(client.Command({hash ? "HLEN" : "SCARD", key}).text_,
               std::to_string(kKept));
+  }
+}
+
+// Neither scan observes the intermediate compact encoding. The cursor must
+// still cover every survivor, even if the next promotion splits differently.
+TEST(GroupedHashWriteE2e, ScanSurvivesDemotionAndRepromotionBetweenCalls) {
+  for (const bool hash : {true, false}) {
+    PrivateDisk disk;
+    const std::string key = hash ? "hash" : "set";
+    const std::string put = hash ? "HSET" : "SADD";
+    const std::string del = hash ? "HDEL" : "SREM";
+    const std::string scan = hash ? "HSCAN" : "SSCAN";
+    std::set<std::string> kept;
+    std::vector<std::string> initial{put, key}, remove{del, key},
+        grow{put, key};
+    for (int i = 0; i < 80; ++i) {
+      initial.push_back("keep:" + std::to_string(i));
+      kept.insert(initial.back());
+      if (hash) initial.push_back("v");
+    }
+    for (int i = 0; i < 240; ++i) {
+      auto field = std::string(80, 'x') + std::to_string(i);
+      initial.push_back(field);
+      remove.push_back(field);
+      // Use much shorter replacements to re-promote with wider leaves.
+      // The old cursor can now be in the middle of the first leaf.
+      grow.push_back(std::string(23, 'y') + std::to_string(i));
+      if (hash) {
+        initial.push_back("v");
+        grow.push_back("v");
+      }
+    }
+    {
+      Server server(disk);
+      Client client(server.port());
+      ASSERT_EQ(client.Command(initial).text_, "320");
+      client.Durable();
+      // A cold boot changes the process seed while retaining the root seed.
+    }
+    const auto before = InspectHashLayout(disk, key);
+    ASSERT_GT(before.leaves_.size(), 1U);
+    {
+      Server server(disk);
+      Client client(server.port());
+      auto page = client.Command({scan, key, "0", "COUNT", "1"});
+      ASSERT_EQ(page.items_.size(), 2U);
+      auto cursor = page.items_[0].text_;
+      ASSERT_EQ(cursor, std::to_string(before.leaves_[1].prefix_));
+      std::set<std::string> seen;
+      auto collect = [&] {
+        const auto& items = page.items_[1].items_;
+        for (std::size_t i = 0; i < items.size(); i += hash ? 2 : 1)
+          if (items[i].text_.starts_with("keep:")) seen.insert(items[i].text_);
+      };
+      collect();
+      ASSERT_EQ(client.Command(remove).text_, "240");
+      // Exercise both compact splice directions before the next promotion.
+      std::vector<std::string> add{put, key, "temporary"};
+      if (hash) add.push_back("v");
+      ASSERT_EQ(client.Command(add).text_, "1");
+      ASSERT_EQ(client.Command({del, key, "temporary"}).text_, "1");
+      client.Durable();
+      ASSERT_EQ(disk.LatestRootGrouped(key), false);
+      ASSERT_EQ(client.Command(grow).text_, "240");
+      while (cursor != "0") {
+        page = client.Command(
+            {scan, key, cursor, "MATCH", "keep:*", "COUNT", "1"});
+        ASSERT_EQ(page.items_.size(), 2U);
+        collect();
+        auto next = page.items_[0].text_;
+        if (next != "0") ASSERT_GT(std::stoull(next), std::stoull(cursor));
+        cursor = next;
+      }
+      EXPECT_EQ(seen, kept);
+      client.Durable();
+      EXPECT_EQ(InspectHashLayout(disk, key).root_.seed_, before.root_.seed_);
+      remove.resize(2);
+      for (std::size_t i = 2; i < grow.size(); i += hash ? 2 : 1)
+        remove.push_back(grow[i]);
+      ASSERT_EQ(client.Command(remove).text_, "240");
+      client.Durable();
+      ASSERT_EQ(server.Wait(true), 0) << server.Log();
+    }
+    ASSERT_EQ(disk.LatestRootGrouped(key), false);
+    {
+      Server server(disk);
+      Client client(server.port());
+      ASSERT_EQ(client.Command(grow).text_, "240");
+      client.Durable();
+      ASSERT_EQ(server.Wait(true), 0) << server.Log();
+    }
+    EXPECT_EQ(InspectHashLayout(disk, key).root_.seed_, before.root_.seed_);
   }
 }
 

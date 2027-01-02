@@ -163,7 +163,13 @@ std::string Legacy(const CollectionPage& page) {
       value.entries_.push_back({.field_ = member});
     auto result = EncodeHashValue(value);
     EXPECT_TRUE(result.ok()) << result.status();
-    return result.ok() ? *result : std::string{};
+    if (!result.ok()) return {};
+    std::string wire;
+    AppendHashWireHeader(
+        wire, page.size(),
+        result->size() - kHashValueHeaderBytes + kLegacyHashValueHeaderBytes);
+    wire.append(*result, kHashValueHeaderBytes);
+    return wire;
   }
   std::vector<OrderedCollectionEntry> entries;
   for (const auto& value : page.elements_) entries.push_back({.value_ = value});
