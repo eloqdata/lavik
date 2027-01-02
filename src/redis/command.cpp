@@ -3027,8 +3027,10 @@ AcquireReplicationPublisherAdmission(std::size_t logical_bytes,
   co_return admission;
 }
 
-Task<absl::Status> MaybeHoldReplicationTransactionOrder(
-    [[maybe_unused]] ReplicationTransactionOrderGuard* guard) {
+Task<absl::Status> BeginReplicationTransactionOrder(
+    ReplicationTransactionOrderGuard* guard) {
+  co_await g_replication_transaction_order.Acquire(*ThisWorker().self_);
+  guard->Activate();
   LAVIK_FAULT_INJECT(
       // Test-only hold for the order-gate e2e: once per process, keep the
       // freshly acquired gate for the configured span and log a marker the
@@ -3059,13 +3061,6 @@ Task<absl::Status> MaybeHoldReplicationTransactionOrder(
         }
       });
   co_return absl::OkStatus();
-}
-
-Task<absl::Status> BeginReplicationTransactionOrder(
-    ReplicationTransactionOrderGuard* guard) {
-  co_await g_replication_transaction_order.Acquire(*ThisWorker().self_);
-  guard->Activate();
-  co_return co_await MaybeHoldReplicationTransactionOrder(guard);
 }
 
 Task<absl::Status> BeginSnapshotTransaction(
@@ -3251,34 +3246,25 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
     // remaining epochs.
     DbGateRetry retry;
     MultiDbCloseGuard reopen;
-    const auto deadline = std::chrono::steady_clock::now() + kDbCloseLimit;
+    std::chrono::steady_clock::duration db_wait{};
 #if LAVIK_FAULTS_ENABLED
     bool trace_wait =
         request.replication_origin_ &&
         std::getenv("LAVIK_TRACE_REPLICATION_ADMISSION") != nullptr;
 #endif
     for (;;) {
-      bool order_acquired = true;
       if (!request.replication_origin_ && g_storage->ReplicationLogActive()) {
-        // Acquire before closing any DB gate. A transaction takes this order
-        // gate before entering its DB operations; reversing those acquisitions
-        // here would deadlock a transaction waiting for FLUSH and FLUSH waiting
-        // for the transaction's publication slot. Poll TryAcquire so the
-        // five-second deadline bounds waiting on the order gate as well.
-        if (g_replication_transaction_order.TryAcquire()) {
-          replication_order.Activate();
-          detached =
-              co_await MaybeHoldReplicationTransactionOrder(&replication_order);
-          if (!detached.ok()) {
-            co_return BuiltReply(reply_builder.AppendRejectedError(
-                CommandErrorReasonForStatus(detached),
-                absl::StrCat("ERR ", detached.message())));
-          }
-        } else {
-          order_acquired = false;
+        // Queue before closing any DB gate, in the same order as transactions.
+        // A direct FIFO handoff never exposes a free slot to a polling FLUSH.
+        detached =
+            co_await BeginReplicationTransactionOrder(&replication_order);
+        if (!detached.ok()) {
+          co_return BuiltReply(reply_builder.AppendRejectedError(
+              CommandErrorReasonForStatus(detached),
+              absl::StrCat("ERR ", detached.message())));
         }
       }
-      if (order_acquired && reopen.TryClose(dbs)) break;
+      if (reopen.TryClose(dbs)) break;
       // Wait without the order gate, which writes to other databases need. A
       // replicated FLUSH has no client to try again, so it waits as long as it
       // takes.
@@ -3289,12 +3275,15 @@ Task<CommandReply> ExecuteFlush(const CommandRequest& request,
         spdlog::warn("replicated {} waiting for database", command_name);
         trace_wait = false;
       });
-      if (!request.replication_origin_ &&
-          std::chrono::steady_clock::now() >= deadline) {
+      // Only DB contention consumes the client budget. Rejoining the
+      // publication queue on each retry can itself take arbitrarily long.
+      if (!request.replication_origin_ && db_wait >= kDbCloseLimit) {
         co_return BuiltReply(reply_builder.AppendRejectedError(
             CommandErrorReason::kBusy, absl::StrCat("BUSY ", kDatabaseHeld)));
       }
+      const auto start = std::chrono::steady_clock::now();
       absl::Status waited = co_await retry.Wait();
+      db_wait += std::chrono::steady_clock::now() - start;
       if (!waited.ok()) {
         co_return BuiltReply(reply_builder.AppendRejectedError(
             CommandErrorReasonForStatus(waited),
