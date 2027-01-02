@@ -203,6 +203,65 @@ def sleeping_client(binary, root):
         assert replica.call("LLEN", "queue") == 0, "replica lost the pop"
 
 
+def group_delivery(binary, root):
+    """A later key cannot disappear after the first NOACK delivery."""
+    root.mkdir()
+    hold = root / "first-delivery"
+    pause = "LAVIK_STREAM_AFTER_FIRST_KEY_HOLD_FILE"
+    with ExitStack() as stack:
+        with faults(
+            LAVIK_STREAM_AFTER_FIRST_KEY_HOLD_FILE=str(hold),
+            LAVIK_TRACE_REPLICATION_ADMISSION="1",
+        ):
+            source, port, log = stack.enter_context(
+                process(binary, root / "source", "source")
+            )
+        replica, _, _ = stack.enter_context(
+            process(binary, root / "replica", "replica")
+        )
+        attach(replica, port)
+        wait("replica did not attach", lambda: online(replica))
+        assert replica.call("READONLY") == "OK"
+        pool = stack.enter_context(ThreadPoolExecutor(2))
+        # Exercise both the cross-worker queue and the single-owner key set.
+        for first, second, remove in (
+            ("xa", "{b}k", ("DEL", "{b}k")),
+            ("{s}a", "{s}b", ("XGROUP", "DESTROY", "{s}b", "g")),
+        ):
+            for key in (first, second):
+                assert source.call("XADD", key, "1-0", "f", "v") == "1-0"
+                assert source.call("XGROUP", "CREATE", key, "g", 0) == "OK"
+            args = ("XREADGROUP", "GROUP", "g", "c", "NOACK", "STREAMS")
+            start = len(log.read_text())
+            hold.touch()
+            try:
+                read = pool.submit(once, port, *args, first, second, ">", ">")
+                wait("first delivery", lambda: pause in log.read_text()[start:], 5)
+                removal = pool.submit(source.call, *remove)
+                wait(
+                    "removal reached publisher admission",
+                    lambda: f"admission completed for {remove[0]}"
+                    in log.read_text()[start:],
+                    5,
+                )
+                assert not removal.done(), "second key was not locked"
+            finally:
+                hold.unlink(missing_ok=True)
+            assert read.result(timeout=5) == [
+                [key, [["1-0", ["f", "v"]]]] for key in (first, second)
+            ]
+            assert removal.result(timeout=5) == 1
+            assert source.call("WAIT", 1, 10000) == 1
+            for client in (source, replica):
+                assert client.call("XPENDING", first, "g")[0] == 0
+                group = client.call("XINFO", "GROUPS", first)[0]
+                assert dict(zip(group[::2], group[1::2]))["last-delivered-id"] == "1-0"
+                if remove[0] == "DEL":
+                    assert client.call("EXISTS", second) == 0
+                else:
+                    assert client.call("XINFO", "GROUPS", second) == []
+
+
 def blocked_retry(binary, root, *, stream):
     """A terminal wake must interrupt publisher admission before any mutation."""
     root.mkdir()
@@ -313,6 +372,7 @@ def main():
     queued_flush(sys.argv[1], root / "queued-flush")
     closed_database(sys.argv[1], root / "closed")
     sleeping_client(sys.argv[1], root / "sleeping")
+    group_delivery(sys.argv[1], root / "group-delivery")
     blocked_retry(sys.argv[1], root / "timeout", stream=False)
     blocked_retry(sys.argv[1], root / "unblock", stream=True)
     print("replication gate order: PASS", flush=True)
