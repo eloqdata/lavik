@@ -89,11 +89,11 @@ Lavik v0.9.0 在 2 vCPU 机器上从 NVMe 提供 1 亿个 1 KiB 值，GET 和 SE
 [1TB 存储对比测试](perf_reports/lavik-storage-peers-1tb/README.md)在 Azure
 Standard_L16aos_v5 VM 上，以 **10 亿个键、每个值 1 KiB** 测试了 Lavik、
 Dragonfly、Garnet、Apache Kvrocks、Pika 和 Tendis。
-下图使用 **320 个连接**、**32 个客户端线程**，每个测试点运行三轮 60 秒并取平均，
+下图使用 **640 个连接**、**32 个客户端线程**，每个测试点运行三轮 60 秒并取平均，
 各命令的结果按 QPS 排序。QPS 条形从左向右延伸，同一行的 p99.9 延迟条形从右向左延伸。
 完整的 **160/320/640/1280 连接数**测试见链接中的报告。
 
-<img src="perf_reports/lavik-storage-peers-1tb/ranked-320.svg" alt="320 个连接：各数据库的 QPS 和 p99.9 延迟水平条形图，分别在 GET 和 SET 内按 QPS 排序" width="900">
+<img src="perf_reports/lavik-storage-peers-1tb/ranked-640.svg" alt="640 个连接：各数据库的 QPS 和 p99.9 延迟水平条形图，分别在 GET 和 SET 内按 QPS 排序" width="900">
 
 另见[与 Aerospike 的 1 亿条记录 YCSB 对比](perf_reports/lavik-aerospike-ycsb/README.md)，
 涵盖 Lavik v0.9.0 使用 io_uring 时在 A/B/C/D 工作负载下的表现及尾延迟。
